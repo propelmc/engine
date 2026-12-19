@@ -1333,6 +1333,23 @@ async fn checkpoint_route_snapshots_in_place_and_forks() {
     );
 }
 
+#[tokio::test]
+async fn a_snapshots_clock_takes_no_offset() {
+    let r = app(&FakeBackend::new());
+    let body = json!({"snapshot": "lp-demo", "clock_from": "snapshot"});
+    let g = send(&r, "POST", "/v1/instances", Some(body), &[]).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    assert_eq!(g.json()["clock"]["from"], "snapshot");
+    let body = json!({"snapshot": "lp-demo", "clock_from": "snapshot", "clock_offset_ms": 5});
+    let g = send(&r, "POST", "/v1/instances", Some(body), &[]).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let why = g.json()["error"]["message"].to_string();
+    assert!(why.contains("doesn't go with clock_offset_ms"), "{why}");
+}
+
 /// An owner follows the instance to its successors, whatever snapshot they are on; a
 /// checkpoint's forks are nobody's.
 #[tokio::test]

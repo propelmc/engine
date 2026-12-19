@@ -39,6 +39,7 @@ fn record(n: u32, state: InstanceState, vol: Option<&str>) -> Record {
         instance: i,
         holder_pid: 1,
         clock_offset_ms: 0,
+        clock_from: Default::default(),
         inject_entropy: true,
         gateway_status: None,
         metadata: None,

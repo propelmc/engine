@@ -3,9 +3,9 @@
 //!
 //! Per request line: sample `CLOCK_MONOTONIC`/`CLOCK_REALTIME`, take the first `getrandom`
 //! output (`ur0`), parse, optionally inject the host seed (`RNDADDENTROPY` credited +
-//! `RNDRESEEDCRNG`), `clock_settime(CLOCK_REALTIME)`, sample the clocks again, take `ur1`, write
-//! `/run/propel-ready`, reply. `CLOCK_MONOTONIC` is never touched. Unlike the C helper a
-//! connection may carry several requests, so the two-phase correction can reuse it.
+//! `RNDRESEEDCRNG`), `clock_settime(CLOCK_REALTIME)` (not for the target `-`), sample the clocks
+//! again, take `ur1`, write `/run/propel-ready`, reply. `CLOCK_MONOTONIC` is never touched. Unlike
+//! the C helper a connection may carry several requests, so the two-phase correction can reuse it.
 
 use propel_proto::line::{Line, read_line};
 use propel_proto::step::{MAX_LINE_BYTES, StepReady, StepRequest, StepResponse};
@@ -45,7 +45,10 @@ pub fn handle(line: &str, sys: &dyn StepSys) -> StepResponse {
             Err(e) => (0, e),
         },
     };
-    let rc = sys.set_realtime(req.target_unix_ns).err().unwrap_or(0);
+    let rc = req
+        .target_unix_ns
+        .and_then(|t| sys.set_realtime(t).err())
+        .unwrap_or(0);
     let rt_after = sys.now_ns(Clock::Realtime);
     let mono_after = sys.now_ns(Clock::Monotonic);
     let boottime = sys.now_ns(Clock::Boottime);
@@ -271,6 +274,17 @@ mod tests {
         assert_eq!((r.ur0, r.ur1), ([1; 16], [2; 16]));
         assert_eq!(f.ready.get(), Some(86_400_000_001_000));
         assert!(f.injected.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_step_without_a_target_leaves_the_clock_alone() {
+        let f = Fake::default();
+        f.rt.set(1_000);
+        let r = ready(handle("STEP - 0102\n", &f));
+        assert!(!f.calls.borrow().contains(&"settime"));
+        assert_eq!((r.rc, r.inject), (0, 2));
+        assert_eq!((r.rt_before, r.rt_after), (1_000, 1_000));
+        assert_eq!(f.ready.get(), Some(1_000));
     }
 
     #[test]

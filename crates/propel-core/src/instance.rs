@@ -27,7 +27,7 @@
 //! guests promise `mem_mib` of RAM the same way, checked against `MemAvailable`.
 
 use crate::{PropelError, Result};
-use propel_proto::api::{Instance, InstanceState, MemoryBacking};
+use propel_proto::api::{ClockFrom, Instance, InstanceState, MemoryBacking};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -128,6 +128,8 @@ pub struct SpawnSpec {
     /// A specific slot (`reset` keeps the address), else the first free one.
     pub slot: Option<u16>,
     pub clock_offset_ms: i64,
+    #[serde(default)]
+    pub clock_from: ClockFrom,
     pub inject_entropy: bool,
     /// Report once ready (`true`) or right after the clock step.
     pub wait_ready: bool,
@@ -239,6 +241,8 @@ pub struct Record {
     pub instance: Instance,
     pub holder_pid: u32,
     pub clock_offset_ms: i64,
+    #[serde(default)]
+    pub clock_from: ClockFrom,
     pub inject_entropy: bool,
     /// Volume-backed: the server's last status JSON (as SLP answered it), what its wake-on-join
     /// gateway serves while it sleeps.
@@ -477,6 +481,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         },
         holder_pid: std::process::id(),
         clock_offset_ms: spec.clock_offset_ms,
+        clock_from: spec.clock_from,
         inject_entropy: spec.inject_entropy,
         gateway_status: None,
         metadata: spec.metadata.clone(),
@@ -494,7 +499,7 @@ pub fn check_metadata(metadata: &serde_json::Value) -> Result<()> {
     }
 }
 
-/// A spawn's `name`, `metadata` and `owner`, or `invalid_argument`.
+/// A spawn's `name`, `metadata`, `owner` and clock, or `invalid_argument`.
 pub fn check_spawn(req: &propel_proto::api::CreateInstanceRequest) -> Result<()> {
     if let Some(n) = &req.name {
         crate::build::check_name(n)?;
@@ -504,6 +509,18 @@ pub fn check_spawn(req: &propel_proto::api::CreateInstanceRequest) -> Result<()>
     }
     if let Some(o) = &req.owner {
         crate::recipe::validate_name(o).map_err(|e| PropelError::InvalidArgument(format!("owner {e}")))?;
+    }
+    if req.clock_from == ClockFrom::Snapshot {
+        let with = match (req.clock_offset_ms, &req.volume) {
+            (0, None) => return Ok(()),
+            (0, Some(_)) => {
+                "a volume (its world goes on at the host's time, and may start without a snapshot)"
+            }
+            _ => "clock_offset_ms (an offset from the host's time)",
+        };
+        return Err(PropelError::InvalidArgument(format!(
+            "clock_from \"snapshot\" doesn't go with {with}"
+        )));
     }
     Ok(())
 }
@@ -1014,6 +1031,7 @@ pub(crate) mod testing {
             },
             holder_pid: 41,
             clock_offset_ms: 86_400_000,
+            clock_from: Default::default(),
             inject_entropy: true,
             gateway_status: None,
             metadata: None,

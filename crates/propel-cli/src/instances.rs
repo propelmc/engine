@@ -7,16 +7,18 @@
 //! several running, the error says which names there are.
 
 use crate::cli::{
-    ExecArgs, HibernateArgs, KillArgs, LogsArgs, LsArgs, ResetArgs, SnapArgs, SpawnArgs, WaitArg, WakeArgs,
+    ClockFromArg, ExecArgs, HibernateArgs, KillArgs, LogsArgs, LsArgs, ResetArgs, SnapArgs, SpawnArgs,
+    WaitArg, WakeArgs,
 };
 use crate::client::{Client, Target, seg};
 use crate::logfilter::NoiseFilter;
 use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Out, emit_json, hinted, line};
+use propel_core::duration::HumanDuration;
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
+    CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointResponse, ClockFrom, CreateInstanceRequest,
     DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, DumpStaging, ExecRequest, ExecResponse, HibernateEvent,
     HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, MetadataVersion, ResetRequest,
     ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
@@ -189,6 +191,13 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
             ));
         }
         if let Some(c) = &i.clock
+            && c.from == ClockFrom::Snapshot
+        {
+            out.push(s.dim(format!(
+                "  clock from the snapshot's time, {} behind",
+                HumanDuration::from_secs(c.offset_ms.min(0).unsigned_abs() / 1000)
+            )));
+        } else if let Some(c) = &i.clock
             && c.offset_ms != 0
         {
             out.push(s.dim(format!(
@@ -347,6 +356,10 @@ pub fn spawn_request(a: &SpawnArgs, snapshot: String) -> Result<CreateInstanceRe
         name: a.name.clone(),
         count: a.count,
         clock_offset_ms: a.clock_offset.map_or(0, |d| d.as_millis()),
+        clock_from: match a.clock_from {
+            ClockFromArg::Host => ClockFrom::Host,
+            ClockFromArg::Snapshot => ClockFrom::Snapshot,
+        },
         wait: match a.wait {
             WaitArg::Ready => WaitMode::Ready,
             WaitArg::None => WaitMode::None,

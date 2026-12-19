@@ -17,6 +17,7 @@
 #   run.sh it3 [N]               # rollback: nothing of the previous instance survives; files
 #                                #   intact; Java draws text
 #   run.sh it4 OFFSET N WATCH_S  # clock step: timers, nanoTime, wall, DNS, TLS over a watch
+#   run.sh it4snap               # --clock-from snapshot: no jump, after a reset either
 #   run.sh it7-native SERVER_DIR # native Paper on 2 host CPUs: the bench baseline
 #   run.sh it7 [BACKING]         # a restored instance running the same bench (daemon forced to
 #                                #   BACKING unless auto)
@@ -698,6 +699,32 @@ cmd_it4() {
     record "$f" "it4" "{offset: \"$off\", nanotime_advance_ms: $advance, spawn_to_health_ms: $host, monotonic_excess_ms: $((advance - host)), wall_skew_ms: $skew, clock_rtt_ms: $rtt}"
     log "IT-4 $off #$i ok: step $(jq .timings_ms.step "$f") ms, steps $(jq .clock.steps "$f"), wall Δ $(jq .clock.guest_wall_delta_ms "$f") ms"
   done
+}
+
+# How far the guest's wall clock and its nanoTime have drifted apart since the probe was enabled.
+clock_jump() { probe "$1" /state | jq '(.wallSinceEnableMs - .nanosSinceEnableMs) | fabs'; }
+
+# --clock-from snapshot: for the guest no time has passed since the snapshot, after a reset too;
+# the plain restore beside it jumped by the snapshot's age.
+cmd_it4snap() {
+  local f=$IT/it4snap.json r=$IT/it4snap-reset.json jump
+  daemon_flags
+  spawn_it "IT-4 snapshot clock" "$f"
+  jump=$(clock_jump "$f")
+  [ "$jump" -gt 2000 ] || die "IT-4 snapshot clock: a plain restore jumped only $jump ms (is the snapshot that young?)"
+  kill_checked "$f"
+  spawn_it "IT-4 snapshot clock" "$f" --clock-from snapshot
+  jq -e '.clock.from == "snapshot" and .clock.offset_ms < -2000 and .clock.rng_injected == 32' "$f" > /dev/null \
+    || { jq .clock "$f" >&2; die "IT-4 snapshot clock: the instance's clock"; }
+  jump=$(clock_jump "$f")
+  [ "$jump" -lt 500 ] || die "IT-4 snapshot clock: the guest's wall jumped $jump ms"
+  sp --json reset "$(id_of "$f")" > "$r" || die "IT-4 snapshot clock: reset"
+  jump=$(clock_jump "$r")
+  [ "$jump" -lt 500 ] || die "IT-4 snapshot clock: the guest's wall jumped $jump ms at the reset"
+  jq -e --slurpfile a "$f" '.clock.from == "snapshot" and .clock.offset_ms < $a[0].clock.offset_ms' "$r" > /dev/null \
+    || { jq .clock "$r" >&2; die "IT-4 snapshot clock: the reset's clock"; }
+  kill_checked "$r"
+  log "IT-4 snapshot clock ok: $(jq .clock.offset_ms "$r") ms behind the host"
 }
 
 # The bench (spec §7.2 IT-7): `forceload add 0 0 47 47`, 300 cows, 100 async chunk-gens; worst
@@ -2846,7 +2873,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

@@ -405,9 +405,9 @@ On gVisor:
 - a bake writes the server dir as a host directory (behind a `0700` parent) that is packed back
   into the image afterwards: the image's size bounds the result (`mke2fs` refuses a larger
   tree), not what the bake may write meanwhile;
-- `env_unsupported` (exit 8): `--clock-offset` (a sandbox's clock is the host's), volumes and
-  everything durable (`--volume`, `POST /v1/volumes`, `hibernate`, `wake`), `checkpoint`
-  (`propel-engine snap`), and remote tiers (`push`, `pull`, `prune --remote`, a remote-only snapshot;
+- `env_unsupported` (exit 8): `--clock-offset` and `--clock-from snapshot` (a sandbox's clock is
+  the host's), volumes and everything durable (`--volume`, `POST /v1/volumes`, `hibernate`,
+  `wake`), `checkpoint` (`propel-engine snap`), and remote tiers (`push`, `pull`, `prune --remote`, a remote-only snapshot;
   `serve --remote-url` refuses to start). `PUT …/wake` is refused too, and an `asleep` instance
   a Firecracker daemon left stays asleep with no gateway. Everything else — spawn, reset
   (zero-kick included), exec, logs, metadata, network groups, prune — works as on Firecracker,
@@ -427,6 +427,7 @@ as an empty list).
 | `guest.renew_entropy` | every restore renews the guest kernel's and the JVM's random state | yes | yes |
 | `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`) | yes | no |
 | `instances.checkpoint_lean` | on a host with 2 MiB pages, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no |
+| `instances.clock_from` | `clock_from` on `POST /v1/instances`: a guest that goes on from the snapshot's own time | yes | no |
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes |
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes |
@@ -513,8 +514,9 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "engine": {"version": "0.2.0", "build_id": "1e7c19e00000"},
   "backend": "firecracker",
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
-               "instances.clock_offset", "instances.metadata", "instances.owner", "networks",
-               "plugins.resolve", "snapshots.fail_on_log", "snapshots.prune_grace",
+               "instances.clock_from", "instances.clock_offset", "instances.metadata",
+               "instances.owner", "networks", "plugins.resolve", "snapshots.fail_on_log",
+               "snapshots.prune_grace",
                "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
@@ -1192,6 +1194,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `auto_name` | bool | `false` | without `name`: name each instance `<snapshot name>-<n>` (`srv-<n>` for an unnamed snapshot), with the lowest `n ≥ 1` no live instance holds, so a killed instance's number is reused. The daemon picks the names atomically, so concurrent spawns never collide; the base is shortened to keep a name within 63 characters. Ignored when `name` is set. The CLI sends it whenever `--name` is absent |
 | `count` | integer | `1` | `1..=64`. Anything else is `400` (`count must be in 1..=64`) |
 | `clock_offset_ms` | integer | `0` | the guest's wall clock is stepped to the host's plus this offset (may be negative) |
+| `clock_from` | `"host"` \| `"snapshot"` | `"host"` | `snapshot`: the guest's wall clock isn't stepped, but [goes on from the snapshot's time](#the-guests-clock). Not with a `clock_offset_ms` or a `volume` (`400`); Firecracker only (`env_unsupported`). Only a daemon with the [`instances.clock_from`](#capabilities-features) feature knows the field |
 | `wait` | `"ready"` \| `"none"` | `"ready"` | `ready`: answer once the server answers a Server List Ping (SLP). `none`: answer right after the restore and clock step, with `state: "starting"` |
 | `timeout_ms` | integer | `30000` | how long after the clock step to wait for the first SLP answer. Missing it is `500 restore_failed` (`no SLP answer on … within N ms of the clock step`), not `408` |
 | `wait_capacity_ms` | integer | `0` | `0`: when capacity is short, fail at once with `503 capacity_exhausted`. `> 0`: queue in FIFO order (counted in Health's `capacity_waiters`) for up to this long, then fail the same way |
@@ -1219,6 +1222,21 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
   tier is held only until its instances are started and from an instance's admission until its
   restore has mapped it. While queued, it may be evicted for the request ahead (its disk tier
   stays); it is re-warmed once the instance is admitted (reported in `timings_ms.warm`).
+
+##### The guest's clock
+
+A restored guest has two clocks. Its monotonic one (`System.nanoTime()`, ticks, schedulers) always
+goes on from the moment the snapshot was taken. Its wall clock (`System.currentTimeMillis()`) is
+stepped to the host's, so to a plugin that counts in wall time everything since the snapshot
+passed at once: a 30 s countdown that the snapshot caught half way is long over.
+
+With `clock_from: "snapshot"` the wall clock goes on from there too, and the two agree. The guest is
+then behind the host by the snapshot's age (`clock.offset_ms`), for as long as it runs. A `reset`
+starts at the snapshot's time again. A checkpoint's successor and the forks it starts go on from the
+checkpoint's time; an instance spawned from that checkpoint later says `clock_from` itself. What
+depends on the right time is wrong by as much: log timestamps, the dates of files and players,
+tokens and certificates issued since the snapshot ("not yet valid"), and anything compared with
+another machine's clock.
 
 **Response:** `201` and one Instance when `count` is 1, or an array of Instances in request order
 when `count > 1`.
@@ -1276,10 +1294,10 @@ when `count > 1`.
 #### `POST /v1/instances/{id}/reset`
 
 Kills a live instance and restores a fresh one from the same snapshot **in the same slot**, so it
-gets the same host ports. A Minecraft client never has to change server address. The clock offset
-and `inject_entropy` carry over. The successor's capacity turn goes to the front of the queue and
-its slot is reserved before the old instance is killed, so nothing else can take what the kill
-frees.
+gets the same host ports. A Minecraft client never has to change server address. The clock offset,
+`clock_from` and `inject_entropy` carry over. The successor's capacity turn goes to the front of the
+queue and its slot is reserved before the old instance is killed, so nothing else can take what the
+kill frees.
 
 **Request (`ResetRequest`, strict; an empty body is fine):**
 
@@ -1873,8 +1891,9 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 
 | field | type | |
 |---|---|---|
-| `offset_ms` | integer | the requested `clock_offset_ms` |
-| `target_ns` | integer | the wall-clock time (Unix ns) the last step set the guest to |
+| `offset_ms` | integer | the guest's wall clock minus the host's: the requested `clock_offset_ms`, or how far behind the snapshot's time is |
+| `from` | string, optional | `"snapshot"` when the guest goes on from the snapshot's time |
+| `target_ns` | integer | the wall-clock time (Unix ns) the last step set the guest to (the guest's own with `from: "snapshot"`) |
 | `guest_wall_delta_ms` | integer | the guest's wall clock after the last step, minus the host's wall clock plus the offset at that moment |
 | `steps` | integer | `1`, or `2` when the first step landed more than 50 ms off |
 | `rng_injected` | integer | bytes of host entropy injected (`32`). `0` with `inject_entropy: false` or when the guest refused the injection |

@@ -877,6 +877,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it4 ') }}
         run: tests/it/run.sh it4 +30d "$([ -n "$FULL" ] && echo 10 || echo 3)" "$([ -n "$FULL" ] && echo 60 || echo 20)"
 
+      - name: IT-4 the snapshot's clock
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it4 ') }}
+        run: tests/it/run.sh it4snap
+
       - name: IT-7 native baseline
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it7 ') || contains(format(' {0} ', inputs.only), ' it8 ') }}
         run: tests/it/run.sh it7-native work/native

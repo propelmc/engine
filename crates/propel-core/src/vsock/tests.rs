@@ -354,7 +354,13 @@ fn step_clock_applies_the_offset_and_corrects_a_late_first_step() {
     let day = 86_400_000_000_000i64;
     // On time: one step.
     let vm = fake_vm(0, 0, true);
-    let r = step_clock(&vm.uds, day, true, Duration::from_secs(5)).unwrap();
+    let r = step_clock(
+        &vm.uds,
+        GuestClock::Host { offset_ns: day },
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
     assert_eq!(r.steps, 1);
     assert_eq!(r.rng_injected, 32);
     assert_eq!(r.first.inject, 32);
@@ -367,7 +373,13 @@ fn step_clock_applies_the_offset_and_corrects_a_late_first_step() {
     assert!(r.first.rt_before < realtime_ns());
     // 400 ms late (nested-virt lag): a second, exact step.
     let vm = fake_vm(400_000_000, 0, true);
-    let r = step_clock(&vm.uds, 0, false, Duration::from_secs(5)).unwrap();
+    let r = step_clock(
+        &vm.uds,
+        GuestClock::new(ClockFrom::Host, 0),
+        false,
+        Duration::from_secs(5),
+    )
+    .unwrap();
     assert_eq!((r.steps, r.rng_injected), (2, 0));
     assert_eq!(vm.clock.steps.load(Ordering::SeqCst), 2);
     assert!(r.guest_wall_delta_ns.abs() < STEP_TOLERANCE_NS);
@@ -376,6 +388,29 @@ fn step_clock_applies_the_offset_and_corrects_a_late_first_step() {
         r.first.rt_after + STEP_TOLERANCE_NS + 1
     ));
     assert!(!needs_second_step(&r.first, r.first.rt_after + STEP_TOLERANCE_NS));
+}
+
+#[test]
+fn a_guest_goes_on_from_the_snapshots_time() {
+    // However late the guest, nothing is stepped and nothing corrected.
+    let vm = fake_vm(400_000_000, 0, true);
+    let r = step_clock(
+        &vm.uds,
+        GuestClock::new(ClockFrom::Snapshot, 0),
+        true,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!((r.steps, r.rng_injected), (1, 32));
+    assert_eq!(r.last.rt_after, r.first.rt_before, "the clock is the snapshot's");
+    assert_eq!(r.target_ns, r.last.rt_after);
+    let behind = realtime_ns() - r.last.rt_after;
+    assert!(
+        (r.offset_ns + behind).abs() < 1_000_000_000,
+        "{} {behind}",
+        r.offset_ns
+    );
+    assert!(r.offset_ns < 0);
 }
 
 #[test]
@@ -401,7 +436,7 @@ fn step_failures_are_step_failed() {
         }
     });
     for want in ["guest answered ERR bad request", "errno 1", "step codec"] {
-        let e = step_clock(&uds, 0, false, Duration::from_secs(5)).unwrap_err();
+        let e = step_clock(&uds, GuestClock::Snapshot, false, Duration::from_secs(5)).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::StepFailed);
         assert!(e.to_string().contains(want), "{want}: {e}");
     }

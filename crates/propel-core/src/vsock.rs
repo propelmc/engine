@@ -8,7 +8,7 @@
 use crate::console::strip_ansi;
 use crate::error::{duration_ms, is_timeout};
 use crate::{PropelError, Result};
-use propel_proto::api::EXEC_FIRST_LINE_MS;
+use propel_proto::api::{ClockFrom, EXEC_FIRST_LINE_MS};
 use propel_proto::control::{
     ConsoleResult, ControlError, ControlErrorCode, Event, ExecResult, GuestFrame, HelloResult, LogLine,
     LogsResult, MAX_LINE_BYTES, MdsSetResult, Op, PROTOCOL, RenewRandomResult, Reply, Request,
@@ -182,11 +182,35 @@ pub fn step_on(s: &mut Stream, req: &StepRequest, timeout: Duration) -> Result<S
     }
 }
 
+/// What a restored guest's wall clock is to show ([`step_clock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestClock {
+    /// The host's time plus this offset.
+    Host { offset_ns: i64 },
+    /// The snapshot's own time, going on from where it was taken.
+    Snapshot,
+}
+
+impl GuestClock {
+    /// What a spawn asked for.
+    pub fn new(from: ClockFrom, offset_ms: i64) -> GuestClock {
+        match from {
+            ClockFrom::Host => GuestClock::Host {
+                offset_ns: offset_ms.saturating_mul(1_000_000),
+            },
+            ClockFrom::Snapshot => GuestClock::Snapshot,
+        }
+    }
+}
+
 /// The outcome of a (possibly two-phase) clock step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockStep {
     pub steps: u32,
     pub target_ns: i64,
+    /// The guest's wall clock minus the host's: the offset asked for, or how far behind the
+    /// snapshot's own time is.
+    pub offset_ns: i64,
     /// Guest `CLOCK_REALTIME` after the first step minus the host's target at its reply: what
     /// decided the second step.
     pub first_delta_ns: i64,
@@ -215,11 +239,10 @@ fn host_entropy() -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Steps the guest's wall clock to the host's plus `offset_ns` (§4.4 host policy): 32 bytes of
+/// Steps the guest's wall clock to the host's plus an offset (§4.4 host policy): 32 bytes of
 /// host entropy with the first step when `inject`, and a second step if the first landed more
-/// than 50 ms off.
-pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -> Result<ClockStep> {
-    let target_now = || realtime_ns() + offset_ns;
+/// than 50 ms off. With [`GuestClock::Snapshot`] the one request leaves the clock alone.
+pub fn step_clock(uds: &Path, clock: GuestClock, inject: bool, timeout: Duration) -> Result<ClockStep> {
     let mut s = connect(uds, STEP_PORT, timeout.min(STEP_CONNECT_TIMEOUT))?;
     let seed = if inject {
         Some(host_entropy().map_err(|e| PropelError::StepFailed {
@@ -229,11 +252,36 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
         None
     };
     let injected = seed.as_ref().map_or(0, |s| s.len() as u32);
+    let rng_injected = |first: &StepReady| match first.inject_err {
+        0 => first.inject.min(injected),
+        _ => 0,
+    };
+    let offset_ns = match clock {
+        GuestClock::Host { offset_ns } => offset_ns,
+        GuestClock::Snapshot => {
+            let request = StepRequest {
+                target_unix_ns: None,
+                seed,
+            };
+            let only = step_on(&mut s, &request, timeout)?;
+            return Ok(ClockStep {
+                steps: 1,
+                target_ns: only.rt_after,
+                offset_ns: only.rt_after - realtime_ns(),
+                first_delta_ns: 0,
+                guest_wall_delta_ns: 0,
+                rng_injected: rng_injected(&only),
+                first: only,
+                last: only,
+            });
+        }
+    };
+    let target_now = || realtime_ns() + offset_ns;
     let mut target_ns = target_now();
     let first = step_on(
         &mut s,
         &StepRequest {
-            target_unix_ns: target_ns,
+            target_unix_ns: Some(target_ns),
             seed,
         },
         timeout,
@@ -247,7 +295,7 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
         last = step_on(
             &mut s,
             &StepRequest {
-                target_unix_ns: target_ns,
+                target_unix_ns: Some(target_ns),
                 seed: None,
             },
             timeout,
@@ -257,13 +305,10 @@ pub fn step_clock(uds: &Path, offset_ns: i64, inject: bool, timeout: Duration) -
     Ok(ClockStep {
         steps,
         target_ns,
+        offset_ns,
         first_delta_ns,
         guest_wall_delta_ns: last.rt_after - target_now(),
-        rng_injected: if first.inject_err == 0 {
-            first.inject.min(injected)
-        } else {
-            0
-        },
+        rng_injected: rng_injected(&first),
         first,
         last,
     })

@@ -11,6 +11,7 @@ use propel_core::boot;
 use propel_core::fc::config::VSOCK_UDS;
 use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
+use propel_proto::api::ClockFrom;
 use propel_proto::control::Op;
 use propel_proto::guest::{DEFAULT_NAT_DNS, LaunchConfig, LaunchEgress, LaunchNetwork};
 use serde_json::{Value, json};
@@ -38,9 +39,13 @@ fn dur(d: propel_core::duration::HumanDuration) -> Duration {
 }
 
 fn step(ctx: &Ctx, a: &DebugStepArgs, o: Out, out: &mut dyn Write) -> Result<()> {
-    let offset_ns = a.offset.as_millis().saturating_mul(1_000_000);
     // A non-zero `rc` is already a `step_failed` error.
-    let r = vsock::step_clock(&uds(ctx, &a.instance)?, offset_ns, !a.no_inject, dur(a.timeout))?;
+    let r = vsock::step_clock(
+        &uds(ctx, &a.instance)?,
+        vsock::GuestClock::new(ClockFrom::Host, a.offset.as_millis()),
+        !a.no_inject,
+        dur(a.timeout),
+    )?;
     let moved_ns = r.last.rt_after - r.first.rt_before;
     if o.json {
         return crate::emit_json(

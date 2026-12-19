@@ -1,6 +1,7 @@
-//! Restore STEP protocol on vsock port 53 — the Gate B wire, unchanged (spec §4.4).
+//! Restore STEP protocol on vsock port 53 — the Gate B wire (spec §4.4), whose target may also be
+//! `-`: leave the clock as the snapshot had it.
 //!
-//! Request (one line): `STEP <target_unix_ns> <seedhex|->\n`
+//! Request (one line): `STEP <target_unix_ns|-> <seedhex|->\n`
 //!
 //! Response (one line), fields always in this order:
 //! `READY rc=<errno> inject=<bytes> inject_err=<errno> rt_before=<ns> rt_after=<ns> mono_before=<ns>
@@ -17,11 +18,11 @@ pub const MAX_SEED_BYTES: usize = 256;
 /// Upper bound on a STEP/READY line, newline included. Anything longer is a protocol error.
 pub const MAX_LINE_BYTES: usize = 1024;
 
-/// Host → guest: step `CLOCK_REALTIME` to `target_unix_ns` and optionally inject `seed` into the
-/// kernel entropy pool first.
+/// Host → guest: step `CLOCK_REALTIME` to `target_unix_ns` (`None`: leave it alone) and
+/// optionally inject `seed` into the kernel entropy pool first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepRequest {
-    pub target_unix_ns: i64,
+    pub target_unix_ns: Option<i64>,
     pub seed: Option<Vec<u8>>,
 }
 
@@ -83,7 +84,10 @@ impl StepRequest {
             Some(s) => hex::encode(s),
             None => "-".to_owned(),
         };
-        format!("STEP {} {seed}\n", self.target_unix_ns)
+        match self.target_unix_ns {
+            Some(t) => format!("STEP {t} {seed}\n"),
+            None => format!("STEP - {seed}\n"),
+        }
     }
 
     /// Strict decode. A missing seed token is accepted and means "no seed", matching the Gate B
@@ -95,10 +99,14 @@ impl StepRequest {
             return err("expected STEP");
         }
         let target = it.next().ok_or_else(|| StepCodecError("missing target".into()))?;
-        let target_unix_ns: i64 = target
-            .parse()
-            .map_err(|_| StepCodecError(format!("target {target:?} is not an integer")))?;
-        if target_unix_ns < 0 {
+        let target_unix_ns = match target {
+            "-" => None,
+            t => Some(
+                t.parse::<i64>()
+                    .map_err(|_| StepCodecError(format!("target {t:?} is not an integer")))?,
+            ),
+        };
+        if target_unix_ns.is_some_and(|t| t < 0) {
             return err("target must be non-negative");
         }
         let seed = match it.next() {
@@ -243,14 +251,14 @@ mod tests {
     #[test]
     fn request_round_trips_with_and_without_seed() {
         let none = StepRequest {
-            target_unix_ns: 1_765_288_931_000_000_000,
+            target_unix_ns: Some(1_765_288_931_000_000_000),
             seed: None,
         };
         assert_eq!(none.encode(), "STEP 1765288931000000000 -\n");
         assert_eq!(StepRequest::decode(&none.encode()).unwrap(), none);
 
         let seeded = StepRequest {
-            target_unix_ns: 5,
+            target_unix_ns: Some(5),
             seed: Some((0u8..32).collect()),
         };
         let line = seeded.encode();
@@ -259,6 +267,13 @@ mod tests {
             format!("STEP 5 {}\n", hex::encode((0u8..32).collect::<Vec<_>>()))
         );
         assert_eq!(StepRequest::decode(&line).unwrap(), seeded);
+
+        let keep = StepRequest {
+            target_unix_ns: None,
+            seed: Some(vec![0xab]),
+        };
+        assert_eq!(keep.encode(), "STEP - ab\n");
+        assert_eq!(StepRequest::decode(&keep.encode()).unwrap(), keep);
     }
 
     #[test]
@@ -268,7 +283,7 @@ mod tests {
         assert_eq!(
             r,
             StepRequest {
-                target_unix_ns: 1_796_856_595_158_792_953,
+                target_unix_ns: Some(1_796_856_595_158_792_953),
                 seed: None
             }
         );

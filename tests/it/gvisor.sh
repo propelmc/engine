@@ -29,7 +29,7 @@ gv_mib() {
 # (b) a Play join, `exec`, `logs`, metadata (mds) and control on a restore of the checkpoint,
 #     then a zero-kick reset with the player in Play (transferred, held, spliced);
 # (c) rollback, RB times (IT-3);
-# (d) refusals (env_unsupported): --clock-offset, a volume, snap, hibernate, wake, volumes
+# (d) refusals (env_unsupported): --clock-offset, --clock-from, a volume, snap, hibernate, wake, volumes
 #     create, push, pull, an extra port 52; control's port refused to non-root host users;
 # (e) admission: spawns until RAM refuses one (capacity_exhausted), the admitted ones live;
 # then nothing of any sandbox is left.
@@ -123,6 +123,7 @@ cmd_it21() {
   health | jq -e '.backend == "gvisor" and .features == ["blobs", "guest.renew_entropy", "instances.metadata", "instances.owner", "networks", "plugins.resolve", "snapshots.fail_on_log", "snapshots.prune_grace", "snapshots.wait_capacity"]' > /dev/null \
     || { health | jq .features >&2; die "IT-21: gVisor's Health.features"; }
   refused_code "IT-21 --clock-offset" 8 env_unsupported "$IT/it21-clock" sudo "$P" --json spawn "$SNAP" --clock-offset 24h
+  refused_code "IT-21 --clock-from" 8 env_unsupported "$IT/it21-from" sudo "$P" --json spawn "$SNAP" --clock-from snapshot
   refused_code "IT-21 --volume" 8 env_unsupported "$IT/it21-volume" sudo "$P" --json spawn "$SNAP" --volume it21
   f=$IT/it21-snap.json
   spawn_into "$f" "$SNAP" || die "IT-21: spawn for snap"

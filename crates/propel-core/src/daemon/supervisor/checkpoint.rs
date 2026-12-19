@@ -727,6 +727,7 @@ impl Inner {
         }
         let k = Knobs {
             clock_offset_ms: r.clock_offset_ms,
+            clock_from: r.clock_from,
             inject_entropy: r.inject_entropy,
             wait_ready: true,
             timeout_ms: req.timeout_ms,

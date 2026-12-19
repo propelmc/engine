@@ -1,5 +1,5 @@
 //! The guest root filesystem (spec §2.4 steps 2–5): OCI layers extracted with ownership
-//! preserved, Temurin at `/opt/jdk`, Propel's guest payload on top, then `mke2fs -d` — no loop
+//! preserved, Temurin at `/opt/jdk`, the fonts it draws with, Propel's guest payload on top, then `mke2fs -d` — no loop
 //! mount, no Docker, no debootstrap.
 //!
 //! Every path is resolved *inside* the build root: symlinks are followed as the guest would follow
@@ -38,7 +38,29 @@ pub const ROOTFS_FILES: &[RootfsFile] = &[
         mode: 0o644,
         bytes: include_bytes!("../../../../guest/rootfs/opt/propel/java.security.override"),
     },
+    RootfsFile {
+        path: "opt/jdk/conf/fonts/fontconfig.properties",
+        mode: 0o644,
+        bytes: include_bytes!("../../../../guest/rootfs/opt/jdk/conf/fonts/fontconfig.properties"),
+    },
 ];
+
+/// Where the guest's fonts are, as `fontconfig.properties` names them.
+pub const FONT_DIR: &str = "usr/share/fonts/truetype/dejavu";
+/// What the image takes from the [`FontsAsset`](super::FontsAsset)'s zip: the path in it (below
+/// its top directory) and the one in the guest. The licence asks to go wherever the fonts go.
+pub const FONT_FILES: &[(&str, &str)] = &[
+    ("ttf/DejaVuSans.ttf", FONT_DIR),
+    ("ttf/DejaVuSans-Bold.ttf", FONT_DIR),
+    ("ttf/DejaVuSansMono.ttf", FONT_DIR),
+    ("ttf/DejaVuSansMono-Bold.ttf", FONT_DIR),
+    ("ttf/DejaVuSerif.ttf", FONT_DIR),
+    ("ttf/DejaVuSerif-Bold.ttf", FONT_DIR),
+    ("LICENSE", "usr/share/doc/fonts-dejavu"),
+];
+const FONT_MODE: u32 = 0o644;
+/// The largest font file is under 1 MiB.
+const MAX_FONT_BYTES: u64 = 8 << 20;
 
 /// `/a/b` → `a/b`: the guest's absolute paths, relative to the tree the image is built from.
 const fn relative(abs: &'static str) -> &'static str {
@@ -103,6 +125,7 @@ pub fn layout() -> serde_json::Value {
         "flush_plugin": { "path": FLUSH_PATH, "mode": AGENT_MODE },
         "renew_agent": { "path": RENEW_PATH, "mode": AGENT_MODE },
         "files": files,
+        "fonts": { "files": FONT_FILES, "mode": FONT_MODE },
         "jdk_dir": JDK_DIR,
         "resolv_conf": RESOLV_TARGET,
         "hosts": HOSTS_TARGET,
@@ -364,6 +387,22 @@ pub fn overlay_payload(root: &Path, payload: &GuestPayload, as_root: bool) -> cr
     }
     for debris in DEBRIS {
         remove_any(&root.join(debris))?;
+    }
+    Ok(())
+}
+
+/// Puts [`FONT_FILES`] of the fonts' zip, all of them, into the tree.
+pub fn install_fonts(root: &Path, zip: &Path, strip: &str, as_root: bool) -> crate::Result<()> {
+    let bad = |m: String| PropelError::Internal(format!("{}: {m}", zip.display()));
+    let mut fonts = crate::jar::open(zip).map_err(bad)?;
+    for (member, dir) in FONT_FILES {
+        let name = format!("{strip}/{member}");
+        let bytes = fonts
+            .read(&name, MAX_FONT_BYTES)
+            .map_err(bad)?
+            .ok_or_else(|| bad(format!("the fonts' zip has no {name}")))?;
+        let file = member.rsplit('/').next().unwrap_or(member);
+        put_file(root, &format!("{dir}/{file}"), &bytes, FONT_MODE, as_root)?;
     }
     Ok(())
 }

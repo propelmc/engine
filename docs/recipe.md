@@ -361,6 +361,13 @@ Each entry of `java.args` must start with `-`; it is then trimmed and refused if
 Anything else is passed through unchanged. See
 [Derived values and defaults](#derived-values-and-defaults) for the full argument list.
 
+**Fonts.** Java can draw text in the server: a TTF that a plugin brings loads
+(`Font.createFont`), and the guest has DejaVu Sans, Sans Mono and Serif for the logical fonts
+(`Font.SANS_SERIF`, …) and for any name it doesn't know, such as `Arial`. Characters that these
+lack (Chinese, Japanese, most emoji) need a font of the plugin's own. To choose the fonts
+yourself, bring a `fontconfig.properties` with [`[[files]]`](#files) and name it:
+`args = ["-Dsun.awt.fontconfig=/srv/server/fontconfig.properties"]`.
+
 ### `[network]`
 
 | Key | Type | Default | Rules |

@@ -154,7 +154,7 @@ impl LocalBuildProvider {
         Ok(inputs.iter().map(|i| store.dl(&i.want.sha256)).collect())
     }
 
-    /// Steps 2–5: extracts the layers and the JDK, overlays the payload, `mke2fs -d`, publishes
+    /// Steps 2–5: extracts the layers, the JDK and the fonts, overlays the payload, `mke2fs -d`, publishes
     /// `rootfs/sha256-<hex>.ext4` read-only.
     fn build_rootfs(
         &self,
@@ -162,6 +162,7 @@ impl LocalBuildProvider {
         plan: &AssetPlan,
         layers: &[PathBuf],
         jdk_tgz: &Path,
+        fonts_zip: &Path,
         p: &dyn Progress,
     ) -> crate::Result<PathBuf> {
         let hash = plan.assets_hash();
@@ -203,6 +204,7 @@ impl LocalBuildProvider {
                 plan.jdk.strip
             )));
         }
+        rootfs::install_fonts(&root, fonts_zip, &plan.fonts.strip, self.preserve_owner)?;
         rootfs::overlay_payload(&root, &plan.payload, self.preserve_owner)?;
         let dir = fsx::parent_dir(&img);
         fs::create_dir_all(dir).map_err(|e| PropelError::io("mkdir", dir, e))?;
@@ -404,6 +406,11 @@ impl AssetProvider for LocalBuildProvider {
                 source: Source::Url(&plan.jdk.url),
                 want: Expected::sha256(plan.jdk.sha256),
             });
+            inputs.push(Input {
+                what: format!("DejaVu fonts {}", plan.fonts.version),
+                source: Source::Url(&plan.fonts.url),
+                want: Expected::sha256(plan.fonts.sha256),
+            });
             inputs.extend(plan.base.layers.iter().map(|l| Input {
                 what: format!("{} layer {}", plan.base_image, l.digest.short()),
                 source: Source::Layer(l),
@@ -438,8 +445,9 @@ impl AssetProvider for LocalBuildProvider {
         }
         if need_rootfs {
             let jdk = fetched.next().expect("fetched in order");
+            let fonts = fetched.next().expect("fetched in order");
             let layers: Vec<PathBuf> = fetched.collect();
-            self.build_rootfs(store, plan, &layers, &jdk, p)?;
+            self.build_rootfs(store, plan, &layers, &jdk, &fonts, p)?;
         }
         p.step("Recording installed assets");
         Ok((

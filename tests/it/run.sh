@@ -14,7 +14,8 @@
 #   run.sh it2 [N]               # spawn → ladder → kill, N times (CI gate: load→SLP median
 #                                #   ≤ 200 ms, p95 ≤ 270 ms; API→ready median ≤ 230 ms; median ≤ 1.3 ×
 #                                #   that of restores without the renewal, in turns)
-#   run.sh it3 [N]               # rollback: nothing of the previous instance survives; files intact
+#   run.sh it3 [N]               # rollback: nothing of the previous instance survives; files
+#                                #   intact; Java draws text
 #   run.sh it4 OFFSET N WATCH_S  # clock step: timers, nanoTime, wall, DNS, TLS over a watch
 #   run.sh it7-native SERVER_DIR # native Paper on 2 host CPUs: the bench baseline
 #   run.sh it7 [BACKING]         # a restored instance running the same bench (daemon forced to
@@ -381,6 +382,9 @@ cmd_it3() {
     sp exec "$id" "lp listgroups" --idle 2s > "$f.groups"
     grep -q base "$f.groups" || { cat "$f.groups"; die "IT-3 #$i: lp listgroups shows no groups"; }
     if grep -q it3m "$f.groups"; then die "IT-3 #$i: the previous instance's group survived"; fi
+    # Java draws text in the guest: in a plugin's own TTF, a logical font and an unknown one.
+    [ "$i" != 1 ] || probe "$f" /fonts | tee "$f.fonts" | jq -e '[.own, .sans, .mono, .arial] | all(. > 100)' > /dev/null \
+      || { cat "$f.fonts" >&2; die "IT-3: no text drawn"; }
     # This instance's own changes, for the next one to not see. Re-creating the previous
     # instance's group succeeds (spec IT-3), and its line is the log read's positive control.
     sp exec "$id" --shell -- touch /srv/server/it3-marker

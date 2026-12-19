@@ -1,8 +1,9 @@
 use super::*;
 use crate::assets::download::tests::{Fake, Reply, http, ok};
-use crate::assets::rootfs::tests::{Tar, debian_like, payload};
+use crate::assets::rootfs::tests::{Tar, debian_like, fonts_zip, payload};
 use crate::assets::{
-    AssetLock, FileAsset, FirecrackerAsset, GuestPayload, JdkAsset, Layer, NoProgress, RegistrySource,
+    AssetLock, FileAsset, FirecrackerAsset, FontsAsset, GuestPayload, JdkAsset, Layer, NoProgress,
+    RegistrySource,
 };
 use crate::digest::{Digest, Sha256Hex};
 use crate::manifest::Arch;
@@ -42,6 +43,7 @@ const KERNEL: &[u8] = b"\x7fELF vmlinux";
 const FC_URL: &str = "https://example.com/fc.tgz";
 const KERNEL_URL: &str = "https://example.com/vmlinux";
 const JDK_URL: &str = "https://example.com/jdk.tgz";
+const FONTS_URL: &str = "https://example.com/fonts.zip";
 
 struct Fixture {
     plan: AssetPlan,
@@ -57,6 +59,7 @@ fn fixture(p: GuestPayload) -> Fixture {
         .file("jdk-25.0.5.1+2/bin/java", b"java", 0o755)
         .file("jdk-25.0.5.1+2/bin/jcmd", b"jcmd", 0o755)
         .gz();
+    let fonts = fonts_zip("fonts-1", rootfs::FONT_FILES.len());
     let layer = debian_like().gz();
     let mut plan = AssetPlan::new(&AssetLock::embedded(), Arch::X86_64, p);
     plan.firecracker = FirecrackerAsset {
@@ -73,6 +76,12 @@ fn fixture(p: GuestPayload) -> Fixture {
         url: JDK_URL.into(),
         sha256: Sha256Hex::of(&jdk_tgz),
         strip: "jdk-25.0.5.1+2".into(),
+    };
+    plan.fonts = FontsAsset {
+        version: "1".into(),
+        url: FONTS_URL.into(),
+        sha256: Sha256Hex::of(&fonts),
+        strip: "fonts-1".into(),
     };
     let digest = Digest::of(&layer);
     plan.base.layers = vec![Layer {
@@ -91,6 +100,7 @@ fn fixture(p: GuestPayload) -> Fixture {
             (FC_URL.into(), vec![ok(&fc_tgz)]),
             (KERNEL_URL.into(), vec![ok(KERNEL)]),
             (JDK_URL.into(), vec![ok(&jdk_tgz)]),
+            (FONTS_URL.into(), vec![ok(&fonts)]),
             (blob, vec![ok(&layer)]),
         ],
     }
@@ -116,7 +126,7 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
     assert_eq!(p.kind(), ProviderKind::LocalBuild);
 
     let (rt, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
-    assert_eq!(stats.downloads, 4);
+    assert_eq!(stats.downloads, 5);
     assert_eq!(stats.cached, 0);
     assert!(stats.bytes > 0);
     assert_eq!(rt.assets_hash, fx.plan.assets_hash());
@@ -142,6 +152,9 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
         "usr/sbin/propel-guest-init",
         "opt/jdk/bin/java",
         "opt/jdk/bin/jcmd",
+        "opt/jdk/conf/fonts/fontconfig.properties",
+        "usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "usr/share/doc/fonts-dejavu/LICENSE",
         "opt/propel/propel-guard-agent.jar",
         "opt/propel/propel-flush.jar",
         "opt/propel/propel-renew-agent.jar",
@@ -156,7 +169,7 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
     assert!(!tree.iter().any(|f| f == ".dockerenv"));
     assert!(!store.build_dir().exists(), "scratch is removed");
     let requests = t.urls().len();
-    assert_eq!(requests, 4);
+    assert_eq!(requests, 5);
 
     // Second run: everything is already installed — no inputs needed, no rebuild.
     let (rt2, stats2) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
@@ -173,10 +186,10 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
         ino(&store.dl(&fx.plan.kernel.sha256))
     );
 
-    // Only the rootfs gone: only its inputs are needed, both from the download cache.
+    // Only the rootfs gone: only its inputs are needed, all from the download cache.
     fs::remove_file(&rt.rootfs.path).unwrap();
     let (_, stats3) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
-    assert_eq!((stats3.downloads, stats3.cached), (0, 2));
+    assert_eq!((stats3.downloads, stats3.cached), (0, 3));
     assert_eq!(PACKS.with(Cell::get), 2);
 }
 
@@ -220,8 +233,8 @@ fn a_corrupted_cache_entry_is_downloaded_again() {
     let (rt2, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!(
         (stats.downloads, stats.cached),
-        (2, 2),
-        "kernel + layer again; fc + jdk cached"
+        (2, 3),
+        "kernel + layer again; fc + jdk + fonts cached"
     );
     assert_eq!(rt2, rt);
     assert_eq!(fs::read(&rt.kernel.as_ref().unwrap().path).unwrap(), KERNEL);
@@ -462,8 +475,8 @@ fn a_gvisor_install_brings_runsc_its_sidecars_and_the_rootfs_only() {
     let store = AssetStore::new(d.path());
     let p = provider(t.clone());
     let (rt, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
-    // gVisor, the JDK and the layer: no Firecracker, no kernel.
-    assert_eq!((stats.downloads, stats.cached), (3, 0));
+    // gVisor, the JDK, the fonts and the layer: no Firecracker, no kernel.
+    assert_eq!((stats.downloads, stats.cached), (4, 0));
     assert!(
         !t.urls().iter().any(|u| u == FC_URL || u == KERNEL_URL),
         "{:?}",

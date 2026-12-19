@@ -138,6 +138,7 @@ public final class ProbePlugin extends JavaPlugin {
                 case "/benchstatus" -> body = benchStatus();
                 case "/clock" -> body = String.format(Locale.ROOT, "{\"wallMs\":%d,\"nanos\":%d}", System.currentTimeMillis(), System.nanoTime());
                 case "/rng" -> body = rng();
+                case "/fonts" -> body = fonts();
                 case "/dns" -> body = dns(params.getOrDefault("host", ""));
                 case "/tls" -> body = tls(params.getOrDefault("host", ""), Integer.parseInt(params.getOrDefault("port", "443")));
                 default -> { code = 404; body = "{\"error\":\"not found\"}"; }
@@ -269,6 +270,24 @@ public final class ProbePlugin extends JavaPlugin {
         } catch (Exception e) { return "{\"err\":" + js(e.toString()) + "}"; }
         return String.format(Locale.ROOT, "{\"urandom\":\"%s\",\"nativePrng\":\"%s\",\"drbg\":\"%s\",\"uuid\":\"%s\",\"plain\":\"%x\",\"math\":\"%a\",\"worker\":\"%x\",\"entity\":\"%s\",\"seeded\":\"%x\"}",
             hex(u), hex(n), hex(d), UUID.randomUUID(), plain.nextLong(), Math.random(), worker, entity, seeded.nextLong());
+    }
+
+    /** How many pixels a text has in a TTF the plugin loads itself, a logical font and a name the guest doesn't have. */
+    private String fonts() {
+        try {
+            java.awt.Font own = java.awt.Font.createFont(java.awt.Font.TRUETYPE_FONT, new File("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"));
+            return String.format(Locale.ROOT, "{\"own\":%d,\"sans\":%d,\"mono\":%d,\"arial\":%d,\"err\":\"\"}", inked(own.deriveFont(24f)),
+                inked(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 24)),
+                inked(new java.awt.Font(java.awt.Font.MONOSPACED, java.awt.Font.PLAIN, 24)), inked(new java.awt.Font("Arial", java.awt.Font.PLAIN, 24)));
+        } catch (Exception | Error e) { return "{\"err\":" + js(e.toString()) + "}"; } // no physical font is an Error
+    }
+
+    private static int inked(java.awt.Font f) {
+        var image = new java.awt.image.BufferedImage(200, 40, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        var g = image.createGraphics(); g.setFont(f); g.drawString("Propel", 2, 30); g.dispose();
+        int n = 0;
+        for (int p : image.getRGB(0, 0, 200, 40, null, 0, 200)) if (p >>> 24 != 0) n++;
+        return n;
     }
 
     /** A lookup through the JVM's resolver (and its caches: positive TTL 0, negative per java.security). */

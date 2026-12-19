@@ -83,6 +83,17 @@ pub struct JdkAsset {
     pub strip: String,
 }
 
+/// The guest's fonts, the same on every arch: a zip of [`rootfs::FONT_FILES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontsAsset {
+    pub version: String,
+    pub url: String,
+    pub sha256: Sha256Hex,
+    /// The zip's top-level directory.
+    pub strip: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrySource {
@@ -155,6 +166,7 @@ pub struct AssetLock {
     #[serde(default)]
     pub gvisor: Option<PerArch<GvisorAsset>>,
     pub jdk: PerArch<JdkAsset>,
+    pub fonts: FontsAsset,
     pub base: BaseImage,
 }
 
@@ -208,6 +220,7 @@ impl AssetLock {
                 Some(&lock.kernel.get(arch).url),
                 lock.gvisor.as_ref().map(|g| &g.get(arch).url),
                 Some(&lock.jdk.get(arch).url),
+                Some(&lock.fonts.url),
             ];
             if let Some(u) = urls.into_iter().flatten().find(|u| !u.starts_with("https://")) {
                 return Err(invalid(format!("{u:?} is not an https:// URL")));
@@ -274,6 +287,7 @@ pub struct AssetPlan {
     pub gvisor: Option<(String, GvisorAsset)>,
     pub jdk_version: String,
     pub jdk: JdkAsset,
+    pub fonts: FontsAsset,
     pub base_image: String,
     pub base_index: Digest,
     pub base: BaseArch,
@@ -295,6 +309,7 @@ impl AssetPlan {
             kernel: lock.kernel.get(arch).clone(),
             jdk_version: lock.jdk.version.clone(),
             jdk: lock.jdk.get(arch).clone(),
+            fonts: lock.fonts.clone(),
             base_image: lock.base.image.clone(),
             base_index: lock.base.index_digest,
             base: lock.base.for_arch(arch).clone(),
@@ -334,6 +349,7 @@ impl AssetPlan {
                 "rootfs_build": self.rootfs_build,
                 "gvisor": { "version": version, "sha256": g.sha256, "binary_sha256": g.binary_sha256 },
                 "jdk": { "version": self.jdk_version, "sha256": self.jdk.sha256, "strip": self.jdk.strip },
+                "fonts": self.font_inputs(),
                 "base": self.base_inputs(),
                 "guest": self.guest_inputs(),
                 "rootfs": rootfs::layout(),
@@ -350,10 +366,15 @@ impl AssetPlan {
             },
             "kernel": { "version": self.kernel_version, "sha256": self.kernel.sha256 },
             "jdk": { "version": self.jdk_version, "sha256": self.jdk.sha256, "strip": self.jdk.strip },
+            "fonts": self.font_inputs(),
             "base": self.base_inputs(),
             "guest": self.guest_inputs(),
             "rootfs": rootfs::layout(),
         })
+    }
+
+    fn font_inputs(&self) -> Value {
+        json!({ "version": self.fonts.version, "sha256": self.fonts.sha256, "strip": self.fonts.strip })
     }
 
     fn base_inputs(&self) -> Value {

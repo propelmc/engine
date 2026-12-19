@@ -386,6 +386,10 @@ cmd_it3() {
     # Java draws text in the guest: in a plugin's own TTF, a logical font and an unknown one.
     [ "$i" != 1 ] || probe "$f" /fonts | tee "$f.fonts" | jq -e '[.own, .sans, .mono, .arial] | all(. > 100)' > /dev/null \
       || { cat "$f.fonts" >&2; die "IT-3: no text drawn"; }
+    # A directory of the image can be renamed (not copied), as Paper does with a world's DIM-1.
+    # shellcheck disable=SC2016 # perl's own variables
+    [ "$i" != 1 ] || sp exec "$id" --shell -- perl -e 'rename($_, "$_-moved") && -d "$_-moved" or die "$_: $!" for "/srv/server/cache"' \
+      || die "IT-3: a directory of the image can't be renamed"
     # This instance's own changes, for the next one to not see. Re-creating the previous
     # instance's group succeeds (spec IT-3), and its line is the log read's positive control.
     sp exec "$id" --shell -- touch /srv/server/it3-marker

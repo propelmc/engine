@@ -95,12 +95,15 @@ pub fn late(mode: GuestMode, vm: LaunchVm) -> Vec<Mount> {
     if mode == GuestMode::Run {
         v.push(Mount {
             mkdir: &["/run/ov", OV_UPPER, OV_WORK],
+            // `redirect_dir`: without it the kernel refuses to rename a directory of the image
+            // (EXDEV). Java's `File.renameTo` just says no then, and Paper up to 1.21, which moves
+            // a world's `DIM-1` and `DIM1` out of it as it starts, goes on without them.
             ..m(
                 "overlay",
                 SERVER_DIR,
                 "overlay",
                 0,
-                &format!("lowerdir={SERVER_LOWER_DIR},upperdir={OV_UPPER},workdir={OV_WORK}"),
+                &format!("lowerdir={SERVER_LOWER_DIR},upperdir={OV_UPPER},workdir={OV_WORK},redirect_dir=on"),
             )
         });
     }
@@ -217,7 +220,7 @@ mod tests {
         assert_eq!((ov.target, ov.fstype), ("/srv/server", "overlay"));
         assert_eq!(
             ov.data,
-            "lowerdir=/srv/paper,upperdir=/run/ov/upper,workdir=/run/ov/work"
+            "lowerdir=/srv/paper,upperdir=/run/ov/upper,workdir=/run/ov/work,redirect_dir=on"
         );
         assert_eq!(ov.mkdir, ["/run/ov", "/run/ov/upper", "/run/ov/work"]);
         assert_eq!(

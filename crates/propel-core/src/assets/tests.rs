@@ -23,6 +23,8 @@ fn the_embedded_lock_pins_the_spec_assets() {
     assert_eq!(l.firecracker.version, "1.18.0");
     assert_eq!(l.kernel.version, "6.1.155");
     assert_eq!(l.jdk.version, "25.0.5.1+2");
+    assert_eq!(l.fonts.version, "2.37");
+    assert!(l.fonts.url.ends_with("/dejavu-fonts-ttf-2.37.zip"));
     assert_eq!(l.base.image, "debian:trixie-slim");
     // Spec §2.4 pins, verified against the live objects when the lock was written.
     assert_eq!(
@@ -76,6 +78,14 @@ fn the_jdk_matches_the_agent_build_pin() {
 }
 
 #[test]
+fn a_lock_without_fonts_gets_the_embedded_ones() {
+    let (before, rest) = EMBEDDED_LOCK.split_once("\n[fonts]\n").unwrap();
+    let after = &rest[rest.find("\n[").unwrap()..];
+    let lock = AssetLock::parse(&format!("{before}{after}"), "old.toml").unwrap();
+    assert_eq!(lock, AssetLock::embedded());
+}
+
+#[test]
 fn lock_validation_errors_name_the_problem() {
     let base = EMBEDDED_LOCK;
     let cases = [
@@ -89,6 +99,13 @@ fn lock_validation_errors_name_the_problem() {
         ),
         (
             base.replace("https://s3.amazonaws.com", "http://s3.amazonaws.com"),
+            "is not an https:// URL",
+        ),
+        (
+            base.replace(
+                "https://github.com/dejavu-fonts",
+                "http://github.com/dejavu-fonts",
+            ),
             "is not an https:// URL",
         ),
         (
@@ -191,6 +208,9 @@ fn assets_hash_covers_every_input() {
     let mut p = base.clone();
     p.jdk_version = "26".into();
     variants.push(p);
+    let mut p = base.clone();
+    p.fonts.sha256 = crate::digest::Sha256Hex::of(b"d");
+    variants.push(p);
     for (i, v) in variants.iter().enumerate() {
         assert_ne!(v.assets_hash(), h, "variant {i}");
     }
@@ -220,6 +240,7 @@ fn assets_hash_golden() {
         },
         "kernel": { "version": "6.1.155", "sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2" },
         "jdk": { "version": "25.0.5.1+2", "sha256": "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0", "strip": "jdk-25.0.5.1+2" },
+        "fonts": { "version": "2.37", "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a", "strip": "dejavu-fonts-ttf-2.37" },
         "base": {
             "image": "debian:trixie-slim",
             "index_digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
@@ -245,6 +266,24 @@ fn assets_hash_golden() {
                     ),
                     "mode": 0o644
                 },
+                "opt/jdk/conf/fonts/fontconfig.properties": {
+                    "sha256": crate::digest::Sha256Hex::of(
+                        include_bytes!("../../../../guest/rootfs/opt/jdk/conf/fonts/fontconfig.properties")
+                    ),
+                    "mode": 0o644
+                },
+            },
+            "fonts": {
+                "files": [
+                    ["ttf/DejaVuSans.ttf", "usr/share/fonts/truetype/dejavu"],
+                    ["ttf/DejaVuSans-Bold.ttf", "usr/share/fonts/truetype/dejavu"],
+                    ["ttf/DejaVuSansMono.ttf", "usr/share/fonts/truetype/dejavu"],
+                    ["ttf/DejaVuSansMono-Bold.ttf", "usr/share/fonts/truetype/dejavu"],
+                    ["ttf/DejaVuSerif.ttf", "usr/share/fonts/truetype/dejavu"],
+                    ["ttf/DejaVuSerif-Bold.ttf", "usr/share/fonts/truetype/dejavu"],
+                    ["LICENSE", "usr/share/doc/fonts-dejavu"]
+                ],
+                "mode": 0o644
             },
             "jdk_dir": "opt/jdk",
             "resolv_conf": "/run/resolv.conf",
@@ -308,7 +347,7 @@ fn providers_and_payload() {
     }
     assert_eq!(
         plan(Arch::X86_64).summary(),
-        "Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, debian:trixie-slim"
+        "Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, DejaVu 2.37, debian:trixie-slim"
     );
     NoProgress.step("ignored");
 }
@@ -426,7 +465,7 @@ fn a_gvisor_plan_hashes_runsc_instead_of_firecracker_and_the_kernel() {
     assert_ne!(other.assets_hash(), gv.assets_hash());
     assert_eq!(
         gv.summary(),
-        "gVisor release-20261207.3, Temurin 25.0.5.1+2, debian:trixie-slim"
+        "gVisor release-20261207.3, Temurin 25.0.5.1+2, DejaVu 2.37, debian:trixie-slim"
     );
     // A lock without [gvisor] can't plan it.
     let bare = AssetLock { gvisor: None, ..lock };

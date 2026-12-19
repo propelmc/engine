@@ -525,7 +525,7 @@ fn setup_human_output() {
     assert!(r.out.ends_with("s  next: propel-engine doctor\n"), "{}", r.out);
     assert_eq!(
         r.err,
-        "· Installing runtime assets (Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, debian:trixie-slim)…\n\
+        "· Installing runtime assets (Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, DejaVu 2.37, debian:trixie-slim)…\n\
          · Downloading the fakes…\n"
     );
 

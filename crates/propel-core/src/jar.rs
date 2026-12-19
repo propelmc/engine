@@ -1,5 +1,5 @@
-//! Reading single entries out of a jar (a zip): a Paperclip's `META-INF/download-context`, a
-//! plugin's `plugin.yml`, the vanilla bundler's `META-INF/libraries.list`.
+//! Reading single entries out of a jar or another zip: a Paperclip's `META-INF/download-context`,
+//! a plugin's `plugin.yml`, the vanilla bundler's `META-INF/libraries.list`, the image's fonts.
 //!
 //! Only what those need: the central directory (no zip64, no encryption), stored and deflated
 //! entries, every entry's CRC checked, and a size cap on what is inflated.
@@ -39,7 +39,7 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
 }
 
 fn io(e: std::io::Error) -> String {
-    format!("reading the jar: {e}")
+    format!("reading the zip: {e}")
 }
 
 impl<R: Read + Seek> Jar<R> {

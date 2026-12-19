@@ -14,6 +14,8 @@ The Gate A probe plugin, used by `kvm-it.yml` as the boot ladder and by the rest
   enable, a `UUID.randomUUID()`, and the next number of what else was seeded before the snapshot:
   a `new Random()`, `Math.random()`, a worker thread's `ThreadLocalRandom`, a new entity's UUID and
   a `new Random(42)`;
+- `GET :8123/fonts`: how many pixels a text has in a TTF it loads itself, in `SansSerif`, in
+  `Monospaced` and in `Arial`, which the guest doesn't have;
 - `GET :8123/dns?host=`: a lookup through the JVM's resolver (and its caches);
 - `GET :8123/tls?host=&port=`: a TLS handshake with hostname verification against
   `plugins/PropelProbe/ca.pem`;

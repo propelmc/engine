@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds PropelProbe.jar, the Gate A zero-cooperation probe plugin: SQLite-JNI on a connection
-# opened at enable, a raw ServerSocket on :8123 (/state /bump /spark /mspt /bench /clock /rng /dns
-# /tls), a 500 ms SES and a 500 ms java.util.Timer, and its own WatchService on plugins/LuckPerms.
+# opened at enable, a raw ServerSocket on :8123 (/state /bump /spark /mspt /bench /clock /rng /fonts
+# /dns /tls), a 500 ms SES and a 500 ms java.util.Timer, and its own WatchService on plugins/LuckPerms.
 #
 # usage: build.sh <patched-paper-dir> <out.jar> [x86_64|aarch64]
 #   <patched-paper-dir> holds Paper's libraries/ and versions/ (`java -Dpaperclip.patchonly=true

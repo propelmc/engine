@@ -67,6 +67,15 @@ url = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0
 sha256 = "c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984"
 strip = "jdk-25.0.5.1+2"
 
+[fonts]
+# DejaVu, the only fonts in the guest: what a logical font (`SansSerif`) and an unknown name
+# (`Arial`) draw with. A zip; the six files and the licence that go into the image are named in
+# `assets/rootfs.rs`.
+version = "2.37"
+url = "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip"
+sha256 = "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a"
+strip = "dejavu-fonts-ttf-2.37"
+
 [base]
 # debian:trixie-slim (= trixie-20261123-slim), pulled by digest. Registries are tried in order;
 # content is verified by digest, so a mirror can't change what gets installed.

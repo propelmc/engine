@@ -10,7 +10,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `crates/propel-core` | Recipe / lock / manifest schemas, host probe and memory-backing decision, runtime assets, boot/build/restore/volume stacks, `propel-engine serve` daemon |
 | `crates/propel-cli` | The `propel-engine` binary, including the macOS Lima and Windows WSL2 bridges |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
-| `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, Debian base layer by SHA-256) |
+| `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, DejaVu fonts, Debian base layer by SHA-256) |
 | `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
 | `lima/` | macOS Lima VM template and daemon install script |
 | `wsl/` | The Windows distro's daemon install script (`lima/install.sh` with WSL's idle drop-in) |

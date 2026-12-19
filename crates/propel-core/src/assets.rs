@@ -166,11 +166,18 @@ pub struct AssetLock {
     #[serde(default)]
     pub gvisor: Option<PerArch<GvisorAsset>>,
     pub jdk: PerArch<JdkAsset>,
+    /// A lock without them (written before the image had fonts) gets the embedded lock's.
+    #[serde(default = "embedded_fonts")]
     pub fonts: FontsAsset,
     pub base: BaseImage,
 }
 
 pub const LOCK_SCHEMA: u32 = 1;
+
+fn embedded_fonts() -> FontsAsset {
+    AssetLock::embedded().fonts
+}
+
 const GZIP_LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const DOCKER_GZIP_LAYER: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
 
@@ -403,13 +410,17 @@ impl AssetPlan {
     pub fn summary(&self) -> String {
         if let Some((version, _)) = &self.gvisor {
             return format!(
-                "gVisor {version}, Temurin {}, {}",
-                self.jdk_version, self.base_image
+                "gVisor {version}, Temurin {}, DejaVu {}, {}",
+                self.jdk_version, self.fonts.version, self.base_image
             );
         }
         format!(
-            "Firecracker {}, kernel {}, Temurin {}, {}",
-            self.firecracker_version, self.kernel_version, self.jdk_version, self.base_image
+            "Firecracker {}, kernel {}, Temurin {}, DejaVu {}, {}",
+            self.firecracker_version,
+            self.kernel_version,
+            self.jdk_version,
+            self.fonts.version,
+            self.base_image
         )
     }
 }

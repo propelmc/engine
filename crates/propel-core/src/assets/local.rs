@@ -154,8 +154,8 @@ impl LocalBuildProvider {
         Ok(inputs.iter().map(|i| store.dl(&i.want.sha256)).collect())
     }
 
-    /// Steps 2–5: extracts the layers, the JDK and the fonts, overlays the payload, `mke2fs -d`, publishes
-    /// `rootfs/sha256-<hex>.ext4` read-only.
+    /// Steps 2–5: extracts the layers, the JDK and the fonts, overlays the payload, `mke2fs -d`,
+    /// publishes `rootfs/sha256-<hex>.ext4` read-only.
     fn build_rootfs(
         &self,
         store: &AssetStore,

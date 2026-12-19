@@ -1,6 +1,6 @@
 //! The guest root filesystem (spec §2.4 steps 2–5): OCI layers extracted with ownership
-//! preserved, Temurin at `/opt/jdk`, the fonts it draws with, Propel's guest payload on top, then `mke2fs -d` — no loop
-//! mount, no Docker, no debootstrap.
+//! preserved, Temurin at `/opt/jdk`, the fonts it draws with, Propel's guest payload on top, then
+//! `mke2fs -d` — no loop mount, no Docker, no debootstrap.
 //!
 //! Every path is resolved *inside* the build root: symlinks are followed as the guest would follow
 //! them (an absolute target restarts at the build root), so neither a hostile layer nor Debian's
@@ -26,7 +26,8 @@ pub struct RootfsFile {
 
 /// `guest/rootfs/`, embedded. `java.security.override` sets the positive *and* negative DNS
 /// cache TTL to 0 (`-Dsun.net.inetaddr.negative.ttl` is silently ignored [B]). `/etc/hosts` is
-/// a link to [`HOSTS_TARGET`].
+/// a link to [`HOSTS_TARGET`]. Without `fontconfig.properties` the JVM, which finds no fontconfig in
+/// the image, loads no font at all, not even a TTF that a plugin brings.
 pub const ROOTFS_FILES: &[RootfsFile] = &[
     RootfsFile {
         path: "etc/hostname",

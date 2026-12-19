@@ -74,7 +74,7 @@ jobs:
           sudo ./propel-engine setup --ci --json > setup-1.json
           echo "wall_ms=$(( ($(date +%s%N) - t0) / 1000000 ))" | tee setup-1.time
           jq . setup-1.json
-          jq -e '.fresh == true and .downloads.downloads == 4 and .provider == "local-build"' setup-1.json
+          jq -e '.fresh == true and .downloads.downloads == 5 and .provider == "local-build"' setup-1.json
           jq -e '.system.group == "created" and .system.udev_rule == "created" and .system.units == "created"' setup-1.json
           getent group propel
           test -f /etc/udev/rules.d/99-propel-kvm.rules

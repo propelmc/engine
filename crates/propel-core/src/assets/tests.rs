@@ -78,6 +78,14 @@ fn the_jdk_matches_the_agent_build_pin() {
 }
 
 #[test]
+fn a_lock_without_fonts_gets_the_embedded_ones() {
+    let (before, rest) = EMBEDDED_LOCK.split_once("\n[fonts]\n").unwrap();
+    let after = &rest[rest.find("\n[").unwrap()..];
+    let lock = AssetLock::parse(&format!("{before}{after}"), "old.toml").unwrap();
+    assert_eq!(lock, AssetLock::embedded());
+}
+
+#[test]
 fn lock_validation_errors_name_the_problem() {
     let base = EMBEDDED_LOCK;
     let cases = [
@@ -339,7 +347,7 @@ fn providers_and_payload() {
     }
     assert_eq!(
         plan(Arch::X86_64).summary(),
-        "Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, debian:trixie-slim"
+        "Firecracker 1.18.0, kernel 6.1.155, Temurin 25.0.5.1+2, DejaVu 2.37, debian:trixie-slim"
     );
     NoProgress.step("ignored");
 }
@@ -457,7 +465,7 @@ fn a_gvisor_plan_hashes_runsc_instead_of_firecracker_and_the_kernel() {
     assert_ne!(other.assets_hash(), gv.assets_hash());
     assert_eq!(
         gv.summary(),
-        "gVisor release-20261207.3, Temurin 25.0.5.1+2, debian:trixie-slim"
+        "gVisor release-20261207.3, Temurin 25.0.5.1+2, DejaVu 2.37, debian:trixie-slim"
     );
     // A lock without [gvisor] can't plan it.
     let bare = AssetLock { gvisor: None, ..lock };

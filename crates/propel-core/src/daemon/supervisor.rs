@@ -59,13 +59,13 @@ use crate::store::{Store, StoreLock};
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
-    CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
-    DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase, HibernateRequest, HostSummary,
-    HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent, MemoryBackingInfo, MetadataVersion,
-    Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest,
-    ResolvePluginsRequest, ResolvePluginsResponse, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy,
-    WakeRequest, features,
+    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, ClockFrom,
+    CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
+    DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
+    HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent,
+    MemoryBackingInfo, MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest,
+    ReconcileReport, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse, SlotInfo, Snapshot, Volume,
+    WaitMode, WakePolicy, WakeRequest, features,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -191,6 +191,7 @@ impl Table {
                     instance: i.clone(),
                     holder_pid: 0,
                     clock_offset_ms: 0,
+                    clock_from: ClockFrom::Host,
                     inject_entropy: true,
                     gateway_status: None,
                     metadata: None,
@@ -390,6 +391,7 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
 #[derive(Debug, Clone, Copy)]
 struct Knobs {
     clock_offset_ms: i64,
+    clock_from: ClockFrom,
     inject_entropy: bool,
     wait_ready: bool,
     timeout_ms: u64,
@@ -1152,6 +1154,7 @@ impl Inner {
             },
             slot,
             clock_offset_ms: k.clock_offset_ms,
+            clock_from: k.clock_from,
             inject_entropy: k.inject_entropy,
             wait_ready: k.wait_ready,
             timeout_ms: k.timeout_ms.max(1),
@@ -2098,6 +2101,12 @@ impl Backend for Supervisor {
                 "--clock-offset (a sandbox's clock is the host's)",
             )?;
         }
+        if req.clock_from == ClockFrom::Snapshot {
+            inner.require(
+                features::INSTANCES_CLOCK_FROM,
+                "--clock-from snapshot (a sandbox's clock is the host's)",
+            )?;
+        }
         if req.volume.is_some() {
             return inner.spawn_volume(req);
         }
@@ -2111,6 +2120,7 @@ impl Backend for Supervisor {
         }
         let k = Knobs {
             clock_offset_ms: req.clock_offset_ms,
+            clock_from: req.clock_from,
             inject_entropy: req.inject_entropy,
             wait_ready: req.wait == WaitMode::Ready,
             timeout_ms: req.timeout_ms,
@@ -2213,6 +2223,7 @@ impl Backend for Supervisor {
         let _store = inner.cfg.store.lock_shared()?;
         let k = Knobs {
             clock_offset_ms: r.clock_offset_ms,
+            clock_from: r.clock_from,
             inject_entropy: r.inject_entropy,
             wait_ready: true,
             timeout_ms: req.timeout_ms,

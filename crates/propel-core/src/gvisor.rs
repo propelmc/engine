@@ -18,7 +18,7 @@
 //!   checkpoint → restore (a host Unix socket can't be saved). The instance dir's `v.sock` is a
 //!   regular file naming `10.201.<n>.2:52` ([`crate::vsock::write_tcp_endpoint`]), and the
 //!   host rejects port 52 from anyone but root ([`control_guard_rule`]). There is no STEP: a
-//!   sandbox's clock is the host's, so `--clock-offset` is refused.
+//!   sandbox's clock is the host's, so `--clock-offset` and `--clock-from snapshot` are refused.
 //! - **Snapshot.** pause → `runsc checkpoint --compression=none` → `runsc delete --force`:
 //!   `checkpoint.img` is the snapshot's `vmstate`, `pages.img` its memory (the hot tier, and the
 //!   zstd-1 disk tier like any other), `pages_meta.img` rides along. There is no resume: a

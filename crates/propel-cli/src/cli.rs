@@ -314,6 +314,12 @@ pub enum WaitArg {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ClockFromArg {
+    Host,
+    Snapshot,
+}
+
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
     /// Snapshot id, unique id prefix, or name (default: the snapshot of ./propel.toml, else the
@@ -331,6 +337,10 @@ pub struct SpawnArgs {
     /// Guest wall clock offset at restore, e.g. +24h or -1h.
     #[arg(long, value_name = "DUR", allow_hyphen_values = true)]
     pub clock_offset: Option<SignedDuration>,
+    /// Where the guest's wall clock goes on from: now, or the moment the snapshot was taken (also
+    /// after a reset). Snapshot goes with neither --clock-offset nor --volume.
+    #[arg(long, value_enum, default_value_t = ClockFromArg::Host)]
+    pub clock_from: ClockFromArg,
     #[arg(long, value_enum, default_value_t = WaitArg::Ready)]
     pub wait: WaitArg,
     #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]

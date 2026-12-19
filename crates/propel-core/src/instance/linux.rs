@@ -570,7 +570,7 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     let t_step = Instant::now();
     let step = crate::vsock::step_clock(
         &dir.join(config::VSOCK_UDS),
-        spec.clock_offset_ms.saturating_mul(1_000_000),
+        crate::vsock::GuestClock::new(spec.clock_from, spec.clock_offset_ms),
         spec.inject_entropy,
         STEP_TIMEOUT,
     )
@@ -597,7 +597,8 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
         .collect();
     record.instance.ports = ports;
     record.instance.clock = Some(ClockInfo {
-        offset_ms: spec.clock_offset_ms,
+        offset_ms: step.offset_ns / 1_000_000,
+        from: spec.clock_from,
         target_ns: step.target_ns,
         guest_wall_delta_ms: step.guest_wall_delta_ns / 1_000_000,
         steps: step.steps,

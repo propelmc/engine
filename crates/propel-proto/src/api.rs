@@ -292,6 +292,8 @@ pub mod features {
     pub const INSTANCES_CHECKPOINT_LEAN: &str = "instances.checkpoint_lean";
     /// `clock_offset_ms` on `POST /v1/instances`.
     pub const INSTANCES_CLOCK_OFFSET: &str = "instances.clock_offset";
+    /// `clock_from` on `POST /v1/instances`: a guest that goes on from the snapshot's own time.
+    pub const INSTANCES_CLOCK_FROM: &str = "instances.clock_from";
     /// `PUT /v1/instances/{id}/metadata` and the guest metadata service.
     pub const INSTANCES_METADATA: &str = "instances.metadata";
     /// `owner` on `POST /v1/instances` and on an instance: whose it is.
@@ -326,9 +328,10 @@ pub mod features {
         SNAPSHOTS_WAIT_CAPACITY,
     ];
     /// What only Firecracker offers: the daemon refuses each on gVisor (`env_unsupported`).
-    pub const FIRECRACKER_ONLY: [&str; 5] = [
+    pub const FIRECRACKER_ONLY: [&str; 6] = [
         INSTANCES_CHECKPOINT,
         INSTANCES_CHECKPOINT_LEAN,
+        INSTANCES_CLOCK_FROM,
         INSTANCES_CLOCK_OFFSET,
         SNAPSHOTS_REMOTE,
         VOLUMES,
@@ -858,6 +861,24 @@ fn thirty_s() -> u64 {
     DEFAULT_READY_TIMEOUT_MS
 }
 
+/// Where a restored guest's wall clock goes on from (its monotonic clock always goes on from the
+/// snapshot's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockFrom {
+    /// Now, as the host has it, plus `clock_offset_ms`.
+    #[default]
+    Host,
+    /// The moment the snapshot was taken: to the guest, no time has passed.
+    Snapshot,
+}
+
+impl ClockFrom {
+    fn is_host(&self) -> bool {
+        *self == ClockFrom::Host
+    }
+}
+
 /// `POST /v1/instances`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -872,6 +893,10 @@ pub struct CreateInstanceRequest {
     pub count: u32,
     #[serde(default)]
     pub clock_offset_ms: i64,
+    /// `snapshot`: the guest's wall clock isn't stepped ([`features::INSTANCES_CLOCK_FROM`]);
+    /// not with `clock_offset_ms` or a `volume`.
+    #[serde(default, skip_serializing_if = "ClockFrom::is_host")]
+    pub clock_from: ClockFrom,
     #[serde(default)]
     pub wait: WaitMode,
     #[serde(default = "thirty_s")]
@@ -919,6 +944,7 @@ impl CreateInstanceRequest {
             name: None,
             count: DEFAULT_SPAWN_COUNT,
             clock_offset_ms: 0,
+            clock_from: ClockFrom::Host,
             wait: WaitMode::Ready,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
             wait_capacity_ms: 0,
@@ -1161,7 +1187,11 @@ pub struct InstancePort {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClockInfo {
+    /// The guest's wall clock minus the host's.
     pub offset_ms: i64,
+    /// `snapshot` when the guest went on from the snapshot's own time.
+    #[serde(default, skip_serializing_if = "ClockFrom::is_host")]
+    pub from: ClockFrom,
     pub target_ns: i64,
     pub guest_wall_delta_ms: i64,
     pub steps: u32,
@@ -2020,6 +2050,7 @@ mod tests {
                 "guest.renew_entropy",
                 "instances.checkpoint",
                 "instances.checkpoint_lean",
+                "instances.clock_from",
                 "instances.clock_offset",
                 "instances.metadata",
                 "instances.owner",
@@ -2118,6 +2149,11 @@ mod tests {
         // `auto_name` is off unless asked for, and never sent when off.
         assert!(!r.auto_name);
         assert!(!serde_json::to_string(&r).unwrap().contains("auto_name"));
+        // Nor is `clock_from` while it is the host's: an older daemon doesn't know it.
+        assert!(!serde_json::to_string(&r).unwrap().contains("clock_from"));
+        let keep: CreateInstanceRequest = rt(json!({"snapshot":"s","count":1,"clock_offset_ms":0,
+            "clock_from":"snapshot","wait":"ready","timeout_ms":1,"wait_capacity_ms":0}));
+        assert_eq!(keep.clock_from, ClockFrom::Snapshot);
         let reset: ResetRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(reset, ResetRequest::default());
         assert!(serde_json::from_value::<ResetRequest>(json!({"timeout":1})).is_err());

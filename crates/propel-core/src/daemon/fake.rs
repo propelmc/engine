@@ -8,7 +8,7 @@ use crate::recipe::Plugin;
 use crate::resolve::plugins::PluginList;
 use crate::{PropelError, Result};
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CheckpointTimings,
+    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CheckpointTimings, ClockFrom,
     ClonedFrom, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
     DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus,
     HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance,
@@ -879,9 +879,14 @@ impl Backend for FakeBackend {
             if req.wait == WaitMode::None {
                 i.state = InstanceState::Starting;
             }
-            if req.clock_offset_ms != 0 {
+            if req.clock_offset_ms != 0 || req.clock_from == ClockFrom::Snapshot {
                 i.clock = Some(propel_proto::api::ClockInfo {
-                    offset_ms: req.clock_offset_ms,
+                    // A snapshot taken an hour ago.
+                    offset_ms: match req.clock_from {
+                        ClockFrom::Host => req.clock_offset_ms,
+                        ClockFrom::Snapshot => -3_600_000,
+                    },
+                    from: req.clock_from,
                     target_ns: 0,
                     guest_wall_delta_ms: 0,
                     steps: 1,

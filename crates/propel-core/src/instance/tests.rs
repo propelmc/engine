@@ -44,6 +44,7 @@ fn spec() -> SpawnSpec {
         egress: propel_proto::guest::LaunchEgress::Nat,
         slot: None,
         clock_offset_ms: 0,
+        clock_from: Default::default(),
         inject_entropy: true,
         wait_ready: true,
         timeout_ms: 60_000,

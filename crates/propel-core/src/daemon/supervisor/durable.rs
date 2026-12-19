@@ -35,9 +35,9 @@ use crate::volume::{self, Lease, VolumeRecord};
 use crate::{PropelError, Result};
 
 use propel_proto::api::{
-    CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase, HibernatePlayers,
-    HibernateRequest, Instance, InstanceState, InstanceWake, MemoryBacking, Timings, Volume, WaitMode,
-    WakePolicy, WakeRequest, features,
+    ClockFrom, CreateInstanceRequest, CreateVolumeRequest, DeleteVolumeResponse, HibernatePhase,
+    HibernatePlayers, HibernateRequest, Instance, InstanceState, InstanceWake, MemoryBacking, Timings,
+    Volume, WaitMode, WakePolicy, WakeRequest, features,
 };
 
 use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PrepResult};
@@ -378,6 +378,7 @@ impl Inner {
             egress: durable::egress(&b.vol),
             slot: b.want_slot,
             clock_offset_ms: b.record.clock_offset_ms,
+            clock_from: b.record.clock_from,
             inject_entropy: b.record.inject_entropy,
             wait_ready: b.wait_ready,
             timeout_ms: b.timeout_ms.max(1),
@@ -1225,6 +1226,7 @@ impl Inner {
             egress: durable::egress(vol),
             slot: None,
             clock_offset_ms,
+            clock_from: ClockFrom::Host,
             inject_entropy,
             wait_ready: true,
             timeout_ms: 1,

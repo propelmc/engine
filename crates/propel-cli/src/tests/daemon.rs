@@ -167,6 +167,37 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
     assert!(d.calls().is_empty(), "{:?}", d.calls());
 }
 
+/// No offset from the host's time with it, and no volume.
+#[test]
+fn a_spawn_goes_on_from_the_snapshots_time() {
+    let d = Daemon::start();
+    let r = d.run(&["--json", "spawn", "lp-demo", "--clock-from", "snapshot"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["clock"]["from"], "snapshot");
+    let sent = d.fake.state().last_spawn.clone().unwrap();
+    assert_eq!(sent.clock_from, propel_proto::api::ClockFrom::Snapshot);
+    let r = d.run(&["spawn", "lp-demo", "--clock-from", "snapshot"]);
+    assert!(
+        r.out.contains("clock from the snapshot's time, 1h behind"),
+        "{}",
+        r.out
+    );
+    let both = [
+        "spawn",
+        "lp-demo",
+        "--clock-from",
+        "snapshot",
+        "--clock-offset",
+        "1h",
+    ];
+    let r = d.run(&both);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("doesn't go with clock_offset_ms"), "{}", r.err);
+    let r = d.run(&["spawn", "lp-demo", "--clock-from", "snapshot", "--volume", "v"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("doesn't go with a volume"), "{}", r.err);
+}
+
 #[test]
 fn spawn_maps_every_flag_and_count_gives_an_array() {
     let d = Daemon::start();

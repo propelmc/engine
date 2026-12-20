@@ -394,7 +394,7 @@ the recipe's `egress`.
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. Without it the guest's kernel also boots without `init_on_free=1`, which only `prep` needs: 1.6–4 s sooner, for a disk tier that compresses less well. |
 | `bake` | boolean | Propel decides | `true`: always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. `false`: a single-boot build also with plugins that get no egress, for ones that download nothing on their first start. Where a single boot is impossible for another reason (no patched Paperclip, `vm.run_mib` too small), the server is baked all the same, without egress where the server itself needs none. |
-| `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore. Must be at least `1m`. `--max-age` overrides it. |
+| `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore; the daemon removes it 3 days later. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel-engine exec --shell`). It is written into `launch.json`. |
 
 Each `snapshot.warmup` entry:

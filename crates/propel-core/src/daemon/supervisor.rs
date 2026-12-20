@@ -292,7 +292,7 @@ struct Inner {
     groups: Arc<Groups>,
     /// The start's pre-warm while it runs ([`Inner::start_prewarm`]).
     prewarm: Mutex<Option<PrewarmJob>>,
-    /// Held by the memory keeper while it shares the store, and by [`Inner::lock_alone`].
+    /// Held by the memory keeper while it holds the store, and by [`Inner::lock_alone`].
     tending: Mutex<()>,
     /// The memory keeper's thread, and what ends it ([`Inner::start_keeper`]).
     keeper: Mutex<Option<JoinHandle<()>>>,
@@ -807,40 +807,98 @@ impl Inner {
 
     /// Starts the memory keeper ([`super::keeper`]), until the shutdown.
     fn start_keeper(self: &Arc<Self>) {
-        let Some((limits, _)) = host_memory().filter(|_| !self.keeps_all()) else {
-            return;
-        };
+        let k = host_memory()
+            .filter(|_| !self.keeps_all())
+            .map(|(limits, _)| Keeper::new(limits));
         let me = self.clone();
         let handle = std::thread::Builder::new()
-            .name("memory-keeper".into())
-            .spawn(move || me.keep(Keeper::new(limits)));
+            .name("keeper".into())
+            .spawn(move || me.keep(k));
         match handle {
             Ok(h) => *guard(&self.keeper) = Some(h),
-            Err(e) => crate::logln!("propel-engine serve: idle hot tiers stay in RAM ({e})"),
+            Err(e) => crate::logln!(
+                "propel-engine serve: idle hot tiers stay in RAM and the store isn't pruned by itself ({e})"
+            ),
         }
     }
 
     /// The memory keeper's loop: the host's memory every [`keeper::LOOK_EVERY`] while Propel holds
     /// any it could give back; what it holds every [`keeper::TEND_EVERY`], and as soon as the host
-    /// gets short.
-    fn keep(&self, mut k: Keeper) {
+    /// gets short. No `k`: nothing it holds goes. The store is pruned every
+    /// [`keeper::PRUNE_EVERY`].
+    fn keep(&self, mut k: Option<Keeper>) {
         let (mut tended, mut was_short, mut holds) = (None::<Instant>, false, true);
-        while !self.keeper_stop.sleep(if holds {
-            keeper::LOOK_EVERY
-        } else {
-            keeper::TEND_EVERY
-        }) {
-            let Some((_, mem)) = host_memory() else {
-                continue;
+        let mut prune_at = Instant::now() + keeper::PRUNE_FIRST;
+        loop {
+            let nap = match k {
+                None => prune_at.saturating_duration_since(Instant::now()),
+                Some(_) if holds => keeper::LOOK_EVERY,
+                Some(_) => keeper::TEND_EVERY,
             };
+            if self.keeper_stop.sleep(nap) {
+                return;
+            }
+            if Instant::now() >= prune_at {
+                let next = if self.prune_unasked() {
+                    keeper::PRUNE_EVERY
+                } else {
+                    keeper::PRUNE_AGAIN
+                };
+                prune_at = Instant::now() + next;
+            }
+            let Some(k) = k.as_mut() else { continue };
+            let Some((_, mem)) = host_memory() else { continue };
             let short = k.is_short(mem);
             let due = tended.is_none_or(|t| t.elapsed() >= keeper::TEND_EVERY);
             if due || (short && !was_short) {
                 tended = Some(Instant::now());
-                holds = self.tend(&mut k, mem);
+                holds = self.tend(k, mem);
             }
             was_short = short;
         }
+    }
+
+    /// The daemon's own prune ([`snapshots::prune_unasked`]): `false` when something uses the store
+    /// now. Takes the store alone only with something to remove. A request that wants it alone
+    /// meanwhile waits for it ([`Inner::lock_alone`]), as one that shares it does.
+    fn prune_unasked(&self) -> bool {
+        if !guard(&self.builds).is_empty() || self.background_jobs() > 0 {
+            return false;
+        }
+        let env = self.hot_env();
+        let prune = |dry_run| {
+            let now = jiff::Timestamp::now();
+            snapshots::prune_unasked(&self.cfg.store, now, dry_run, &env, &self.keeper_stop.flag)
+        };
+        let r = match prune(true) {
+            Ok(r) if r.removed.is_empty() => return true,
+            Err(e) => Err(e),
+            Ok(_) => {
+                self.yield_prewarm(None);
+                let _tending = guard(&self.tending);
+                let Ok(_alone) = self.cfg.store.lock_exclusive() else {
+                    return false;
+                };
+                prune(false)
+            }
+        };
+        // One that started meanwhile may have lost its file.
+        self.disk.resume();
+        match r {
+            Ok(r) if r.removed.is_empty() => {}
+            Ok(r) => {
+                let what: Vec<&str> = r.removed.iter().map(|p| p.what.as_str()).collect();
+                crate::logln!(
+                    "propel-engine serve: pruned {} item(s) long expired or unused ({} MiB): {}",
+                    what.len(),
+                    r.freed_bytes >> 20,
+                    what.join(", ")
+                );
+                self.gate.released();
+            }
+            Err(e) => crate::logln!("propel-engine serve: the store wasn't pruned: {e}"),
+        }
+        true
     }
 
     /// One look of the memory keeper: hands back the pages and drops the hot tiers it says. Whether
@@ -1820,14 +1878,17 @@ impl Inner {
     fn busy(&self) -> bool {
         let live = guard(&self.table).live.len() + self.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&self.builds).len();
+        super::busy_with(live, builds, self.background_jobs()) || !self.groups.is_empty()
+    }
+
+    /// Disk tiers being written, pushes to do, and transfers running inside their request.
+    fn background_jobs(&self) -> u32 {
         let pushes = self.cfg.remote.as_ref().map_or(0, |r| r.pushes_pending());
         let transfers = u32::try_from(self.transfers_in_flight.load(Ordering::SeqCst)).unwrap_or(u32::MAX);
-        let jobs = self
-            .disk
+        self.disk
             .pending()
             .saturating_add(pushes)
-            .saturating_add(transfers);
-        super::busy_with(live, builds, jobs) || !self.groups.is_empty()
+            .saturating_add(transfers)
     }
 
     fn health(&self) -> Health {

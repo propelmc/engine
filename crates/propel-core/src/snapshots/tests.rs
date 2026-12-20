@@ -1040,6 +1040,93 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
     assert!(children(&s.recipes_dir()).is_empty());
 }
 
+/// What the daemon prunes unasked: the long expired and what only they used, nothing a user may
+/// still want rebuilt.
+#[cfg(unix)]
+#[test]
+fn the_daemons_own_prune_takes_only_what_expired_long_ago() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let long = jiff::SignedDuration::try_from(EXPIRED_KEPT).unwrap();
+    let hour = jiff::SignedDuration::from_hours(1);
+    let expires = |m: &mut Manifest, at: Timestamp| {
+        m.expires_at = at;
+        write_manifest(s, m).unwrap();
+    };
+    let mut old = fx.with_disk(Some("old"), 1, 1);
+    expires(&mut old, now() - long - hour);
+    let mut recent = fx.with_disk(Some("recent"), 2, 2);
+    expires(&mut recent, now() - long + hour);
+    let mut used = fx.with_disk(Some("used"), 3, 3);
+    expires(&mut used, now() - long - hour);
+    let _live = live_instance(s, &used);
+    // Invalid, and lost (memory-only, its hot file gone): `rebuild_stale` still has their recipes
+    // until they expired too.
+    let mut invalid = fx.with_disk(Some("invalid"), 4, 4);
+    invalid.state = SnapshotState::Invalid;
+    write_manifest(s, &invalid).unwrap();
+    let lost = fx.snapshot(Some("lost"), 5, 5);
+    std::fs::remove_file(s.shm_hot(&lost.id)).unwrap();
+    let mut lost_old = fx.snapshot(Some("lost-old"), 6, 6);
+    expires(&mut lost_old, now() - long - hour);
+    std::fs::remove_file(s.shm_hot(&lost_old.id)).unwrap();
+    // Unreferenced blobs: one changed long ago, one a build may be about to use.
+    let blob = |b: &[u8]| {
+        s.put_blob_with(|w| w.write_all(b).map_err(PropelError::internal))
+            .unwrap()
+    };
+    let (stale_blob, young_blob) = (blob(b"old"), blob(b"young"));
+    let at = std::time::SystemTime::try_from(now() - long - hour).unwrap();
+    let f = std::fs::File::open(s.blob(&stale_blob)).unwrap();
+    f.set_modified(at).unwrap();
+
+    // A damaged manifest isn't the daemon's to judge, and what it references nobody knows.
+    let damaged = fx.with_disk(Some("damaged"), 7, 7);
+    let manifest = s.snapshot_dir(&damaged.id).join(store::MANIFEST);
+    let whole = std::fs::read(&manifest).unwrap();
+    std::fs::write(&manifest, &whole[..whole.len() / 2]).unwrap();
+
+    let go = AtomicBool::new(false);
+    let own = |dry_run| prune_unasked(s, now(), dry_run, &PlainDirs, &go).unwrap();
+    let what = |r: &PruneReport| -> Vec<String> { r.removed.iter().map(|p| p.what.clone()).collect() };
+    let dry = own(true);
+    assert!(load(s, &old.id).is_ok() && what(&dry).contains(&old.id));
+    // Told to stop before the first removal: nothing went, and it says so.
+    go.store(true, Ordering::SeqCst);
+    let none = own(false);
+    assert!(none.removed.is_empty() && none.freed_bytes == 0 && load(s, &old.id).is_ok());
+    go.store(false, Ordering::SeqCst);
+    let r = own(false);
+    assert_eq!(what(&dry), what(&r));
+    assert!(
+        manifest.exists() && s.blob(&stale_blob).exists(),
+        "{:?}",
+        r.warnings
+    );
+    let mut gone: Vec<String> = r
+        .removed
+        .iter()
+        .filter(|p| p.reason == PruneReason::Expired)
+        .map(|p| p.what.clone())
+        .collect();
+    gone.sort();
+    let mut want = vec![old.id.clone(), lost_old.id.clone()];
+    want.sort();
+    assert_eq!(gone, want, "{:?}", r.removed);
+    for m in [&recent, &used, &invalid, &lost] {
+        assert!(load(s, &m.id).is_ok(), "{:?} went", m.name);
+    }
+    // Every manifest read again: the long unused blob goes, the young one stays.
+    std::fs::write(&manifest, &whole).unwrap();
+    assert_eq!(own(false).removed.len(), 1);
+    assert!(!s.blob(&stale_blob).exists() && s.blob(&young_blob).exists());
+    // Nothing left to do.
+    let again = own(false);
+    assert!(again.removed.is_empty(), "{:?}", again.removed);
+    // A clock before the epoch's first days is no reason to panic.
+    assert!(prune_unasked(s, Timestamp::MIN, true, &PlainDirs, &go).is_err());
+}
+
 // prune runs in the Linux daemon (its report names `/`-separated paths, and Windows can't rename an open file).
 #[cfg(unix)]
 #[test]

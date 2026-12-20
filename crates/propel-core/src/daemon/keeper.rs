@@ -15,6 +15,9 @@
 //! memory is scarce ([`Limits::scarce`]): a short host is a fragmented one too, where the pool may
 //! not grow back, and the next reload would be refused.
 //!
+//! The same thread prunes the store now and then ([`PRUNE_EVERY`], [`crate::snapshots::prune_unasked`]):
+//! clients make snapshots by the dozen, and not all of them ever ask for a prune.
+//!
 //! This module decides, over plain values and a monotonic clock; the supervisor looks, and drops
 //! ([`crate::snapshots::hot_tiers`], [`crate::snapshots::evict_idle`]). Requests short of room still
 //! evict by themselves ([`crate::snapshots::evict_one_for`]). A static pool is left alone: its
@@ -34,6 +37,12 @@ pub const GRACE: Duration = Duration::from_secs(30);
 pub const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// How often the hot tiers are looked at while the host's memory gives no reason to.
 pub const TEND_EVERY: Duration = Duration::from_secs(10);
+/// When the store is first pruned after the daemon's start: not among the first requests.
+pub const PRUNE_FIRST: Duration = Duration::from_secs(5 * 60);
+/// How often the store is pruned.
+pub const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// When it is tried again after something was using the store.
+pub const PRUNE_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// The share of the last 10 s some program stalled on memory (the kernel's `some avg10`, in
 /// percent) from which the host counts as struggling.
 pub const STALLING: f64 = 10.0;

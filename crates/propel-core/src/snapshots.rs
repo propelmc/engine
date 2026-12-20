@@ -1861,10 +1861,66 @@ pub fn prune(
     now: Timestamp,
     env: &dyn HotEnv,
 ) -> Result<PruneReport> {
+    prune_as(store, req, host, now, env, Asker::Request)
+}
+
+/// How long the daemon's own cleanup ([`prune_unasked`]) leaves an expired snapshot: until then
+/// a spawn may still ask to rebuild it from its recorded recipe (`rebuild_stale`).
+pub const EXPIRED_KEPT: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+
+/// On whose word a prune removes.
+#[derive(Debug, Clone, Copy)]
+enum Asker<'a> {
+    /// A request's ([`prune`]).
+    Request,
+    /// Nobody's: the daemon's own ([`prune_unasked`]), which ends between two removals once the
+    /// flag is set.
+    Daemon(&'a AtomicBool),
+}
+
+/// What the daemon prunes by itself: snapshots that expired more than [`EXPIRED_KEPT`] ago,
+/// leftovers of interrupted operations (hot files no snapshot records among them), and recipes,
+/// images, blobs and caches that nothing references and that haven't changed for as long. Never a
+/// snapshot for another reason (stale, invalid, lost, its manifest damaged): those may still be
+/// rebuilt, or looked into. The caller holds the store lock exclusively; a `dry_run`, whose report
+/// is then only a hint, needs none. Ends early, with what it removed, once `stop` is set.
+pub fn prune_unasked(
+    store: &Store,
+    now: Timestamp,
+    dry_run: bool,
+    env: &dyn HotEnv,
+    stop: &AtomicBool,
+) -> Result<PruneReport> {
+    let req = PruneRequest {
+        dry_run,
+        keep_stale: true,
+        grace_s: Some(EXPIRED_KEPT.as_secs()),
+        ..PruneRequest::default()
+    };
+    prune_as(store, &req, None, now, env, Asker::Daemon(stop))
+}
+
+/// [`prune`] or [`prune_unasked`].
+fn prune_as(
+    store: &Store,
+    req: &PruneRequest,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    env: &dyn HotEnv,
+    asker: Asker,
+) -> Result<PruneReport> {
     check_prune(req)?;
     let mut plan = Plan {
         store,
         items: Vec::new(),
+    };
+    let unasked = matches!(asker, Asker::Daemon(_));
+    // A snapshot that expired before this goes.
+    let expired_by = if unasked {
+        let kept = jiff::SignedDuration::try_from(EXPIRED_KEPT).map_err(PropelError::internal)?;
+        now.checked_sub(kept).map_err(PropelError::internal)?
+    } else {
+        now
     };
     let mut warnings = Vec::new();
     // Collection of what snapshots reference; off while any snapshot can't be read.
@@ -1936,7 +1992,9 @@ pub fn prune(
     for e in list(store)? {
         let m = match e.manifest {
             Ok(m) => m,
-            Err((Unusable::Unknown, err)) => {
+            Err((unusable, err))
+                if unusable == Unusable::Unknown || (unasked && unusable == Unusable::Malformed) =>
+            {
                 warnings.push(format!(
                     "kept {}: {err}; nothing it may reference was collected",
                     e.id
@@ -1956,16 +2014,17 @@ pub fn prune(
         let el = eligibility(store, &m, host, now);
         let has = |k: IneligibleKind| el.reasons.iter().any(|r| r.kind == k);
         let unsupported = has(IneligibleKind::Unsupported);
-        let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid {
+        let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid && !unasked
+        {
             Some((PruneReason::Invalid, Some(format!("state {}", m.state))))
         } else if unsupported {
             None
-        } else if is_lost(&m) {
+        } else if is_lost(&m) && !unasked {
             Some((
                 PruneReason::Lost,
                 Some("memory-only and its hot tier is gone".into()),
             ))
-        } else if req.removes_expired() && crate::eligibility::is_expired(&m, now) {
+        } else if req.removes_expired() && crate::eligibility::is_expired(&m, expired_by) {
             Some((PruneReason::Expired, Some(format!("expired {}", m.expires_at))))
         } else if let Some(fields) = (req.removes_stale() && host.is_some())
             .then(|| stale_fields(&el))
@@ -2181,16 +2240,22 @@ pub fn prune(
         warnings.push(w);
     }
 
-    let freed_bytes = plan.items.iter().map(|(_, p)| p.bytes).sum();
     if !req.dry_run {
+        let mut done = 0;
         for (action, _) in &plan.items {
+            if matches!(asker, Asker::Daemon(stop) if stop.load(Ordering::SeqCst)) {
+                break;
+            }
             match action {
                 Action::Snapshot(id, m) => drop(remove(store, id, m.as_deref(), env)?),
                 Action::Hot(p, kind) => drop(remove_hot_file(store, p, kind, env)),
                 Action::Path(p) => remove_any(p)?,
             }
+            done += 1;
         }
+        plan.items.truncate(done);
     }
+    let freed_bytes = plan.items.iter().map(|(_, p)| p.bytes).sum();
     Ok(PruneReport {
         dry_run: req.dry_run,
         removed: plan.items.into_iter().map(|(_, p)| p).collect(),

@@ -238,7 +238,7 @@ impl HotEnv for Env<'_> {
             path.display()
         )))
     }
-    fn release(&self, _: &HotKind) {
+    fn release(&self, _: &HotKind, _: u64) {
         if let Some((file, pages)) = self.mapped
             && !file.exists()
         {

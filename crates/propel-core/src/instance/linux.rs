@@ -150,6 +150,14 @@ pub fn release_pool(run_dir: &Path, linger: u64) {
     }
 }
 
+/// [`release_pool`], keeping nothing, of at most `most` pages.
+pub fn release_up_to(run_dir: &Path, most: u64) {
+    if let Ok(_l) = hot_lock(run_dir) {
+        let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
+        crate::hugepool::release_up_to(&crate::hugepool::Pool::host(run_dir), promised, most);
+    }
+}
+
 /// What [`release_pool`] would hand back now, in pages. Read without the lock: a hint, not a
 /// promise.
 pub fn spare_pages(run_dir: &Path) -> u64 {

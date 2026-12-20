@@ -198,7 +198,7 @@ impl HotEnv for Counting {
         self.created.borrow_mut().push(bytes);
         hot::HotFile::create(kind, path, bytes)
     }
-    fn release(&self, kind: &HotKind) {
+    fn release(&self, kind: &HotKind, _: u64) {
         self.released.borrow_mut().push(kind.clone());
     }
 }

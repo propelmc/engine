@@ -129,7 +129,7 @@ pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapsh
         store: store.clone(),
         admit_ram: false,
         evict: true,
-        linger: 0,
+        lingering: false,
     };
     #[cfg(not(target_os = "linux"))]
     let env = propel_core::snapshots::hot::PlainDirs;

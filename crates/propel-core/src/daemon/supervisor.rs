@@ -381,8 +381,8 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
             .hot_env()
             .create_evicting(kind, path, bytes, over, &mut |e| self.0.evict_idle_hot(&[], e))
     }
-    fn release(&self, kind: &crate::manifest::HotKind) {
-        self.0.hot_env().release(kind);
+    fn release(&self, kind: &crate::manifest::HotKind, bytes: u64) {
+        self.0.hot_env().release(kind, bytes);
     }
     fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         self.0.hot_env().stage(path, bytes)
@@ -509,7 +509,7 @@ impl Supervisor {
                 store: cfg.store.clone(),
                 admit_ram: true,
                 evict: false,
-                linger: 0,
+                lingering: false,
             };
             if let Err(e) = env.mount(&crate::manifest::HotKind::Hugetlbfs) {
                 crate::logln!("propel-engine serve: the hot tier's filesystems: {e}");
@@ -690,7 +690,7 @@ impl Inner {
             store: self.cfg.store.clone(),
             admit_ram: true,
             evict: true,
-            linger: 0,
+            lingering: false,
         }
     }
 
@@ -698,7 +698,7 @@ impl Inner {
     /// hot file goes, for the next instance.
     fn lingering_env(&self) -> SystemHot {
         SystemHot {
-            linger: crate::instance::linux::spare_pages(self.run()),
+            lingering: true,
             ..self.hot_env()
         }
     }

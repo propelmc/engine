@@ -766,7 +766,7 @@ pub fn warm(
     let verified = match result {
         Ok(n) => n,
         Err(e) => {
-            env.release(kind);
+            env.release(kind, m.artifacts.mem.bytes);
             return Err(e);
         }
     };
@@ -1020,7 +1020,7 @@ fn convert_hot(
         Ok(())
     })();
     if let Err(e) = result {
-        env.release(kind);
+        env.release(kind, m.artifacts.mem.bytes);
         return Err(e);
     }
     let hot = HotTier {
@@ -1044,7 +1044,7 @@ pub(crate) fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &
         return 0;
     };
     if std::fs::remove_file(path).is_ok() {
-        env.release(kind);
+        env.release(kind, md.len());
         md.len()
     } else {
         0

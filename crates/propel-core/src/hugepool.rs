@@ -301,12 +301,17 @@ pub fn spare(sys: &dyn PoolSys, keep: u64) -> u64 {
 /// or the record would keep a page the kernel frees by itself, and a later release take one of
 /// the administrator's for it. Best effort; nothing under the static policy.
 pub fn release(sys: &dyn PoolSys, keep: u64) {
+    release_up_to(sys, keep, u64::MAX);
+}
+
+/// [`release`] of at most `most` pages.
+pub fn release_up_to(sys: &dyn PoolSys, keep: u64, most: u64) {
     if sys.grown() == 0 || sys.fixed() {
         return;
     }
     if let Ok(base) = sys.persistent() {
         let grown = recorded(sys, base);
-        let back = spare(sys, keep);
+        let back = spare(sys, keep).min(most);
         let left = if back > 0 && sys.set_total(base - back).is_ok() {
             grown - back
         } else {
@@ -914,6 +919,11 @@ mod tests {
             assert_eq!(s.total.get(), 30 - want, "{n} grown, {keep} kept");
             assert_eq!(spare(&s, keep), 0, "nothing left");
         }
+        // At most what it is told, beside pages of the administrator's that are free too.
+        let s = Sim::new(30, 2, None);
+        s.grown.set(20);
+        release_up_to(&s, 5, 8);
+        assert_eq!((s.total.get(), s.grown.get()), (22, 12));
         // A record of more than the pool has is no page to give.
         assert_eq!(spare(&grown(50), 0), 18);
     }

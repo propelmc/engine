@@ -11,8 +11,9 @@
 //!
 //! Neither of the last two takes a tier used within [`GRACE`]: between a server's end and the next
 //! one's start its tier is idle, yet wanted at once. Likewise the 2 MiB pages an ended instance
-//! left in the pool for the next one go back after [`GRACE`] with nothing running, at once when
-//! the host is short ([`Keeper::hands_back`]).
+//! left in the pool for the next one go back after [`GRACE`] with nothing running, sooner only when
+//! memory is scarce ([`Limits::scarce`]): a short host is a fragmented one too, where the pool may
+//! not grow back, and the next reload would be refused.
 //!
 //! This module decides, over plain values and a monotonic clock; the supervisor looks, and drops
 //! ([`crate::snapshots::hot_tiers`], [`crate::snapshots::evict_idle`]). Requests short of room still
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 /// How long an unused hot tier is kept.
 pub const IDLE_FOR: Duration = Duration::from_secs(600);
 /// How long a hot tier is kept after its last use whatever else holds, and the pages of an ended
-/// instance unless the host is short.
+/// instance unless memory is scarce.
 pub const GRACE: Duration = Duration::from_secs(30);
 /// How often the host's memory is read.
 pub const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -109,6 +110,16 @@ impl Limits {
             return 0;
         }
         want + RELIEF - m.available
+    }
+
+    /// Whether the host has less than half of what makes it short: then even what the next reload
+    /// needs goes.
+    pub fn scarce(&self, m: Memory) -> bool {
+        let half = Limits {
+            reserve: self.reserve / 2,
+            ..*self
+        };
+        half.short_by(m) > 0
     }
 }
 
@@ -211,9 +222,17 @@ impl Keeper {
 
     /// Whether the pool's spare pages (grown by Propel, held by nothing) go back now: kept for
     /// the next instance or hot tier while an instance or a build runs (`quiet` is `None`) and
-    /// until the last one has been over for [`GRACE`], unless the host is short.
+    /// until the last one has been over for [`GRACE`], unless memory is scarce.
     pub fn hands_back(&self, quiet: Option<Duration>, mem: Memory) -> bool {
-        self.is_short(mem) || quiet.is_some_and(|q| q >= GRACE)
+        self.limits.scarce(mem) || quiet.is_some_and(|q| q >= GRACE)
+    }
+
+    /// Hot tier `id`, said to go, stayed (something took it, or it couldn't be dropped): tried
+    /// again as if it was used `now`, not at every look.
+    pub fn stayed(&mut self, id: &str, now: Instant) {
+        if let Some(s) = self.seen.get_mut(id) {
+            s.since = now;
+        }
     }
 }
 
@@ -312,6 +331,18 @@ mod tests {
     }
 
     #[test]
+    fn a_tier_that_stayed_is_tried_again_later() {
+        let (mut k, t) = (keeper(), Instant::now());
+        k.tend(&[tier("a", true)], CALM, t);
+        let now = t + IDLE_FOR;
+        assert_eq!(k.tend(&[tier("a", true)], CALM, now).len(), 1);
+        k.stayed("a", now);
+        k.stayed("gone", now);
+        assert!(k.tend(&[tier("a", true)], CALM, now + TEND_EVERY).is_empty());
+        assert_eq!(k.tend(&[tier("a", true)], CALM, now + IDLE_FOR).len(), 1);
+    }
+
+    #[test]
     fn a_use_between_two_looks_counts() {
         let (mut k, t) = (keeper(), Instant::now());
         assert!(k.tend(&[tier("a", true)], CALM, t).is_empty());
@@ -382,10 +413,11 @@ mod tests {
         assert!(!k.hands_back(None, CALM), "kept for the next one while any runs");
         assert!(!k.hands_back(Some(GRACE - secs(1)), CALM), "and a while after");
         assert!(k.hands_back(Some(GRACE), CALM));
-        // A short host gets them at once, whatever runs.
-        let low = CALM.without(63 * GIB);
+        // A short host waits for them too: it may not give them again. One out of memory doesn't.
+        let (low, out) = (CALM.without(62 * GIB), CALM.without(63 * GIB));
         assert!(k.is_short(low) && !k.is_short(CALM));
-        assert!(k.hands_back(None, low) && k.hands_back(Some(secs(0)), low));
+        assert!(!k.hands_back(None, low) && !k.hands_back(Some(secs(0)), low));
+        assert!(k.hands_back(None, out) && k.hands_back(Some(secs(0)), out));
     }
 
     #[test]

@@ -137,9 +137,10 @@ or has no ready disk tier. The others go
 - while the idle ones together hold more than 30 % of the host's RAM, except the one used last.
 
 The last two spare a hot tier used in the past 30 seconds. The 2 MiB pages an ended instance leaves
-for the next one go back 30 seconds after the last instance or build, at once on a host short of
-memory. The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the snapshot's `hot_state` is
-`none`. With `--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
+for the next one go back 30 seconds after the last instance or build, sooner only on a host
+nearly out of memory (half the limits above). The log says
+`evicted the idle hot tier of ID (N MiB): WHY`, and the snapshot's `hot_state` is `none`. With
+`--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
 ### macOS (Lima)
 
@@ -382,9 +383,9 @@ store is shared, it leaves them to the next prune and still succeeds).
   "store"`. A streamed build says it waits in one progress line (`waiting for the snapshot store:
   …`). A reset or a checkpoint waits before its `timeout_ms` starts; a hibernate waits at most 30 s
   or its `timeout_ms`, whichever ends first.
-- **A request that takes it alone never waits:** while anything shares the store, it fails at once
-  with the same `409 in_use` (`kind: "store"`). Builds and queued spawns can hold the store for
-  minutes.
+- **A request that takes it alone never waits for another request:** while one shares the store, it
+  fails at once with the same `409 in_use` (`kind: "store"`). Builds and queued spawns can hold the
+  store for minutes. Only the daemon's own short cleanup is waited for.
 - Either way nothing the request is about has changed, so a client may send it again later.
 
 ## Backends

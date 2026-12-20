@@ -18,13 +18,14 @@
 //! room evicting idle hot tiers as a spawn does ([`EvictingHot`]).
 //!
 //! **The store lock:** requests share it, waiting for a removal, prune or warm
-//! ([`Store::lock_shared`]); those take it alone with one try ([`Store::lock_exclusive`]); the
-//! pre-warm and evictions never wait for it ([`Store::try_lock_shared`]). A request with a
+//! ([`Store::lock_shared`]); those take it alone with one try, once the memory keeper let it go
+//! ([`Inner::lock_alone`]); the pre-warm and evictions never wait for it
+//! ([`Store::try_lock_shared`]). A request with a
 //! budget (reset, checkpoint) takes it before its clock starts.
 //!
 //! **The memory keeper** ([`super::keeper`]) runs on a thread of its own: it drops the hot tiers and
 //! hands back the hugepages that nothing uses, when they have idled long enough or the host needs
-//! their RAM. It steps aside for a request that takes the store alone ([`Inner::lock_alone`]).
+//! their RAM.
 //!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
@@ -508,6 +509,7 @@ impl Supervisor {
                 store: cfg.store.clone(),
                 admit_ram: true,
                 evict: false,
+                linger: 0,
             };
             if let Err(e) = env.mount(&crate::manifest::HotKind::Hugetlbfs) {
                 crate::logln!("propel-engine serve: the hot tier's filesystems: {e}");
@@ -688,6 +690,7 @@ impl Inner {
             store: self.cfg.store.clone(),
             admit_ram: true,
             evict: true,
+            linger: 0,
         }
     }
 
@@ -836,10 +839,11 @@ impl Inner {
     fn tend(&self, k: &mut Keeper, mut mem: Memory) -> bool {
         let store = &self.cfg.store;
         let mut freed = false;
+        // While a restore is in flight nothing goes: it grows the pool before its instance is
+        // admitted, and until then nothing says whose those pages are.
+        let restoring = || self.disk.restores().in_flight();
         // The pages nothing holds go first: with them back, the host may not be short any more.
-        // Not while a restore is in flight: it grows the pool before its instance is admitted, and
-        // until then nothing says whose those pages are.
-        if !self.disk.restores().in_flight()
+        if !restoring()
             && k.hands_back(self.quiet(), mem)
             && crate::instance::linux::spare_pages(self.run()) > 0
         {
@@ -848,8 +852,18 @@ impl Inner {
             mem = host_memory().map_or(mem, |(_, m)| m);
         }
         let tiers = snapshots::hot_tiers(store);
-        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
-            if self.keeper_stop.is_stopped() {
+        let drop = k.tend(&tiers, mem, Instant::now());
+        let env = SystemHot {
+            // Those kept above stay as a tier goes.
+            linger: if drop.is_empty() {
+                0
+            } else {
+                crate::instance::linux::spare_pages(self.run())
+            },
+            ..self.hot_env()
+        };
+        for (id, why) in drop {
+            if self.keeper_stop.is_stopped() || restoring() {
                 break;
             }
             let _tending = guard(&self.tending);
@@ -857,7 +871,11 @@ impl Inner {
             let Ok(_store) = store.try_lock_shared() else {
                 break;
             };
-            freed |= snapshots::evict_idle(store, &id, why, &self.hot_env()).is_some();
+            if snapshots::evict_idle(store, &id, why, &env).is_some() {
+                freed = true;
+            } else {
+                k.stayed(&id, Instant::now());
+            }
         }
         if freed {
             self.gate.released();

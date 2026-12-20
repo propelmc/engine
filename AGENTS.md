@@ -119,9 +119,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   use), first rushing pending disk tiers when that could cover it. A checkpoint takes over its
   parent's tier (its disk tier ready) rather than be refused.
 - **Nor does it take RAM the host's other programs need** (`daemon::keeper`): idle hot tiers go when
-  unused, when the host is short, beyond their share of its RAM, and at shutdown. Short of a
-  request that needs the room or a shutdown, never one whose last instance ended moments ago: a
-  reload restores it next.
+  unused, when the host is short, beyond their share of its RAM, and at shutdown. Only a
+  request that needs the room, or a shutdown, drops one whose last instance just ended: a reload
+  would restore it next.
 - **Idle exit never cuts work short** (`daemon::busy_with`), and `--idle-poweroff` powers off only
   after `ExitReason::Idle` and a finished shutdown.
 - **What is in use is never removed:** a snapshot a live instance restores from, a committed
@@ -129,7 +129,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   can't be fully listed), a leased remote snapshot. `rm` says `in_use`
   (`--force` kills or stops the holders first); `prune` and `prune --remote` keep them.
 - **`store.lock`: requests sharing it wait (bounded, `store::STORE_WAIT`); a request taking it
-  alone (`rm`, `prune`, `warm`, `volumes rm`) tries once, never waits** (`Store::lock_exclusive`),
+  alone (`rm`, `prune`, `warm`, `volumes rm`) tries once, never waits** (`Store::lock_exclusive`;
+  only the daemon's own cleanup is waited for, `Inner::lock_alone`),
   and background work never waits for it either.
 - **A volume is deleted only by `volumes rm` / `DELETE /v1/volumes/{id}`;** a kill, crash, failed
   hibernate or forced snapshot removal detaches or stops, never deletes. `reset`, `snap`, Folia

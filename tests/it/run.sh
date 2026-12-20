@@ -2513,7 +2513,9 @@ cmd_upgrade() {
   sudo test -f "$hot_b" || die "IT-upgrade: $b has no hot file"
   daemon_crash
   swaps_off
-  hog_up 1000
+  # With the older tier evicted too, the host stays short (under a fifth of its RAM): what the
+  # memory keeper does is checked below.
+  hog_up 700
   start_over_hot "IT-upgrade (low headroom)"
   sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat | grep -F "evicted the hot tier of $a" > /dev/null \
     || die "IT-upgrade: the daemon didn't evict the older hot tier ($a)"
@@ -2649,6 +2651,11 @@ cmd_mac_smoke() {
 
 cmd_leftovers() {
   if strays; then die "an instance, firecracker, gVisor sandbox or native Paper is left (above)"; fi
+  # A daemon just started may be pre-warming: the room for that is held in a directory here.
+  for _ in $(seq 1 100); do
+    [ -n "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || break
+    sleep 0.1
+  done
   [ -z "$(sudo ls -A "$INSTANCES" 2> /dev/null)" ] || { sudo ls -la "$INSTANCES"; die "instance dirs left"; }
   [ -z "$(sudo find /run/propel -name reserved.json)" ] || die "a reservation is left"
   [ "$(sp --json volumes ls | jq length)" = 0 ] || { sp volumes ls >&2; die "volumes left"; }

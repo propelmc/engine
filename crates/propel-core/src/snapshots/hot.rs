@@ -1450,6 +1450,9 @@ pub struct SystemHot {
     /// Short of room, evict idle hot tiers and try again (everything but the start's pre-warm,
     /// which only takes room that is free).
     pub evict: bool,
+    /// The 2 MiB pages that stay in the pool as a hot file goes, though nothing holds them: what
+    /// the memory keeper leaves for the next instance.
+    pub linger: u64,
 }
 
 /// What a hot file of `kind` and `bytes` takes: `(2 MiB pages, RAM bytes)`.
@@ -1595,9 +1598,9 @@ impl HotEnv for SystemHot {
         })
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
-    /// go back.
+    /// go back, beyond `linger`.
     fn release(&self, _: &HotKind) {
-        crate::instance::linux::release_pool(&self.store.run, 0);
+        crate::instance::linux::release_pool(&self.store.run, self.linger);
     }
     fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         preallocate(path, bytes)
@@ -2259,6 +2262,7 @@ garbage
             store: store.clone(),
             admit_ram: false,
             evict: true,
+            linger: 0,
         };
         env.mount(&HotKind::Hugetlbfs).unwrap();
         let nr = format!("{}/nr_hugepages", crate::probe::HUGEPAGES_2M_SYSFS);
@@ -2306,6 +2310,7 @@ garbage
             store: store.clone(),
             admit_ram: false,
             evict: true,
+            linger: 0,
         };
         let pool = || {
             let r = |f: &str| {

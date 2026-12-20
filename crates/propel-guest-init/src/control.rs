@@ -1021,14 +1021,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = t.join().unwrap();
-        assert!(peer_closed(
-            &UnixStream::pair()
-                .map(|(a, b)| {
-                    drop(b);
-                    a
-                })
-                .unwrap()
-        ));
+        let (a, b) = UnixStream::pair().unwrap();
+        assert!(!peer_closed(&a));
+        drop(b);
+        // Not at once: a process another test is just starting may hold a copy until its exec.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !peer_closed(&a) {
+            assert!(Instant::now() < deadline, "a closed peer isn't seen");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

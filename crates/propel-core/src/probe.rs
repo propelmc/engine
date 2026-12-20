@@ -94,8 +94,8 @@ pub struct HugepageTrial {
     pub free_after: u64,
     /// The pool was written back to [`HugepageTrial::restores_to`] (and read back equal).
     pub restored: bool,
-    /// The first grow fell short, so the trial dropped the page cache and compacted memory
-    /// (`/proc/sys/vm/drop_caches`, `compact_memory`) and grew again: a host whose free memory
+    /// The grow fell short even after compacting memory (`/proc/sys/vm/compact_memory`), so the
+    /// trial dropped the page cache too (`drop_caches`) and grew again: a host whose free memory
     /// is only fragmented (a rootfs just rebuilt) still counts what it can really give.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reclaimed: bool,

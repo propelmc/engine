@@ -211,7 +211,7 @@ impl PoolSys for Host {
         Some(self.available())
     }
     /// `frag` is what compaction can't help.
-    fn defragment(&self) -> bool {
+    fn defragment(&self, _: crate::hugepool::Defragment) -> bool {
         false
     }
 }

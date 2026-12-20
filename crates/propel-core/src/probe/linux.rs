@@ -3,6 +3,7 @@
 //! `m1-verify.yml` (unit tests can't open `/dev/kvm` or grow the hugepage pool).
 
 use super::*;
+use crate::hugepool::Defragment;
 use crate::uffd::{UFFD_API, UFFDIO_API};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -238,12 +239,15 @@ fn propel_hot_pages(dir: &Path) -> Option<u64> {
     (magic == HUGETLBFS_MAGIC).then(|| crate::hugepool::files_pages(dir))
 }
 
-/// [`crate::hugepool::defragment`], the dirty page cache written back first so all of it can be
-/// dropped (an admission doesn't wait for that: it holds the hot-tier lock).
-fn reclaim() -> bool {
-    // SAFETY: sync(2) takes nothing and can't fail.
-    unsafe { libc::sync() };
-    crate::hugepool::defragment(Path::new(crate::hugepool::PROC_VM))
+/// [`crate::hugepool::defragment`]. Before the page cache is dropped, what is dirty of it is
+/// written back, so all of it can go (an admission doesn't wait for that: it holds the hot-tier
+/// lock).
+fn defragment(how: Defragment) -> bool {
+    if how == Defragment::DropCaches {
+        // SAFETY: sync(2) takes nothing and can't fail.
+        unsafe { libc::sync() };
+    }
+    crate::hugepool::defragment(Path::new(crate::hugepool::PROC_VM), how)
 }
 
 /// `(need, floor)`: [`CollectOptions::hugepage_trial_pages`] and `hugepage_floor_pages`.
@@ -275,6 +279,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         return f;
     }
     let mut reclaimed = false;
+    let mut ways = Defragment::ALL.into_iter();
     loop {
         let pool_lock = match run_dir.map(|r| crate::fsx::lock_file(&crate::store::hot_lock_path(r))) {
             Some(Err(e)) => {
@@ -339,13 +344,13 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
             (grown, granted, free_after, restored)
         };
         // Short: memory may only be fragmented (a page cache full of a rootfs just built).
-        // Reclaim once and measure again — with the pool back at its baseline, signals
-        // delivered and `hot.lock` released meanwhile, since writing the dirty cache back can
-        // take long.
-        if free_after < want && restored && !reclaimed {
+        // Defragment and measure again, each way once — with the pool back at its baseline,
+        // signals delivered and `hot.lock` released meanwhile, since writing the dirty cache
+        // back can take long.
+        if free_after < want && restored {
             drop(pool_lock);
-            if reclaim() {
-                reclaimed = true;
+            if let Some(how) = ways.find(|&how| defragment(how)) {
+                reclaimed |= how == Defragment::DropCaches;
                 continue;
             }
         }

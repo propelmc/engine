@@ -981,14 +981,17 @@ so it returns `409 in_use` (`kind: "store"`) at once while a build or spawn hold
 
 ##### What the daemon prunes by itself
 
-A few minutes after its start and every 6 hours, while no build runs, no disk tier is being
-written and no push or pull is under way, the daemon removes snapshots that expired more than 3
-days ago (until then [`rebuild_stale`](#post-v1instances) can rebuild them), the leftovers of
-interrupted operations, hot files no snapshot records, and unreferenced recipes, images, blobs and
-caches that haven't changed for 3 days. What a prune keeps because something uses it, this one keeps
-too, and it never removes a snapshot for another reason (stale, invalid, lost, superseded, its
-manifest damaged). The log says `pruned N item(s) long expired or unused`. A removal, prune or warm
-asked for meanwhile waits for it instead of getting `409 in_use`.
+A few minutes after its start and every 6 hours, the daemon removes
+
+- snapshots that expired more than 3 days ago (until then [`rebuild_stale`](#post-v1instances) can
+  rebuild them);
+- the leftovers of interrupted operations, and hot files no snapshot records;
+- unreferenced recipes, images, blobs and caches that haven't changed for 3 days.
+
+It never removes a snapshot for another reason (stale, invalid, lost, superseded, its manifest
+damaged), nor one that something uses. While anything holds the store, a disk tier is being written,
+or a push or pull is under way, it tries again 10 minutes later. A removal, prune or warm asked for
+meanwhile waits for it to end. The log says `pruned N item(s) long expired or unused`.
 
 ##### A prune beside other work
 

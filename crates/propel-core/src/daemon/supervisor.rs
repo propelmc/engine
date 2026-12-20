@@ -25,7 +25,8 @@
 //!
 //! **The memory keeper** ([`super::keeper`]) runs on a thread of its own: it drops the hot tiers and
 //! hands back the hugepages that nothing uses, when they have idled long enough or the host needs
-//! their RAM.
+//! their RAM. Every few hours it also prunes the store of what expired long ago
+//! ([`Inner::prune_unasked`]).
 //!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
@@ -858,11 +859,13 @@ impl Inner {
         }
     }
 
-    /// The daemon's own prune ([`snapshots::prune_unasked`]): `false` when something uses the store
-    /// now. Takes the store alone only with something to remove. A request that wants it alone
-    /// meanwhile waits for it ([`Inner::lock_alone`]), as one that shares it does.
+    /// The daemon's own prune ([`snapshots::prune_unasked`]): `false` when it has to be tried again
+    /// soon, as something uses the store now or a removal failed. Takes the store alone only with
+    /// something to remove. A request that wants it alone meanwhile waits for it
+    /// ([`Inner::lock_alone`]), as one that shares it does.
     fn prune_unasked(&self) -> bool {
-        if !guard(&self.builds).is_empty() || self.background_jobs() > 0 {
+        let in_use = || !guard(&self.builds).is_empty() || self.background_jobs() > 0;
+        if in_use() {
             return false;
         }
         let env = self.hot_env();
@@ -879,26 +882,34 @@ impl Inner {
                 let Ok(_alone) = self.cfg.store.lock_exclusive() else {
                     return false;
                 };
+                // A build that just ended may have started on its disk tier, whose half-written
+                // files a prune takes for leftovers.
+                if in_use() {
+                    return false;
+                }
                 prune(false)
             }
         };
-        // One that started meanwhile may have lost its file.
-        self.disk.resume();
+        // Even one that failed midway made room.
+        self.gate.released();
         match r {
-            Ok(r) if r.removed.is_empty() => {}
             Ok(r) => {
                 let what: Vec<&str> = r.removed.iter().map(|p| p.what.as_str()).collect();
-                crate::logln!(
-                    "propel-engine serve: pruned {} item(s) long expired or unused ({} MiB): {}",
-                    what.len(),
-                    r.freed_bytes >> 20,
-                    what.join(", ")
-                );
-                self.gate.released();
+                if !what.is_empty() {
+                    crate::logln!(
+                        "propel-engine serve: pruned {} item(s) long expired or unused ({} MiB): {}",
+                        what.len(),
+                        r.freed_bytes >> 20,
+                        what.join(", ")
+                    );
+                }
+                true
             }
-            Err(e) => crate::logln!("propel-engine serve: the store wasn't pruned: {e}"),
+            Err(e) => {
+                crate::logln!("propel-engine serve: the store's own prune ended early: {e}");
+                false
+            }
         }
-        true
     }
 
     /// One look of the memory keeper: hands back the pages and drops the hot tiers it says. Whether

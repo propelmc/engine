@@ -108,7 +108,8 @@ pub fn commit_hibernate(
 pub enum Unusable {
     /// No manifest: an aborted commit or a half-done `rm` (prune finishes it).
     Missing,
-    /// A `propel.snapshot/v1` manifest that doesn't parse or verify (prune removes it).
+    /// A `propel.snapshot/v1` manifest that doesn't parse or verify (a prune someone asked for
+    /// removes it).
     Malformed,
     /// Unreadable, or a schema this build doesn't know: never removed by prune.
     Unknown,
@@ -1864,9 +1865,10 @@ pub fn prune(
     prune_as(store, req, host, now, env, Asker::Request)
 }
 
-/// How long the daemon's own cleanup ([`prune_unasked`]) leaves an expired snapshot: until then
-/// a spawn may still ask to rebuild it from its recorded recipe (`rebuild_stale`).
-pub const EXPIRED_KEPT: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+/// How long the daemon's own cleanup ([`prune_unasked`]) leaves an expired snapshot, since a spawn
+/// may still ask to rebuild it from its recorded recipe (`rebuild_stale`), and a file nothing
+/// references.
+pub const UNASKED_GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
 
 /// On whose word a prune removes.
 #[derive(Debug, Clone, Copy)]
@@ -1878,7 +1880,7 @@ enum Asker<'a> {
     Daemon(&'a AtomicBool),
 }
 
-/// What the daemon prunes by itself: snapshots that expired more than [`EXPIRED_KEPT`] ago,
+/// What the daemon prunes by itself: snapshots that expired more than [`UNASKED_GRACE`] ago,
 /// leftovers of interrupted operations (hot files no snapshot records among them), and recipes,
 /// images, blobs and caches that nothing references and that haven't changed for as long. Never a
 /// snapshot for another reason (stale, invalid, lost, its manifest damaged): those may still be
@@ -1894,7 +1896,7 @@ pub fn prune_unasked(
     let req = PruneRequest {
         dry_run,
         keep_stale: true,
-        grace_s: Some(EXPIRED_KEPT.as_secs()),
+        grace_s: Some(UNASKED_GRACE.as_secs()),
         ..PruneRequest::default()
     };
     prune_as(store, &req, None, now, env, Asker::Daemon(stop))
@@ -1917,7 +1919,7 @@ fn prune_as(
     let unasked = matches!(asker, Asker::Daemon(_));
     // A snapshot that expired before this goes.
     let expired_by = if unasked {
-        let kept = jiff::SignedDuration::try_from(EXPIRED_KEPT).map_err(PropelError::internal)?;
+        let kept = jiff::SignedDuration::try_from(UNASKED_GRACE).map_err(PropelError::internal)?;
         now.checked_sub(kept).map_err(PropelError::internal)?
     } else {
         now

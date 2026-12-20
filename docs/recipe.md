@@ -783,7 +783,7 @@ while every plugin it ran with is still in the recipe — exactly those plugins,
 world, whose joined chunks were generated with every plugin enabled (a plugin added since may
 populate new chunks). `snapshots prune` removes patched servers
 and worlds that no remaining snapshot's recipe would reuse, once past its grace (10 minutes by
-default).
+default), and the daemon removes them by itself after 3 days.
 
 ### What re-bakes and what only re-snapshots
 

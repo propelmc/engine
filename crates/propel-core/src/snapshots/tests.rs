@@ -1047,7 +1047,7 @@ fn prune_flags_remove_expired_stale_superseded_and_corrupt() {
 fn the_daemons_own_prune_takes_only_what_expired_long_ago() {
     let fx = Fx::new();
     let s = &fx.store;
-    let long = jiff::SignedDuration::try_from(EXPIRED_KEPT).unwrap();
+    let long = jiff::SignedDuration::try_from(UNASKED_GRACE).unwrap();
     let hour = jiff::SignedDuration::from_hours(1);
     let expires = |m: &mut Manifest, at: Timestamp| {
         m.expires_at = at;

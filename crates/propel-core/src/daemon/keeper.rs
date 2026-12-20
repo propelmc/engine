@@ -148,8 +148,6 @@ pub struct Keeper {
     limits: Limits,
     /// The hot tiers the last look found.
     seen: BTreeMap<String, Seen>,
-    /// Since when the pool has had pages to spare with nothing running.
-    spare: Option<Instant>,
 }
 
 impl Keeper {
@@ -157,7 +155,6 @@ impl Keeper {
         Keeper {
             limits,
             seen: BTreeMap::new(),
-            spare: None,
         }
     }
 
@@ -206,21 +203,10 @@ impl Keeper {
     }
 
     /// Whether the pool's `spare` pages (grown by Propel, held by nothing) go back now: kept for
-    /// the next instance or hot tier while an instance or a build runs (`working`) and for
-    /// [`GRACE`] after, unless the host is short.
-    pub fn hands_back(&mut self, spare: u64, working: bool, mem: Memory, now: Instant) -> bool {
-        if spare == 0 {
-            self.spare = None;
-            return false;
-        }
-        if self.limits.short_by(mem) > 0 {
-            return true;
-        }
-        if working {
-            self.spare = None;
-            return false;
-        }
-        now.saturating_duration_since(*self.spare.get_or_insert(now)) >= GRACE
+    /// the next instance or hot tier while an instance or a build runs (`quiet` is `None`) and
+    /// until the last one has been over for [`GRACE`], unless the host is short.
+    pub fn hands_back(&self, spare: u64, quiet: Option<Duration>, mem: Memory) -> bool {
+        spare > 0 && (self.limits.short_by(mem) > 0 || quiet.is_some_and(|q| q >= GRACE))
     }
 }
 
@@ -385,24 +371,16 @@ mod tests {
 
     #[test]
     fn an_ended_instances_pages_go_back_once_nothing_runs() {
-        let (mut k, t) = (keeper(), Instant::now());
-        assert!(!k.hands_back(0, false, CALM, t));
-        // Kept for the next one while any runs, and a while after.
-        assert!(!k.hands_back(768, true, CALM, t + GRACE));
-        let end = t + GRACE * 2;
-        assert!(!k.hands_back(768, false, CALM, end));
-        assert!(!k.hands_back(768, false, CALM, end + GRACE - secs(1)));
-        assert!(k.hands_back(768, false, CALM, end + GRACE));
-        // Taken by the next one meanwhile: it counts anew.
-        assert!(!k.hands_back(0, false, CALM, end + GRACE));
-        assert!(!k.hands_back(768, false, CALM, end + GRACE));
+        let k = keeper();
+        let after = |spare, quiet| k.hands_back(spare, quiet, CALM);
+        assert!(!after(768, None), "kept for the next one while any runs");
+        assert!(!after(768, Some(GRACE - secs(1))), "and a while after");
+        assert!(after(768, Some(GRACE)));
+        assert!(!after(0, Some(GRACE)), "nothing to give");
         // A short host gets them at once, whatever runs.
-        let low = Memory {
-            available: GIB,
-            stalled: 0.0,
-        };
-        assert!(k.hands_back(768, true, low, end));
-        assert!(!k.hands_back(0, true, low, end));
+        let low = CALM.without(63 * GIB);
+        assert!(k.hands_back(768, None, low) && k.hands_back(768, Some(secs(0)), low));
+        assert!(!k.hands_back(0, None, low));
     }
 
     #[test]

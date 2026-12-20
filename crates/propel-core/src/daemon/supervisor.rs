@@ -295,6 +295,8 @@ struct Inner {
     /// The memory keeper's thread, and what wakes it for the shutdown ([`Inner::start_keeper`]).
     keeper: Mutex<Option<JoinHandle<()>>>,
     keeper_wake: Condvar,
+    /// When an instance or a build last ended ([`Inner::quiet`]).
+    worked: Mutex<Instant>,
     _daemon_lock: crate::fsx::FileLock,
 }
 
@@ -596,6 +598,7 @@ impl Supervisor {
             tending: Mutex::new(()),
             keeper: Mutex::new(None),
             keeper_wake: Condvar::new(),
+            worked: Mutex::new(Instant::now()),
             _daemon_lock: daemon_lock,
         });
         if let Some(r) = &inner.cfg.remote {
@@ -844,10 +847,8 @@ impl Inner {
                     dropped |= snapshots::evict_idle(store, id, why, &env);
                 }
             }
-            // A build's hot tier takes what its VM left.
-            let working = !guard(&self.table).live.is_empty() || !guard(&self.builds).is_empty();
             let spare = crate::instance::linux::spare_pages(self.run());
-            if k.hands_back(spare, working, mem, now) {
+            if k.hands_back(spare, self.quiet(), mem) {
                 release_pool(self.run(), 0);
                 dropped = true;
             }
@@ -855,6 +856,20 @@ impl Inner {
         if dropped {
             self.gate.released();
         }
+    }
+
+    /// How long no instance and no build has run; `None` while one does.
+    fn quiet(&self) -> Option<Duration> {
+        let working = !guard(&self.table).live.is_empty() || !guard(&self.builds).is_empty();
+        (!working).then(|| guard(&self.worked).elapsed())
+    }
+
+    /// An instance of `mem_mib` on 2 MiB pages ended: its pages stay usable for the next spawn
+    /// (growing 2 GiB costs 250–300 ms on GHA), but no more than one instance's worth idles, and
+    /// the memory keeper hands that back before long.
+    fn linger(&self, mem_mib: u32) {
+        *guard(&self.worked) = Instant::now();
+        release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
     }
 
     /// The shutdown's last look: every hot tier a disk tier can re-warm goes.
@@ -1212,14 +1227,16 @@ impl Inner {
         self.refuse_if_shut()?;
         // A build needs its room more than a guess does.
         self.yield_prewarm(None);
-        run_build(
+        let r = run_build(
             &self.builds,
             &self.next_build,
             &self.builds_done,
             &self.gate,
             cancel,
             f,
-        )
+        );
+        *guard(&self.worked) = Instant::now();
+        r
     }
 
     /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe, waiting for room
@@ -1543,10 +1560,8 @@ impl Inner {
         }
         let _ = std::fs::remove_dir_all(&dir);
         drop(lock);
-        // Its pages stay usable for the next spawn (growing 2 GiB costs 250–300 ms on GHA), but
-        // no more than one instance's worth idles.
         if spec.memory_backing == propel_proto::api::MemoryBacking::Hugetlb2m {
-            release_pool(self.run(), crate::backing::pages_for(spec.mem_mib.into()));
+            self.linger(spec.mem_mib);
         }
         self.gate.released();
     }

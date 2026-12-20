@@ -56,6 +56,7 @@ use super::{Backend, OpenBlob};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
 use crate::boot::{request_stop, with_cancel};
+use crate::build::Built;
 use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
 use crate::instance::linux::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
@@ -868,10 +869,9 @@ impl Inner {
         if in_use() {
             return false;
         }
-        let env = self.hot_env();
         let prune = |dry_run| {
-            let now = jiff::Timestamp::now();
-            snapshots::prune_unasked(&self.cfg.store, now, dry_run, &env, &self.keeper_stop.flag)
+            let (now, stop) = (jiff::Timestamp::now(), &self.keeper_stop.flag);
+            snapshots::prune_unasked(&self.cfg.store, now, dry_run, &self.lingering_env(), stop)
         };
         let r = match prune(true) {
             Ok(r) if r.removed.is_empty() => return true,
@@ -882,8 +882,7 @@ impl Inner {
                 let Ok(_alone) = self.cfg.store.lock_exclusive() else {
                     return false;
                 };
-                // A build that just ended may have started on its disk tier, whose half-written
-                // files a prune takes for leftovers.
+                // A prune takes a disk tier's half-written files for leftovers.
                 if in_use() {
                     return false;
                 }
@@ -1322,7 +1321,7 @@ impl Inner {
     }
 
     /// Runs `f` as a build: counted in `prepares_in_flight`, cancelled by `cancel` or a shutdown.
-    fn as_build<T>(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn as_build(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<Built>) -> Result<Built> {
         self.refuse_if_shut()?;
         // A build needs its room more than a guess does.
         self.yield_prewarm(None);
@@ -1334,6 +1333,13 @@ impl Inner {
             cancel,
             || {
                 let r = f();
+                // While it still counts as a build: the store's own prune takes what nothing is
+                // writing for leftovers.
+                if let Ok(b) = &r
+                    && snapshots::disk_pending(&b.manifest)
+                {
+                    self.disk.start(&b.manifest.id);
+                }
                 self.work_ends();
                 r
             },
@@ -1361,9 +1367,6 @@ impl Inner {
                 crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
             })
         })?;
-        if snapshots::disk_pending(&built.manifest) {
-            self.disk.start(&built.manifest.id);
-        }
         Ok(built.manifest)
     }
 
@@ -2176,9 +2179,6 @@ impl Backend for Supervisor {
                 progress,
             )
         })?;
-        if snapshots::disk_pending(&built.manifest) {
-            inner.disk.start(&built.manifest.id);
-        }
         let mut s = convert::snapshot(
             &inner.cfg.store,
             &built.manifest,

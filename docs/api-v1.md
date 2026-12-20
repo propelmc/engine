@@ -137,10 +137,10 @@ or has no ready disk tier. The others go
 - while the idle ones together hold more than 30 % of the host's RAM, except the one used last.
 
 The last two spare a hot tier used in the past 30 seconds. The 2 MiB pages an ended instance leaves
-for the next one go back 30 seconds after the last instance or build, sooner only on a host
-nearly out of memory (half the limits above). The log says
-`evicted the idle hot tier of ID (N MiB): WHY`, and the snapshot's `hot_state` is `none`. With
-`--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
+for the next one go back 30 seconds after the last instance or build, sooner when a request needs
+the room, when a removal or prune you ask for drops a hot tier, or on a host nearly out of memory
+(half the limits above). The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the
+snapshot's `hot_state` is `none`. With `--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
 ### macOS (Lima)
 

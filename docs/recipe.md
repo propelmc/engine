@@ -313,6 +313,7 @@ Files copied into the server directory before the bake, so plugins see them on t
 |---|---|---|---|
 | `src` | string | required | A regular file inside the recipe directory (not a directory). Non-empty. |
 | `dest` | string | required | A relative path inside the server directory. It is normalized (`./a//b/` becomes `a/b`) before it is compared or hashed. It must not be empty, absolute, or contain `..`. It must not be `paper.jar`, `eula.txt`, `server.properties` or `.propel`, or lie under any of those. Two entries may not share a normalized `dest`. |
+| `if_missing` | bool | `false` | Copy the file only when the server has nothing at `dest` yet. This is for tools that carry a server's data from one snapshot to the next, such as `propel dev`: the server's own copy is kept. It changes nothing in a Propel build, which always starts from an empty directory. Not part of `recipe_hash`. Propel up to 0.2.0 refuses the key. |
 
 At resolution time, no two inputs may write the same path or write inside one another. For example,
 a `[[files]]` entry cannot have the same `dest` as a plugin jar, cannot be named `plugins` while
@@ -709,6 +710,7 @@ The resolved recipe contains:
 - TOML formatting, comments and key order;
 - plugin shorthand versus the full spelling;
 - the declaration order of plugins and files;
+- a file's `if_missing`;
 - how a `dest` is spelled (`./a` and `a`);
 - how a duration or heap is spelled (`"90s"` and `"1m30s"`; `"1G"` and `"1024M"`);
 - `"paper@26.3"` versus pinning the build it resolved to (`"paper@26.3#273"`);

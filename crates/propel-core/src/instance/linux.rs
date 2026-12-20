@@ -111,8 +111,8 @@ pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
 
 /// An admitted instance's reservation (`reserved.json`). Dropping it removes the record: the
 /// promise is gone, while the pages it was promised stay in the pool for the next spawn (the
-/// daemon shrinks the pool to its baseline when it stops; a RAM admission that is short without
-/// them and `snapshots rm`/`prune` shrink it too).
+/// memory keeper hands them back once nothing has run for a while, or the host is short; a RAM
+/// admission that is short without them, `snapshots rm`/`prune` and the daemon's stop do too).
 #[derive(Debug)]
 pub struct Admission {
     dir: PathBuf,
@@ -150,16 +150,16 @@ pub fn release_pool(run_dir: &Path, linger: u64) {
     }
 }
 
-/// The grown hugepages neither a hot file nor a live instance's promise needs: what
-/// [`release_pool`] would hand back. Read without the lock: a hint, not a promise.
+/// What [`release_pool`] would hand back now, in pages. Read without the lock: a hint, not a
+/// promise.
 pub fn spare_pages(run_dir: &Path) -> u64 {
     let pool = crate::hugepool::Pool::host(run_dir);
-    let grown = pool.grown();
-    if grown == 0 || pool.fixed {
+    if pool.grown() == 0 {
+        // Spares reading what every VM has consumed.
         return 0;
     }
     let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
-    pool.usable().unwrap_or(0).saturating_sub(promised).min(grown)
+    crate::hugepool::spare(&pool, promised)
 }
 
 /// Admits instance `id` (directory `dir`) under the host-wide hot-tier lock: its worst case on

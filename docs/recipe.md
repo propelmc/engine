@@ -832,7 +832,7 @@ propel-engine build [RECIPE] [--name NAME] [--locked] [--force] [--store disk|me
 | `--name NAME` | The snapshot name, overriding `name`. Same rules as `name`; a bad name is `invalid_argument`. |
 | `--locked` | Fail if resolution would change `propel.lock`; see [`--locked`](#--locked). |
 | `--force` | Take a new snapshot even if an identical eligible one exists. |
-| `--store disk` (default) or `memory` | `disk` also writes the compressed disk tier, which survives a reboot. `memory` keeps only the hot tier, which is lost when the daemon restarts or the host reboots. |
+| `--store disk` (default) or `memory` | `disk` also writes the compressed disk tier, which survives a reboot. `memory` keeps only the hot tier, which is lost when the host reboots. |
 | `--max-age DUR` | Overrides `snapshot.max_age` for this snapshot. At least `1m`. It does not change `recipe_hash`, but it is part of the snapshot cache match. |
 | `--wait-capacity DUR` | When there isn't room yet to boot the build's VMs (the bake's, then the snapshot's: the guest's memory, and as much again for its staging copy unless that goes to disk), wait for it, queued in turn with spawns, for up to `DUR` in all, saying once for each VM what it waits for. Without it the build fails at once with exit 7 (`capacity_exhausted`), as it does when another request is already queued for room. |
 

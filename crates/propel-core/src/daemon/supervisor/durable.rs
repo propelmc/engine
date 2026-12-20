@@ -512,6 +512,7 @@ impl Inner {
         // wake's thread takes this same directory and lock.
         let _ = std::fs::remove_dir_all(&dir);
         drop(lock);
+        self.work_ends();
         let answer = {
             let mut t = guard(&self.table);
             t.live.remove(&id);

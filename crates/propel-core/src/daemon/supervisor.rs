@@ -49,6 +49,7 @@ use super::gate::{BuildAdmission, Gate, Order, Turn, deadline};
 use super::handoff;
 use super::keeper::{self, Keeper, Limits, Memory};
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
+use super::remote::Stop;
 use super::{Backend, OpenBlob};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
@@ -292,11 +293,11 @@ struct Inner {
     prewarm: Mutex<Option<PrewarmJob>>,
     /// Held by the memory keeper while it shares the store, and by [`Inner::lock_alone`].
     tending: Mutex<()>,
-    /// The memory keeper's thread, and what wakes it for the shutdown ([`Inner::start_keeper`]).
+    /// The memory keeper's thread, and what ends it ([`Inner::start_keeper`]).
     keeper: Mutex<Option<JoinHandle<()>>>,
-    keeper_wake: Condvar,
+    keeper_stop: Stop,
     /// When an instance or a build last ended ([`Inner::quiet`]).
-    worked: Mutex<Instant>,
+    last_work_ended: Mutex<Instant>,
     _daemon_lock: crate::fsx::FileLock,
 }
 
@@ -597,8 +598,8 @@ impl Supervisor {
             prewarm: Mutex::new(None),
             tending: Mutex::new(()),
             keeper: Mutex::new(None),
-            keeper_wake: Condvar::new(),
-            worked: Mutex::new(Instant::now()),
+            keeper_stop: Stop::default(),
+            last_work_ended: Mutex::new(Instant::now()),
             _daemon_lock: daemon_lock,
         });
         if let Some(r) = &inner.cfg.remote {
@@ -692,11 +693,12 @@ impl Inner {
 
     /// The start's pre-warm of the snapshot last restored from ([`snapshots::prewarm_pick`]),
     /// on a thread of its own: only when its hot tier and one instance of it fit beside
-    /// everything live with nothing evicted (the pool grown for both, nothing reserved), its
-    /// images trusted by stamp. A restore of another snapshot (wakes and volume-backed spawns
-    /// too), a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm`, a checkpoint and the
-    /// shutdown cancel it ([`Inner::yield_prewarm`]); a restore of the same snapshot waits for it
-    /// and finds the hot tier ready.
+    /// everything live with nothing evicted (the pool grown for both, nothing reserved) and the
+    /// hot tier leaves the host enough RAM ([`Limits::short_by`]), its images trusted by stamp. A
+    /// restore of another snapshot (wakes and volume-backed spawns too), a hibernate, a build,
+    /// `rm`, `prune`, `warm`, `volumes rm`, a checkpoint and the shutdown cancel it
+    /// ([`Inner::yield_prewarm`]); a restore of the same snapshot waits for it and finds the hot
+    /// tier ready.
     fn start_prewarm(self: &Arc<Self>) {
         let now = jiff::Timestamp::now();
         let Some(m) = snapshots::prewarm_pick(&self.cfg.store, Some(&self.cfg.host), now) else {
@@ -730,9 +732,12 @@ impl Inner {
                 return Ok(None);
             }
             // Not for the memory keeper to drop again.
-            if let Some((limits, mem)) = host_memory()
-                && limits.short_by(mem.without(m.artifacts.mem.bytes)) > 0
+            if !self.keeps_all()
+                && host_memory().is_some_and(|(l, mem)| l.short_by(mem.without(m.artifacts.mem.bytes)) > 0)
             {
+                crate::logln!(
+                    "propel-engine serve: no pre-warm of {id}: it would leave the host short of memory"
+                );
                 return Ok(None);
             }
             // Comfortably: the hot tier and an instance of it, taking nothing anyone holds.
@@ -776,9 +781,9 @@ impl Inner {
     }
 
     /// The store, taken alone ([`Store::lock_exclusive`]: one try). The memory keeper's short
-    /// hold is waited for rather than refused as someone's work.
+    /// holds are waited for rather than refused as someone's work.
     fn lock_alone(&self) -> Result<StoreLock> {
-        let _quiet = guard(&self.tending);
+        let _tending = guard(&self.tending);
         self.cfg.store.lock_exclusive()
     }
 
@@ -803,72 +808,81 @@ impl Inner {
         }
     }
 
-    /// The memory keeper's loop: the host's memory every [`keeper::LOOK_EVERY`]; what Propel holds of
-    /// it every [`keeper::TEND_EVERY`], and as soon as the host gets short.
+    /// The memory keeper's loop: the host's memory every [`keeper::LOOK_EVERY`] while Propel holds
+    /// any it could give back; what it holds every [`keeper::TEND_EVERY`], and as soon as the host
+    /// gets short.
     fn keep(&self, mut k: Keeper) {
-        let (mut tended, mut was_short) = (None::<Instant>, false);
-        loop {
-            {
-                let g = guard(&self.keeper);
-                if self.shut.load(Ordering::SeqCst) {
-                    return;
-                }
-                let _ = self.keeper_wake.wait_timeout(g, keeper::LOOK_EVERY);
-            }
-            if self.shut.load(Ordering::SeqCst) {
-                return;
-            }
-            let Some((limits, mem)) = host_memory() else {
+        let (mut tended, mut was_short, mut holds) = (None::<Instant>, false, true);
+        while !self.keeper_stop.sleep(if holds {
+            keeper::LOOK_EVERY
+        } else {
+            keeper::TEND_EVERY
+        }) {
+            let Some((_, mem)) = host_memory() else {
                 continue;
             };
-            let short = limits.short_by(mem) > 0;
+            let short = k.is_short(mem);
             let due = tended.is_none_or(|t| t.elapsed() >= keeper::TEND_EVERY);
             if due || (short && !was_short) {
                 tended = Some(Instant::now());
-                self.tend(&mut k, mem);
+                holds = self.tend(&mut k, mem);
             }
             was_short = short;
         }
     }
 
-    /// One look of the memory keeper: drops the hot tiers and hands back the pages it says.
-    fn tend(&self, k: &mut Keeper, mem: Memory) {
+    /// One look of the memory keeper: hands back the pages and drops the hot tiers it says. Whether
+    /// there is anything left for a later one.
+    fn tend(&self, k: &mut Keeper, mut mem: Memory) -> bool {
         let store = &self.cfg.store;
-        let mut dropped = false;
+        let mut freed = false;
+        // The pages nothing holds go first: with them back, the host may not be short any more.
+        // Not while a restore is in flight: it grows the pool before its instance is admitted, and
+        // until then nothing says whose those pages are.
+        if !self.disk.restores().in_flight()
+            && k.hands_back(self.quiet(), mem)
+            && crate::instance::linux::spare_pages(self.run()) > 0
         {
-            let _tending = guard(&self.tending);
-            let now = Instant::now();
-            let drop = k.tend(&snapshots::hot_tiers(store), mem, now);
-            if !drop.is_empty()
-                && let Ok(_store) = store.try_lock_shared()
-            {
-                let env = self.hot_env();
-                for (id, why) in &drop {
-                    dropped |= snapshots::evict_idle(store, id, why, &env);
-                }
-            }
-            let spare = crate::instance::linux::spare_pages(self.run());
-            if k.hands_back(spare, self.quiet(), mem) {
-                release_pool(self.run(), 0);
-                dropped = true;
-            }
+            release_pool(self.run(), 0);
+            freed = true;
+            mem = host_memory().map_or(mem, |(_, m)| m);
         }
-        if dropped {
+        let tiers = snapshots::hot_tiers(store);
+        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
+            if self.keeper_stop.is_stopped() {
+                break;
+            }
+            let _tending = guard(&self.tending);
+            // Held alone by an `rm`, `prune` or `warm`: the next look.
+            let Ok(_store) = store.try_lock_shared() else {
+                break;
+            };
+            freed |= snapshots::evict_idle(store, &id, why, &self.hot_env()).is_some();
+        }
+        if freed {
             self.gate.released();
         }
+        !tiers.is_empty() || crate::hugepool::Pool::host(self.run()).grown() > 0
     }
 
     /// How long no instance and no build has run; `None` while one does.
     fn quiet(&self) -> Option<Duration> {
-        let working = !guard(&self.table).live.is_empty() || !guard(&self.builds).is_empty();
-        (!working).then(|| guard(&self.worked).elapsed())
+        // One lock at a time.
+        let idle = guard(&self.table).live.is_empty();
+        let idle = idle && guard(&self.builds).is_empty();
+        idle.then(|| guard(&self.last_work_ended).elapsed())
+    }
+
+    /// An instance or a build is ending: called before it leaves the table (or the builds), so
+    /// [`Inner::quiet`] never counts from the one before it.
+    fn work_ends(&self) {
+        *guard(&self.last_work_ended) = Instant::now();
     }
 
     /// An instance of `mem_mib` on 2 MiB pages ended: its pages stay usable for the next spawn
     /// (growing 2 GiB costs 250–300 ms on GHA), but no more than one instance's worth idles, and
     /// the memory keeper hands that back before long.
     fn linger(&self, mem_mib: u32) {
-        *guard(&self.worked) = Instant::now();
         release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
     }
 
@@ -1227,16 +1241,18 @@ impl Inner {
         self.refuse_if_shut()?;
         // A build needs its room more than a guess does.
         self.yield_prewarm(None);
-        let r = run_build(
+        run_build(
             &self.builds,
             &self.next_build,
             &self.builds_done,
             &self.gate,
             cancel,
-            f,
-        );
-        *guard(&self.worked) = Instant::now();
-        r
+            || {
+                let r = f();
+                self.work_ends();
+                r
+            },
+        )
     }
 
     /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe, waiting for room
@@ -1554,6 +1570,7 @@ impl Inner {
         };
         // A checkpoint that came too late is answered by its sender going away.
         ckpt.close();
+        self.work_ends();
         guard(&self.table).live.remove(&spec.id);
         if let Some(i) = outcome {
             self.list_exited(i);
@@ -2719,14 +2736,7 @@ impl Backend for Supervisor {
         inner.shut.store(true, Ordering::SeqCst);
         inner.gate.close();
         inner.pool.close();
-        let keeper = {
-            let mut k = guard(&inner.keeper);
-            inner.keeper_wake.notify_all();
-            k.take()
-        };
-        if let Some(h) = keeper {
-            let _ = h.join();
-        }
+        inner.keeper_stop.stop();
         // Each volume-backed instance saves its world, then stops at once (in parallel, each
         // bounded); every other instance stops now, with nothing to save. The global stop comes
         // only after the saves: every held VM ends on it, which would cut a save off.
@@ -2791,6 +2801,10 @@ impl Backend for Supervisor {
         if inner.cfg.gvisor.is_some() {
             crate::gvisor::linux::sweep(&inner.cfg.store.instances());
             let _ = crate::gvisor::linux::guard_control(&inner.cfg.net.cidr(), false);
+        }
+        // Joined only now: what it may be in the middle of must not delay the saves above.
+        if let Some(h) = guard(&inner.keeper).take() {
+            let _ = h.join();
         }
         inner.drop_hot_tiers();
         release_pool(inner.run(), 0);

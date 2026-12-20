@@ -9,7 +9,7 @@
 //!   than plenty while programs stall on memory), whoever took it, until there is room again;
 //! - beyond the cache's share of the host's RAM ([`Limits::cache`]), but for the one used last.
 //!
-//! None of the last two takes a tier used within [`GRACE`]: between a server's end and the next
+//! Neither of the last two takes a tier used within [`GRACE`]: between a server's end and the next
 //! one's start its tier is idle, yet wanted at once. Likewise the 2 MiB pages an ended instance
 //! left in the pool for the next one go back after [`GRACE`] with nothing running, at once when
 //! the host is short ([`Keeper::hands_back`]).
@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 /// How long an unused hot tier is kept.
 pub const IDLE_FOR: Duration = Duration::from_secs(600);
-/// How long a hot tier (or an ended instance's pages) is kept whatever else holds.
+/// How long a hot tier is kept after its last use whatever else holds, and the pages of an ended
+/// instance unless the host is short.
 pub const GRACE: Duration = Duration::from_secs(30);
 /// How often the host's memory is read.
 pub const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -80,7 +81,8 @@ pub struct Limits {
     /// `MemAvailable` the cache leaves to everything else: a fifth of the RAM, from an
     /// admission's headroom up to 4 GiB.
     pub reserve: u64,
-    /// What idle hot tiers may hold together: a quarter of the RAM.
+    /// What idle hot tiers may hold together: three tenths of the RAM. Two of 2 GiB fit a 16 GB
+    /// host, which has a little less than 16 GiB.
     pub cache: u64,
 }
 
@@ -89,7 +91,7 @@ impl Limits {
     pub fn of(total: u64) -> Limits {
         Limits {
             reserve: (total / 5).clamp(crate::instance::RAM_HEADROOM_MIB << 20, 4 << 30),
-            cache: total / 4,
+            cache: total / 10 * 3,
         }
     }
 
@@ -158,6 +160,11 @@ impl Keeper {
         }
     }
 
+    /// Whether the host is short of memory ([`Limits::short_by`]).
+    pub fn is_short(&self, mem: Memory) -> bool {
+        self.limits.short_by(mem) > 0
+    }
+
     /// The hot tiers of `tiers` (all there are) to drop now, in order.
     pub fn tend(&mut self, tiers: &[HotTierNow], mem: Memory, now: Instant) -> Vec<(String, Why)> {
         self.seen.retain(|id, _| tiers.iter().any(|t| t.id == *id));
@@ -202,11 +209,11 @@ impl Keeper {
         drop
     }
 
-    /// Whether the pool's `spare` pages (grown by Propel, held by nothing) go back now: kept for
+    /// Whether the pool's spare pages (grown by Propel, held by nothing) go back now: kept for
     /// the next instance or hot tier while an instance or a build runs (`quiet` is `None`) and
     /// until the last one has been over for [`GRACE`], unless the host is short.
-    pub fn hands_back(&self, spare: u64, quiet: Option<Duration>, mem: Memory) -> bool {
-        spare > 0 && (self.limits.short_by(mem) > 0 || quiet.is_some_and(|q| q >= GRACE))
+    pub fn hands_back(&self, quiet: Option<Duration>, mem: Memory) -> bool {
+        self.is_short(mem) || quiet.is_some_and(|q| q >= GRACE)
     }
 }
 
@@ -229,7 +236,7 @@ mod tests {
         }
     }
 
-    /// A 16 GiB host: 3.2 GiB reserved, 4 GiB of cache (two tiers).
+    /// A 16 GiB host: 3.2 GiB reserved, 4.8 GiB of cache (two tiers).
     fn keeper() -> Keeper {
         Keeper::new(Limits::of(16 * GIB))
     }
@@ -248,10 +255,10 @@ mod tests {
             let l = Limits::of(gib * GIB);
             (l.reserve >> 20, l.cache >> 20)
         };
-        assert_eq!(of(2), (512, 512), "never under an admission's headroom");
-        assert_eq!(of(6), (1228, 1536));
-        assert_eq!(of(16), (3276, 4096));
-        assert_eq!(of(64), (4096, 16384), "nor more than a desktop needs");
+        assert_eq!(of(2), (512, 614), "never under an admission's headroom");
+        assert_eq!(of(6), (1228, 1843));
+        assert_eq!(of(16), (3276, 4915));
+        assert_eq!(of(64), (4096, 19660), "nor more than a desktop needs");
     }
 
     #[test]
@@ -372,15 +379,13 @@ mod tests {
     #[test]
     fn an_ended_instances_pages_go_back_once_nothing_runs() {
         let k = keeper();
-        let after = |spare, quiet| k.hands_back(spare, quiet, CALM);
-        assert!(!after(768, None), "kept for the next one while any runs");
-        assert!(!after(768, Some(GRACE - secs(1))), "and a while after");
-        assert!(after(768, Some(GRACE)));
-        assert!(!after(0, Some(GRACE)), "nothing to give");
+        assert!(!k.hands_back(None, CALM), "kept for the next one while any runs");
+        assert!(!k.hands_back(Some(GRACE - secs(1)), CALM), "and a while after");
+        assert!(k.hands_back(Some(GRACE), CALM));
         // A short host gets them at once, whatever runs.
         let low = CALM.without(63 * GIB);
-        assert!(k.hands_back(768, None, low) && k.hands_back(768, Some(secs(0)), low));
-        assert!(!k.hands_back(0, None, low));
+        assert!(k.is_short(low) && !k.is_short(CALM));
+        assert!(k.hands_back(None, low) && k.hands_back(Some(secs(0)), low));
     }
 
     #[test]

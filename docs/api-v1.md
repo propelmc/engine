@@ -116,9 +116,9 @@ or the token file can't be read or written, the daemon exits before serving any 
   (not a hibernate snapshot, its disk tier ready), the one last used (its `last_restored_at`, else
   its `created_at`), if its hot tier is missing (after a reboot or a restart), and only if that hot
   tier and one instance of it fit beside everything else with nothing evicted, and the hot tier
-  leaves [the host enough RAM](#ram-propel-gives-back). A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
-  a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm` or the shutdown cancels it between
-  chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
+  leaves [the host enough RAM](#ram-propel-gives-back). A spawn, reset or checkpoint of another
+  snapshot, a wake, a volume-backed spawn, a hibernate, a build, `rm`, `prune`, `warm`,
+  `volumes rm` or the shutdown cancels it between chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
   ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel-engine serve
   --no-prewarm` turns it off.
 
@@ -126,19 +126,19 @@ or the token file can't be read or written, the daemon exits before serving any 
 
 A snapshot's hot tier is a cache of its guest's whole memory: with it a spawn takes about 0.1 s,
 without it the spawn re-warms it from the disk tier first (about 0.6 s more for 2 GiB). The daemon
-keeps one only while it is worth its RAM, with nothing to configure. Never one in use, nor one
-without a ready disk tier, it drops hot tiers
+keeps one only while it is worth its RAM, with nothing to configure. It never drops one that is in use
+or has no ready disk tier. The others go
 
-- unused for 10 minutes, counted from the end of their last instance;
+- when unused for 10 minutes, counted from the end of their last instance;
 - as soon as the host is short of memory, whatever took it: less than a fifth of its RAM available
   (at least 512 MiB, at most 4 GiB), or less than twice that while programs stall on memory
   (`some avg10` of `/proc/pressure/memory` at 10 % or more). The longest unused go first, until there
   is room again;
-- beyond a quarter of the host's RAM all idle hot tiers together, but for the one used last.
+- while the idle ones together hold more than 30 % of the host's RAM, except the one used last.
 
 The last two spare a hot tier used in the past 30 seconds. The 2 MiB pages an ended instance leaves
 for the next one go back 30 seconds after the last instance or build, at once on a host short of
-memory. The log says `dropped the idle hot tier of ID (N MiB): WHY`, and the snapshot's `hot_state` is
+memory. The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the snapshot's `hot_state` is
 `none`. With `--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
 ### macOS (Lima)
@@ -1048,6 +1048,10 @@ image whose stamp (device, inode, size, mtime and ctime) is unchanged since Prop
 is trusted without hashing it again; the stamps are kept in `$PROPEL_HOME/verified/`. Only the
 daemon's own local store is trusted this way: a pull, a push, `warm` and `prune --verify` hash in
 full.
+
+A warmed hot tier stays as long as any other ([RAM Propel gives back](#ram-propel-gives-back)): 10
+minutes unused, less on a host short of memory. Warming one that is there already doesn't count as
+a use.
 
 **Response:** `200` and the warm report:
 

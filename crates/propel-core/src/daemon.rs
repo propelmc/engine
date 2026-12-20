@@ -1,8 +1,9 @@
 //! `propel-engine serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a
 //! [`Backend`]; [`listen`] opens its listeners (the Unix socket, the token-authenticated localhost
 //! TCP port, systemd socket activation) and runs it until SIGTERM/SIGINT or idle exit; [`gate`]
-//! orders admissions FIFO; [`keeper`] keeps the daemon's cache out of the host's way. The Linux backend — the supervisor that owns every instance — lives in
-//! `supervisor` (Linux only); [`fake`] is an in-memory backend for client tests.
+//! orders admissions FIFO; [`keeper`] keeps the daemon's cache out of the host's way. The Linux
+//! backend — the supervisor that owns every instance — lives in `supervisor` (Linux only);
+//! [`fake`] is an in-memory backend for client tests.
 
 pub mod convert;
 pub mod disk;
@@ -205,7 +206,8 @@ pub trait Backend: Send + Sync + 'static {
     fn busy(&self) -> bool;
 
     /// Stops everything the daemon runs (spec §3.2 SIGTERM): in-flight builds cancelled, every
-    /// instance killed and reaped, the hugepage pool back to its baseline.
+    /// instance killed and reaped, the hot tiers a disk tier can re-warm dropped, the hugepage
+    /// pool back to its baseline.
     fn shutdown(&self);
 }
 

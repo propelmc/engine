@@ -72,10 +72,11 @@
 #                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
 #                                #   control, a zero-kick reset with a player, RB rollbacks, the
 #                                #   refusals, RAM admission N+1; no runsc, null-netns, propel-g left
-#   run.sh upgrade               # IT-upgrade: the upgrade sequence restarts the daemon over a hot
-#                                #   snapshot (counted as Propel's; a spawn at once); with memory
-#                                #   held outside Propel it evicts the older of two hot tiers to
-#                                #   start; a plain prune removes expired, stale and leftovers but
+#   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
+#                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
+#                                #   memory held outside Propel it evicts the older of two hot tiers
+#                                #   to start, and the other once unused; a stop leaves none, the
+#                                #   next start pre-warms one; a plain prune removes expired, stale and leftovers but
 #                                #   never what a live or an asleep instance uses
 #   run.sh tight                 # IT-tight (tests/it/tight.sh): a 6 GiB Mac's VM (~5.6 GiB
 #                                #   MemAvailable, a 3 GiB shm): 3 snapshots, re-warms, a volume's
@@ -950,9 +951,10 @@ EOF
 
 cmd_it11() {
   local hot f
-  daemon_flags
+  # The spawn re-warms it, not the start's pre-warm (a restart drops the hot tier too).
+  daemon_flags --no-prewarm
   hot=$(jq -r .artifacts.mem.tiers.hot.path "$IT/build.json")
-  sudo rm "$hot"
+  sudo rm -f "$hot"
   f=$IT/it11.json
   spawn_it "IT-11" "$f"
   jq -e '.timings_ms.warm > 0' "$f" > /dev/null || die "IT-11: no timings_ms.warm"
@@ -1219,7 +1221,8 @@ cmd_it6() {
   grep -q 'motd = "it6"' "$RECIPE6S/propel.toml" || die "IT-6: the recipe variant didn't apply"
   { cat "$RECIPE6S/propel.toml"; printf '\n[vm]\nrun_mib = 192\n'; } > "$RECIPE6/propel.toml"
   mocknet_up
-  daemon_flags --max-instances 4
+  # No pre-warm: it would grow the pool while the footprint is measured.
+  daemon_flags --max-instances 4 --no-prewarm
   sudo systemctl restart propel.service
   daemon_wait
   ADMIN_PAGES=$(($(hp Total) - $(hot_pages)))
@@ -2475,12 +2478,12 @@ prune_kept() { jq -e --arg w "$2" 'all(.removed[]; . != $w) and any(.warnings[];
 # /run/propel/hugetlbfs and its disk tier committed: it counts the hot pages as its own, starts
 # first time and restores from that snapshot at once. With a second hot snapshot and the rest of
 # memory held by hugepages outside Propel it still starts, by evicting the older hot tier (its
-# disk tier re-warms it on the next spawn), and drops the other's once nothing uses it. A stop
-# leaves no hot tier. A plain `snapshots prune` then removes an expired
-# snapshot, a stale one and an interrupted operation's leftover — never a snapshot a live or an
-# asleep instance uses. It prunes `build`'s snapshot too: run it last (or `build` again after it).
+# disk tier re-warms it on the next spawn), and evicts the other's once nothing uses it. A stop
+# leaves no hot tier, and the next start pre-warms the snapshot used last. A plain `snapshots
+# prune` then removes an expired snapshot, a stale one and an interrupted operation's leftover —
+# never a snapshot a live or an asleep instance uses. It prunes `build`'s snapshot too: run it last (or `build` again after it).
 cmd_upgrade() {
-  local a b f hot_a hot_b vol=itu-world vid h hsnap r leftover
+  local a b f hot_a hot_b vol=itu-world vid h hsnap r leftover t
   daemon_flags
   trap 'swaps_on; hog_down; sudo systemctl reset-failed propel.socket propel.service > /dev/null 2>&1; sp kill --all > /dev/null 2>&1; sp volumes rm --force itu-world > /dev/null 2>&1; true' EXIT
   a=$(jq -r .id "$IT/build.json")
@@ -2530,7 +2533,7 @@ cmd_upgrade() {
   done
   sudo test ! -e "$hot_b" || die "IT-upgrade: $b's idle hot tier stays on a host short of memory"
   sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat \
-    | grep -F "dropped the idle hot tier of $b" >&2 || die "IT-upgrade: the memory keeper didn't log what it dropped"
+    | grep -F "evicted the idle hot tier of $b" >&2 || die "IT-upgrade: the memory keeper didn't log what it dropped"
   hog_down
   log "IT-upgrade: the low-headroom start evicted $a's hot tier and kept $b's, until nothing used it"
   # The evicted one re-warms from its disk tier.
@@ -2543,8 +2546,15 @@ cmd_upgrade() {
   # A stopped daemon leaves none behind.
   sudo systemctl stop propel.service
   [ "$(hot_pages)" = 0 ] || die "IT-upgrade: a stop left $(hot_pages) hot pages"
+  # The next start pre-warms the one used last.
+  t=$(date +%s)
   sudo systemctl start propel.service
   daemon_wait
+  for _ in $(seq 1 60); do
+    sudo journalctl -u propel.service --since "@$t" --no-pager -o cat | grep -F "pre-warmed $a from its disk tier" >&2 && break
+    sleep 1
+  done
+  sudo test -f "$hot_a" || die "IT-upgrade: the start after a stop didn't pre-warm $a"
   # 4. A plain prune. Asleep: a volume's instance from b, hibernated, its snapshot expired.
   f=$IT/itu-vol.json
   spawn_into "$f" "$b" --volume "$vol" --name itu || die "IT-upgrade: spawn --volume"

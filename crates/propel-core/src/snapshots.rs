@@ -1224,20 +1224,18 @@ pub fn hot_tiers(store: &Store) -> Vec<HotTierNow> {
 }
 
 /// Drops snapshot `id`'s hot tier of either kind if it still can go ([`evict_hot`]), `why` for the
-/// log. The caller holds the store lock (shared). Whether it went.
-pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dyn HotEnv) -> bool {
+/// log. The caller holds the store lock (shared). The pages that went, `None` when it stays.
+pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dyn HotEnv) -> Option<u64> {
     match evict_hot_as(store, id, None, env) {
-        Ok(Some(pages)) => {
+        Ok(pages) => pages.inspect(|pages| {
             crate::logln!(
-                "propel-engine serve: dropped the idle hot tier of {id} ({} MiB): {why}; it re-warms from its disk tier",
+                "propel-engine serve: evicted the idle hot tier of {id} ({} MiB): {why}; it re-warms from its disk tier",
                 pages * crate::backing::HUGEPAGE_MIB
             );
-            true
-        }
-        Ok(None) => false,
+        }),
         Err(e) => {
             crate::logln!("propel-engine serve: {id}: its idle hot tier stays: {e}");
-            false
+            None
         }
     }
 }
@@ -1252,12 +1250,7 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
         if except.contains(&c.id.as_str()) {
             continue;
         }
-        if let Ok(Some(pages)) = evict_hot_as(store, &c.id, None, env) {
-            crate::logln!(
-                "propel-engine serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
-                c.id,
-                pages * crate::backing::HUGEPAGE_MIB
-            );
+        if let Some(pages) = evict_idle(store, &c.id, "to make room", env) {
             return Some(Evictable { id: c.id, pages });
         }
     }

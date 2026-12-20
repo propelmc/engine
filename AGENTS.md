@@ -119,8 +119,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   use), first rushing pending disk tiers when that could cover it. A checkpoint takes over its
   parent's tier (its disk tier ready) rather than be refused.
 - **Nor does it take RAM the host's other programs need** (`daemon::keeper`): idle hot tiers go when
-  unused, when the host is short and at shutdown; never one whose snapshot's last instance ended
-  moments ago, which a reload restores next.
+  unused, when the host is short, beyond their share of its RAM, and at shutdown. Short of a
+  request that needs the room or a shutdown, never one whose last instance ended moments ago: a
+  reload restores it next.
 - **Idle exit never cuts work short** (`daemon::busy_with`), and `--idle-poweroff` powers off only
   after `ExitReason::Idle` and a finished shutdown.
 - **What is in use is never removed:** a snapshot a live instance restores from, a committed

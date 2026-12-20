@@ -1696,14 +1696,17 @@ fn hot_tiers_are_listed_with_what_keeps_them_and_only_idle_ones_go() {
 
     let env = Counting::default();
     for m in [&idle, &tmpfs] {
-        assert!(evict_idle(s, &m.id, "a test", &env));
+        assert!(evict_idle(s, &m.id, "a test", &env).is_some());
         assert_eq!(load(s, &m.id).unwrap().artifacts.mem.tiers.hot, None);
-        assert!(!evict_idle(s, &m.id, "a test", &env), "gone already");
+        assert!(evict_idle(s, &m.id, "a test", &env).is_none(), "gone already");
     }
     assert!(!ha.exists());
-    assert!(!evict_idle(s, &busy.id, "a test", &env), "in use");
-    assert!(!evict_idle(s, &only.id, "a test", &env), "all it has");
-    assert!(!evict_idle(s, "snp_gone", "a test", &env), "no such snapshot");
+    assert!(evict_idle(s, &busy.id, "a test", &env).is_none(), "in use");
+    assert!(evict_idle(s, &only.id, "a test", &env).is_none(), "all it has");
+    assert!(
+        evict_idle(s, "snp_gone", "a test", &env).is_none(),
+        "no such snapshot"
+    );
     assert_eq!(hot_tiers(s).len(), 2);
 }
 

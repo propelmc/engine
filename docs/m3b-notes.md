@@ -49,7 +49,7 @@ The spec was updated to match each of these:
 - **A kill keeps one instance's worth of hugepages.** It hands its reservation back, but the
   pool keeps the departing instance's pages usable for the next spawn instead of shrinking:
   growing the pool by 2 GiB took 250–300 ms of every hugetlb-2m spawn on GHA. At most one
-  instance's worth idles after the last kill (the daemon keeps its whole pool until it stops);
+  instance's worth idles after the last kill (and goes back 30 s later, `daemon::keeper`);
   a RAM admission that is short without it and `snapshots rm` / `prune` shrink it.
 - **A snapshot a live instance restores from is never removed.** `snapshots rm` refuses it
   (`in_use`; `--force` kills its instances first) and `prune` keeps it with a warning.

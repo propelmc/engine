@@ -970,7 +970,8 @@ pub struct ServeArgs {
     #[arg(long, requires = "remote_url")]
     pub remote_push_hibernate: bool,
     /// Don't pre-warm the last used snapshot's hot tier from its disk tier at start (by default
-    /// it is, in the background, when it and one instance fit with nothing evicted).
+    /// it is, in the background, when it and one instance fit with nothing evicted and the host
+    /// keeps enough RAM).
     #[arg(long)]
     pub no_prewarm: bool,
 }

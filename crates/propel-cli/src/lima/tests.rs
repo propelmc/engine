@@ -726,7 +726,7 @@ fn setup_creates_starts_installs_and_is_idempotent() {
     );
     assert_eq!(calls[2..4], ["list --json", "start --tty=false propel-vm"]);
     assert_eq!(lima.ssh_calls(), 3, "copy, install, token");
-    // The install writes the default idle timeout (30 min, then power off).
+    // The install writes the default idle timeout (15 min, then power off).
     assert!(
         lima.calls()
             .iter()
@@ -838,10 +838,10 @@ fn setup_notices_a_create_that_created_nothing() {
 // ---- idle timeout ----
 
 #[test]
-fn idle_timeouts_parse_display_and_default_to_30m() {
+fn idle_timeouts_parse_display_and_default_to_15m() {
     let min = |m: u64| IdleTimeout::After(HumanDuration::from_secs(m * 60));
-    assert_eq!(IdleTimeout::default(), min(30));
-    assert_eq!(IdleTimeout::default().to_string(), "30m");
+    assert_eq!(IdleTimeout::default(), min(15));
+    assert_eq!(IdleTimeout::default().to_string(), "15m");
     for (s, want) in [
         ("off", IdleTimeout::Off),
         ("OFF", IdleTimeout::Off),
@@ -867,11 +867,11 @@ fn the_idle_dropin_adds_idle_exit_and_poweroff_or_records_off() {
     let on = idle_dropin(IdleTimeout::default());
     assert!(
         on.ends_with(
-            "[Service]\nExecStart=\nExecStart=/usr/local/bin/propel-engine serve --idle-exit 30m --idle-poweroff\n"
+            "[Service]\nExecStart=\nExecStart=/usr/local/bin/propel-engine serve --idle-exit 15m --idle-poweroff\n"
         ),
         "{on}"
     );
-    assert!(on.contains("After 30m with no instance, build, disk tier or request"));
+    assert!(on.contains("After 15m with no instance, build, disk tier or request"));
     let off = idle_dropin(IdleTimeout::Off);
     assert!(
         !off.contains("[Service]") && off.contains("Idle timeout off"),
@@ -1102,6 +1102,38 @@ fn the_install_script_upgrades_a_pre_rename_vm_keeping_its_idle_setting() {
     std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
     sh_in(dir, INSTALL_SCRIPT);
     assert_eq!(std::fs::read_to_string(dropin_in(dir)).unwrap(), current);
+}
+
+/// A VM whose drop-in has the default of before gets today's; 30 minutes that somebody sets from now
+/// on are theirs.
+#[test]
+fn the_install_script_moves_the_earlier_default_to_todays() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    for p in ["bin", "etc/propel.service.d"] {
+        std::fs::create_dir_all(dir.join(p)).unwrap();
+    }
+    std::fs::write(unit_in(dir), "").unwrap();
+    let half_hour = idle_dropin(IdleTimeout::After(HumanDuration::from_secs(30 * 60)));
+    let earlier = half_hour.replace("# Written by propel on ", "# Installed by propel on ");
+    assert_ne!(earlier, half_hour);
+    for (there, want) in [
+        (&earlier, idle_dropin(IdleTimeout::default())),
+        (&half_hour, half_hour.clone()),
+        (&earlier.replace("30m", "45m"), earlier.replace("30m", "45m")),
+        (
+            &earlier.replace("30m", "30m30s"),
+            earlier.replace("30m", "30m30s"),
+        ),
+    ] {
+        std::fs::write(dropin_in(dir), moved(dir, there)).unwrap();
+        std::fs::write(dir.join("propel.new"), "#!/bin/sh\nexit 0\n").unwrap();
+        sh_in(dir, INSTALL_SCRIPT);
+        assert_eq!(
+            std::fs::read_to_string(dropin_in(dir)).unwrap(),
+            moved(dir, &want)
+        );
+    }
 }
 
 #[test]

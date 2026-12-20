@@ -2,7 +2,7 @@
 # (LIMA_HOME=~/.propel/lima). Propel fills the CPU, memory and disk placeholders (by default
 # min(8, performance cores) CPUs, min(6 GiB, RAM − 6 GiB) memory, 60 GiB disk); `{{.Dir}}` and
 # `{{.User}}` are Lima's own template variables, expanded by Lima. Change the shape with
-# `propel-engine vm config --cpus N --memory GiB --disk GiB`. The VM powers itself off after 30 min unused
+# `propel-engine vm config --cpus N --memory GiB --disk GiB`. The VM powers itself off after 15 min unused
 # (a systemd drop-in `propel-engine setup` installs; `propel-engine vm config --idle-timeout DUR|off`).
 # Nested virtualization (Firecracker) needs an Apple M3 or later; on an M1/M2 it is off and the
 # daemon runs the gVisor backend instead.

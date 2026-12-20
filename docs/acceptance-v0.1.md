@@ -397,7 +397,7 @@ run: the Windows client is a preview until it has.** The checklist:
 4. `kill`;
 5. record the backend `propel doctor` reports (Firecracker with `nestedVirtualization=true` in
    `.wslconfig`, else gVisor) and the warm spawn median;
-6. after 30 minutes idle, `wsl --list --verbose` shows `propel` stopped, and the next
+6. after 15 minutes idle, `wsl --list --verbose` shows `propel` stopped, and the next
    `propel spawn` starts it again.
 
 What CI covers: `windows.yml` runs clippy and every unit test on `windows-latest` (the bridge

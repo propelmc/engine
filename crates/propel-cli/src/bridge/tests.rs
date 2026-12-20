@@ -14,7 +14,7 @@ fn idle_timeouts_parse_and_print() {
     );
     assert!("30s".parse::<IdleTimeout>().unwrap_err().contains("at least 1m"));
     assert!("soon".parse::<IdleTimeout>().unwrap_err().contains("(or `off`)"));
-    assert_eq!(IdleTimeout::default().to_string(), "30m");
+    assert_eq!(IdleTimeout::default().to_string(), "15m");
     assert_eq!(IdleTimeout::Off.to_string(), "off");
 }
 

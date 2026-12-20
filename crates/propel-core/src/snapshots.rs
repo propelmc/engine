@@ -34,7 +34,7 @@ use crate::store::{self, Store};
 use crate::{PropelError, Result};
 use hot::HotEnv;
 use jiff::Timestamp;
-use propel_proto::api::{IneligibleKind, PruneRequest, PruneResponse};
+use propel_proto::api::{CooledHot, IneligibleKind, PruneRequest, PruneResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1238,6 +1238,21 @@ pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dy
             crate::logln!("propel-engine serve: {id}: its idle hot tier stays: {e}");
             None
         }
+    }
+}
+
+/// What becomes of `m`'s hot tier now that a client no longer needs it: `evict` tries to drop it
+/// ([`evict_idle`]), and is only asked when it can go ([`hot_can_leave`]). A
+/// [`Leaving`](CooledHot::Leaving) one is the caller's to drop later
+/// ([`crate::daemon::keeper::unwanted`]).
+pub fn cool(store: &Store, m: &Manifest, evict: impl FnOnce() -> bool) -> CooledHot {
+    let all = crate::instance::list_here(&store.instances());
+    match hot_can_leave(store, m, None, &all, None) {
+        Ok(()) if evict() => CooledHot::Gone,
+        // Something holds it for a moment: its disk tier's writer, or a restore.
+        Ok(()) | Err(HotStays::DiskPending) => CooledHot::Leaving,
+        Err(HotStays::NoHotTier) => CooledHot::Gone,
+        Err(_) => CooledHot::Stays,
     }
 }
 

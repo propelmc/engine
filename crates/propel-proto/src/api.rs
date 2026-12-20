@@ -307,6 +307,8 @@ pub mod features {
     /// `grace_s` on `POST /v1/snapshots/prune`: unreferenced files are kept for a grace after
     /// they were last written or asked for, so a prune can run beside other work.
     pub const SNAPSHOTS_PRUNE_GRACE: &str = "snapshots.prune_grace";
+    /// `POST /v1/snapshots/{id}/cool`: its hot tier leaves RAM once nothing uses it.
+    pub const SNAPSHOTS_COOL: &str = "snapshots.cool";
     /// `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work.
     pub const SNAPSHOTS_FAIL_ON_LOG: &str = "snapshots.fail_on_log";
     /// `wait_capacity_ms` on `POST /v1/snapshots`: a build waits for room in the capacity gate.
@@ -316,13 +318,14 @@ pub mod features {
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 9] = [
+    pub const ALL_BACKENDS: [&str; 10] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
         INSTANCES_OWNER,
         NETWORKS,
         PLUGINS_RESOLVE,
+        SNAPSHOTS_COOL,
         SNAPSHOTS_FAIL_ON_LOG,
         SNAPSHOTS_PRUNE_GRACE,
         SNAPSHOTS_WAIT_CAPACITY,
@@ -772,6 +775,28 @@ pub struct RemoteInfo {
 pub struct PruneResponse {
     pub removed: Vec<String>,
     pub freed_bytes: u64,
+}
+
+/// `POST /v1/snapshots/{id}/cool` → 200.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoolResponse {
+    /// The snapshot, found by its id, a prefix or its name.
+    pub id: String,
+    pub hot: CooledHot,
+}
+
+/// What becomes of a hot tier that a client no longer needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooledHot {
+    /// Not in RAM (any more).
+    Gone,
+    /// It goes once what holds it ends (its disk tier being written), unless an instance is
+    /// restored from it or it is warmed first.
+    Leaving,
+    /// It stays, as if nobody had asked: something uses it, it is all the snapshot has, or the
+    /// pool it is in is static.
+    Stays,
 }
 
 /// `POST /v1/blobs` → 201.
@@ -2056,6 +2081,7 @@ mod tests {
                 "instances.owner",
                 "networks",
                 "plugins.resolve",
+                "snapshots.cool",
                 "snapshots.fail_on_log",
                 "snapshots.prune_grace",
                 "snapshots.remote",
@@ -2072,6 +2098,7 @@ mod tests {
                 "instances.owner",
                 "networks",
                 "plugins.resolve",
+                "snapshots.cool",
                 "snapshots.fail_on_log",
                 "snapshots.prune_grace",
                 "snapshots.wait_capacity"

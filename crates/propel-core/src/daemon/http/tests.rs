@@ -605,6 +605,10 @@ async fn snapshot_routes_resolve_names_and_refuse_removing_one_in_use() {
     );
     let g = send(&r, "POST", "/v1/snapshots/lp-demo/warm", None, &[]).await;
     assert_eq!(g.json()["rehydrated"], true);
+    let g = send(&r, "POST", "/v1/snapshots/lp-demo/cool", None, &[]).await;
+    assert_eq!(g.json(), json!({"id": SNAPSHOT_ID, "hot": "gone"}));
+    let g = send(&r, "POST", "/v1/snapshots/nope/cool", None, &[]).await;
+    assert_eq!(g.status, StatusCode::NOT_FOUND);
     let g = send(&r, "POST", "/v1/snapshots/prune", None, &[]).await;
     assert_eq!(g.status, StatusCode::OK);
     assert_eq!(g.json()["freed_bytes"], 1_048_576);

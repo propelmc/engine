@@ -26,7 +26,7 @@ pub mod supervisor;
 use crate::Result;
 use crate::digest::Sha256Hex;
 use propel_proto::api::{
-    BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CreateInstanceRequest,
+    BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CoolResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
     DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LogEvent,
     MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
@@ -110,6 +110,10 @@ pub trait Backend: Send + Sync + 'static {
 
     /// `POST /v1/snapshots/{id}/warm`: the warm report.
     fn warm(&self, arg: &str) -> Result<Value>;
+
+    /// `POST /v1/snapshots/{id}/cool`: its hot tier leaves RAM now, or once its disk tier is
+    /// written; one in use stays.
+    fn cool(&self, arg: &str) -> Result<CoolResponse>;
 
     /// `POST /v1/instances`: one instance per `count`, all or nothing.
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>>;

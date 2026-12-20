@@ -1752,6 +1752,47 @@ fn a_running_daemon_evicts_one_idle_hot_tier_of_either_kind_never_its_own_or_a_l
 }
 
 #[test]
+fn a_cooled_snapshot_leaves_ram_only_when_nothing_needs_it_there() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let env = Counting::default();
+    let hot = |id: &str| load(s, id).unwrap().artifacts.mem.tiers.hot.is_some();
+
+    let cool = |id: &str| {
+        let evict = || evict_idle(s, id, "asked", &env).is_some();
+        super::cool(s, &load(s, id).unwrap(), evict)
+    };
+
+    let idle = fx.with_disk(Some("a"), 1, 1);
+    assert_eq!(cool(&idle.id), CooledHot::Gone);
+    assert!(!hot(&idle.id));
+    assert_eq!(cool(&idle.id), CooledHot::Gone, "it is");
+
+    let mut pending = fx.with_disk(Some("b"), 2, 2);
+    mark_disk_pending(&mut pending);
+    write_manifest(s, &pending).unwrap();
+    assert_eq!(cool(&pending.id), CooledHot::Leaving);
+
+    let busy = fx.with_disk(Some("c"), 3, 3);
+    let _live = live_instance(s, &busy);
+    let only = fx.snapshot(Some("d"), 4, 4);
+    let held = fx.with_disk(Some("e"), 5, 5);
+    let _restore = crate::fsx::try_lock_file(&tier_lock_path(s, &held.id))
+        .unwrap()
+        .unwrap();
+    for (m, want) in [
+        (&busy, CooledHot::Stays),
+        (&only, CooledHot::Stays),
+        (&held, CooledHot::Leaving),
+    ] {
+        assert_eq!(cool(&m.id), want, "{:?}", m.name);
+    }
+    for m in [&pending, &busy, &only, &held] {
+        assert!(hot(&m.id), "{:?}", m.name);
+    }
+}
+
+#[test]
 fn hot_tiers_are_listed_with_what_keeps_them_and_only_idle_ones_go() {
     let fx = Fx::new();
     let s = &fx.store;

@@ -134,12 +134,13 @@ or has no ready disk tier. The others go
   (at least 512 MiB, at most 4 GiB), or less than twice that while programs stall on memory
   (`some avg10` of `/proc/pressure/memory` at 10 % or more). The longest unused go first, until there
   is room again;
-- while the idle ones together hold more than 30 % of the host's RAM, except the one used last.
+- while the idle ones together hold more than 30 % of the host's RAM, except the one used last;
+- when their client says it no longer needs them ([`cool`](#post-v1snapshotsidcool)).
 
-The last two spare a hot tier used in the past 30 seconds. The 2 MiB pages an ended instance leaves
-for the next one go back 30 seconds after the last instance or build, sooner when a request needs
-the room, when a removal or prune you ask for drops a hot tier, or on a host nearly out of memory
-(half the limits above). The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the
+The second and third spare a hot tier used in the past 30 seconds. The 2 MiB pages an ended instance
+leaves for the next one go back 30 seconds after the last instance or build, sooner when a request
+needs the room, when a removal or prune you ask for drops a hot tier, or on a host nearly out of
+memory (half the limits above). The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the
 snapshot's `hot_state` is `none`. With `--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
 ### macOS (Lima)
@@ -456,6 +457,7 @@ as an empty list).
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes |
+| `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes |
 | `snapshots.fail_on_log` | `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work | yes | yes |
 | `snapshots.prune_grace` | `grace_s` on `POST /v1/snapshots/prune`: unreferenced files changed (uploaded, asked for) within the grace are kept, so a [prune can run beside other work](#a-prune-beside-other-work) | yes | yes |
 | `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
@@ -538,8 +540,8 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "backend": "firecracker",
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
                "instances.clock_from", "instances.clock_offset", "instances.metadata",
-               "instances.owner", "networks", "plugins.resolve", "snapshots.fail_on_log",
-               "snapshots.prune_grace",
+               "instances.owner", "networks", "plugins.resolve", "snapshots.cool",
+               "snapshots.fail_on_log", "snapshots.prune_grace",
                "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
@@ -648,6 +650,7 @@ elsewhere).
 | `DELETE /v1/snapshots/{id}` | `?force=true` | `200` `{"removed":[id],"freed_bytes"}` | `409 in_use`, `404` |
 | `POST /v1/snapshots/prune` | [PruneRequest](#post-v1snapshotsprune) | `200` prune report (remote: [RemotePruneResponse](#remote-gc)) | `400`, `409 in_use`, `503 remote_store_failed` |
 | `POST /v1/snapshots/{id}/warm` | — | `200` warm report | `404`, `409 in_use`, `500 restore_failed` |
+| `POST /v1/snapshots/{id}/cool` | — | `200` [cool report](#post-v1snapshotsidcool) | `404` |
 | `POST /v1/snapshots/{id}/push` | [PushRequest](#post-v1snapshotsidpush) | `200` Snapshot | `400` (no object store, no disk tier), `404`, `409 in_use` (`drop_local` while live instances restore from it; the [store](#the-store-lock)), `503 remote_store_failed` |
 | `POST /v1/snapshots/pull` | [PullRequest](#post-v1snapshotspull) | `201` Snapshot (new here), `200` Snapshot (already here) | `400` (no object store for an id, a different snapshot under that id here), `404`, `409 in_use` ([store](#the-store-lock)), `503 remote_store_failed` / `remote_fetch_failed` |
 | `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` / `flush_failed` (a `replace` whose holder's world couldn't be saved) / `internal` (a `volume` looked up while a volume record is unreadable) |
@@ -1048,6 +1051,24 @@ corrupted:
   "warnings": []
 }
 ```
+
+#### `POST /v1/snapshots/{id}/cool`
+
+Says that the client doesn't need the snapshot in RAM any more, such as the one it took a
+[checkpoint](#post-v1instancesidcheckpoint) on and goes on without. Its hot tier then doesn't wait
+for the [10 minutes](#ram-propel-gives-back) of an unused one. The snapshot stays, and the next spawn
+re-warms it from its disk tier. The body is ignored.
+
+It is a hint, and never takes a hot tier from anybody: one that an instance uses stays, as if nobody
+had asked. A client asks once it no longer uses the snapshot itself. It waits for nothing, the
+[store](#the-store-lock) included, so a client may ask in the middle of its work.
+
+**Response:** `200` and
+
+| field | type | |
+|---|---|---|
+| `id` | string | |
+| `hot` | `"gone"` \| `"leaving"` \| `"stays"` | `gone`: not in RAM (any more). `leaving`: something holds it for now, such as the writer of its disk tier. It goes within seconds of that ending, unless an instance is restored from it or it is [warmed](#post-v1snapshotsidwarm) before. `stays`: something uses it, it is all the snapshot has (`store: "memory"`), or it is in a static hugepage pool |
 
 #### `POST /v1/snapshots/{id}/warm`
 

@@ -1423,6 +1423,11 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
+        // `spawn` returns as the exec closes its files, just before the kernel renames the process.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !is_vmm(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(is_vmm(pid));
         assert!(is_firecracker_of(pid, &dir));
         assert!(!is_firecracker_of(pid, d.path()), "another instance's dir");

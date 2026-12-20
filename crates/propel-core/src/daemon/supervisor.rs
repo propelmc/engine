@@ -694,6 +694,15 @@ impl Inner {
         }
     }
 
+    /// [`Inner::hot_env`] for the daemon's own cleanup: the pages nothing holds stay in the pool as a
+    /// hot file goes, for the next instance.
+    fn lingering_env(&self) -> SystemHot {
+        SystemHot {
+            linger: crate::instance::linux::spare_pages(self.run()),
+            ..self.hot_env()
+        }
+    }
+
     /// The start's pre-warm of the snapshot last restored from ([`snapshots::prewarm_pick`]),
     /// on a thread of its own: only when its hot tier and one instance of it fit beside
     /// everything live with nothing evicted (the pool grown for both, nothing reserved) and the
@@ -839,11 +848,10 @@ impl Inner {
     fn tend(&self, k: &mut Keeper, mut mem: Memory) -> bool {
         let store = &self.cfg.store;
         let mut freed = false;
-        // While a restore is in flight nothing goes: it grows the pool before its instance is
-        // admitted, and until then nothing says whose those pages are.
-        let restoring = || self.disk.restores().in_flight();
-        // The pages nothing holds go first: with them back, the host may not be short any more.
-        if !restoring()
+        // The pages nothing holds go first: with them back, the host may not be short any more. Not
+        // while a restore is in flight, unless memory is scarce: it grows the pool before its
+        // instance is admitted, and until then nothing says whose those pages are.
+        if (k.is_scarce(mem) || !self.disk.restores().in_flight())
             && k.hands_back(self.quiet(), mem)
             && crate::instance::linux::spare_pages(self.run()) > 0
         {
@@ -852,18 +860,8 @@ impl Inner {
             mem = host_memory().map_or(mem, |(_, m)| m);
         }
         let tiers = snapshots::hot_tiers(store);
-        let drop = k.tend(&tiers, mem, Instant::now());
-        let env = SystemHot {
-            // Those kept above stay as a tier goes.
-            linger: if drop.is_empty() {
-                0
-            } else {
-                crate::instance::linux::spare_pages(self.run())
-            },
-            ..self.hot_env()
-        };
-        for (id, why) in drop {
-            if self.keeper_stop.is_stopped() || restoring() {
+        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
+            if self.keeper_stop.is_stopped() {
                 break;
             }
             let _tending = guard(&self.tending);
@@ -871,7 +869,7 @@ impl Inner {
             let Ok(_store) = store.try_lock_shared() else {
                 break;
             };
-            if snapshots::evict_idle(store, &id, why, &env).is_some() {
+            if snapshots::evict_idle(store, &id, why, &self.lingering_env()).is_some() {
                 freed = true;
             } else {
                 k.stayed(&id, Instant::now());

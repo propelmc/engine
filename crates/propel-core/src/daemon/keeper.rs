@@ -176,6 +176,11 @@ impl Keeper {
         self.limits.short_by(mem) > 0
     }
 
+    /// Whether the host is nearly out of memory ([`Limits::scarce`]).
+    pub fn is_scarce(&self, mem: Memory) -> bool {
+        self.limits.scarce(mem)
+    }
+
     /// The hot tiers of `tiers` (all there are) to drop now, in order.
     pub fn tend(&mut self, tiers: &[HotTierNow], mem: Memory, now: Instant) -> Vec<(String, Why)> {
         self.seen.retain(|id, _| tiers.iter().any(|t| t.id == *id));
@@ -224,7 +229,7 @@ impl Keeper {
     /// the next instance or hot tier while an instance or a build runs (`quiet` is `None`) and
     /// until the last one has been over for [`GRACE`], unless memory is scarce.
     pub fn hands_back(&self, quiet: Option<Duration>, mem: Memory) -> bool {
-        self.limits.scarce(mem) || quiet.is_some_and(|q| q >= GRACE)
+        self.is_scarce(mem) || quiet.is_some_and(|q| q >= GRACE)
     }
 
     /// Hot tier `id`, said to go, stayed (something took it, or it couldn't be dropped): tried

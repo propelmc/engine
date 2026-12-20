@@ -370,6 +370,10 @@ pub enum Plugin {
 pub struct FileCopy {
     pub src: String,
     pub dest: String,
+    /// For a tool that brings a server's data from one snapshot to the next: the copy there stays
+    /// as it is. A build starts from an empty directory, so to Propel it makes no difference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

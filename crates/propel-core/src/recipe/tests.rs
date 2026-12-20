@@ -158,6 +158,22 @@ fn round_trips_through_json_for_the_api() {
     let json = serde_json::to_value(&r).unwrap();
     assert_eq!(json["server"]["type"], serde_json::json!("paper@26.3#273"));
     assert_eq!(json["snapshot"]["max_age"], serde_json::json!("7d"));
+    // A runtime up to 0.2.0 refuses the key, so it is only sent where it is set.
+    assert!(json["files"][0].get("if_missing").is_none());
+    assert_eq!(serde_json::from_value::<Recipe>(json).unwrap(), r);
+}
+
+#[test]
+fn if_missing_round_trips() {
+    let text = merge(
+        minimal(),
+        "[[files]]\nsrc = \"a\"\ndest = \"b\"\nif_missing = true\n",
+    );
+    let r = Recipe::from_toml(&text, None).unwrap();
+    assert!(r.files[0].if_missing);
+    assert_eq!(Recipe::from_toml(&r.to_toml(), None).unwrap(), r);
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["files"][0]["if_missing"], serde_json::json!(true));
     assert_eq!(serde_json::from_value::<Recipe>(json).unwrap(), r);
 }
 

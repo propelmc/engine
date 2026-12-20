@@ -118,6 +118,15 @@ properties={{ "view-distance"=6, "online-mode"=false }}
 }
 
 #[test]
+fn recipe_hash_ignores_whether_a_file_is_only_for_where_it_is_missing() {
+    let dest = "dest = \"plugins/LuckPerms/config.yml\"";
+    let text = spec_example();
+    assert!(text.contains(dest));
+    let seeded = resolved(&text.replace(dest, &format!("{dest}\nif_missing = true")));
+    assert_eq!(resolved(&text).recipe_hash(), seeded.recipe_hash());
+}
+
+#[test]
 fn recipe_hash_ignores_name_and_input_declaration_order() {
     let a = resolved(&spec_example());
     let renamed = resolved(&spec_example().replace("name   = \"lp-demo\"", "name = \"other\""));

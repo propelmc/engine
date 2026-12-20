@@ -234,6 +234,7 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/snapshots/pull", post(pull_snapshot))
         .route("/v1/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
         .route("/v1/snapshots/{id}/warm", post(warm))
+        .route("/v1/snapshots/{id}/cool", post(cool))
         .route("/v1/snapshots/{id}/push", post(push_snapshot))
         .route("/v1/instances", post(spawn).get(list_instances))
         .route("/v1/instances/{id}", get(get_instance).delete(kill))
@@ -485,6 +486,11 @@ async fn pull_snapshot(
 async fn warm(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
     Ok(Json(blocking(&app, move |b| b.warm(&id)).await?).into_response())
+}
+
+async fn cool(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.cool(&id)).await?).into_response())
 }
 
 async fn spawn(

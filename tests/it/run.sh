@@ -75,7 +75,8 @@
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
-#                                #   to start, and the other once unused; a stop leaves none, the
+#                                #   to start, and the other once unused; a cooled one
+#                                #   goes at once, unless it is in use; a stop leaves none, the
 #                                #   next start pre-warms one; a plain prune removes expired, stale and leftovers but
 #                                #   never what a live or an asleep instance uses
 #   run.sh tight                 # IT-tight (tests/it/tight.sh): a 6 GiB Mac's VM (~5.6 GiB
@@ -2474,16 +2475,33 @@ pruned() { jq -e --arg w "$2" --arg r "$3" 'any(.details[]; .what == $w and .rea
 # `prune_kept FILE ID`: the report keeps ID, with a warning naming it (something uses it).
 prune_kept() { jq -e --arg w "$2" 'all(.removed[]; . != $w) and any(.warnings[]; contains($w))' "$1" > /dev/null; }
 
+# `hot_gone PATH`: the hot file PATH is gone within a minute.
+hot_gone() {
+  for _ in $(seq 1 60); do
+    sudo test -e "$1" || return 0
+    sleep 1
+  done
+  return 1
+}
+
+# `cooled ID WANT`: cools snapshot ID; its hot tier is WANT (a regular expression).
+cooled() {
+  local got
+  got=$(sudo curl -fsS --max-time 10 --unix-socket "$SOCK" -X POST "http://propel/v1/snapshots/$1/cool" | jq -r .hot)
+  [[ "$got" =~ ^($2)$ ]] || die "cool $1: its hot tier is '$got', not $2"
+}
+
 # IT-upgrade: the daemon restarts through the upgrade sequence with a hot snapshot in
 # /run/propel/hugetlbfs and its disk tier committed: it counts the hot pages as its own, starts
 # first time and restores from that snapshot at once. With a second hot snapshot and the rest of
 # memory held by hugepages outside Propel it still starts, by evicting the older hot tier (its
-# disk tier re-warms it on the next spawn), and evicts the other's once nothing uses it. A stop
+# disk tier re-warms it on the next spawn), and evicts the other's once nothing uses it. A
+# snapshot that its client cools leaves RAM, and one in use doesn't. A stop
 # leaves no hot tier, and the next start pre-warms the snapshot used last. A plain `snapshots
 # prune` then removes an expired snapshot, a stale one and an interrupted operation's leftover —
 # never a snapshot a live or an asleep instance uses. It prunes `build`'s snapshot too: run it last (or `build` again after it).
 cmd_upgrade() {
-  local a b f hot_a hot_b vol=itu-world vid h hsnap r leftover t
+  local a b c f hot_a hot_b hot_c vol=itu-world vid h hsnap r leftover t
   daemon_flags
   trap 'swaps_on; hog_down; sudo systemctl reset-failed propel.socket propel.service > /dev/null 2>&1; sp kill --all > /dev/null 2>&1; sp volumes rm --force itu-world > /dev/null 2>&1; true' EXIT
   a=$(jq -r .id "$IT/build.json")
@@ -2529,11 +2547,7 @@ cmd_upgrade() {
   kill_checked "$f"
   # Nothing uses it any more, and the host is short: the memory keeper drops it too, and the pages
   # of the instance with it.
-  for _ in $(seq 1 60); do
-    sudo test -e "$hot_b" || break
-    sleep 1
-  done
-  sudo test ! -e "$hot_b" || die "IT-upgrade: $b's idle hot tier stays on a host short of memory"
+  hot_gone "$hot_b" || die "IT-upgrade: $b's idle hot tier stays on a host short of memory"
   sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat \
     | grep -F "evicted the idle hot tier of $b" >&2 || die "IT-upgrade: the memory keeper didn't log what it dropped"
   hog_down
@@ -2544,6 +2558,21 @@ cmd_upgrade() {
   jq -e '.state == "ready" and .timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-upgrade: $a wasn't re-warmed"; }
   sudo test -f "$hot_a" || die "IT-upgrade: $a's hot tier wasn't re-warmed"
   ladder "$f" itu3
+  # A client that goes on from a checkpoint cools the snapshot it was taken on, then the new one.
+  sp --json snap "$(jq -r .id "$f")" > "$IT/itu-snap.json" || die "IT-upgrade: the snap"
+  c=$(jq -r .snapshot.id "$IT/itu-snap.json")
+  cooled "$a" 'gone|leaving'
+  hot_gone "$hot_a" || die "IT-upgrade: $a was cooled and $hot_a is still there"
+  cooled "$c" stays
+  hot_c=$(hot_of "$c")
+  jq .instance "$IT/itu-snap.json" > "$f"
+  kill_checked "$f"
+  cooled "$c" 'gone|leaving'
+  hot_gone "$hot_c" || die "IT-upgrade: $c was cooled and stays hot"
+  sp snapshots rm "$c" > /dev/null || die "IT-upgrade: rm $c"
+  f=$IT/itu-4.json
+  spawn_into "$f" "$a" || die "IT-upgrade: the spawn of the cooled snapshot"
+  jq -e '.state == "ready" and .timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-upgrade: $a was cooled and not re-warmed"; }
   kill_checked "$f"
   # A stopped daemon leaves none behind.
   sudo systemctl stop propel.service

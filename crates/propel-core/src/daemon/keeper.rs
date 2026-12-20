@@ -9,11 +9,14 @@
 //!   than plenty while programs stall on memory), whoever took it, until there is room again;
 //! - beyond the cache's share of the host's RAM ([`Limits::cache`]), but for the one used last.
 //!
-//! Neither of the last two takes a tier used within [`GRACE`]: between a server's end and the next
-//! one's start its tier is idle, yet wanted at once. Likewise the 2 MiB pages an ended instance
-//! left in the pool for the next one go back after [`GRACE`] with nothing running, sooner only when
-//! memory is scarce ([`Limits::scarce`]): a short host is a fragmented one too, where the pool may
-//! not grow back, and the next reload would be refused.
+//! One whose client said it no longer needs it (`POST /v1/snapshots/{id}/cool`) goes at once, or here
+//! as soon as its disk tier is written ([`unwanted`]).
+//!
+//! Neither a short host nor the share takes a tier used within [`GRACE`]: between a server's end and
+//! the next one's start its tier is idle, yet wanted at once. Likewise the 2 MiB pages an ended
+//! instance left in the pool for the next one go back after [`GRACE`] with nothing running, sooner
+//! only when memory is scarce ([`Limits::scarce`]): a short host is a fragmented one too, where the
+//! pool may not grow back, and the next reload would be refused.
 //!
 //! The same thread prunes the store now and then ([`PRUNE_EVERY`], [`crate::snapshots::prune_unasked`]):
 //! clients make snapshots by the dozen, and not all of them ever ask for a prune.
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant};
 
 /// How long an unused hot tier is kept.
 pub const IDLE_FOR: Duration = Duration::from_secs(600);
-/// How long a hot tier is kept after its last use whatever else holds, and the pages of an ended
+/// How long a hot tier is kept after its last use unless its client gave it up, and the pages of an ended
 /// instance unless memory is scarce.
 pub const GRACE: Duration = Duration::from_secs(30);
 /// How often the host's memory is read.
@@ -141,6 +144,8 @@ pub enum Why {
     Short,
     /// The cache holds more than its share.
     Share,
+    /// Its client said so ([`unwanted`]).
+    Unwanted,
 }
 
 impl std::fmt::Display for Why {
@@ -149,6 +154,7 @@ impl std::fmt::Display for Why {
             Why::Unused => write!(f, "unused for {} min", IDLE_FOR.as_secs() / 60),
             Why::Short => f.write_str("the host is short of memory"),
             Why::Share => f.write_str("idle hot tiers hold more than their share of the RAM"),
+            Why::Unwanted => f.write_str("its client no longer needs it"),
         }
     }
 }
@@ -161,6 +167,16 @@ struct Seen {
     used: Timestamp,
     /// Idle since this look: the first that found it so, or that found a newer use.
     since: Instant,
+}
+
+/// Of the hot tiers clients no longer need and that couldn't go at once (`asked`: the snapshot, and
+/// its last use then), those that can now. One used since, or gone, is forgotten: whoever used it
+/// may want it again.
+pub fn unwanted(asked: &mut BTreeMap<String, Timestamp>, tiers: &[HotTierNow]) -> Vec<String> {
+    let find = |id: &str| tiers.iter().find(|t| t.id == id);
+    asked.retain(|id, used| find(id).is_some_and(|t| t.used == *used));
+    let can_go = asked.keys().filter(|id| find(id).is_some_and(|t| t.idle));
+    can_go.cloned().collect()
 }
 
 /// Remembers, from look to look, since when each hot tier is idle. Not from the snapshot's record:
@@ -322,6 +338,26 @@ mod tests {
         assert_eq!(by(4 * GIB, STALLING - 0.1), 0);
         assert_eq!(by(4 * GIB, STALLING), 2 * GIB + RELIEF);
         assert_eq!(by(6 * GIB, 90.0), 0);
+    }
+
+    #[test]
+    fn an_unwanted_tier_goes_once_it_can_unless_it_was_used_since() {
+        let then = Timestamp::UNIX_EPOCH;
+        let used = |t: HotTierNow| HotTierNow {
+            used: then + jiff::SignedDuration::from_secs(1),
+            ..t
+        };
+        let ask = |ids: &[&str]| -> BTreeMap<_, _> { ids.iter().map(|i| ((*i).to_owned(), then)).collect() };
+        let mut asked = ask(&["gone", "idle", "pending", "used"]);
+        let tiers = [
+            tier("idle", true),
+            tier("pending", false),
+            used(tier("used", true)),
+            tier("other", true),
+        ];
+        assert_eq!(unwanted(&mut asked, &tiers), ["idle"]);
+        assert_eq!(asked, ask(&["idle", "pending"]), "the others are forgotten");
+        assert_eq!(unwanted(&mut asked, &[tier("pending", true)]), ["pending"]);
     }
 
     #[test]

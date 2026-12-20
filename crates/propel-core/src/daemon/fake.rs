@@ -9,13 +9,13 @@ use crate::resolve::plugins::PluginList;
 use crate::{PropelError, Result};
 use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CheckpointTimings, ClockFrom,
-    ClonedFrom, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
-    DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse, Health, HealthStatus,
-    HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance,
-    InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, Network,
-    PortProto, PortRole, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
-    ResolvePluginsRequest, ResolvePluginsResponse, ResolvedPlugin, ShellExecResponse, SlotInfo, Snapshot,
-    Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
+    ClonedFrom, CoolResponse, CooledHot, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest,
+    CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse,
+    Health, HealthStatus, HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo,
+    HugepagePolicy, Instance, InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo,
+    MetadataVersion, Network, PortProto, PortRole, PruneRequest, PruneResponse, PullRequest, PushRequest,
+    ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse, ResolvedPlugin, ShellExecResponse, SlotInfo,
+    Snapshot, Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -787,6 +787,18 @@ impl Backend for FakeBackend {
             timings_ms: [("warm".to_owned(), 120.0)].into_iter().collect(),
         };
         serde_json::to_value(r).map_err(PropelError::internal)
+    }
+
+    fn cool(&self, arg: &str) -> Result<CoolResponse> {
+        let mut s = self.enter("cool", format!("cool {arg}"))?;
+        let m = s.snapshots.iter_mut().find(|x| snapshot_matches(x, arg));
+        let m = m.ok_or_else(|| not_found("snapshot", arg))?;
+        m.hot_state = Some("none".into());
+        let id = m.manifest["id"].as_str().unwrap_or(arg).to_owned();
+        Ok(CoolResponse {
+            id,
+            hot: CooledHot::Gone,
+        })
     }
 
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {

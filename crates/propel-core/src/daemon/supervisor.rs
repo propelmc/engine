@@ -49,7 +49,7 @@ use super::convert;
 use super::disk::DiskJobs;
 use super::gate::{BuildAdmission, Gate, Order, Turn, deadline};
 use super::handoff;
-use super::keeper::{self, Keeper, Limits, Memory};
+use super::keeper::{self, Keeper, Limits, Memory, Why};
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
 use super::remote::Stop;
 use super::{Backend, OpenBlob};
@@ -69,8 +69,8 @@ use crate::store::{Store, StoreLock};
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
-    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, ClockFrom,
-    CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
+    AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, ClockFrom, CoolResponse,
+    CooledHot, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
     DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
     HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent,
     MemoryBackingInfo, MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest,
@@ -296,6 +296,8 @@ struct Inner {
     prewarm: Mutex<Option<PrewarmJob>>,
     /// Held by the memory keeper while it holds the store, and by [`Inner::lock_alone`].
     tending: Mutex<()>,
+    /// The hot tiers to drop once their disk tier is written ([`keeper::unwanted`]).
+    unwanted: Mutex<BTreeMap<String, jiff::Timestamp>>,
     /// The memory keeper's thread, and what ends it ([`Inner::start_keeper`]).
     keeper: Mutex<Option<JoinHandle<()>>>,
     keeper_stop: Stop,
@@ -601,6 +603,7 @@ impl Supervisor {
             groups,
             prewarm: Mutex::new(None),
             tending: Mutex::new(()),
+            unwanted: Mutex::default(),
             keeper: Mutex::new(None),
             keeper_stop: Stop::default(),
             last_work_ended: Mutex::new(Instant::now()),
@@ -927,20 +930,40 @@ impl Inner {
             freed = true;
             mem = host_memory().map_or(mem, |(_, m)| m);
         }
-        let tiers = snapshots::hot_tiers(store);
-        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
+        // Nobody asks between the two, whose tier the list then wouldn't have.
+        let (mut tiers, unwanted) = {
+            let mut asked = guard(&self.unwanted);
+            let tiers = snapshots::hot_tiers(store);
+            let unwanted = keeper::unwanted(&mut asked, &tiers);
+            (tiers, unwanted)
+        };
+        // `None`: not now, the next look.
+        let evict = |id: &str, why: Why| -> Option<bool> {
             if self.keeper_stop.is_stopped() {
-                break;
+                return None;
             }
             let _tending = guard(&self.tending);
-            // Held alone by an `rm`, `prune` or `warm`: the next look.
-            let Ok(_store) = store.try_lock_shared() else {
+            // Held alone by an `rm`, `prune` or `warm`.
+            let _store = store.try_lock_shared().ok()?;
+            Some(snapshots::evict_idle(store, id, why, &self.lingering_env()).is_some())
+        };
+        for id in unwanted {
+            let Some(gone) = evict(&id, Why::Unwanted) else {
                 break;
             };
-            if snapshots::evict_idle(store, &id, why, &self.lingering_env()).is_some() {
+            // One that stayed is like any other from here on.
+            guard(&self.unwanted).remove(&id);
+            if gone {
+                tiers.retain(|t| t.id != id);
                 freed = true;
-            } else {
-                k.stayed(&id, Instant::now());
+                mem = host_memory().map_or(mem, |(_, m)| m);
+            }
+        }
+        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
+            match evict(&id, why) {
+                Some(true) => freed = true,
+                Some(false) => k.stayed(&id, Instant::now()),
+                None => break,
             }
         }
         if freed {
@@ -2335,7 +2358,40 @@ impl Backend for Supervisor {
             snapshots::Verify::Full,
             &AtomicBool::new(false),
         )?;
+        // Wanted again, whoever gave it up before or meanwhile.
+        guard(&inner.unwanted).remove(&m.id);
         serde_json::to_value(r).map_err(PropelError::internal)
+    }
+
+    fn cool(&self, arg: &str) -> Result<CoolResponse> {
+        let inner = &self.inner;
+        let store = &inner.cfg.store;
+        let m = snapshots::find(store, arg, Some(&inner.cfg.host), jiff::Timestamp::now())?;
+        let used = snapshots::last_used(store, &m);
+        let hot = if snapshots::hot_state(&m) != snapshots::HotState::Present {
+            CooledHot::Gone
+        } else if inner.keeps_all() {
+            CooledHot::Stays
+        } else {
+            // Waits for nobody: the keeper looks again.
+            snapshots::cool(store, &m, || {
+                let Ok(_tending) = inner.tending.try_lock() else {
+                    return false;
+                };
+                let Ok(_store) = store.try_lock_shared() else {
+                    return false;
+                };
+                snapshots::evict_idle(store, &m.id, Why::Unwanted, &inner.lingering_env()).is_some()
+            })
+        };
+        match hot {
+            CooledHot::Gone => inner.gate.released(),
+            CooledHot::Leaving => {
+                guard(&inner.unwanted).insert(m.id.clone(), used);
+            }
+            CooledHot::Stays => {}
+        }
+        Ok(CoolResponse { id: m.id, hot })
     }
 
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {

@@ -67,7 +67,8 @@
 # time and a spawn right after restores from it. With a second hot snapshot and the rest of memory
 # held by hugepages outside Propel (swap off), the start evicts the older hot tier (only one whose
 # disk tier is ready) instead of exiting 8, the memory keeper evicts the other once nothing uses
-# it, and the snapshots re-warm on their next spawn. A stop leaves no hot tier; the next start
+# it, and the snapshots re-warm on their next spawn. A cooled one (`POST …/cool`) goes at once, or
+# once nothing uses it. A stop leaves no hot tier; the next start
 # pre-warms the snapshot used last. A plain
 # `snapshots prune` removes an expired snapshot, a stale one and a staging leftover, and keeps
 # what a live and an asleep instance use.

@@ -70,6 +70,7 @@ fn a_running_daemon_on_its_socket_needs_no_token() {
             "instances.owner",
             "networks",
             "plugins.resolve",
+            "snapshots.cool",
             "snapshots.fail_on_log",
             "snapshots.prune_grace",
             "snapshots.wait_capacity"

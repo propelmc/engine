@@ -1725,7 +1725,7 @@ impl Inner {
         if !snaps.is_empty() {
             // The pre-warm holds the store (shared), and this lock is never waited for.
             self.yield_prewarm(None);
-            let r = store.lock_exclusive().map(|_l| {
+            let r = self.lock_alone().map(|_l| {
                 for s in &snaps {
                     if let Err(e) = crate::snapshots::remove(store, s, None, &self.hot_env()) {
                         crate::logln!(

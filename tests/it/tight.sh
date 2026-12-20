@@ -246,7 +246,7 @@ cmd_tight() {
   done
   [ "$(hot_state "$c")" = present ] || die "IT-tight: the newest snapshot $c has no hot tier"
   [ "$ev" -gt 0 ] || die "IT-tight: three 2 GiB hot tiers at ~$TIGHT_AVAIL_MIB MiB, none evicted"
-  sudo journalctl -u propel.service --since "$since" --no-pager -o cat | grep 'evicted the idle hot tier' >&2 \
+  sudo journalctl -u propel.service --since "$since" --no-pager -o cat | grep -E '(evicted|dropped) the idle hot tier' >&2 \
     || die "IT-tight: an eviction the daemon didn't log"
   log "IT-tight: three snapshots ($a $b $c), $ev hot tier(s) evicted"
 

@@ -2357,20 +2357,43 @@ cmd_it17() {
 
 NR_HUGEPAGES=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 
+# `daemon_crash`: SIGKILLs the daemon and leaves it down, its hot tiers in place: a stop drops them.
+daemon_crash() {
+  local conf=/run/systemd/system/propel.service.d/it-crash.conf
+  sudo mkdir -p "$(dirname "$conf")"
+  printf '[Service]\nRestart=no\n' | sudo tee "$conf" > /dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl kill -s KILL propel.service
+  for _ in $(seq 1 100); do
+    systemctl is-active -q propel.service || break
+    sleep 0.1
+  done
+  sudo rm -f "$conf"
+  sudo systemctl daemon-reload
+  sudo systemctl reset-failed propel.service || true
+}
+
 # `upgrade_restart TAG [SETUP FLAGS…]`: the upgrade sequence of lima/install.sh (how propel-vm
 # upgrades) against this host's daemon — failed units reset, `propel-engine setup`, daemon-reload,
-# restart — then the daemon must answer and stay up: no exit 8, no systemd restart (a crash loop
-# ends in `start-limit-hit`, propel.socket with it). Sets UPGRADE_SINCE (epoch s) for journal greps.
+# restart (`start_over_hot`) over the hot tiers the old daemon leaves, as releases up to 0.2.0 do.
 # `propel-engine setup` runs as SETUP_BIN (default $P): the unit's ExecStart names that binary when it
 # is in /usr/local/bin (or /usr/bin), else setup's root-owned copy of it in /usr/local/lib/propel.
 upgrade_restart() {
-  local tag=$1 since pid
+  local tag=$1
   shift
-  since=$(date +%s)
   sudo systemctl reset-failed propel.socket propel.service || true
   sudo "${SETUP_BIN:-$P}" --quiet setup "$@" || die "$tag: propel-engine setup"
-  sudo systemctl daemon-reload
-  sudo systemctl restart propel.service
+  daemon_crash
+  start_over_hot "$tag"
+}
+
+# `start_over_hot TAG`: starts the daemon that `daemon_crash` left down: it must answer and stay up:
+# no exit 8, no systemd restart (a crash loop ends in `start-limit-hit`, propel.socket with it).
+# Sets UPGRADE_SINCE (epoch s) for journal greps.
+start_over_hot() {
+  local tag=$1 since pid
+  since=$(date +%s)
+  sudo systemctl start propel.service
   daemon_wait
   pid=$(daemon_pid)
   sleep 2
@@ -2452,7 +2475,8 @@ prune_kept() { jq -e --arg w "$2" 'all(.removed[]; . != $w) and any(.warnings[];
 # /run/propel/hugetlbfs and its disk tier committed: it counts the hot pages as its own, starts
 # first time and restores from that snapshot at once. With a second hot snapshot and the rest of
 # memory held by hugepages outside Propel it still starts, by evicting the older hot tier (its
-# disk tier re-warms it on the next spawn). A plain `snapshots prune` then removes an expired
+# disk tier re-warms it on the next spawn), and drops the other's once nothing uses it. A stop
+# leaves no hot tier. A plain `snapshots prune` then removes an expired
 # snapshot, a stale one and an interrupted operation's leftover — never a snapshot a live or an
 # asleep instance uses. It prunes `build`'s snapshot too: run it last (or `build` again after it).
 cmd_upgrade() {
@@ -2484,10 +2508,10 @@ cmd_upgrade() {
   disk_ready "$b"
   hot_b=$(hot_of "$b")
   sudo test -f "$hot_b" || die "IT-upgrade: $b has no hot file"
-  sudo systemctl stop propel.service
+  daemon_crash
   swaps_off
   hog_up 1000
-  upgrade_restart "IT-upgrade (low headroom)" --ci
+  start_over_hot "IT-upgrade (low headroom)"
   sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat | grep -F "evicted the hot tier of $a" > /dev/null \
     || die "IT-upgrade: the daemon didn't evict the older hot tier ($a)"
   sudo test ! -e "$hot_a" || die "IT-upgrade: $hot_a is still there"
@@ -2498,8 +2522,17 @@ cmd_upgrade() {
   f=$IT/itu-2.json
   spawn_into "$f" "$b" || die "IT-upgrade: the spawn with memory held outside Propel"
   kill_checked "$f"
+  # Nothing uses it any more, and the host is short: the memory keeper drops it too, and the pages
+  # of the instance with it.
+  for _ in $(seq 1 60); do
+    sudo test -e "$hot_b" || break
+    sleep 1
+  done
+  sudo test ! -e "$hot_b" || die "IT-upgrade: $b's idle hot tier stays on a host short of memory"
+  sudo journalctl -u propel.service --since "@$UPGRADE_SINCE" --no-pager -o cat \
+    | grep -F "dropped the idle hot tier of $b" >&2 || die "IT-upgrade: the memory keeper didn't log what it dropped"
   hog_down
-  log "IT-upgrade: the low-headroom start evicted $a's hot tier and kept $b's"
+  log "IT-upgrade: the low-headroom start evicted $a's hot tier and kept $b's, until nothing used it"
   # The evicted one re-warms from its disk tier.
   f=$IT/itu-3.json
   spawn_into "$f" "$a" || die "IT-upgrade: the spawn of the evicted snapshot"
@@ -2507,6 +2540,11 @@ cmd_upgrade() {
   sudo test -f "$hot_a" || die "IT-upgrade: $a's hot tier wasn't re-warmed"
   ladder "$f" itu3
   kill_checked "$f"
+  # A stopped daemon leaves none behind.
+  sudo systemctl stop propel.service
+  [ "$(hot_pages)" = 0 ] || die "IT-upgrade: a stop left $(hot_pages) hot pages"
+  sudo systemctl start propel.service
+  daemon_wait
   # 4. A plain prune. Asleep: a volume's instance from b, hibernated, its snapshot expired.
   f=$IT/itu-vol.json
   spawn_into "$f" "$b" --volume "$vol" --name itu || die "IT-upgrade: spawn --volume"

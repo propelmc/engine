@@ -1183,6 +1183,65 @@ fn idle_hot(
         .collect()
 }
 
+/// A hot tier there is now ([`hot_tiers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotTierNow {
+    /// Its snapshot.
+    pub id: String,
+    pub bytes: u64,
+    /// It can go ([`hot_can_leave`]): nothing uses it, and a restore re-warms it.
+    pub idle: bool,
+    /// Its snapshot's last use ([`last_used`]).
+    pub used: Timestamp,
+}
+
+/// Every hot tier there is, of either kind. Reads only the snapshots that have a hot file, so it
+/// costs next to nothing without any.
+pub fn hot_tiers(store: &Store) -> Vec<HotTierNow> {
+    let hot: Vec<Manifest> = [HotKind::Hugetlbfs, HotKind::Tmpfs]
+        .iter()
+        .flat_map(|k| children(&store.hot_dir(k)))
+        .filter_map(|p| {
+            let id = p.file_stem()?.to_str()?;
+            let m = store::is_snapshot_id(id).then(|| load(store, id).ok())??;
+            // The file it records, not a leftover of the other kind.
+            let hot = m.artifacts.mem.tiers.hot.as_ref()?;
+            (Path::new(&hot.path) == p).then_some(m)
+        })
+        .collect();
+    if hot.is_empty() {
+        return Vec::new();
+    }
+    let instances = crate::instance::list_here(&store.instances());
+    hot.into_iter()
+        .map(|m| HotTierNow {
+            bytes: m.artifacts.mem.bytes,
+            idle: hot_can_leave(store, &m, None, &instances, None).is_ok(),
+            used: last_used(store, &m),
+            id: m.id,
+        })
+        .collect()
+}
+
+/// Drops snapshot `id`'s hot tier of either kind if it still can go ([`evict_hot`]), `why` for the
+/// log. The caller holds the store lock (shared). Whether it went.
+pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dyn HotEnv) -> bool {
+    match evict_hot_as(store, id, None, env) {
+        Ok(Some(pages)) => {
+            crate::logln!(
+                "propel-engine serve: dropped the idle hot tier of {id} ({} MiB): {why}; it re-warms from its disk tier",
+                pages * crate::backing::HUGEPAGE_MIB
+            );
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            crate::logln!("propel-engine serve: {id}: its idle hot tier stays: {e}");
+            false
+        }
+    }
+}
+
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
 /// least recently used ([`last_used`]) idle hot tier of either kind whose disk tier is ready —
 /// never one in `except` (what the operation itself restores from), never one a live instance

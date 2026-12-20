@@ -150,6 +150,18 @@ pub fn release_pool(run_dir: &Path, linger: u64) {
     }
 }
 
+/// The grown hugepages neither a hot file nor a live instance's promise needs: what
+/// [`release_pool`] would hand back. Read without the lock: a hint, not a promise.
+pub fn spare_pages(run_dir: &Path) -> u64 {
+    let pool = crate::hugepool::Pool::host(run_dir);
+    let grown = pool.grown();
+    if grown == 0 || pool.fixed {
+        return 0;
+    }
+    let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
+    pool.usable().unwrap_or(0).saturating_sub(promised).min(grown)
+}
+
 /// Admits instance `id` (directory `dir`) under the host-wide hot-tier lock: its worst case on
 /// top of every live instance's unconsumed promise must fit — the 2 MiB pool is grown for it
 /// (never past what 4 KiB guests were promised in RAM), RAM is checked against `MemAvailable`,

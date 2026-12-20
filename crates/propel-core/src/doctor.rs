@@ -703,7 +703,7 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
                 ),
             )
             .detail(format!(
-                "One 2 GiB instance needs its 2 MiB pool and its snapshot's ({} MiB) inside the VM, so the VM gets at least {} GiB; macOS may swap while it runs. The VM sleeps after 30 min unused.",
+                "One 2 GiB instance needs its 2 MiB pool and its snapshot's ({} MiB) inside the VM, so the VM gets at least {} GiB; macOS may swap while it runs. The VM stops when it is unused.",
                 crate::backing::min_pool_pages() * crate::backing::HUGEPAGE_MIB,
                 macos::MIN_MEMORY_GIB
             )),

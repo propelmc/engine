@@ -110,7 +110,7 @@ or the token file can't be read or written, the daemon exits before serving any 
   streams, such as a followed log, are cut. A spawn, reset or build still in flight gets `503`
   `daemon_unreachable` ("it is shutting down"). With `--idle-poweroff`, an idle exit (never a
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
-  30 minutes unused, so HTTP clients there see the API go away until a `propel-engine` command (or
+  15 minutes unused, so HTTP clients there see the API go away until a `propel-engine` command (or
   `propel-engine vm start`) wakes it, or `propel-engine vm config --idle-timeout off` keeps it up.
 - At start, the daemon pre-warms one snapshot in the background: of those a re-warm can serve
   (not a hibernate snapshot, its disk tier ready), the one last used (its `last_restored_at`, else

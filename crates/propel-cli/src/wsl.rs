@@ -13,7 +13,7 @@
 //! - **The distro lives while something holds it:** WSL stops a distro with no `wsl.exe`
 //!   session left, systemd services or not. Starting it spawns a detached holder session
 //!   ([`HOLD_SCRIPT`]) that starts `propel.service` and lasts as long as it runs: the daemon's
-//!   `--idle-exit 30m` (the [`IDLE_DROPIN`], without macOS' `--idle-poweroff`) ends the service,
+//!   `--idle-exit` (the [`IDLE_DROPIN`], without macOS' `--idle-poweroff`) ends the service,
 //!   the holder with it, and WSL then stops the idle distro, handing its memory back to Windows.
 //! - **The token** is read from the distro (`/var/lib/propel/api-token`) and mirrored to
 //!   `%LOCALAPPDATA%\propel\api-token` (a per-user directory); a daemon that answers `401` (a
@@ -100,7 +100,7 @@ pub const IDLE_DROPIN: &str = "/etc/systemd/system/propel.service.d/wsl-idle.con
 /// once the daemon (and so its holder) ends.
 pub fn idle_dropin(t: IdleTimeout) -> String {
     idle_dropin_with(
-        "# Installed by propel on Windows; change it with: propel-engine vm config --idle-timeout DUR|off\n",
+        "# Written by propel on Windows; change it with: propel-engine vm config --idle-timeout DUR|off\n",
         "# Idle timeout off: the propel distro runs until propel-engine vm stop.\n",
         "# After {d} with no instance, build, disk tier or request, the daemon shuts down\n\
          # cleanly and the propel distro stops; the next command starts it again.\n",

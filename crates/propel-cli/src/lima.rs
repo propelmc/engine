@@ -24,11 +24,12 @@
 //! `propel-engine vm upgrade --force` — which reinstalls without waiting for health first, starting
 //! a stopped VM. The install script resets failed units before it restarts the service.
 //!
-//! The VM sleeps when unused: its daemon runs with `--idle-exit 30m --idle-poweroff` (a systemd
-//! drop-in, [`IDLE_DROPIN`]), so after 30 minutes with no instance, build, disk tier or request
-//! it shuts down cleanly and powers the VM off, and macOS gets all of its memory back. The next
-//! command starts it again. What only reads instances (`ls`, `kill`, `ping`) never wakes a
-//! sleeping VM ([`Bridge::ensure_awake`]): nothing can run in a stopped one.
+//! The VM sleeps when unused: its daemon runs with `--idle-exit` and `--idle-poweroff` (a systemd
+//! drop-in, [`IDLE_DROPIN`]), so after the idle timeout
+//! ([`DEFAULT_IDLE_TIMEOUT`] unless set) with no instance,
+//! build, disk tier or request it shuts down cleanly and powers the VM off, and macOS gets all of
+//! its memory back. The next command starts it again. What only reads instances (`ls`, `kill`,
+//! `ping`) never wakes a sleeping VM ([`Bridge::ensure_awake`]): nothing can run in a stopped one.
 //!
 //! Lima may miss that the VM is off: when macOS ends it with an error instead of a stop, Lima's host
 //! agent lives on and `limactl list` says `Running` for good ([`ended_unnoticed`]). The bridge counts
@@ -78,11 +79,11 @@ pub const BRIDGE_LOCK: &str = ".propel-bridge.lock";
 pub const IDLE_DROPIN: &str = "/etc/systemd/system/propel.service.d/lima-idle.conf";
 /// The [`IDLE_DROPIN`] for `t`: it overrides the unit's `ExecStart` to add `--idle-exit T
 /// --idle-poweroff`, or (`off`) records that there is no timeout, so an upgrade, which writes
-/// the default only where no drop-in exists, keeps it. No `'` or backtick: it travels in
-/// single quotes.
+/// the default only where no drop-in exists (or the earlier default does), keeps it. No `'` or
+/// backtick: it travels in single quotes.
 pub fn idle_dropin(t: IdleTimeout) -> String {
     idle_dropin_with(
-        "# Installed by propel on macOS; change it with: propel-engine vm config --idle-timeout DUR|off\n",
+        "# Written by propel on macOS; change it with: propel-engine vm config --idle-timeout DUR|off\n",
         "# Idle timeout off: propel-vm runs until propel-engine vm stop.\n",
         "# After {d} with no instance, build, disk tier or request, the daemon shuts down\n\
          # cleanly and powers propel-vm off; the next command starts it again.\n",
@@ -109,7 +110,9 @@ pub fn idle_script(t: IdleTimeout) -> String {
 /// What runs inside the VM, as root, after the upload (`lima/install.sh`, which `cargo xtask
 /// lima-dev` runs too): install the binary, write the default idle drop-in ([`idle_dropin`])
 /// unless one exists, so a setting survives upgrades (one that still runs the pre-rename
-/// `/usr/local/bin/propel serve` is pointed at [`GUEST_BIN`], its `--idle-exit` kept), let the
+/// `/usr/local/bin/propel serve` is pointed at [`GUEST_BIN`], its `--idle-exit` kept; one of a
+/// version whose default was 30 minutes and that has those gets today's default, as it doesn't
+/// say whether somebody asked for them), let the
 /// binary install its runtime and systemd units (idempotent: seconds once installed), remove a
 /// pre-rename `propel` and its `ppl` alias (only now: until `setup` rewrote the unit, it may name
 /// the old binary), enable the daemon at boot if it wrote the default drop-in (only now: on a

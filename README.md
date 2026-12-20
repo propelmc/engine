@@ -83,7 +83,7 @@ propel-engine setup
 propel-engine init my-server --accept-eula && cd my-server && propel-engine build && propel-engine spawn
 ```
 
-On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 30 minutes idle, and upgrades itself when idle. While it is awake it holds `127.0.0.1:7171` and `127.0.0.1:25600–25759` on the Mac (loopback only: the default 8 instance slots × 20 ports, bound up front so a restore is reachable at once; a connection to an empty slot is closed immediately), plus a further 20-port block, up to `127.0.0.1:27039`, for each instance asleep with wake-on-join. Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM: their VM runs the gVisor backend instead (unmeasured there).
+On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 15 minutes idle, and upgrades itself when idle. While it is awake it holds `127.0.0.1:7171` and `127.0.0.1:25600–25759` on the Mac (loopback only: the default 8 instance slots × 20 ports, bound up front so a restore is reachable at once; a connection to an empty slot is closed immediately), plus a further 20-port block, up to `127.0.0.1:27039`, for each instance asleep with wake-on-join. Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM: their VM runs the gVisor backend instead (unmeasured there).
 
 **Windows 11 (`x86_64`, WSL 2) — preview:**
 
@@ -93,7 +93,7 @@ propel-engine setup
 propel-engine init my-server --accept-eula; cd my-server; propel-engine build; propel-engine spawn
 ```
 
-On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04 rootfs under `%LOCALAPPDATA%\propel`) and runs the daemon there; the client talks to it on `127.0.0.1:7171`. The distro starts on demand, stops after 30 minutes idle, and its daemon upgrades itself when idle. With nested virtualization in WSL 2 (`nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`) instances run on Firecracker; without it (and on Windows 10) on gVisor. Its memory is WSL's (`memory=` in the same file). Get `propel-engine.exe` from a release (`propel-engine-x86_64-pc-windows-msvc.exe`, renamed to `propel-engine.exe` somewhere on your `PATH`). The Windows client is built and tested in CI against a scripted `wsl.exe`; its run on real Windows 11 hardware is still pending, so treat it as a preview. It's meant for a single-user PC, and Windows on Arm isn't supported.
+On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04 rootfs under `%LOCALAPPDATA%\propel`) and runs the daemon there; the client talks to it on `127.0.0.1:7171`. The distro starts on demand, stops after 15 minutes idle, and its daemon upgrades itself when idle. With nested virtualization in WSL 2 (`nestedVirtualization=true` under `[wsl2]` in `%UserProfile%\.wslconfig`) instances run on Firecracker; without it (and on Windows 10) on gVisor. Its memory is WSL's (`memory=` in the same file). Get `propel-engine.exe` from a release (`propel-engine-x86_64-pc-windows-msvc.exe`, renamed to `propel-engine.exe` somewhere on your `PATH`). The Windows client is built and tested in CI against a scripted `wsl.exe`; its run on real Windows 11 hardware is still pending, so treat it as a preview. It's meant for a single-user PC, and Windows on Arm isn't supported.
 
 ## CI, tests & API
 

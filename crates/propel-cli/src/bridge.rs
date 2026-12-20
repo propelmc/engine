@@ -35,9 +35,11 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// How long the VM stays up unused by default: warm across a coding break, yet all of the
-/// host's memory back soon after walking away.
-pub const DEFAULT_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(30 * 60);
+/// How long the VM stays up unused by default: across a short break, yet all of the host's
+/// memory is back soon after walking away. The VM keeps what it once used until it stops, and its
+/// daemon has dropped the idle hot tiers by then ([`propel_core::daemon::keeper::IDLE_FOR`]), so a
+/// longer one would save little more than the VM's own start.
+pub const DEFAULT_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(15 * 60);
 /// The shortest idle timeout `propel-engine vm config` accepts: below it the VM would stop between
 /// two commands.
 pub const MIN_IDLE_TIMEOUT: HumanDuration = HumanDuration::from_secs(60);
@@ -88,8 +90,8 @@ impl std::str::FromStr for IdleTimeout {
 
 /// The systemd drop-in that sets the daemon's idle timeout, for `t`: it overrides the unit's
 /// `ExecStart` to add `--idle-exit T` (and `extra`), or (`off`) records that there is no
-/// timeout, so an upgrade, which writes the default only where no drop-in exists, keeps it. No
-/// `'` or backtick: it travels in single quotes.
+/// timeout, so an upgrade, which writes the default only where no drop-in exists (or the earlier
+/// default does), keeps it. No `'` or backtick: it travels in single quotes.
 pub fn idle_dropin_with(head: &str, off: &str, after: &str, extra: &str, t: IdleTimeout) -> String {
     match t {
         IdleTimeout::Off => format!("{head}{off}"),

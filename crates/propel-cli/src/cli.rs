@@ -1071,7 +1071,7 @@ pub enum VmCmd {
         /// Disk in GiB (it can only grow).
         #[arg(long, value_name = "GiB", value_parser = parse_disk_gib)]
         disk: Option<u32>,
-        /// Stop the VM after this long unused (`15m`, `30m`, `2h`; `off` never does).
+        /// Stop the VM after this long unused (`15m`, `1h`; `off` never does).
         #[arg(long, value_name = "DUR|off")]
         idle_timeout: Option<crate::bridge::IdleTimeout>,
     },

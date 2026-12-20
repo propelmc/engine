@@ -152,7 +152,7 @@ fn the_install_script_is_limas_with_wsls_dropin_after_a_systemd_check() {
 #[test]
 fn the_idle_dropin_overrides_execstart_without_poweroff() {
     let d = idle_dropin(IdleTimeout::After(HumanDuration::from_secs(15 * 60)));
-    assert!(d.starts_with("# Installed by propel on Windows;"), "{d}");
+    assert!(d.starts_with("# Written by propel on Windows;"), "{d}");
     assert!(d.contains("# After 15m with no instance"), "{d}");
     assert!(
         d.ends_with("[Service]\nExecStart=\nExecStart=/usr/local/bin/propel-engine serve --idle-exit 15m\n")

@@ -282,6 +282,18 @@ fn recorded(sys: &dyn PoolSys, base: u64) -> u64 {
     sys.grown().min(base)
 }
 
+/// The pages Propel grew that nothing uses now, beyond `keep` usable ones: what [`release`] hands
+/// back. None under the static policy.
+pub fn spare(sys: &dyn PoolSys, keep: u64) -> u64 {
+    if sys.grown() == 0 || sys.fixed() {
+        return 0;
+    }
+    match (sys.persistent(), sys.usable()) {
+        (Ok(base), Ok(free)) => recorded(sys, base).min(free.saturating_sub(keep)),
+        _ => 0,
+    }
+}
+
 /// Hands back every page Propel grew that nothing uses now (after a hot file is removed or an
 /// instance is gone), keeping `keep` usable: what live instances were promised and haven't
 /// consumed yet ([`crate::instance::outstanding`]). A page taken between the read of the free
@@ -289,12 +301,17 @@ fn recorded(sys: &dyn PoolSys, base: u64) -> u64 {
 /// or the record would keep a page the kernel frees by itself, and a later release take one of
 /// the administrator's for it. Best effort; nothing under the static policy.
 pub fn release(sys: &dyn PoolSys, keep: u64) {
+    release_up_to(sys, keep, u64::MAX);
+}
+
+/// [`release`] of at most `most` pages.
+pub fn release_up_to(sys: &dyn PoolSys, keep: u64, most: u64) {
     if sys.grown() == 0 || sys.fixed() {
         return;
     }
-    if let (Ok(base), Ok(free)) = (sys.persistent(), sys.usable()) {
+    if let Ok(base) = sys.persistent() {
         let grown = recorded(sys, base);
-        let back = grown.min(free.saturating_sub(keep));
+        let back = spare(sys, keep).min(most);
         let left = if back > 0 && sys.set_total(base - back).is_ok() {
             grown - back
         } else {
@@ -885,6 +902,30 @@ mod tests {
         assert!(!due(DEFRAGMENT_EVERY - Duration::from_millis(1)));
         assert!(due(DEFRAGMENT_EVERY));
         assert!(!due(DEFRAGMENT_EVERY + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn spare_is_what_a_release_hands_back() {
+        // 10 of the administrator's and 20 grown; 12 taken, 5 promised.
+        let grown = |n| {
+            let s = Sim::new(30, 12, None);
+            s.grown.set(n);
+            s
+        };
+        for (n, keep, want) in [(20, 5, 13), (20, 18, 0), (20, 99, 0), (4, 0, 4), (0, 0, 0)] {
+            let s = grown(n);
+            assert_eq!(spare(&s, keep), want, "{n} grown, {keep} kept");
+            release(&s, keep);
+            assert_eq!(s.total.get(), 30 - want, "{n} grown, {keep} kept");
+            assert_eq!(spare(&s, keep), 0, "nothing left");
+        }
+        // At most what it is told, beside pages of the administrator's that are free too.
+        let s = Sim::new(30, 2, None);
+        s.grown.set(20);
+        release_up_to(&s, 5, 8);
+        assert_eq!((s.total.get(), s.grown.get()), (22, 12));
+        // A record of more than the pool has is no page to give.
+        assert_eq!(spare(&grown(50), 0), 18);
     }
 
     #[test]

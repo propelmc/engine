@@ -62,11 +62,13 @@
 # a lazy instance holds, and `snapshots prune --remote`.
 #
 # The `upgrade` job is IT-upgrade: the upgrade sequence (lima/install.sh's: `reset-failed`,
-# `propel-engine setup`, restart) restarts the daemon with a 2 GiB hot snapshot in its hugetlbfs and
-# its disk tier committed; the hot pages count as Propel's, the daemon starts first time and a
-# spawn right after restores from it. With a second hot snapshot and the rest of memory held by
-# hugepages outside Propel (swap off), the restart evicts the older hot tier (only one whose disk
-# tier is ready) instead of exiting 8, and that snapshot re-warms on its next spawn. A plain
+# `propel-engine setup`, start) over a daemon that was killed, which leaves its 2 GiB hot snapshot
+# in hugetlbfs, its disk tier committed; the hot pages count as Propel's, the daemon starts first
+# time and a spawn right after restores from it. With a second hot snapshot and the rest of memory
+# held by hugepages outside Propel (swap off), the start evicts the older hot tier (only one whose
+# disk tier is ready) instead of exiting 8, the memory keeper evicts the other once nothing uses
+# it, and the snapshots re-warm on their next spawn. A stop leaves no hot tier; the next start
+# pre-warms the snapshot used last. A plain
 # `snapshots prune` removes an expired snapshot, a stale one and a staging leftover, and keeps
 # what a live and an asleep instance use.
 #

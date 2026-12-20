@@ -104,7 +104,9 @@ or the token file can't be read or written, the daemon exits before serving any 
   daemon answers on is `in_use`.
 - On SIGTERM or SIGINT, or after `--idle-exit DUR` with no requests and nothing running (no
   instance, build or background disk tier), the daemon stops accepting connections. It then
-  cancels builds, kills every instance and returns the hugepage pool to its baseline. Open
+  cancels builds, kills every instance, drops every hot tier it can re-warm from a disk tier and
+  returns the hugepage pool to its baseline: a stopped daemon holds no RAM but the hot tiers of
+  memory-only snapshots and of those whose disk tier it was still writing. Open
   streams, such as a followed log, are cut. A spawn, reset or build still in flight gets `503`
   `daemon_unreachable` ("it is shutting down"). With `--idle-poweroff`, an idle exit (never a
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
@@ -112,12 +114,33 @@ or the token file can't be read or written, the daemon exits before serving any 
   `propel-engine vm start`) wakes it, or `propel-engine vm config --idle-timeout off` keeps it up.
 - At start, the daemon pre-warms one snapshot in the background: of those a re-warm can serve
   (not a hibernate snapshot, its disk tier ready), the one last used (its `last_restored_at`, else
-  its `created_at`), if its hot tier is missing (after a reboot), and only if that hot tier and
-  one instance of it fit beside everything else with nothing evicted. A spawn, reset or checkpoint of another snapshot, a wake, a volume-backed spawn,
-  a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm` or the shutdown cancels it between
-  chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
+  its `created_at`), if its hot tier is missing (after a reboot or a restart), and only if that hot
+  tier and one instance of it fit beside everything else with nothing evicted, and the hot tier
+  leaves [the host enough RAM](#ram-propel-gives-back). A spawn, reset or checkpoint of another
+  snapshot, a wake, a volume-backed spawn, a hibernate, a build, `rm`, `prune`, `warm`,
+  `volumes rm` or the shutdown cancels it between chunks, leaving nothing behind; a spawn of that snapshot waits for it and finds the hot tier
   ready. The log says `pre-warmed ID from its disk tier in N ms`. `propel-engine serve
   --no-prewarm` turns it off.
+
+### RAM Propel gives back
+
+A snapshot's hot tier is a cache of its guest's whole memory: with it a spawn takes about 0.1 s,
+without it the spawn re-warms it from the disk tier first (about 0.6 s more for 2 GiB). The daemon
+keeps one only while it is worth its RAM, with nothing to configure. It never drops one that is in use
+or has no ready disk tier. The others go
+
+- when unused for 10 minutes, counted from the end of their last instance;
+- as soon as the host is short of memory, whatever took it: less than a fifth of its RAM available
+  (at least 512 MiB, at most 4 GiB), or less than twice that while programs stall on memory
+  (`some avg10` of `/proc/pressure/memory` at 10 % or more). The longest unused go first, until there
+  is room again;
+- while the idle ones together hold more than 30 % of the host's RAM, except the one used last.
+
+The last two spare a hot tier used in the past 30 seconds. The 2 MiB pages an ended instance leaves
+for the next one go back 30 seconds after the last instance or build, sooner only on a host
+nearly out of memory (half the limits above). The log says
+`evicted the idle hot tier of ID (N MiB): WHY`, and the snapshot's `hot_state` is `none`. With
+`--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
 ### macOS (Lima)
 
@@ -360,9 +383,9 @@ store is shared, it leaves them to the next prune and still succeeds).
   "store"`. A streamed build says it waits in one progress line (`waiting for the snapshot store:
   …`). A reset or a checkpoint waits before its `timeout_ms` starts; a hibernate waits at most 30 s
   or its `timeout_ms`, whichever ends first.
-- **A request that takes it alone never waits:** while anything shares the store, it fails at once
-  with the same `409 in_use` (`kind: "store"`). Builds and queued spawns can hold the store for
-  minutes.
+- **A request that takes it alone never waits for another request:** while one shares the store, it
+  fails at once with the same `409 in_use` (`kind: "store"`). Builds and queued spawns can hold the
+  store for minutes. Only the daemon's own short cleanup is waited for.
 - Either way nothing the request is about has changed, so a client may send it again later.
 
 ## Backends
@@ -1026,6 +1049,10 @@ image whose stamp (device, inode, size, mtime and ctime) is unchanged since Prop
 is trusted without hashing it again; the stamps are kept in `$PROPEL_HOME/verified/`. Only the
 daemon's own local store is trusted this way: a pull, a push, `warm` and `prune --verify` hash in
 full.
+
+A warmed hot tier stays as long as any other ([RAM Propel gives back](#ram-propel-gives-back)): 10
+minutes unused, less on a host short of memory. Warming one that is there already doesn't count as
+a use.
 
 **Response:** `200` and the warm report:
 

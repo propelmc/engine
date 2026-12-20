@@ -1390,8 +1390,8 @@ pub trait HotEnv {
     /// that no request admitted between the two gets it, and left to the caller on a refusal, to
     /// ask again with.
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile>;
-    /// A hot file of `kind` was removed: hand back what nothing uses now.
-    fn release(&self, kind: &HotKind);
+    /// A hot file of `kind` and `bytes` was removed: hand back what nothing uses now.
+    fn release(&self, kind: &HotKind, bytes: u64);
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
     /// memory: [`preallocate`]), its room already held. Whether it allocated: the file then
     /// holds that RAM itself. Nothing by default (tests, a store outside the real run dir: the
@@ -1432,7 +1432,7 @@ impl HotEnv for PlainDirs {
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64, _: &mut Option<Hold>) -> Result<HotFile> {
         HotFile::create(kind, path, bytes)
     }
-    fn release(&self, _: &HotKind) {}
+    fn release(&self, _: &HotKind, _: u64) {}
 }
 
 /// The real host (root): `/run/propel/shm` and `/run/propel/hugetlbfs` are mounted before first
@@ -1450,6 +1450,9 @@ pub struct SystemHot {
     /// Short of room, evict idle hot tiers and try again (everything but the start's pre-warm,
     /// which only takes room that is free).
     pub evict: bool,
+    /// A hot file that goes takes only its own pages out of the pool: the others nothing holds
+    /// stay for the next instance (the daemon's own cleanup). `false`: all of them go back.
+    pub lingering: bool,
 }
 
 /// What a hot file of `kind` and `bytes` takes: `(2 MiB pages, RAM bytes)`.
@@ -1595,9 +1598,14 @@ impl HotEnv for SystemHot {
         })
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs
-    /// go back.
-    fn release(&self, _: &HotKind) {
-        crate::instance::linux::release_pool(&self.store.run, 0);
+    /// go back (at most the file's, `lingering`).
+    fn release(&self, kind: &HotKind, bytes: u64) {
+        let most = if self.lingering {
+            hot_room(kind, bytes).0
+        } else {
+            u64::MAX
+        };
+        crate::instance::linux::release_up_to(&self.store.run, most);
     }
     fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         preallocate(path, bytes)
@@ -2259,6 +2267,7 @@ garbage
             store: store.clone(),
             admit_ram: false,
             evict: true,
+            lingering: false,
         };
         env.mount(&HotKind::Hugetlbfs).unwrap();
         let nr = format!("{}/nr_hugepages", crate::probe::HUGEPAGES_2M_SYSFS);
@@ -2306,6 +2315,7 @@ garbage
             store: store.clone(),
             admit_ram: false,
             evict: true,
+            lingering: false,
         };
         let pool = || {
             let r = |f: &str| {
@@ -2359,7 +2369,7 @@ garbage
         install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst2).unwrap();
         for d in [&dst, &dst2] {
             std::fs::remove_file(d).unwrap();
-            env.release(&HotKind::Hugetlbfs);
+            env.release(&HotKind::Hugetlbfs, v.len() as u64);
         }
         assert_eq!(pool().0, before.0, "the pool is back to its baseline");
         // The dump tmpfs: 2 MiB pages (or plain tmpfs without THP), a dump preallocated there.

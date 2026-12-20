@@ -26,7 +26,7 @@ use super::{CONTROL_TIMEOUT, EvictingHot, Inner, Live, Table, guard};
 use crate::boot::{stop_requested, with_cancel};
 use crate::durable::{self, WakePath};
 use crate::fsx::LockKind;
-use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, release_pool, restore};
+use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, restore};
 use crate::instance::{self, Record, Recorder, SpawnSpec};
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::snapshots::hot::{DiskDump, Hold, HotEnv as _};
@@ -512,6 +512,7 @@ impl Inner {
         // wake's thread takes this same directory and lock.
         let _ = std::fs::remove_dir_all(&dir);
         drop(lock);
+        self.work_ends();
         let answer = {
             let mut t = guard(&self.table);
             t.live.remove(&id);
@@ -534,7 +535,7 @@ impl Inner {
             let _ = job.events.send(Event::Done(Box::new(r)));
         }
         if mem_backing == MemoryBacking::Hugetlb2m {
-            release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
+            self.linger(mem_mib);
         }
         self.gate.released();
     }
@@ -1725,7 +1726,7 @@ impl Inner {
         if !snaps.is_empty() {
             // The pre-warm holds the store (shared), and this lock is never waited for.
             self.yield_prewarm(None);
-            let r = store.lock_exclusive().map(|_l| {
+            let r = self.lock_alone().map(|_l| {
                 for s in &snaps {
                     if let Err(e) = crate::snapshots::remove(store, s, None, &self.hot_env()) {
                         crate::logln!(

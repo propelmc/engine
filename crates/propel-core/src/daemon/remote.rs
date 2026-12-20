@@ -53,25 +53,25 @@ impl std::fmt::Debug for Remote {
 
 /// A stop flag a sleeping thread wakes for (and a push polls, `flag`).
 #[derive(Debug, Default)]
-struct Stop {
+pub(super) struct Stop {
     stopped: Mutex<bool>,
     cv: Condvar,
     flag: AtomicBool,
 }
 
 impl Stop {
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.flag.store(true, Ordering::SeqCst);
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.cv.notify_all();
     }
 
-    fn is_stopped(&self) -> bool {
+    pub(super) fn is_stopped(&self) -> bool {
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sleeps `d` unless stopped first; whether it was stopped.
-    fn sleep(&self, d: Duration) -> bool {
+    pub(super) fn sleep(&self, d: Duration) -> bool {
         let g = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         let (g, _) = self
             .cv

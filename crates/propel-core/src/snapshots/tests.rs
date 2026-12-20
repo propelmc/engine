@@ -198,7 +198,7 @@ impl HotEnv for Counting {
         self.created.borrow_mut().push(bytes);
         hot::HotFile::create(kind, path, bytes)
     }
-    fn release(&self, kind: &HotKind) {
+    fn release(&self, kind: &HotKind, _: u64) {
         self.released.borrow_mut().push(kind.clone());
     }
 }
@@ -1662,6 +1662,52 @@ fn a_running_daemon_evicts_one_idle_hot_tier_of_either_kind_never_its_own_or_a_l
     assert_eq!(evict_one(s, &[], &env), None);
     assert_eq!(load(s, &only.id).unwrap(), only);
     assert_eq!(*env.released.borrow(), [HotKind::Tmpfs, HotKind::Hugetlbfs]);
+}
+
+#[test]
+fn hot_tiers_are_listed_with_what_keeps_them_and_only_idle_ones_go() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    assert!(hot_tiers(s).is_empty());
+    let mut idle = fx.with_disk(Some("a"), 1, 1);
+    let tmpfs = fx.with_disk(Some("b"), 2, 2);
+    let mut busy = fx.with_disk(Some("c"), 3, 3);
+    let only = fx.snapshot(Some("d"), 4, 4);
+    let ha = on_hugetlbfs(&fx, &mut idle);
+    on_hugetlbfs(&fx, &mut busy);
+    let _live = live_instance(s, &busy);
+    restored_ago(s, &idle.id, 5);
+    // No snapshot's: a stray name, a file its manifest doesn't record, one without a manifest.
+    std::fs::write(s.hot_dir(&HotKind::Tmpfs).join("note.txt"), b"x").unwrap();
+    std::fs::write(s.shm_hot(&idle.id), b"x").unwrap();
+    std::fs::write(s.shm_hot(&store::snapshot_id()), b"x").unwrap();
+    let mut now: Vec<(String, bool)> = hot_tiers(s).into_iter().map(|t| (t.id, t.idle)).collect();
+    now.sort();
+    let mut want = vec![
+        (idle.id.clone(), true),
+        (tmpfs.id.clone(), true),
+        (busy.id.clone(), false),
+        (only.id.clone(), false),
+    ];
+    want.sort();
+    assert_eq!(now, want);
+    let a = hot_tiers(s).into_iter().find(|t| t.id == idle.id).unwrap();
+    assert_eq!((a.bytes, a.used), (idle.artifacts.mem.bytes, last_used(s, &idle)));
+
+    let env = Counting::default();
+    for m in [&idle, &tmpfs] {
+        assert!(evict_idle(s, &m.id, "a test", &env).is_some());
+        assert_eq!(load(s, &m.id).unwrap().artifacts.mem.tiers.hot, None);
+        assert!(evict_idle(s, &m.id, "a test", &env).is_none(), "gone already");
+    }
+    assert!(!ha.exists());
+    assert!(evict_idle(s, &busy.id, "a test", &env).is_none(), "in use");
+    assert!(evict_idle(s, &only.id, "a test", &env).is_none(), "all it has");
+    assert!(
+        evict_idle(s, "snp_gone", "a test", &env).is_none(),
+        "no such snapshot"
+    );
+    assert_eq!(hot_tiers(s).len(), 2);
 }
 
 #[test]

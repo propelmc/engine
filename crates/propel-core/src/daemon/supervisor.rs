@@ -18,9 +18,14 @@
 //! room evicting idle hot tiers as a spawn does ([`EvictingHot`]).
 //!
 //! **The store lock:** requests share it, waiting for a removal, prune or warm
-//! ([`Store::lock_shared`]); those take it alone with one try ([`Store::lock_exclusive`]); the
-//! pre-warm and evictions never wait for it ([`Store::try_lock_shared`]). A request with a
+//! ([`Store::lock_shared`]); those take it alone with one try, once the memory keeper let it go
+//! ([`Inner::lock_alone`]); the pre-warm and evictions never wait for it
+//! ([`Store::try_lock_shared`]). A request with a
 //! budget (reset, checkpoint) takes it before its clock starts.
+//!
+//! **The memory keeper** ([`super::keeper`]) runs on a thread of its own: it drops the hot tiers and
+//! hands back the hugepages that nothing uses, when they have idled long enough or the host needs
+//! their RAM.
 //!
 //! **Kill** sets the instance's stop flag (checked by every restore step, the gate and the
 //! monitor loop) and joins its thread: when `kill` returns, the VM is reaped and its slot and
@@ -30,8 +35,9 @@
 //! their reconnects held on the slot's gate across the kill and spliced into the new instance.
 //!
 //! **Shutdown** (SIGTERM/SIGINT): the gate and pool close, builds are cancelled, disk-tier jobs
-//! stop, every instance is killed and reaped, the slots are torn down and the hugepage pool goes
-//! back to its baseline.
+//! stop, every instance is killed and reaped, the slots are torn down, the hot tiers that a disk
+//! tier can re-warm are dropped (nothing would free them once the daemon is gone; the next start
+//! pre-warms the last used) and the hugepage pool goes back to its baseline.
 
 mod checkpoint;
 mod durable;
@@ -42,7 +48,9 @@ use super::convert;
 use super::disk::DiskJobs;
 use super::gate::{BuildAdmission, Gate, Order, Turn, deadline};
 use super::handoff;
+use super::keeper::{self, Keeper, Limits, Memory};
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
+use super::remote::Stop;
 use super::{Backend, OpenBlob};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
@@ -284,6 +292,13 @@ struct Inner {
     groups: Arc<Groups>,
     /// The start's pre-warm while it runs ([`Inner::start_prewarm`]).
     prewarm: Mutex<Option<PrewarmJob>>,
+    /// Held by the memory keeper while it shares the store, and by [`Inner::lock_alone`].
+    tending: Mutex<()>,
+    /// The memory keeper's thread, and what ends it ([`Inner::start_keeper`]).
+    keeper: Mutex<Option<JoinHandle<()>>>,
+    keeper_stop: Stop,
+    /// When an instance or a build last ended ([`Inner::quiet`]).
+    last_work_ended: Mutex<Instant>,
     _daemon_lock: crate::fsx::FileLock,
 }
 
@@ -366,8 +381,8 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
             .hot_env()
             .create_evicting(kind, path, bytes, over, &mut |e| self.0.evict_idle_hot(&[], e))
     }
-    fn release(&self, kind: &crate::manifest::HotKind) {
-        self.0.hot_env().release(kind);
+    fn release(&self, kind: &crate::manifest::HotKind, bytes: u64) {
+        self.0.hot_env().release(kind, bytes);
     }
     fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
         self.0.hot_env().stage(path, bytes)
@@ -494,6 +509,7 @@ impl Supervisor {
                 store: cfg.store.clone(),
                 admit_ram: true,
                 evict: false,
+                lingering: false,
             };
             if let Err(e) = env.mount(&crate::manifest::HotKind::Hugetlbfs) {
                 crate::logln!("propel-engine serve: the hot tier's filesystems: {e}");
@@ -582,6 +598,10 @@ impl Supervisor {
             mds: super::inflight::InFlight::new(),
             groups,
             prewarm: Mutex::new(None),
+            tending: Mutex::new(()),
+            keeper: Mutex::new(None),
+            keeper_stop: Stop::default(),
+            last_work_ended: Mutex::new(Instant::now()),
             _daemon_lock: daemon_lock,
         });
         if let Some(r) = &inner.cfg.remote {
@@ -614,8 +634,18 @@ impl Supervisor {
         if inner.cfg.prewarm {
             inner.start_prewarm();
         }
+        inner.start_keeper();
         Ok(Supervisor { inner })
     }
+}
+
+/// The host's memory now, and what its size allows Propel's cache ([`super::keeper`]); `None` when
+/// `/proc/meminfo` doesn't say.
+fn host_memory() -> Option<(Limits, Memory)> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let pressure = std::fs::read_to_string("/proc/pressure/memory").ok();
+    let total = crate::probe::meminfo_value(&meminfo, "MemTotal")? << 10;
+    Some((Limits::of(total), Memory::parse(&meminfo, pressure.as_deref())?))
 }
 
 /// The remedy of what only the Firecracker backend offers.
@@ -660,16 +690,27 @@ impl Inner {
             store: self.cfg.store.clone(),
             admit_ram: true,
             evict: true,
+            lingering: false,
+        }
+    }
+
+    /// [`Inner::hot_env`] for the daemon's own cleanup: the pages nothing holds stay in the pool as a
+    /// hot file goes, for the next instance.
+    fn lingering_env(&self) -> SystemHot {
+        SystemHot {
+            lingering: true,
+            ..self.hot_env()
         }
     }
 
     /// The start's pre-warm of the snapshot last restored from ([`snapshots::prewarm_pick`]),
     /// on a thread of its own: only when its hot tier and one instance of it fit beside
-    /// everything live with nothing evicted (the pool grown for both, nothing reserved), its
-    /// images trusted by stamp. A restore of another snapshot (wakes and volume-backed spawns
-    /// too), a hibernate, a build, `rm`, `prune`, `warm`, `volumes rm`, a checkpoint and the
-    /// shutdown cancel it ([`Inner::yield_prewarm`]); a restore of the same snapshot waits for it
-    /// and finds the hot tier ready.
+    /// everything live with nothing evicted (the pool grown for both, nothing reserved) and the
+    /// hot tier leaves the host enough RAM ([`Limits::short_by`]), its images trusted by stamp. A
+    /// restore of another snapshot (wakes and volume-backed spawns too), a hibernate, a build,
+    /// `rm`, `prune`, `warm`, `volumes rm`, a checkpoint and the shutdown cancel it
+    /// ([`Inner::yield_prewarm`]); a restore of the same snapshot waits for it and finds the hot
+    /// tier ready.
     fn start_prewarm(self: &Arc<Self>) {
         let now = jiff::Timestamp::now();
         let Some(m) = snapshots::prewarm_pick(&self.cfg.store, Some(&self.cfg.host), now) else {
@@ -700,6 +741,15 @@ impl Inner {
             let m = snapshots::load(store, id)?;
             let kind = self.hot_want(&m).unwrap_or_else(|| self.cfg.backing.hot_kind());
             if self.cfg.gvisor.is_some() && kind != crate::manifest::HotKind::Tmpfs {
+                return Ok(None);
+            }
+            // Not for the memory keeper to drop again.
+            if !self.keeps_all()
+                && host_memory().is_some_and(|(l, mem)| l.short_by(mem.without(m.artifacts.mem.bytes)) > 0)
+            {
+                crate::logln!(
+                    "propel-engine serve: no pre-warm of {id}: it would leave the host short of memory"
+                );
                 return Ok(None);
             }
             // Comfortably: the hot tier and an instance of it, taking nothing anyone holds.
@@ -739,6 +789,130 @@ impl Inner {
             if let Some(h) = j.handle.take() {
                 let _ = h.join();
             }
+        }
+    }
+
+    /// The store, taken alone ([`Store::lock_exclusive`]: one try). The memory keeper's short
+    /// holds are waited for rather than refused as someone's work.
+    fn lock_alone(&self) -> Result<StoreLock> {
+        let _tending = guard(&self.tending);
+        self.cfg.store.lock_exclusive()
+    }
+
+    /// Whether the memory keeper has nothing to give back on this host: the pool is static, and
+    /// the hot tiers are on it.
+    fn keeps_all(&self) -> bool {
+        self.cfg.static_hugepages && self.cfg.backing.hot_kind() == crate::manifest::HotKind::Hugetlbfs
+    }
+
+    /// Starts the memory keeper ([`super::keeper`]), until the shutdown.
+    fn start_keeper(self: &Arc<Self>) {
+        let Some((limits, _)) = host_memory().filter(|_| !self.keeps_all()) else {
+            return;
+        };
+        let me = self.clone();
+        let handle = std::thread::Builder::new()
+            .name("memory-keeper".into())
+            .spawn(move || me.keep(Keeper::new(limits)));
+        match handle {
+            Ok(h) => *guard(&self.keeper) = Some(h),
+            Err(e) => crate::logln!("propel-engine serve: idle hot tiers stay in RAM ({e})"),
+        }
+    }
+
+    /// The memory keeper's loop: the host's memory every [`keeper::LOOK_EVERY`] while Propel holds
+    /// any it could give back; what it holds every [`keeper::TEND_EVERY`], and as soon as the host
+    /// gets short.
+    fn keep(&self, mut k: Keeper) {
+        let (mut tended, mut was_short, mut holds) = (None::<Instant>, false, true);
+        while !self.keeper_stop.sleep(if holds {
+            keeper::LOOK_EVERY
+        } else {
+            keeper::TEND_EVERY
+        }) {
+            let Some((_, mem)) = host_memory() else {
+                continue;
+            };
+            let short = k.is_short(mem);
+            let due = tended.is_none_or(|t| t.elapsed() >= keeper::TEND_EVERY);
+            if due || (short && !was_short) {
+                tended = Some(Instant::now());
+                holds = self.tend(&mut k, mem);
+            }
+            was_short = short;
+        }
+    }
+
+    /// One look of the memory keeper: hands back the pages and drops the hot tiers it says. Whether
+    /// there is anything left for a later one.
+    fn tend(&self, k: &mut Keeper, mut mem: Memory) -> bool {
+        let store = &self.cfg.store;
+        let mut freed = false;
+        // The pages nothing holds go first: with them back, the host may not be short any more. Not
+        // while a restore is in flight, unless memory is scarce: it grows the pool before its
+        // instance is admitted, and until then nothing says whose those pages are.
+        if (k.is_scarce(mem) || !self.disk.restores().in_flight())
+            && k.hands_back(self.quiet(), mem)
+            && crate::instance::linux::spare_pages(self.run()) > 0
+        {
+            release_pool(self.run(), 0);
+            freed = true;
+            mem = host_memory().map_or(mem, |(_, m)| m);
+        }
+        let tiers = snapshots::hot_tiers(store);
+        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
+            if self.keeper_stop.is_stopped() {
+                break;
+            }
+            let _tending = guard(&self.tending);
+            // Held alone by an `rm`, `prune` or `warm`: the next look.
+            let Ok(_store) = store.try_lock_shared() else {
+                break;
+            };
+            if snapshots::evict_idle(store, &id, why, &self.lingering_env()).is_some() {
+                freed = true;
+            } else {
+                k.stayed(&id, Instant::now());
+            }
+        }
+        if freed {
+            self.gate.released();
+        }
+        !tiers.is_empty() || crate::hugepool::Pool::host(self.run()).grown() > 0
+    }
+
+    /// How long no instance and no build has run; `None` while one does.
+    fn quiet(&self) -> Option<Duration> {
+        // One lock at a time.
+        let idle = guard(&self.table).live.is_empty();
+        let idle = idle && guard(&self.builds).is_empty();
+        idle.then(|| guard(&self.last_work_ended).elapsed())
+    }
+
+    /// An instance or a build is ending: called before it leaves the table (or the builds), so
+    /// [`Inner::quiet`] never counts from the one before it.
+    fn work_ends(&self) {
+        *guard(&self.last_work_ended) = Instant::now();
+    }
+
+    /// An instance of `mem_mib` on 2 MiB pages ended: its pages stay usable for the next spawn
+    /// (growing 2 GiB costs 250–300 ms on GHA), but no more than one instance's worth idles, and
+    /// the memory keeper hands that back before long.
+    fn linger(&self, mem_mib: u32) {
+        release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
+    }
+
+    /// The shutdown's last look: every hot tier a disk tier can re-warm goes.
+    fn drop_hot_tiers(&self) {
+        if self.keeps_all() {
+            return;
+        }
+        let store = &self.cfg.store;
+        let Ok(_store) = store.try_lock_shared() else {
+            return;
+        };
+        for t in snapshots::hot_tiers(store).into_iter().filter(|t| t.idle) {
+            snapshots::evict_idle(store, &t.id, "the daemon stops", &self.hot_env());
         }
     }
 
@@ -1089,7 +1263,11 @@ impl Inner {
             &self.builds_done,
             &self.gate,
             cancel,
-            f,
+            || {
+                let r = f();
+                self.work_ends();
+                r
+            },
         )
     }
 
@@ -1408,16 +1586,15 @@ impl Inner {
         };
         // A checkpoint that came too late is answered by its sender going away.
         ckpt.close();
+        self.work_ends();
         guard(&self.table).live.remove(&spec.id);
         if let Some(i) = outcome {
             self.list_exited(i);
         }
         let _ = std::fs::remove_dir_all(&dir);
         drop(lock);
-        // Its pages stay usable for the next spawn (growing 2 GiB costs 250–300 ms on GHA), but
-        // no more than one instance's worth idles.
         if spec.memory_backing == propel_proto::api::MemoryBacking::Hugetlb2m {
-            release_pool(self.run(), crate::backing::pages_for(spec.mem_mib.into()));
+            self.linger(spec.mem_mib);
         }
         self.gate.released();
     }
@@ -1985,7 +2162,7 @@ impl Backend for Supervisor {
         inner.yield_prewarm(None);
         inner.disk.cancel(&m.id);
         let pushing = c.remote.as_ref().is_some_and(|r| r.cancel_push(&m.id));
-        let r = c.store.lock_exclusive().and_then(|_l| {
+        let r = inner.lock_alone().and_then(|_l| {
             // Demoted only once the store is held, so a busy store leaves them asleep; looked up
             // again, so a hibernate that committed meanwhile is refused or demoted too.
             let now = asleep();
@@ -2040,7 +2217,7 @@ impl Backend for Supervisor {
         // Background pushes read what the prune may remove: stopped for it, and started again
         // for whatever it kept.
         let pushes = c.remote.as_ref().map(|r| r.cancel_pushes()).unwrap_or_default();
-        let r = c.store.lock_exclusive().and_then(|_l| {
+        let r = inner.lock_alone().and_then(|_l| {
             snapshots::prune(
                 &c.store,
                 req,
@@ -2076,7 +2253,7 @@ impl Backend for Supervisor {
         let c = &inner.cfg;
         // First: the pre-warm holds the store (shared), and this lock is never waited for.
         inner.yield_prewarm(None);
-        let _l = c.store.lock_exclusive()?;
+        let _l = inner.lock_alone()?;
         let mut m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
         let r = snapshots::warm(
             &c.store,
@@ -2575,6 +2752,7 @@ impl Backend for Supervisor {
         inner.shut.store(true, Ordering::SeqCst);
         inner.gate.close();
         inner.pool.close();
+        inner.keeper_stop.stop();
         // Each volume-backed instance saves its world, then stops at once (in parallel, each
         // bounded); every other instance stops now, with nothing to save. The global stop comes
         // only after the saves: every held VM ends on it, which would cut a save off.
@@ -2640,6 +2818,11 @@ impl Backend for Supervisor {
             crate::gvisor::linux::sweep(&inner.cfg.store.instances());
             let _ = crate::gvisor::linux::guard_control(&inner.cfg.net.cidr(), false);
         }
+        // Joined only now: what it may be in the middle of must not delay the saves above.
+        if let Some(h) = guard(&inner.keeper).take() {
+            let _ = h.join();
+        }
+        inner.drop_hot_tiers();
         release_pool(inner.run(), 0);
         crate::logln!("propel-engine serve: stopped");
     }

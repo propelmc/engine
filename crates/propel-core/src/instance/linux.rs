@@ -111,8 +111,8 @@ pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
 
 /// An admitted instance's reservation (`reserved.json`). Dropping it removes the record: the
 /// promise is gone, while the pages it was promised stay in the pool for the next spawn (the
-/// daemon shrinks the pool to its baseline when it stops; a RAM admission that is short without
-/// them and `snapshots rm`/`prune` shrink it too).
+/// memory keeper hands them back once nothing has run for a while, or the host is short; a RAM
+/// admission that is short without them, `snapshots rm`/`prune` and the daemon's stop do too).
 #[derive(Debug)]
 pub struct Admission {
     dir: PathBuf,
@@ -148,6 +148,26 @@ pub fn release_pool(run_dir: &Path, linger: u64) {
         let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
         crate::hugepool::Pool::host(run_dir).release(promised + linger);
     }
+}
+
+/// [`release_pool`], keeping nothing, of at most `most` pages.
+pub fn release_up_to(run_dir: &Path, most: u64) {
+    if let Ok(_l) = hot_lock(run_dir) {
+        let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
+        crate::hugepool::release_up_to(&crate::hugepool::Pool::host(run_dir), promised, most);
+    }
+}
+
+/// What [`release_pool`] would hand back now, in pages. Read without the lock: a hint, not a
+/// promise.
+pub fn spare_pages(run_dir: &Path) -> u64 {
+    let pool = crate::hugepool::Pool::host(run_dir);
+    if pool.grown() == 0 {
+        // Spares reading what every VM has consumed.
+        return 0;
+    }
+    let (promised, _) = outstanding_here(&instances_dir(run_dir), &[]);
+    crate::hugepool::spare(&pool, promised)
 }
 
 /// Admits instance `id` (directory `dir`) under the host-wide hot-tier lock: its worst case on

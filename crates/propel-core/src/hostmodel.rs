@@ -6,9 +6,9 @@
 //! hot tiers ([`crate::snapshots::evict_one`], [`crate::snapshots::rm`]) over a real store.
 //!
 //! A seeded chaos driver ([`Model::step`]) builds, spawns, faults, kills, checkpoints,
-//! hibernates, wakes, removes and reboots at random, and after every step checks what must
-//! always hold ([`Model::check`]): no 2 MiB page Propel grew goes unrecorded, nothing is
-//! promised that the host can't deliver (`MemAvailable` stays ≥ 256 MiB past every live guest's
+//! hibernates, wakes, removes, drops idle hot tiers ([`Model::tend`]) and reboots at random, and
+//! after every step checks what must always hold ([`Model::check`]): no 2 MiB page Propel grew goes
+//! unrecorded, nothing is promised that the host can't deliver (`MemAvailable` stays ≥ 256 MiB past every live guest's
 //! untouched promise, the pool covers its guests' untouched pages), a refusal leaves instances,
 //! reservations and the pool's growth as they were and names its own resource in its own unit,
 //! and no hot file a live instance maps is ever removed or written — tracked by the file, not
@@ -238,7 +238,7 @@ impl HotEnv for Env<'_> {
             path.display()
         )))
     }
-    fn release(&self, _: &HotKind) {
+    fn release(&self, _: &HotKind, _: u64) {
         if let Some((file, pages)) = self.mapped
             && !file.exists()
         {
@@ -1189,6 +1189,28 @@ impl Model {
         crate::snapshots::rm(&self.store, id, None, &env).map(drop)
     }
 
+    /// The memory keeper ([`crate::daemon::keeper`]) whatever it has seen: some idle hot tiers go,
+    /// and every page nothing holds or was promised.
+    pub fn tend(&mut self, rng: &mut Rng) {
+        let env = Env {
+            host: &self.host,
+            keep: self.live().0,
+            mapped: None,
+        };
+        for t in crate::snapshots::hot_tiers(&self.store) {
+            if !t.idle || rng.chance(50) {
+                continue;
+            }
+            assert!(
+                !self.holders.iter().any(|h| h.snapshot() == Some(t.id.as_str())),
+                "{} is idle, which a live instance maps",
+                t.id
+            );
+            assert!(crate::snapshots::evict_idle(&self.store, &t.id, "a test", &env).is_some());
+        }
+        crate::hugepool::release(&self.host, self.live().0);
+    }
+
     /// The VM rebooted (or the daemon's host did): no instance, the pool back to its baseline,
     /// Propel's record of its growth gone with `/run`, every hot file gone.
     pub fn reboot(&mut self) {
@@ -1209,7 +1231,8 @@ impl Model {
     /// `propel-engine serve`'s pre-warm at start: the daemon's pick
     /// ([`crate::snapshots::prewarm_candidate`]), when its hot tier is gone, is re-warmed only if
     /// the hot tier and one instance fit as things are — it never evicts, and a refusal is no
-    /// error. Returns whether it re-warmed one.
+    /// error. (The daemon also skips one that would leave the host short: a choice, not a
+    /// capacity rule.) Returns whether it re-warmed one.
     pub fn prewarm(&mut self) -> bool {
         let Some(mut m) = crate::snapshots::prewarm_candidate(&self.store, self.snapshots())
             .filter(|m| !Self::hot_ready(m))
@@ -1292,7 +1315,11 @@ impl Model {
                 }
             }
             36..40 => return Outcome::Skipped,
-            40..52 => {
+            40..43 => {
+                self.tend(rng);
+                ("the memory keeper looks".into(), Ok(()))
+            }
+            43..52 => {
                 self.fault(rng);
                 ("fault".into(), Ok(()))
             }

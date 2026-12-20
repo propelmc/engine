@@ -766,7 +766,7 @@ pub fn warm(
     let verified = match result {
         Ok(n) => n,
         Err(e) => {
-            env.release(kind);
+            env.release(kind, m.artifacts.mem.bytes);
             return Err(e);
         }
     };
@@ -1020,7 +1020,7 @@ fn convert_hot(
         Ok(())
     })();
     if let Err(e) = result {
-        env.release(kind);
+        env.release(kind, m.artifacts.mem.bytes);
         return Err(e);
     }
     let hot = HotTier {
@@ -1044,7 +1044,7 @@ pub(crate) fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &
         return 0;
     };
     if std::fs::remove_file(path).is_ok() {
-        env.release(kind);
+        env.release(kind, md.len());
         md.len()
     } else {
         0
@@ -1183,6 +1183,63 @@ fn idle_hot(
         .collect()
 }
 
+/// A hot tier there is now ([`hot_tiers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotTierNow {
+    /// Its snapshot.
+    pub id: String,
+    pub bytes: u64,
+    /// It can go ([`hot_can_leave`]): nothing uses it, and a restore re-warms it.
+    pub idle: bool,
+    /// Its snapshot's last use ([`last_used`]).
+    pub used: Timestamp,
+}
+
+/// Every hot tier there is, of either kind. Reads only the snapshots that have a hot file, so it
+/// costs next to nothing without any.
+pub fn hot_tiers(store: &Store) -> Vec<HotTierNow> {
+    let hot: Vec<Manifest> = [HotKind::Hugetlbfs, HotKind::Tmpfs]
+        .iter()
+        .flat_map(|k| children(&store.hot_dir(k)))
+        .filter_map(|p| {
+            let id = p.file_stem()?.to_str()?;
+            let m = store::is_snapshot_id(id).then(|| load(store, id).ok())??;
+            // The file it records, not a leftover of the other kind.
+            let hot = m.artifacts.mem.tiers.hot.as_ref()?;
+            (Path::new(&hot.path) == p).then_some(m)
+        })
+        .collect();
+    if hot.is_empty() {
+        return Vec::new();
+    }
+    let instances = crate::instance::list_here(&store.instances());
+    hot.into_iter()
+        .map(|m| HotTierNow {
+            bytes: m.artifacts.mem.bytes,
+            idle: hot_can_leave(store, &m, None, &instances, None).is_ok(),
+            used: last_used(store, &m),
+            id: m.id,
+        })
+        .collect()
+}
+
+/// Drops snapshot `id`'s hot tier of either kind if it still can go ([`evict_hot`]), `why` for the
+/// log. The caller holds the store lock (shared). The pages that went, `None` when it stays.
+pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dyn HotEnv) -> Option<u64> {
+    match evict_hot_as(store, id, None, env) {
+        Ok(pages) => pages.inspect(|pages| {
+            crate::logln!(
+                "propel-engine serve: evicted the idle hot tier of {id} ({} MiB): {why}; it re-warms from its disk tier",
+                pages * crate::backing::HUGEPAGE_MIB
+            );
+        }),
+        Err(e) => {
+            crate::logln!("propel-engine serve: {id}: its idle hot tier stays: {e}");
+            None
+        }
+    }
+}
+
 /// A running daemon short of room (a spawn, a build, a hibernate or a checkpoint): drops the
 /// least recently used ([`last_used`]) idle hot tier of either kind whose disk tier is ready —
 /// never one in `except` (what the operation itself restores from), never one a live instance
@@ -1193,12 +1250,7 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
         if except.contains(&c.id.as_str()) {
             continue;
         }
-        if let Ok(Some(pages)) = evict_hot_as(store, &c.id, None, env) {
-            crate::logln!(
-                "propel-engine serve: evicted the idle hot tier of {} ({} MiB) to make room; it re-warms from its disk tier",
-                c.id,
-                pages * crate::backing::HUGEPAGE_MIB
-            );
+        if let Some(pages) = evict_idle(store, &c.id, "to make room", env) {
             return Some(Evictable { id: c.id, pages });
         }
     }

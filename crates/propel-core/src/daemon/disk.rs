@@ -140,6 +140,11 @@ impl Restores {
         n.restores > 0 && n.rushes == 0
     }
 
+    /// Whether any restore is in flight, a rush or not.
+    pub fn in_flight(&self) -> bool {
+        self.lock().restores > 0
+    }
+
     /// Returns once compression may go on ([`Restores::active`] false), or at once when
     /// `cancel` is set.
     pub fn wait_idle(&self, cancel: &AtomicBool) {

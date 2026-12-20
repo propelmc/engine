@@ -500,7 +500,7 @@ impl HotEnv for Pool {
         self.created.borrow_mut().push(bytes);
         snapshots::hot::HotFile::create(kind, path, bytes)
     }
-    fn release(&self, kind: &HotKind) {
+    fn release(&self, kind: &HotKind, _: u64) {
         self.released.borrow_mut().push(kind.clone());
     }
     fn stage(&self, _: &Path, _: u64) -> Result<bool> {

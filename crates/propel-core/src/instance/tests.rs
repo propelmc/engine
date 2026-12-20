@@ -762,6 +762,10 @@ impl crate::hugepool::PoolSys for PoolHost {
     fn defragment(&self, _: crate::hugepool::Defragment) -> bool {
         false
     }
+    fn compact_again(&self) -> bool {
+        false
+    }
+    fn compacting_helps(&self) {}
 }
 
 /// The pages the last instance left behind are still there for the hot tier of the build (or the

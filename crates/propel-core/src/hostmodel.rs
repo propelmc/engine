@@ -214,6 +214,10 @@ impl PoolSys for Host {
     fn defragment(&self, _: crate::hugepool::Defragment) -> bool {
         false
     }
+    fn compact_again(&self) -> bool {
+        false
+    }
+    fn compacting_helps(&self) {}
 }
 
 /// A [`HotEnv`] over the simulated host: a removed hot file hands the pool back what nothing

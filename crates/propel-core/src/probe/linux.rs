@@ -280,6 +280,8 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
     }
     let mut reclaimed = false;
     let mut ways = Defragment::ALL.into_iter();
+    // What the last try got, and until when tries that still gain go on, as a grow's do.
+    let (mut had, mut until) = (None::<u64>, None::<std::time::Instant>);
     loop {
         let pool_lock = match run_dir.map(|r| crate::fsx::lock_file(&crate::store::hot_lock_path(r))) {
             Some(Err(e)) => {
@@ -344,11 +346,17 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
             (grown, granted, free_after, restored)
         };
         // Short: memory may only be fragmented (a page cache full of a rootfs just built).
-        // Defragment and measure again, each way once — with the pool back at its baseline,
-        // signals delivered and `hot.lock` released meanwhile, since writing the dirty cache
-        // back can take long.
+        // Defragment and measure again, each way once, and compacting as long as it gains pages —
+        // with the pool back at its baseline, signals delivered and `hot.lock` released meanwhile,
+        // since writing the dirty cache back can take long.
         if free_after < want && restored {
             drop(pool_lock);
+            let now = std::time::Instant::now();
+            let until = *until.get_or_insert(now + crate::hugepool::DEFRAGMENT_FOR);
+            let gained = had.replace(granted).is_some_and(|had| granted > had);
+            if gained && now < until && defragment(Defragment::Compact) {
+                continue;
+            }
             if let Some(how) = ways.find(|&how| defragment(how)) {
                 reclaimed |= how == Defragment::DropCaches;
                 continue;

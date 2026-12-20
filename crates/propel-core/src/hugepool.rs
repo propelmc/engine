@@ -82,9 +82,16 @@ pub trait PoolSys {
     /// check (a sysfs stand-in in tests).
     fn mem_available(&self) -> Option<u64>;
     /// Asks the kernel to make 2 MiB blocks out of memory too fragmented to give them, as `how`
-    /// says ([`defragment`]), each way at most once per [`DEFRAGMENT_EVERY`]. Whether it did
+    /// says ([`defragment`]), each way at most once per [`DEFRAGMENT_EVERY`] (compacting again at
+    /// once after a grow it helped, [`PoolSys::compacting_helps`]). Whether it did
     /// anything (else growing again is pointless).
     fn defragment(&self, how: Defragment) -> bool;
+    /// Compacts once more for the same grow, after a [`PoolSys::defragment`] that gained pages.
+    /// Whether the kernel took it.
+    fn compact_again(&self) -> bool;
+    /// A short grow got its pages after all: the next short one may compact at once, rather than
+    /// drop the caches or be refused within [`DEFRAGMENT_EVERY`].
+    fn compacting_helps(&self);
 }
 
 /// Where the kernel takes requests about its memory.
@@ -117,6 +124,15 @@ pub fn defragment(vm: &Path, how: Defragment) -> bool {
 /// the hot-tier lock, and a request retried as idle hot tiers are evicted, or while it waits for
 /// room, would ask again each time with little to gain.
 pub const DEFRAGMENT_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a short grow goes on compacting while each try still gains pages. On a host whose
+/// memory other programs churn, one pass rarely frees enough blocks, though there are gigabytes
+/// to make them of: 25 passes once brought 350 of 832 pages to all of them in 1.6 s.
+pub const DEFRAGMENT_FOR: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+
+/// When an admission last compacted memory, unless its grow then succeeded
+/// ([`PoolSys::compacting_helps`]).
+static COMPACTED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether [`DEFRAGMENT_EVERY`] has passed since `last`, which is set to `now` if so.
 fn defragment_due(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
@@ -173,12 +189,13 @@ pub fn persistent(sysfs: &Path) -> Result<u64> {
 
 /// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back. A
 /// short one (the RAM is there, but fragmented) is asked for again after each way to
-/// [`PoolSys::defragment`], the gentlest first; still short, it is `capacity_exhausted` with the
-/// pool restored, never a partial grant. A grow that would leave less RAM than `ram_promised()`
+/// [`PoolSys::defragment`], the gentlest first, and again while that gains pages (at most
+/// [`DEFRAGMENT_FOR`]); still short, it is `capacity_exhausted` with the pool restored, never a
+/// partial grant. A grow that would leave less RAM than `ram_promised()`
 /// (4 KiB guests' unconsumed promises, and whatever the caller is about to take besides) plus the
-/// headroom is refused first — without the slack, then at all. That refusal counts as available
-/// what the pool could have grown to as well: the rest is what freeing RAM has to bring
-/// ([`crate::snapshots::eviction_could_help`]).
+/// headroom is refused (first, and again before each further try) — without the slack, then at all.
+/// That refusal counts as available what the pool could have grown to as well: the rest is what
+/// freeing RAM has to bring ([`crate::snapshots::eviction_could_help`]).
 ///
 /// `need` is evaluated before each read of the free count, because it includes what running
 /// VMs may still fault in, and they keep faulting: a page one of them takes leaves the free
@@ -222,25 +239,14 @@ pub fn ensure_usable(
             // Without the slack, then not at all.
             target = grow_target(total, free, want, 0).unwrap_or(total);
             if !grow_leaves_ram(avail, target - total, promised) {
-                return Err(PropelError::CapacityExhausted {
-                    unit: "pages".into(),
-                    resource: format!(
-                        "2 MiB hugepages (growing the pool by {} pages would leave {} MiB of RAM, short of the {})",
-                        target - total,
-                        avail.saturating_sub((target - total) * PAGE_BYTES) >> 20,
-                        crate::instance::ram_kept(promised),
-                    ),
-                    need: want,
-                    available: free + growable(avail, promised),
-                    retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-                });
+                return Err(short_of_ram(want, free, target - total, avail, promised));
             }
         }
     }
     // A grow takes surplus pages back first, so they count as grown again.
     let base = sys.persistent()?;
     let grown = recorded(sys, base);
-    let wanted = grown + target.saturating_sub(base);
+    let mut wanted = grown + target.saturating_sub(base);
     sys.set_grown(wanted)?;
     if let Err(e) = sys.set_total(target) {
         let _ = sys.set_grown(grown);
@@ -249,30 +255,80 @@ pub fn ensure_usable(
     // `need` before the free count, as above.
     let grant = || -> Result<(u64, u64, u64)> { Ok((sys.persistent()?, need(), sys.usable()?)) };
     let mut got = grant()?;
-    for how in Defragment::ALL {
+    let mut until = None;
+    let mut no_ram = None;
+    'ways: for how in Defragment::ALL {
         if got.2 >= got.1 {
             break;
         }
-        // Recorded as granted meanwhile: defragmenting takes a while, and a SIGKILL then must
-        // not leave pages on record that Propel never grew.
-        let _ = sys.set_grown(grown + got.0.saturating_sub(base));
-        if sys.defragment(how) && sys.set_grown(wanted).is_ok() && sys.set_total(target).is_ok() {
+        let until = *until.get_or_insert_with(|| Instant::now() + DEFRAGMENT_FOR);
+        let mut again = false;
+        loop {
+            // Other programs may have taken what was free when this grow began: then without the
+            // slack, then no further.
+            if let Some(avail) = sys.mem_available() {
+                let promised = ram_promised();
+                if !grow_leaves_ram(avail, target.saturating_sub(got.0), promised) {
+                    let more = got.1 - got.2;
+                    if !grow_leaves_ram(avail, more, promised) {
+                        no_ram = Some(short_of_ram(got.1, got.2, more, avail, promised));
+                        break 'ways;
+                    }
+                    target = got.0 + more;
+                    wanted = grown + target.saturating_sub(base);
+                }
+            }
+            // Recorded as granted meanwhile: defragmenting takes a while, and a SIGKILL then must
+            // not leave pages on record that Propel never grew.
+            let _ = sys.set_grown(grown + got.0.saturating_sub(base));
+            let asked = if again {
+                sys.compact_again()
+            } else {
+                sys.defragment(how)
+            };
+            if !(asked && sys.set_grown(wanted).is_ok() && sys.set_total(target).is_ok()) {
+                break;
+            }
+            let had = got.0;
             got = grant()?;
+            if got.2 >= got.1 || got.0 <= had || Instant::now() >= until {
+                break;
+            }
+            again = true;
         }
     }
     let (granted, need, free_now) = got;
+    if until.is_some() && free_now >= need {
+        sys.compacting_helps();
+    }
     if free_now < need {
         let _ = sys.set_total(base);
         let _ = sys.set_grown(grown);
-        return Err(PropelError::CapacityExhausted {
+        return Err(no_ram.unwrap_or_else(|| PropelError::CapacityExhausted {
             unit: "pages".into(),
             resource: format!("2 MiB hugepages (the pool grew to {granted} of {target} requested)"),
             need,
             available: free_now,
             retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
-        });
+        }));
     }
     sys.set_grown(grown + granted.saturating_sub(base))
+}
+
+/// The refusal of a grow by `more` pages that `avail` bytes of RAM don't allow beside `promised`:
+/// `need` pages are wanted and `free` are usable.
+fn short_of_ram(need: u64, free: u64, more: u64, avail: u64, promised: u64) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: format!(
+            "2 MiB hugepages (growing the pool by {more} pages would leave {} MiB of RAM, short of the {})",
+            avail.saturating_sub(more * PAGE_BYTES) >> 20,
+            crate::instance::ram_kept(promised),
+        ),
+        need,
+        available: free + growable(avail, promised),
+        retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+    }
 }
 
 /// Propel's record, cut to the `base` pages the pool has: a daemon killed as it grew the pool
@@ -416,7 +472,6 @@ impl PoolSys for Pool {
         crate::instance::mem_available(&text)
     }
     fn defragment(&self, how: Defragment) -> bool {
-        static COMPACTED: Mutex<Option<Instant>> = Mutex::new(None);
         static DROPPED: Mutex<Option<Instant>> = Mutex::new(None);
         let last = match how {
             Defragment::Compact => &COMPACTED,
@@ -425,6 +480,14 @@ impl PoolSys for Pool {
         self.vm
             .as_deref()
             .is_some_and(|vm| defragment_due(last, Instant::now()) && defragment(vm, how))
+    }
+    fn compacting_helps(&self) {
+        *COMPACTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+    fn compact_again(&self) -> bool {
+        self.vm
+            .as_deref()
+            .is_some_and(|vm| defragment(vm, Defragment::Compact))
     }
 }
 
@@ -633,8 +696,12 @@ mod tests {
         /// What `max` becomes once compacted, then with the caches dropped; `None`: the kernel
         /// takes no such request.
         defragmented: [Option<u64>; 2],
+        /// Pages each further compaction adds to `max`, the last first; none left: it gains none.
+        again: std::cell::RefCell<Vec<u64>>,
         grown: std::cell::Cell<u64>,
-        avail: Option<u64>,
+        avail: std::cell::Cell<Option<u64>>,
+        /// What `avail` becomes once more than `max` was asked for: another program took it.
+        avail_after: Option<u64>,
         log: std::cell::RefCell<Vec<String>>,
     }
 
@@ -646,8 +713,10 @@ mod tests {
                 racing: 0.into(),
                 max: u64::MAX.into(),
                 defragmented: [None; 2],
+                again: Vec::new().into(),
                 grown: 0.into(),
-                avail: avail_mib.map(|m| m << 20),
+                avail: avail_mib.map(|m| m << 20).into(),
+                avail_after: None,
                 log: Vec::new().into(),
             }
         }
@@ -670,6 +739,9 @@ mod tests {
                 .borrow_mut()
                 .push(format!("total {n} (grown {})", self.grown.get()));
             self.total.set(n.min(self.max.get()));
+            if n > self.max.get() && self.avail_after.is_some() {
+                self.avail.set(self.avail_after);
+            }
             Ok(())
         }
         fn grown(&self) -> u64 {
@@ -684,13 +756,22 @@ mod tests {
             false
         }
         fn mem_available(&self) -> Option<u64> {
-            self.avail
+            self.avail.get()
         }
         fn defragment(&self, how: Defragment) -> bool {
             self.log.borrow_mut().push(format!("{how:?}"));
             self.defragmented[how as usize]
                 .inspect(|&m| self.max.set(m))
                 .is_some()
+        }
+        fn compact_again(&self) -> bool {
+            self.log.borrow_mut().push("again".into());
+            let more = self.again.borrow_mut().pop().unwrap_or(0);
+            self.max.set(self.max.get() + more);
+            true
+        }
+        fn compacting_helps(&self) {
+            self.log.borrow_mut().push("helps".into());
         }
     }
 
@@ -803,6 +884,10 @@ mod tests {
             fn defragment(&self, _: Defragment) -> bool {
                 false
             }
+            fn compact_again(&self) -> bool {
+                false
+            }
+            fn compacting_helps(&self) {}
         }
 
         let d = tempfile::tempdir().unwrap();
@@ -864,6 +949,7 @@ mod tests {
                 "Compact",
                 "grown 20",
                 "total 30 (grown 20)",
+                "helps",
                 "grown 20"
             ]
         );
@@ -926,6 +1012,73 @@ mod tests {
         assert_eq!((s.total.get(), s.grown.get()), (22, 12));
         // A record of more than the pool has is no page to give.
         assert_eq!(spare(&grown(50), 0), 18);
+    }
+
+    #[test]
+    fn a_short_grow_goes_on_compacting_while_that_gains_pages() {
+        let fragmented = |again: &[u64]| {
+            let mut s = Sim::new(10, 10, None);
+            s.max = 12.into();
+            s.defragmented = [Some(18), Some(u64::MAX)];
+            s.again = again.to_vec().into();
+            s
+        };
+        let asked = |s: &Sim| -> Vec<String> {
+            let log = s.log.borrow();
+            let words = log.iter().filter(|l| !l.contains(' '));
+            words.cloned().collect()
+        };
+        // 8 pages of 20, then 6, 4 and 2 more: nobody's page cache goes.
+        let s = fragmented(&[2, 4, 6]);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (30, 20));
+        assert_eq!(asked(&s), ["Compact", "again", "again", "again", "helps"]);
+        // What is granted is on record before each pass.
+        let log = s.log.borrow().join(", ");
+        assert!(log.contains("grown 8, again, grown 20") && log.contains("grown 18, again, grown 20"));
+        // Once a pass gains nothing, the caches go.
+        let s = fragmented(&[6]);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (30, 20));
+        assert_eq!(asked(&s), ["Compact", "again", "again", "DropCaches", "helps"]);
+        // Another program takes RAM as the grow comes back short: enough is left for the 20 without
+        // the slack (8 pages beside the 512 MiB), then not even for those.
+        let shrinking = |after_mib: u64| {
+            let mut s = fragmented(&[]);
+            s.avail = Some(4 << 30).into();
+            s.avail_after = Some(after_mib << 20);
+            s.defragmented = [Some(u64::MAX), None];
+            s
+        };
+        let s = shrinking(512 + 2 * 18);
+        ensure_usable(&s, &|| 20, &|| 0, 8).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (30, 20));
+        let s = shrinking(512 + 2 * 17);
+        let e = ensure_usable(&s, &|| 20, &|| 0, 8).unwrap_err();
+        assert_eq!((s.total.get(), s.grown.get()), (10, 0));
+        // What the pool could have grown to counts: one page is missing, not the 18 not granted.
+        assert!(
+            matches!(
+                &e,
+                PropelError::CapacityExhausted {
+                    need: 20,
+                    available: 19,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("by 18 pages would leave 510 MiB"), "{e}");
+        assert!(asked(&s).is_empty(), "nothing is compacted for it");
+        // Out of time, though each pass still gains: refused in the end, and restored.
+        let mut s = fragmented(&vec![1; 2_000_000]);
+        s.defragmented = [Some(13), None];
+        let began = Instant::now();
+        let e = ensure_usable(&s, &|| 10_000_000, &|| 0, 0).unwrap_err();
+        assert!(began.elapsed() >= DEFRAGMENT_FOR && !s.again.borrow().is_empty());
+        assert!(e.to_string().contains("requested"), "{e}");
+        assert_eq!((s.total.get(), s.grown.get()), (10, 0));
+        assert!(!asked(&s).contains(&"helps".to_owned()));
     }
 
     #[test]

@@ -81,25 +81,40 @@ pub trait PoolSys {
     /// grow must leave what 4 KiB guests were promised ([`grow_leaves_ram`]). `None` skips that
     /// check (a sysfs stand-in in tests).
     fn mem_available(&self) -> Option<u64>;
-    /// Asks the kernel to make 2 MiB blocks out of free memory too fragmented to give them
-    /// ([`defragment`]), at most once per [`DEFRAGMENT_EVERY`]. Whether it did anything (else
-    /// growing again is pointless).
-    fn defragment(&self) -> bool;
+    /// Asks the kernel to make 2 MiB blocks out of memory too fragmented to give them, as `how`
+    /// says ([`defragment`]), each way at most once per [`DEFRAGMENT_EVERY`]. Whether it did
+    /// anything (else growing again is pointless).
+    fn defragment(&self, how: Defragment) -> bool;
 }
 
 /// Where the kernel takes requests about its memory.
 pub const PROC_VM: &str = "/proc/sys/vm";
 
-/// Drops the clean page cache and compacts memory, so a short grow can find contiguous 2 MiB
-/// blocks it couldn't before. `vm` is [`PROC_VM`]; whether the kernel took either request.
-pub fn defragment(vm: &Path) -> bool {
-    let dropped = std::fs::write(vm.join("drop_caches"), "3").is_ok();
+/// How the kernel is asked for contiguous 2 MiB blocks, the gentlest first ([`Defragment::ALL`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Defragment {
+    /// Move pages together. Nothing is lost.
+    Compact,
+    /// Drop the clean page cache first, the whole host's: every other program reads its files
+    /// from disk again. Only for a request that would be refused without it.
+    DropCaches,
+}
+
+impl Defragment {
+    /// Every way, in the order a short grow tries them.
+    pub const ALL: [Defragment; 2] = [Defragment::Compact, Defragment::DropCaches];
+}
+
+/// Defragments memory as `how` says, so a short grow can find contiguous 2 MiB blocks it
+/// couldn't before. `vm` is [`PROC_VM`]; whether the kernel took a request.
+pub fn defragment(vm: &Path, how: Defragment) -> bool {
+    let dropped = how == Defragment::DropCaches && std::fs::write(vm.join("drop_caches"), "3").is_ok();
     let compacted = std::fs::write(vm.join("compact_memory"), "1").is_ok();
     dropped || compacted
 }
 
-/// How often an admission may [`defragment`]: it drops the whole host's page cache under the
-/// hot-tier lock, and a request retried as idle hot tiers are evicted, or while it waits for
+/// How often an admission may [`defragment`] in one way: it works on the whole host's memory under
+/// the hot-tier lock, and a request retried as idle hot tiers are evicted, or while it waits for
 /// room, would ask again each time with little to gain.
 pub const DEFRAGMENT_EVERY: Duration = Duration::from_secs(30);
 
@@ -157,12 +172,12 @@ pub fn persistent(sysfs: &Path) -> Result<u64> {
 }
 
 /// Grows `sys`'s pool until `need()` pages are usable (plus `slack`), reading the grant back. A
-/// short one (the RAM is there, but fragmented) is asked for once more after
-/// [`PoolSys::defragment`]; still short, it is `capacity_exhausted` with the pool restored, never a
-/// partial grant. A grow that would leave less RAM than `ram_promised()` (4 KiB guests' unconsumed
-/// promises, and whatever the caller is about to take besides) plus the headroom is refused
-/// first — without the slack, then at all. That refusal counts as available what the pool could
-/// have grown to as well: the rest is what freeing RAM has to bring
+/// short one (the RAM is there, but fragmented) is asked for again after each way to
+/// [`PoolSys::defragment`], the gentlest first; still short, it is `capacity_exhausted` with the
+/// pool restored, never a partial grant. A grow that would leave less RAM than `ram_promised()`
+/// (4 KiB guests' unconsumed promises, and whatever the caller is about to take besides) plus the
+/// headroom is refused first — without the slack, then at all. That refusal counts as available
+/// what the pool could have grown to as well: the rest is what freeing RAM has to bring
 /// ([`crate::snapshots::eviction_could_help`]).
 ///
 /// `need` is evaluated before each read of the free count, because it includes what running
@@ -234,11 +249,14 @@ pub fn ensure_usable(
     // `need` before the free count, as above.
     let grant = || -> Result<(u64, u64, u64)> { Ok((sys.persistent()?, need(), sys.usable()?)) };
     let mut got = grant()?;
-    if got.2 < got.1 {
+    for how in Defragment::ALL {
+        if got.2 >= got.1 {
+            break;
+        }
         // Recorded as granted meanwhile: defragmenting takes a while, and a SIGKILL then must
         // not leave pages on record that Propel never grew.
         let _ = sys.set_grown(grown + got.0.saturating_sub(base));
-        if sys.defragment() && sys.set_grown(wanted).is_ok() && sys.set_total(target).is_ok() {
+        if sys.defragment(how) && sys.set_grown(wanted).is_ok() && sys.set_total(target).is_ok() {
             got = grant()?;
         }
     }
@@ -380,11 +398,16 @@ impl PoolSys for Pool {
         let text = std::fs::read_to_string(self.meminfo.as_ref()?).ok()?;
         crate::instance::mem_available(&text)
     }
-    fn defragment(&self) -> bool {
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    fn defragment(&self, how: Defragment) -> bool {
+        static COMPACTED: Mutex<Option<Instant>> = Mutex::new(None);
+        static DROPPED: Mutex<Option<Instant>> = Mutex::new(None);
+        let last = match how {
+            Defragment::Compact => &COMPACTED,
+            Defragment::DropCaches => &DROPPED,
+        };
         self.vm
             .as_deref()
-            .is_some_and(|vm| defragment_due(&LAST, Instant::now()) && defragment(vm))
+            .is_some_and(|vm| defragment_due(last, Instant::now()) && defragment(vm, how))
     }
 }
 
@@ -590,8 +613,9 @@ mod tests {
         /// Pages taken right after the next read of the free count.
         racing: std::cell::Cell<u64>,
         max: std::cell::Cell<u64>,
-        /// What `max` becomes once defragmented; `None`: the kernel takes no such request.
-        defragmented: Option<u64>,
+        /// What `max` becomes once compacted, then with the caches dropped; `None`: the kernel
+        /// takes no such request.
+        defragmented: [Option<u64>; 2],
         grown: std::cell::Cell<u64>,
         avail: Option<u64>,
         log: std::cell::RefCell<Vec<String>>,
@@ -604,7 +628,7 @@ mod tests {
                 used: used.into(),
                 racing: 0.into(),
                 max: u64::MAX.into(),
-                defragmented: None,
+                defragmented: [None; 2],
                 grown: 0.into(),
                 avail: avail_mib.map(|m| m << 20),
                 log: Vec::new().into(),
@@ -645,9 +669,11 @@ mod tests {
         fn mem_available(&self) -> Option<u64> {
             self.avail
         }
-        fn defragment(&self) -> bool {
-            self.log.borrow_mut().push("defragment".into());
-            self.defragmented.inspect(|&m| self.max.set(m)).is_some()
+        fn defragment(&self, how: Defragment) -> bool {
+            self.log.borrow_mut().push(format!("{how:?}"));
+            self.defragmented[how as usize]
+                .inspect(|&m| self.max.set(m))
+                .is_some()
         }
     }
 
@@ -757,7 +783,7 @@ mod tests {
             fn mem_available(&self) -> Option<u64> {
                 None
             }
-            fn defragment(&self) -> bool {
+            fn defragment(&self, _: Defragment) -> bool {
                 false
             }
         }
@@ -794,14 +820,22 @@ mod tests {
     }
 
     #[test]
-    fn a_fragmented_host_is_defragmented_once_before_a_grow_is_refused() {
-        let fragmented = |after| {
+    fn a_fragmented_host_is_defragmented_gently_first_before_a_grow_is_refused() {
+        let fragmented = |compacted, dropped| {
             let mut s = Sim::new(10, 10, None);
             s.max = 15.into();
-            s.defragmented = Some(after);
+            s.defragmented = [Some(compacted), Some(dropped)];
             s
         };
-        let s = fragmented(u64::MAX);
+        let asked = |s: &Sim| -> Vec<String> {
+            let log = s.log.borrow();
+            let ways = log
+                .iter()
+                .filter(|l| Defragment::ALL.iter().any(|d| **l == format!("{d:?}")));
+            ways.cloned().collect()
+        };
+        // Compacting is enough: nobody's page cache goes.
+        let s = fragmented(u64::MAX, u64::MAX);
         ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
         assert_eq!((s.total.get(), s.grown.get()), (30, 20));
         assert_eq!(
@@ -810,25 +844,34 @@ mod tests {
                 "grown 20",
                 "total 30 (grown 20)",
                 "grown 5",
-                "defragment",
+                "Compact",
                 "grown 20",
                 "total 30 (grown 20)",
                 "grown 20"
             ]
         );
+        // It isn't: the caches go rather than the request.
+        let s = fragmented(20, u64::MAX);
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (30, 20));
+        assert_eq!(asked(&s), ["Compact", "DropCaches"]);
         // Still short: refused, as restored as after one try.
-        let s = fragmented(29);
+        let s = fragmented(20, 29);
         let e = ensure_usable(&s, &|| 20, &|| 0, 0).unwrap_err();
         assert!(e.to_string().contains("grew to 29 of 30 requested"), "{e}");
         assert_eq!((s.total.get(), s.grown.get()), (10, 0));
-        let asked = |s: &Sim| s.log.borrow().iter().filter(|l| *l == "defragment").count();
-        assert_eq!(asked(&s), 1);
+        assert_eq!(asked(&s), ["Compact", "DropCaches"]);
+        // A kernel that can't compact is still asked to drop its caches.
+        let mut s = fragmented(0, u64::MAX);
+        s.defragmented[0] = None;
+        ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
+        assert_eq!((s.total.get(), s.grown.get()), (30, 20));
         // With the room there, or the RAM short, it is never asked.
         let s = Sim::new(10, 10, None);
         ensure_usable(&s, &|| 20, &|| 0, 0).unwrap();
         let t = Sim::new(10, 10, Some(512));
         ensure_usable(&t, &|| 20, &|| 0, 0).unwrap_err();
-        assert_eq!(asked(&s) + asked(&t), 0);
+        assert!(asked(&s).is_empty() && asked(&t).is_empty());
     }
 
     #[test]
@@ -845,17 +888,21 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_is_asked_to_drop_caches_and_compact() {
+    fn the_kernel_drops_its_caches_only_when_asked_to() {
         let d = tempfile::tempdir().unwrap();
-        assert!(defragment(d.path()));
-        let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
+        let read = |f: &str| std::fs::read_to_string(d.path().join(f)).ok();
+        assert!(defragment(d.path(), Defragment::Compact));
         assert_eq!(
-            (read("drop_caches").as_str(), read("compact_memory").as_str()),
-            ("3", "1")
+            (read("drop_caches"), read("compact_memory").as_deref()),
+            (None, Some("1"))
         );
-        assert!(!defragment(&d.path().join("missing")));
+        assert!(defragment(d.path(), Defragment::DropCaches));
+        assert_eq!(read("drop_caches").as_deref(), Some("3"));
         let (_d, p) = fake(0, 0, 0);
-        assert!(!p.defragment(), "a stand-in never touches the host");
+        for how in Defragment::ALL {
+            assert!(!defragment(&d.path().join("missing"), how));
+            assert!(!p.defragment(how), "a stand-in never touches the host");
+        }
         assert_eq!(
             Pool::host(Path::new("/run/propel")).vm.as_deref(),
             Some(Path::new(PROC_VM))
@@ -932,7 +979,9 @@ mod tests {
                 "grown 20",
                 "total 30 (grown 20)",
                 "grown 5",
-                "defragment",
+                "Compact",
+                "grown 5",
+                "DropCaches",
                 "total 10 (grown 5)",
                 "grown 0"
             ],

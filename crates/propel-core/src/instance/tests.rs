@@ -759,7 +759,7 @@ impl crate::hugepool::PoolSys for PoolHost {
     fn mem_available(&self) -> Option<u64> {
         Some(self.ram? - self.pool.get() * crate::hugepool::PAGE_BYTES)
     }
-    fn defragment(&self) -> bool {
+    fn defragment(&self, _: crate::hugepool::Defragment) -> bool {
         false
     }
 }

@@ -887,6 +887,24 @@ pub(crate) fn write_exe(path: &std::path::Path, body: &str) {
     assert!(c.wait().unwrap().success());
 }
 
+/// Leaves a socket file at `path` that nothing listens on: connections are refused. A child
+/// another test thread forked meanwhile holds a copy of the listener until its `exec`, and a
+/// connection made until then is accepted, then closed unanswered; so this waits for the refusal.
+#[cfg(unix)]
+pub(crate) fn stale_socket(path: &Path) {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    drop(UnixListener::bind(path).unwrap());
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(path).is_ok() {
+        assert!(
+            std::time::Instant::now() < end,
+            "{} still listens",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A systemd whose `propel.service` is in `state` (`ActiveState`; `None`: `systemctl` can't be
 /// asked), recording every command (the Linux tests').
 #[cfg(unix)]

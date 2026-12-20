@@ -933,7 +933,7 @@ cmd_it10() {
 fingerprint.vmm.version|.fingerprint.vmm.version = "1.0.0"
 fingerprint.host_kernel.release|.fingerprint.host_kernel.release = "0.0.0-tampered"
 fingerprint.cpu_fingerprint|.fingerprint.cpu_fingerprint = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-expires_at|.expires_at = "2000-01-01T00:00:00Z"
+expires_at|.expires_at = (now - 3600 | floor | todate)
 EOF
   # --rebuild-stale: a new snapshot from recipes/<recipe_hash>/, then the spawn.
   sudo jq '.fingerprint.vmm.version = "1.0.0"' "$IT/manifest.orig" | sudo tee "$man" > /dev/null
@@ -2564,13 +2564,13 @@ cmd_upgrade() {
   h=$IT/itu-h.json
   hibernate_into "$h" "$vid"
   hsnap=$(jq -r .snapshot "$h")
-  tamper "$hsnap" '.expires_at = "2000-01-01T00:00:00Z"'
+  tamper "$hsnap" '.expires_at = (now - 3600 | floor | todate)'
   # Live: an instance of b, and b stale (another Firecracker, as after an upgrade).
   f=$IT/itu-live.json
   spawn_into "$f" "$b" || die "IT-upgrade: the live instance"
   tamper "$b" '.fingerprint.vmm.version = "1.0.0"' reseal
   # Expired: a. And an interrupted operation's leftover.
-  tamper "$a" '.expires_at = "2000-01-01T00:00:00Z"'
+  tamper "$a" '.expires_at = (now - 3600 | floor | todate)'
   leftover=/var/lib/propel/snapshots/.staging/op_itupgrade
   sudo mkdir -p "$leftover"
   echo x | sudo tee "$leftover/vmstate" > /dev/null

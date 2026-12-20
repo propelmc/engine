@@ -56,7 +56,7 @@ impl std::fmt::Debug for Remote {
 pub(super) struct Stop {
     stopped: Mutex<bool>,
     cv: Condvar,
-    flag: AtomicBool,
+    pub(super) flag: AtomicBool,
 }
 
 impl Stop {

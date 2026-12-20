@@ -979,6 +979,20 @@ instance wakes from, even when stale on this host: `DELETE …?force=true` drops
 build can't fully judge. It takes the [store](#the-store-lock) exclusively without waiting,
 so it returns `409 in_use` (`kind: "store"`) at once while a build or spawn holds the store.
 
+##### What the daemon prunes by itself
+
+A few minutes after its start and every 6 hours, the daemon removes
+
+- snapshots that expired more than 3 days ago (until then [`rebuild_stale`](#post-v1instances) can
+  rebuild them);
+- the leftovers of interrupted operations, and hot files no snapshot records;
+- unreferenced recipes, images, blobs and caches that haven't changed for 3 days.
+
+It never removes a snapshot for another reason (stale, invalid, lost, superseded, its manifest
+damaged), nor one that something uses. While anything holds the store, a disk tier is being written,
+or a push or pull is under way, it tries again 10 minutes later. A removal, prune or warm asked for
+meanwhile waits for it to end. The log says `pruned N item(s) long expired or unused`.
+
 ##### A prune beside other work
 
 A build or spawn holds the [store](#the-store-lock) while it runs, so a prune never removes what

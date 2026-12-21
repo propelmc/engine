@@ -99,9 +99,9 @@ On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04
 
 - **GitHub Actions:** [`setup-engine`](.github/actions/setup-engine) installs and starts the engine on stock `ubuntu-latest` KVM runners:
   ```yaml
-  - uses: propelmc/engine/.github/actions/setup-engine@v0.2.0
+  - uses: propelmc/engine/.github/actions/setup-engine@v0.3.0
     with:
-      version: v0.2.0
+      version: v0.3.0
   - run: propel-engine build && propel-engine spawn --json
   ```
 - **JUnit 5:** [`examples/junit-ci`](examples/junit-ci) — `@PropelTest` adapter giving each test an isolated server in parallel.

@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "propel-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "propel-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "bzip2",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

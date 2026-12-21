@@ -344,7 +344,7 @@ fn a_dead_socket_starts_the_vm() {
         if stale {
             std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
             let _ = std::fs::remove_file(&sock);
-            drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+            crate::testkit::stale_socket(&sock);
         }
         let b = bridge(d.path(), lima.clone(), "b1");
         let mut said = Said::default();

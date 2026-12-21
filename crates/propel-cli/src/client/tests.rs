@@ -197,13 +197,16 @@ fn a_session_daemon_that_dies_at_once_points_at_its_log() {
 #[cfg(unix)]
 #[test]
 fn a_session_daemon_is_used_once_it_listens() {
-    // The stand-in binds the socket the client asked for and answers like a daemon.
+    // The stand-in binds the socket the client asked for and answers like a daemon. It runs in
+    // its own session, so nothing ends it with the test: the alarm does when no request comes
+    // (the client gave up, or a sandbox refuses its connections).
     let d = tempfile::tempdir().unwrap();
     let exe = d.path().join("propel");
     crate::testkit::write_exe(
         &exe,
         "#!/usr/bin/env python3\n\
-         import socket, sys\n\
+         import signal, socket, sys\n\
+         signal.alarm(60)\n\
          path = sys.argv[-1][len('unix:'):]\n\
          s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(4)\n\
          while True:\n\

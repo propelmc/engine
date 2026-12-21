@@ -238,7 +238,7 @@ fn no_start_reports_a_silent_socket_as_not_running() {
     );
     // An explicit socket nothing listens on: a stale file, or none.
     let sock = dir.path().join("stale.sock");
-    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    crate::testkit::stale_socket(&sock);
     for host in [sock.clone(), dir.path().join("absent.sock")] {
         let host = format!("unix:{}", host.display());
         let r = connect(

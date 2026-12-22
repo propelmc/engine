@@ -204,7 +204,6 @@ fn find_resolves_ids_prefixes_and_names() {
     let b = create(&e.store, &e.template, Some("lobby"), 8, &ops).unwrap();
     assert_eq!(find(&e.store, &a.id).unwrap().id, a.id);
     assert_eq!(find(&e.store, "lobby").unwrap().id, b.id);
-    assert_eq!(find(&e.store, &a.id[..14]).unwrap().id, a.id, "a unique prefix");
     // Both were made in the same millisecond or close: their shared prefix is ambiguous.
     let shared: String =
         a.id.chars()
@@ -212,6 +211,8 @@ fn find_resolves_ids_prefixes_and_names() {
             .take_while(|(x, y)| x == y)
             .map(|p| p.0)
             .collect();
+    let unique = &a.id[..=shared.len()];
+    assert_eq!(find(&e.store, unique).unwrap().id, a.id, "a unique prefix");
     if shared.len() >= 8 {
         assert_eq!(
             find(&e.store, &shared).unwrap_err().code(),

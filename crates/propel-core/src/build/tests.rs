@@ -1488,6 +1488,74 @@ fn a_cache_hit_needs_the_same_name_and_lifetime() {
 }
 
 #[test]
+fn a_build_says_why_the_snapshot_of_its_name_is_not_reused() {
+    let mut fx = Fx::new();
+    let named = |max_age_s| BuildOptions {
+        name: Some("a".into()),
+        max_age_s,
+        ..Default::default()
+    };
+    let why = |fx: &Fx, text: &str, opts: &BuildOptions| {
+        let (r, events) = fx.build_with(online(), &fx.recipe(text), None, opts);
+        r.unwrap();
+        let said = events.into_iter().filter(|(p, m)| {
+            assert!(*p == BuildPhase::Resolve || !m.starts_with(BUILDING_AGAIN));
+            m.starts_with(BUILDING_AGAIN)
+        });
+        said.map(|(_, m)| m[BUILDING_AGAIN.len()..].to_owned())
+            .collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(why(&fx, RECIPE, &named(None)), none, "the first of its name");
+    assert_eq!(why(&fx, RECIPE, &named(None)), none, "a cache hit");
+    let forced = BuildOptions {
+        force: true,
+        ..named(None)
+    };
+    assert_eq!(why(&fx, RECIPE, &forced), none, "asked for");
+    assert_eq!(why(&fx, RECIPE, &BuildOptions::default()), none, "another name");
+    assert_eq!(
+        why(&fx, RECIPE, &named(Some(3600))),
+        ["the snapshot \"a\" was built with another max_age"]
+    );
+    let other = format!("{RECIPE}\n[vm]\nmemory_mib = 1024\n");
+    assert_eq!(
+        why(&fx, &other, &named(None)),
+        ["the snapshot \"a\" was built from another recipe, or from other versions of what it names"]
+    );
+    fx.host.host_kernel.release = "7.0.1".into();
+    assert_eq!(
+        why(&fx, &other, &named(None)),
+        ["the snapshot \"a\" was built on another kernel or CPU"]
+    );
+    // An update changes the kernel too, maybe: what it was is named first.
+    fx.host.host_kernel.release = "7.1.0".into();
+    fx.host.vmm.version = "9.9.9".into();
+    assert_eq!(
+        why(&fx, &other, &named(None)),
+        ["the snapshot \"a\" was built by another version of the Propel runtime"]
+    );
+    let edit = |fx: &Fx, f: &dyn Fn(&mut Manifest)| {
+        let mut m = snapshots::list(&fx.store)
+            .unwrap()
+            .into_iter()
+            .filter_map(snapshots::Entry::ok)
+            .filter(|m| m.name.as_deref() == Some("a"))
+            .min_by(snapshots::newest_first)
+            .unwrap();
+        f(&mut m);
+        snapshots::write_manifest(&fx.store, &m).unwrap();
+    };
+    edit(&fx, &|m| m.expires_at = m.created_at);
+    assert_eq!(why(&fx, &other, &named(None)), ["the snapshot \"a\" expired"]);
+    edit(&fx, &|m| m.state = SnapshotState::Invalid);
+    assert_eq!(
+        why(&fx, &other, &named(None)),
+        ["the snapshot \"a\" can't be restored any more"]
+    );
+}
+
+#[test]
 fn max_age_is_checked_before_anything_runs() {
     let fx = Fx::new();
     for bad in [0, 59, 1 << 53] {

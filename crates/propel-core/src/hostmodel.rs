@@ -1434,7 +1434,7 @@ impl Model {
             unreachable!()
         };
         let expected: &[&str] = match unit.as_str() {
-            "pages" => &["2 MiB hugepages"],
+            "pages" => &[crate::hugepool::MEMORY],
             "MiB" => &[
                 RamUse::Build.resource(),
                 RamUse::Guest4k.resource(),

@@ -172,7 +172,10 @@ fn exhausted(why: &str, ahead: Option<&PropelError>) -> PropelError {
             available,
             ..
         }) => (
-            format!("{resource} ({why}; the request ahead of it waits for this)"),
+            crate::error::noted(
+                resource,
+                format_args!("{why}; the request ahead of it waits for this"),
+            ),
             unit.clone(),
             *need,
             *available,

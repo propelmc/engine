@@ -142,6 +142,10 @@ pub struct SpawnSpec {
     pub queued_ms: Option<f64>,
     /// The Paper log offset at the snapshot point.
     pub log_offset: Option<u64>,
+    /// The `created_at` of the instance it carries on (a checkpoint's successor: the same server,
+    /// its uptime with it). `None`: a server that starts now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     /// The store's run dir (`/run/propel`): the hot-tier lock and the pool record live there.
     pub run_dir: PathBuf,
     pub cgroup: bool,
@@ -470,7 +474,10 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
                 ..Default::default()
             },
             pid: None,
-            created_at: jiff::Timestamp::now().to_string(),
+            created_at: spec
+                .created_at
+                .clone()
+                .unwrap_or_else(|| jiff::Timestamp::now().to_string()),
             error: None,
             log_offset: spec.log_offset,
             uffd: None,
@@ -932,10 +939,16 @@ pub fn admit_on(
                 crate::backing::POOL_SLACK_PAGES,
             )
             .map_err(|e| {
-                e.noting(format_args!(
-                    "this instance's worst case is {need} pages and live instances hold {} more",
-                    held.get()
-                ))
+                // The need counts both, so a refusal says what it is made of.
+                let mib = |pages: u64| pages * crate::backing::HUGEPAGE_MIB;
+                match held.get() {
+                    0 => e.noting(format_args!("{} MiB for this server", mib(need))),
+                    held => e.noting(format_args!(
+                        "{} MiB for this server + {} MiB promised to running ones, not yet used",
+                        mib(need),
+                        mib(held)
+                    )),
+                }
             })
         }
         Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {

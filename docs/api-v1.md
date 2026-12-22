@@ -341,7 +341,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -925,7 +925,10 @@ shortened):
 {"event":"result","snapshot":{"id":"snp_01M9FRCN4W4823QYAN6T0J7J6E","name":"lp-demo",…,"eligible":true,"ineligible_reasons":[]}}
 ```
 
-`msg` texts are for people and are not stable.
+`msg` texts are for people and are not stable, except how two of them start: `waiting for room`
+([above](#waiting-for-room)), and `building again: `, in phase `resolve`, when a snapshot has the
+build's name and can't be reused: `building again: the snapshot "lobby" was built by another version
+of the Propel runtime`.
 
 #### `GET /v1/snapshots`
 
@@ -1849,7 +1852,7 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `clock` | object, optional | present after the clock step |
 | `timings_ms` | object | each field optional |
 | `pid` | integer \| null | the Firecracker process (`runsc` on gVisor) |
-| `created_at` | string | RFC 3339 UTC, nanoseconds |
+| `created_at` | string | RFC 3339 UTC, nanoseconds. A [checkpoint](#post-v1instancesidcheckpoint)'s successor keeps its predecessor's (the same server carries on); a reset's is new |
 | `error` | error object, optional | present on `failed` and `crashed` |
 | `log_offset` | integer, optional | the Paper log offset at the snapshot point. Every line from here was logged after the restore |
 | `uffd` | object, optional | present with the `uffd-4k` backing |

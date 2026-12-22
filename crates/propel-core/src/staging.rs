@@ -206,7 +206,10 @@ fn not_on_disk(short: PropelError, disk: PropelError) -> PropelError {
     if disk.code() != ErrorCode::CapacityExhausted {
         return disk;
     }
-    short.noting(format_args!("nor can the memory be staged on disk: {disk}"))
+    short.noting(format_args!(
+        "nor can the memory be staged on disk: {}",
+        disk.shortage()
+    ))
 }
 
 #[cfg(test)]
@@ -311,7 +314,7 @@ mod tests {
         };
         assert_eq!(*need, 4112);
         assert!(
-            resource.starts_with("build RAM; nor can the memory be staged on disk"),
+            resource.starts_with("build RAM (nor can the memory be staged on disk: "),
             "{resource}"
         );
         // A dump that can't go there is refused as it always was.

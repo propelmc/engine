@@ -222,7 +222,7 @@ pub fn ensure_usable(
             Err(PropelError::CapacityExhausted {
                 unit: "pages".into(),
                 resource: format!(
-                    "2 MiB hugepages (the static pool of {total} is short; reserve more with hugepages= at boot)"
+                    "{MEMORY} (the static pool of {total} 2 MiB pages is short; reserve more with hugepages= at boot)"
                 ),
                 need: want,
                 available: free,
@@ -239,7 +239,7 @@ pub fn ensure_usable(
             // Without the slack, then not at all.
             target = grow_target(total, free, want, 0).unwrap_or(total);
             if !grow_leaves_ram(avail, target - total, promised) {
-                return Err(short_of_ram(want, free, target - total, avail, promised));
+                return Err(short_of_ram(want, free, avail, promised));
             }
         }
     }
@@ -271,7 +271,7 @@ pub fn ensure_usable(
                 if !grow_leaves_ram(avail, target.saturating_sub(got.0), promised) {
                     let more = got.1 - got.2;
                     if !grow_leaves_ram(avail, more, promised) {
-                        no_ram = Some(short_of_ram(got.1, got.2, more, avail, promised));
+                        no_ram = Some(short_of_ram(got.1, got.2, avail, promised));
                         break 'ways;
                     }
                     target = got.0 + more;
@@ -306,7 +306,7 @@ pub fn ensure_usable(
         let _ = sys.set_grown(grown);
         return Err(no_ram.unwrap_or_else(|| PropelError::CapacityExhausted {
             unit: "pages".into(),
-            resource: format!("2 MiB hugepages (the pool grew to {granted} of {target} requested)"),
+            resource: format!("{MEMORY} (the host could make only {granted} of {target} 2 MiB pages)"),
             need,
             available: free_now,
             retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
@@ -315,16 +315,16 @@ pub fn ensure_usable(
     sys.set_grown(grown + granted.saturating_sub(base))
 }
 
-/// The refusal of a grow by `more` pages that `avail` bytes of RAM don't allow beside `promised`:
-/// `need` pages are wanted and `free` are usable.
-fn short_of_ram(need: u64, free: u64, more: u64, avail: u64, promised: u64) -> PropelError {
+/// What a refusal over 2 MiB pages is short of: a person's word for them, whose numbers are in MiB
+/// ([`crate::error::shortfall`]).
+pub const MEMORY: &str = "memory";
+
+/// The refusal of a grow that `avail` bytes of RAM don't allow beside `promised`: `need` pages are
+/// wanted and `free` are usable. What is available leaves out what RAM must keep.
+fn short_of_ram(need: u64, free: u64, avail: u64, promised: u64) -> PropelError {
     PropelError::CapacityExhausted {
         unit: "pages".into(),
-        resource: format!(
-            "2 MiB hugepages (growing the pool by {more} pages would leave {} MiB of RAM, short of the {})",
-            avail.saturating_sub(more * PAGE_BYTES) >> 20,
-            crate::instance::ram_kept(promised),
-        ),
+        resource: MEMORY.to_owned(),
         need,
         available: free + growable(avail, promised),
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
@@ -589,7 +589,7 @@ mod tests {
         let (_d, p) = fake(4, 0, 0);
         let e = p.ensure_usable(|| 3, || 0, 64).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
-        assert!(e.to_string().contains("grew to 71 of 71 requested"), "{e}");
+        assert!(e.to_string().contains("make only 71 of 71 2 MiB pages"), "{e}");
         assert_eq!(p.total().unwrap(), 4, "restored");
         assert_eq!(p.grown(), 0);
     }
@@ -961,7 +961,7 @@ mod tests {
         // Still short: refused, as restored as after one try.
         let s = fragmented(20, 29);
         let e = ensure_usable(&s, &|| 20, &|| 0, 0).unwrap_err();
-        assert!(e.to_string().contains("grew to 29 of 30 requested"), "{e}");
+        assert!(e.to_string().contains("make only 29 of 30 2 MiB pages"), "{e}");
         assert_eq!((s.total.get(), s.grown.get()), (10, 0));
         assert_eq!(asked(&s), ["Compact", "DropCaches"]);
         // A kernel that can't compact is still asked to drop its caches.
@@ -1068,7 +1068,10 @@ mod tests {
             ),
             "{e:?}"
         );
-        assert!(e.to_string().contains("by 18 pages would leave 510 MiB"), "{e}");
+        assert!(
+            e.to_string().starts_with("capacity exhausted: memory needs "),
+            "{e}"
+        );
         assert!(asked(&s).is_empty(), "nothing is compacted for it");
         // Out of time, though each pass still gains: refused in the end, and restored.
         let mut s = fragmented(&vec![1; 2_000_000]);
@@ -1076,7 +1079,7 @@ mod tests {
         let began = Instant::now();
         let e = ensure_usable(&s, &|| 10_000_000, &|| 0, 0).unwrap_err();
         assert!(began.elapsed() >= DEFRAGMENT_FOR && !s.again.borrow().is_empty());
-        assert!(e.to_string().contains("requested"), "{e}");
+        assert!(e.to_string().contains("could make only "), "{e}");
         assert_eq!((s.total.get(), s.grown.get()), (10, 0));
         assert!(!asked(&s).contains(&"helps".to_owned()));
     }
@@ -1119,9 +1122,7 @@ mod tests {
         assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
         assert_eq!(
             e.to_string(),
-            "capacity exhausted: 2 MiB hugepages (growing the pool by 300 pages would leave \
-             1448 MiB of RAM, short of the 1024 MiB promised to other VMs and copies, not yet \
-             used, + 512 MiB kept free for the host) needs 300 pages, 256 pages available"
+            "capacity exhausted: memory needs 600 MiB, 512 MiB available"
         );
         assert_eq!((s.total.get(), s.grown.get()), (100, 0));
         assert!(s.log.borrow().is_empty(), "nothing written");
@@ -1164,7 +1165,8 @@ mod tests {
         s.max = 15.into();
         let e = ensure_usable(&s, &|| 20, &|| 0, 0).unwrap_err();
         assert!(
-            e.to_string().contains("the pool grew to 15 of 30 requested"),
+            e.to_string()
+                .contains("the host could make only 15 of 30 2 MiB pages"),
             "{e}"
         );
         assert_eq!(

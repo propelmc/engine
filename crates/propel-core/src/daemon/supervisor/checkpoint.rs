@@ -742,6 +742,7 @@ impl Inner {
                 id: succ_id,
                 owner: r.instance.owner.clone(),
                 metadata: metadata.clone(),
+                created_at: Some(r.instance.created_at.clone()),
                 ..self.spec(plan, r.instance.name.clone(), Some(slot), &k)
             };
             // Its network group's member is the successor from now on.

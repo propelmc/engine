@@ -26,10 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: propelmc/engine/.github/actions/setup-engine@v0.3.0
+      - uses: propelmc/engine/.github/actions/setup-engine@v0.3.1
         id: engine
         with:
-          version: v0.3.0
+          version: v0.3.1
       - run: propel-engine build                          # ./propel.toml → snapshot (+ propel.lock)
       - run: propel-engine spawn --json | jq .timings_ms  # load→SLP ~60–90 ms on GitHub runners
       # Or from any language: http://127.0.0.1:7171 with `Authorization: Bearer $PROPEL_API_TOKEN`.

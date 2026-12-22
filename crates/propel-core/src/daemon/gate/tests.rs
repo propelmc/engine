@@ -333,11 +333,11 @@ fn a_deadline_is_none_for_no_wait_and_never_overflows() {
 fn a_wait_says_what_it_waits_for() {
     assert_eq!(
         Wait::Short(&short()).line(),
-        "waiting for room: needs 1024 pages, 300 pages available"
+        "waiting for room: needs 2048 MiB, 600 MiB available"
     );
     assert_eq!(
         Wait::Behind(&short()).line(),
-        "waiting for room: queued behind a request that needs 1024 pages, 300 pages available"
+        "waiting for room: queued behind a request that needs 2048 MiB, 600 MiB available"
     );
     assert_eq!(
         Wait::Short(&PropelError::Internal("x".into())).line(),
@@ -391,7 +391,7 @@ fn a_build_waits_for_room_and_its_room_wakes_the_head_when_it_goes() {
     u.give(&g);
     let (holds, told) = build.join().unwrap();
     let holds = holds.unwrap();
-    assert_eq!(told, ["waiting for room: needs 1024 pages, 300 pages available"]);
+    assert_eq!(told, ["waiting for room: needs 2048 MiB, 600 MiB available"]);
     assert_eq!(g.waiters(), 0);
 
     // A spawn blocked behind the build's room is let in when the build's VM goes.
@@ -505,7 +505,7 @@ fn a_builds_hot_tier_goes_ahead_of_the_queue() {
     hot_units.give(&g);
     let (r, told) = hot.join().unwrap();
     r.unwrap();
-    assert_eq!(told, ["waiting for room: needs 1024 pages, 300 pages available"]);
+    assert_eq!(told, ["waiting for room: needs 2048 MiB, 600 MiB available"]);
     head.join().unwrap().unwrap();
     assert_eq!((g.waiters(), g.lock().blocked), (0, 0));
 }
@@ -608,7 +608,7 @@ fn builds_and_spawns_are_admitted_in_arrival_order() {
     assert_eq!(*order.lock().unwrap(), ["head", "build", "later"]);
     assert_eq!(
         told,
-        ["waiting for room: queued behind a request that needs 1024 pages, 300 pages available"]
+        ["waiting for room: queued behind a request that needs 2048 MiB, 600 MiB available"]
     );
     assert_eq!(holds.unwrap().len(), 1);
 }

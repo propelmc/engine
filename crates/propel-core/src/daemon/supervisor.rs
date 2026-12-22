@@ -1438,6 +1438,7 @@ impl Inner {
                 .stats
                 .get(crate::build::SNAPSHOT_LOG_OFFSET)
                 .and_then(Value::as_u64),
+            created_at: None,
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
             chunks: None,

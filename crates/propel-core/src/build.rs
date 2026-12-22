@@ -598,6 +598,21 @@ pub fn fingerprint(r: &ResolvedRecipe, host: &HostFacts) -> Fingerprint {
     }
 }
 
+/// Whether a build may take an identical snapshot that is there already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// `force`.
+    No,
+    /// A rebuild of a snapshot known to be stale: nothing more to say about it.
+    Yes,
+    /// And say why one of its name is not taken ([`Builder::why_again`]).
+    OrSayWhyNot,
+}
+
+/// How the progress line starts that says why a snapshot is built again rather than reused
+/// ([`Builder::why_again`]); clients show it past the build.
+pub const BUILDING_AGAIN: &str = "building again: ";
+
 fn ms_since(t: Instant) -> f64 {
     boot::ms(t.elapsed())
 }
@@ -667,7 +682,8 @@ impl Builder<'_> {
             store: opts.store,
             fail_on_log,
         };
-        let p = self.prepare(r, &eff, opts.force, &mut timings, progress)?;
+        let reuse = if opts.force { Reuse::No } else { Reuse::OrSayWhyNot };
+        let p = self.prepare(r, &eff, reuse, &mut timings, progress)?;
         Ok(Built {
             manifest: p.manifest,
             cached: p.cached,
@@ -715,7 +731,7 @@ impl Builder<'_> {
             fail_on_log: regex::RegexSet::empty(),
         };
         let mut timings = BTreeMap::new();
-        let p = self.prepare(&r, &eff, false, &mut timings, progress)?;
+        let p = self.prepare(&r, &eff, Reuse::Yes, &mut timings, progress)?;
         Ok(Built {
             manifest: p.manifest,
             cached: p.cached,
@@ -728,20 +744,24 @@ impl Builder<'_> {
         })
     }
 
-    /// A resolved recipe's snapshot: an identical eligible one (unless `force`), else baked (or
+    /// A resolved recipe's snapshot: an identical eligible one (as `reuse` says), else baked (or
     /// from the bake cache) and taken.
     fn prepare(
         &self,
         r: &ResolvedRecipe,
         eff: &Effective,
-        force: bool,
+        reuse: Reuse,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<Prepared> {
         let fp = fingerprint(r, self.host);
         let fp_hash = fp.hash()?;
         // Cached prepare: an identical, eligible, restorable snapshot with this name and life.
-        let cached = if force { None } else { self.cached(&fp_hash, eff)? };
+        let cached = if reuse == Reuse::No {
+            None
+        } else {
+            self.cached(&fp_hash, eff)?
+        };
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
             let want_disk = eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m);
@@ -767,6 +787,11 @@ impl Builder<'_> {
                 bake_cached: true,
             });
         }
+        if reuse == Reuse::OrSayWhyNot
+            && let Some(why) = self.why_again(r, eff)?
+        {
+            progress(BuildPhase::Resolve, format!("{BUILDING_AGAIN}{why}"));
+        }
         boot::stop_checkpoint("before the bake")?;
         let (image, bake_cached) = self.image(r, timings, progress)?;
         boot::stop_checkpoint("before the snapshot boot")?;
@@ -784,6 +809,46 @@ impl Builder<'_> {
         let dir = self.store.recipe_dir(&r.recipe_hash());
         crate::fsx::write_atomic(&dir.join(store::RECIPE_JSON), &r.canonical_json(), 0o644)?;
         crate::fsx::write_json(&dir.join(store::LOCK_JSON), lock, 0o644)
+    }
+
+    /// Why a build finds no cached snapshot although one has its name (the newest, never a
+    /// checkpoint): what about it changed. `None` when nothing has that name, so the first build
+    /// says nothing.
+    fn why_again(&self, r: &ResolvedRecipe, eff: &Effective) -> Result<Option<String>> {
+        let Some(name) = &eff.name else {
+            return Ok(None);
+        };
+        let old = snapshots::list(self.store)?
+            .into_iter()
+            .filter_map(snapshots::Entry::ok)
+            .filter(|m| m.name.as_ref() == Some(name) && !crate::checkpoint::is_checkpoint(m))
+            .min_by(snapshots::newest_first);
+        Ok(old.map(|m| {
+            let reasons = crate::eligibility::check(&m, self.host, Timestamp::now(), &FsProbe).reasons;
+            let about = |fields: &[&str]| {
+                reasons
+                    .iter()
+                    .any(|r| fields.iter().any(|f| r.field.starts_with(f)))
+            };
+            let why = if about(&["fingerprint.vmm", "fingerprint.assets_hash"]) {
+                "was built by another version of the Propel runtime"
+            } else if about(&[
+                "fingerprint.host_kernel",
+                "fingerprint.cpu_fingerprint",
+                "fingerprint.arch",
+            ]) {
+                "was built on another kernel or CPU"
+            } else if about(&["expires_at"]) {
+                "expired"
+            } else if !reasons.is_empty() {
+                "can't be restored any more"
+            } else if m.fingerprint.recipe_hash != r.recipe_hash() {
+                "was built from another recipe, or from other versions of what it names"
+            } else {
+                "was built with another max_age"
+            };
+            format!("the snapshot {name:?} {why}")
+        }))
     }
 
     /// The newest ready snapshot with this fingerprint, name and `max_age_s` that is eligible

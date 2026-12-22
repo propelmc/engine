@@ -116,10 +116,13 @@ fn lone_instance_fits_6g_with_3_snapshots() {
     m.spawn(&ids[2]).unwrap();
     m.check("the spawn");
     assert_eq!(m.instances(), 1);
-    // A second one doesn't fit, and says so in pages.
+    // A second one doesn't fit, and says what it and the first take, in MiB.
     let e = m.spawn(&ids[2]).unwrap_err();
     assert_eq!(e.code(), ErrorCode::CapacityExhausted);
-    assert!(e.to_string().contains("2 MiB hugepages"), "{e}");
+    assert!(
+        e.to_string().contains("memory (2048 MiB for this server + "),
+        "{e}"
+    );
     assert_eq!(m.instances(), 1);
     // An older snapshot re-warms from disk only by evicting the idle one — never the live one:
     // there's no room, so it is refused and the live tier stays.

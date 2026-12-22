@@ -146,8 +146,17 @@ pub fn human_ms(ms: u64) -> String {
     }
 }
 
-/// What a capacity refusal is short of: `needs 4624 MiB, 1280 MiB available`.
+/// What a capacity refusal is short of: `needs 4624 MiB, 1280 MiB available`. Hugepages are said
+/// in MiB, as memory is everywhere else a person reads of it.
 pub fn shortfall(unit: &str, need: u64, available: u64) -> String {
+    let (unit, need, available) = match unit {
+        "pages" => (
+            "MiB",
+            need.saturating_mul(crate::backing::HUGEPAGE_MIB),
+            available.saturating_mul(crate::backing::HUGEPAGE_MIB),
+        ),
+        u => (u, need, available),
+    };
     format!(
         "needs {need}{}, {available}{} available",
         unit_suffix(unit, need),
@@ -173,13 +182,28 @@ fn mismatch_list(reasons: &[IneligibleReason]) -> String {
         .join(", ")
 }
 
+/// A capacity refusal's `resource` with `why` in its parentheses (after a `; ` when something is
+/// there already): the numbers follow the resource, so whatever explains it stays inside them.
+pub fn noted(resource: &str, why: impl std::fmt::Display) -> String {
+    match resource.strip_suffix(')') {
+        Some(open) => format!("{open}; {why})"),
+        None => format!("{resource} ({why})"),
+    }
+}
+
 impl PropelError {
-    /// A capacity refusal whose resource also says `why` (after a `; `); any other error as it is.
+    /// A capacity refusal whose resource also says `why` ([`noted`]); any other error as it is.
     pub fn noting(mut self, why: impl std::fmt::Display) -> PropelError {
         if let PropelError::CapacityExhausted { resource, .. } = &mut self {
-            *resource = format!("{resource}; {why}");
+            *resource = noted(resource, why);
         }
         self
+    }
+
+    /// Its message without the `capacity exhausted: ` of a refusal, to be quoted in another's.
+    pub fn shortage(&self) -> String {
+        let s = self.to_string();
+        s.strip_prefix("capacity exhausted: ").unwrap_or(&s).to_owned()
     }
 
     pub fn code(&self) -> ErrorCode {
@@ -410,7 +434,7 @@ mod tests {
         );
         assert_eq!(
             e("pages", 2, 1),
-            "capacity exhausted: r needs 2 pages, 1 page available"
+            "capacity exhausted: r needs 4 MiB, 2 MiB available"
         );
         assert_eq!(
             e("MiB", 1, 0),

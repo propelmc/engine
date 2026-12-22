@@ -52,6 +52,7 @@ fn spec() -> SpawnSpec {
         warm_ms: Some(812.5),
         queued_ms: None,
         log_offset: None,
+        created_at: None,
         run_dir: "/run/propel".into(),
         cgroup: true,
         chunks: None,
@@ -522,6 +523,9 @@ fn a_first_record_is_starting_with_the_specs_knobs() {
     assert_eq!(r.holder_pid, std::process::id());
     assert!(r.inject_entropy && r.clock_offset_ms == 0);
     assert!(r.instance.created_at.parse::<jiff::Timestamp>().is_ok());
+    // One that carries another on has been up as long as that one.
+    s.created_at = Some("2026-12-09T00:00:00Z".into());
+    assert_eq!(initial_record(&s).instance.created_at, "2026-12-09T00:00:00Z");
 }
 
 #[test]

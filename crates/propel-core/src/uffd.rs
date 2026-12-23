@@ -1,5 +1,5 @@
 //! The native userfaultfd handler (spec §6.3, `uffd-4k` backing): Firecracker restores the guest
-//! into anonymous 4 KiB memory registered with userfaultfd, and Propel serves every missing page
+//! into anonymous memory registered with userfaultfd, and Propel serves every missing page
 //! from the snapshot's [`PageSource`](crate::pagesource::PageSource) with `UFFDIO_COPY` (or
 //! `UFFDIO_ZEROPAGE` for an all-zero block). No Python, no helper process: direct ioctls.
 //!
@@ -16,7 +16,7 @@
 //! mapped hot file, a whole 2 MiB chunk for the disk and remote tiers, which verify and
 //! decompress a chunk at a time anyway (served at 64 KiB, a wake decompressed each chunk ~10
 //! times). Within a block, each run of all-zero [`BLOCK`]s is one `UFFDIO_ZEROPAGE` and each
-//! run of data one `UFFDIO_COPY`, so a chunk never costs more memory than 64 KiB blocks did. A
+//! run of data one `UFFDIO_COPY`, unless the block becomes a huge page (below). A
 //! block once served is remembered: a later fault in it (queued before the copy woke its
 //! thread) is served as its one page, so a 2 MiB block never costs 512 `EEXIST`s. The kernel's
 //! answers: a full copy wakes the range; a partial one (a page already present) returns the
@@ -25,6 +25,22 @@
 //! only a balloon causes), so the fault is retried after the queue is drained, its block from
 //! the start (one `EEXIST` per page the first attempt placed); `ESRCH` means Firecracker's memory is gone
 //! (the VM exited).
+//!
+//! **Huge pages.** A whole 2 MiB chunk becomes one huge page before the guest sees it: it is
+//! copied as one run of data, zeros included, without waking anyone (`DONTWAKE`), collapsed with
+//! `process_madvise(MADV_COLLAPSE)` through Firecracker's pidfd, and only then woken. Left on
+//! 4 KiB pages, a woken server is correct but, where KVM itself is nested, can be unusably slow:
+//! each first touch of a page is a second-level page-table write, which the outer hypervisor may
+//! trap (0.3–0.5 ms each measured on one such host). The JVM's full GC before a hibernate touches
+//! hundreds of thousands, so it outlasted its 30 s, and the snapshot taken anyway woke up too busy
+//! to answer. In memory registered with userfaultfd the kernel collapses neither a hole nor its
+//! shared zero page, hence the zeros as data: a touched all-zero chunk costs its 2 MiB, which the
+//! instance's reservation already holds. A chunk stays on 4 KiB pages when no huge page is free;
+//! after a few such in a row, or 250 ms lost to them, no more are tried, because the kernel first
+//! looks for memory to free or move, and the guest waits. All stay on them where the daemon can't
+//! give the advice (before Linux 6.1, without `CAP_SYS_NICE`, where a huge page isn't 2 MiB) or
+//! Firecracker's memory isn't 2 MiB aligned. The advice also holds where an administrator turned
+//! transparent huge pages off. The 64 KiB blocks of a mapped hot file are never collapsed.
 //!
 //! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a
 //! pipe wakes its `poll`), closing the uffd and the socket. A fatal error is recorded for the
@@ -35,6 +51,10 @@ use serde::Deserialize;
 
 /// The fault-service granularity: one aligned 64 KiB block per fault [CF].
 pub const BLOCK: u64 = 64 << 10;
+/// One huge page: a block of this size is served as one (see the module doc).
+pub const HUGE: u64 = 2 << 20;
+/// `madvise`'s advice (Linux 6.1) that makes a range huge pages now; libc names it for glibc only.
+pub const MADV_COLLAPSE: i32 = 25;
 /// The socket Firecracker connects to, relative to its working directory (the instance dir).
 pub const SOCKET: &str = "uffd.sock";
 /// Latency samples kept for the percentiles (a 2 GiB guest has 32 Ki blocks).
@@ -170,6 +190,8 @@ pub const UFFDIO_UNREGISTER: u64 = ioc(IOC_READ, 0x01, 16);
 pub const UFFDIO_WAKE: u64 = ioc(IOC_READ, 0x02, 16);
 /// `struct uffdio_copy` (40 bytes).
 pub const UFFDIO_COPY: u64 = ioc(IOC_RW, 0x03, 40);
+/// `uffdio_copy.mode`: leave the threads waiting for the range asleep.
+pub const UFFDIO_COPY_MODE_DONTWAKE: u64 = 1;
 /// `struct uffdio_zeropage` (32 bytes).
 pub const UFFDIO_ZEROPAGE: u64 = ioc(IOC_RW, 0x04, 32);
 pub const UFFD_API: u64 = 0xAA;

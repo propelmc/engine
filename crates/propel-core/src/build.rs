@@ -1431,6 +1431,21 @@ impl Builder<'_> {
             if let Some(play_ms) = warmup_join(&h, &mut ctl, r, progress)? {
                 timings.insert("warmup_join_play".to_owned(), play_ms);
                 timings.insert("warmup_join".to_owned(), ms_since(t));
+                boot::stop_checkpoint("after the warmup join")?;
+                let t = Instant::now();
+                progress(
+                    BuildPhase::Warmup,
+                    format!(
+                        "running {UNLOAD_TICKS} ticks at once, so {}'s chunks unload",
+                        crate::mc::join::WARMUP_PLAYER
+                    ),
+                );
+                if let Err(e) = unload_join(&h.vsock()) {
+                    crate::logln!(
+                        "build: {e}; servers restored from this snapshot unload those chunks themselves"
+                    );
+                }
+                timings.insert("warmup_join_unload".to_owned(), ms_since(t));
             }
         }
         let settle = Duration::from_millis(r.snapshot.settle_ms);
@@ -1868,6 +1883,31 @@ fn warmup_join(
         ),
     );
     Ok(Some(joined.play_ms))
+}
+
+/// Paper keeps a leaving player's chunks for 10 s (200 ticks), then unloads and saves them.
+const UNLOAD_TICKS: u32 = 300;
+/// The most each command of [`unload_join`] takes.
+pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+/// Has the server unload and save what the warmup join loaded, now and not 10 s later. Left to the
+/// settle, which is shorter, every server restored from the snapshot does it again: in CPU time, and in
+/// memory of its own for each page it writes. A server that doesn't know these commands (Folia) says so
+/// at once.
+fn unload_join(uds: &Path) -> Result<()> {
+    let ask = |line: &str, answer: &str| {
+        let answer = format!("{answer}|Unknown or incomplete command|Unknown command|Incorrect argument");
+        let answer = regex::Regex::new(&answer).map_err(PropelError::internal)?;
+        crate::vsock::console_exec(uds, line, Some(&answer), WARMUP_IDLE, UNLOAD_TIMEOUT)
+    };
+    let sprint = ask(&format!("tick sprint {UNLOAD_TICKS}"), "Sprint completed");
+    // Whatever came of it: no snapshot of a server that still sprints.
+    ask(
+        "tick sprint stop",
+        "Interrupted the current tick sprint|No tick sprint in progress",
+    )?;
+    sprint?;
+    ask("save-all flush", "Saved the game").map(drop)
 }
 
 /// The fix a failed warmup join names.

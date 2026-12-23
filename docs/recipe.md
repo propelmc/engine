@@ -426,6 +426,11 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
    `<level-name>/players/data/`, `<uuid>.json` in `players/stats/` and `players/advancements/`
    (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
    player's entry in `usercache.json`;
+5. runs 300 ticks as fast as the server can (`tick sprint 300`), then `save-all flush`. Paper unloads
+   and saves a player's chunks 10 s after it left; this way that is done once, in the build, and not by
+   every restored server, in CPU time and memory of its own. The world is 300 ticks older for it. A
+   server without these commands (Folia) goes on without them, and so does one that takes longer than
+   20 s;
 
 and then settles and preps as usual, so a freshly restored server has no `PropelWarmup` player
 file and no `usercache.json` entry. Paper's in-memory user cache still holds the name, though: a

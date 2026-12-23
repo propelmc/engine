@@ -789,6 +789,9 @@ fn prebuilt_payload(p: &Path, var: &str, id: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+/// What the VM host in the macOS binary needs (`propel_vmhost::ENTITLEMENTS`).
+const VMHOST_ENTITLEMENTS: &str = "crates/propel-vmhost/entitlements.plist";
+
 fn dist_one(
     root: &Path,
     target: &str,
@@ -852,6 +855,9 @@ fn dist_one(
     let out = dist_dir(&target_dir, target);
     fs::create_dir_all(&out)?;
     fs::copy(&bin, out.join(exe))?;
+    if target.contains("apple") {
+        sign(root, &out.join(exe))?;
+    }
     let mut sums = sums_line(&sha256_file(&out.join(exe))?, exe);
     if let Some(init) = &init {
         fs::copy(init, out.join("propel-guest-init"))?;
@@ -867,6 +873,14 @@ fn dist_one(
     fs::write(out.join("SHA256SUMS"), &sums)?;
     print!("{} (build {build_id}):\n{sums}", out.display());
     Ok(out)
+}
+
+/// Signs a Mac's `bin` so that macOS lets it run VMs ([`VMHOST_ENTITLEMENTS`]). No certificate is
+/// behind it (`-`): that is enough for this entitlement.
+fn sign(root: &Path, bin: &Path) -> Result<()> {
+    run(Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--entitlements"])
+        .args([&root.join(VMHOST_ENTITLEMENTS), bin]))
 }
 
 // ---- lima-dev / it --lima ----------------------------------------------------------------------

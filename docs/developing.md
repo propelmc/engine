@@ -9,6 +9,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `crates/propel-proto` | Wire types shared by host and guest: host↔guest contract, vsock STEP + control codecs, HTTP API v1 DTOs, error codes |
 | `crates/propel-core` | Recipe / lock / manifest schemas, host probe and memory-backing decision, runtime assets, boot/build/restore/volume stacks, `propel-engine serve` daemon |
 | `crates/propel-cli` | The `propel-engine` binary, including the macOS Lima and Windows WSL2 bridges |
+| `crates/propel-vmhost` | The VM host for macOS on Apple silicon (`propel-engine vm-host`): one VM per process on Hypervisor.framework, snapshots shared copy-on-write. No daemon uses it yet |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
 | `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, DejaVu fonts, Debian base layer by SHA-256) |
 | `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
@@ -40,6 +41,8 @@ cargo xtask dist --target aarch64-apple-darwin   # macOS client with the linux-a
 cargo xtask lima-dev                             # build the daemon and install it into propel-vm
 cargo xtask it --lima -- build tests/it          # run the KVM integration suite inside propel-vm
 ```
+
+`dist` signs the macOS binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). Run `cargo test -p propel-cli --test vm_host` on your Mac before a change to `propel-vmhost` goes in: hosted CI Macs run no VMs, and the test only says so there.
 
 On Windows the client is built from the Linux daemon it embeds: build the `x86_64-unknown-linux-musl` dist on Linux (the guest init only builds there), then hand it over with the same build id:
 

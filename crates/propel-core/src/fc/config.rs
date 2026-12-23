@@ -8,15 +8,15 @@
 //! hibernate snapshot restored in another instance directory reopens the same volume.
 
 use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, VOLUME_DRIVE, boot_cmdline};
-/// The TAP inside every slot netns, and the vsock socket relative to the instance directory
-/// (Firecracker's cwd) — shared with the guest side of the contract.
-pub use propel_proto::guest::{TAP, VSOCK_UDS};
+/// The TAP inside every slot netns, and the vsock socket and the console's log relative to the
+/// instance directory (Firecracker's cwd) — shared with the guest side of the contract and with
+/// macOS's VM host.
+pub use propel_proto::guest::{SERIAL_LOG, TAP, VSOCK_UDS};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub const API_SOCK: &str = "api.sock";
 pub const FC_LOG: &str = "fc.log";
-pub const SERIAL_LOG: &str = "serial.log";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootConfig {

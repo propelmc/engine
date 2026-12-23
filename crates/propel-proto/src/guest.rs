@@ -546,6 +546,30 @@ impl LaunchConfig {
     }
 }
 
+// ---- for the hosts only -----------------------------------------------------------------------
+
+/// [`GUEST_MAC`] as an Ethernet frame has it.
+pub const GUEST_MAC_BYTES: [u8; 6] = mac(GUEST_MAC);
+
+/// What the guest's serial console prints, in the instance directory.
+pub const SERIAL_LOG: &str = "serial.log";
+
+const fn mac(s: &str) -> [u8; 6] {
+    const fn digit(b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => panic!("not a MAC address"),
+        }
+    }
+    let (s, mut out, mut i) = (s.as_bytes(), [0; 6], 0);
+    while i < out.len() {
+        out[i] = digit(s[3 * i]) << 4 | digit(s[3 * i + 1]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,7 +918,7 @@ mod tests {
             .split(':')
             .map(|h| u8::from_str_radix(h, 16).unwrap())
             .collect();
-        assert_eq!(b.len(), 6);
+        assert_eq!(b, GUEST_MAC_BYTES);
         assert_eq!(b[0] & 0b11, 0b10);
         assert_eq!(&b[2..], &GUEST_IP.octets());
     }

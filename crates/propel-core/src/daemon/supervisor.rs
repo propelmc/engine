@@ -1,4 +1,4 @@
-//! The Linux daemon backend (spec §3.2): it owns every instance, each held on a thread of its
+//! The daemon backend on Linux and macOS (spec §3.2): it owns every instance, each held on a thread of its
 //! own, and runs builds, the snapshot lifecycle and the background disk tiers.
 //!
 //! **Instances.** A spawn plans its snapshot once (the store held shared until every restore has
@@ -6,8 +6,8 @@
 //! go: a request waiting in the gate holds nothing the head of the queue needs
 //! ([`super::gate`]), its record [`Record::queued`] until admitted. A thread admits under a
 //! [`Turn`] of the capacity gate ([`Order::WithRoom`] when room is held for it) — its hot tier pinned
-//! again (re-warmed if it was evicted meanwhile), a slot leased from the pre-built [`SlotPool`],
-//! then the hugepage or RAM reservation — restores (the pin held until the VM has mapped its
+//! again (re-warmed if it was evicted meanwhile), a slot leased from the pre-built [`SlotPool`]
+//! (on macOS an address and its ports), then the hugepage or RAM reservation — restores (the pin held until the VM has mapped its
 //! memory), waits for the first SLP answer and holds the VM until it is killed or exits. A
 //! `KVM_EXIT_FAIL_ENTRY` (runner-images #15441) is retried once. An exited instance (`crashed`, or
 //! `failed` before it was ready) stays listed in a ring of the last [`EXITED_KEPT`]; a killed one
@@ -44,6 +44,8 @@ mod checkpoint;
 mod durable;
 mod reconcile;
 mod remote;
+#[cfg(target_os = "macos")]
+mod slept;
 
 use super::convert;
 use super::disk::DiskJobs;
@@ -55,17 +57,19 @@ use super::remote::Stop;
 use super::{Backend, OpenBlob};
 use crate::assets::installed::InstalledAssets;
 use crate::backing::BackingDecision;
+use crate::bell;
 use crate::boot::{request_stop, with_cancel};
 use crate::build::Built;
 use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
-use crate::instance::linux::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
+use crate::instance::host::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
 use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
 use crate::manifest::Manifest;
 use crate::net::groups::Groups;
-use crate::net::slots::{SLOT_LOCK_DIR, SlotNet};
+use crate::net::slots::{SlotNet, lock_dir};
 use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
+use crate::vm::StagingDir;
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
@@ -91,6 +95,9 @@ use std::time::{Duration, Instant};
 
 /// Exited instances kept for `ls --all` (spec §3.2).
 pub const EXITED_KEPT: usize = 100;
+/// How long a daemon that starts tries for its directories ([`Store::claim`]): a command that looks whether
+/// one runs has them for a moment.
+const CLAIM_WAIT: Duration = Duration::from_secs(1);
 /// How long a shutdown waits for cancelled builds to stop.
 const BUILD_STOP_WAIT: Duration = Duration::from_secs(10);
 /// A control connection's timeout (exec, logs).
@@ -99,11 +106,15 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// What `propel-engine serve` decided before the daemon starts.
 pub struct DaemonConfig {
     pub store: Store,
+    /// Where it is going to listen.
+    pub socket: PathBuf,
     /// What runs instances (§5.1 of v0.2: decided once, at startup).
     pub backend: propel_proto::api::BackendId,
     pub assets: InstalledAssets,
     /// The gVisor runtime (`backend: gvisor`).
     pub gvisor: Option<crate::gvisor::Runtime>,
+    /// The program that runs one VM (gVisor's is in its runtime), before [`crate::vmm::settle`].
+    pub vmm: PathBuf,
     /// This host's side of the snapshot fingerprint.
     pub host: HostFacts,
     pub summary: HostSummary,
@@ -207,6 +218,7 @@ impl Table {
                     metadata: None,
                     metadata_version: 0,
                     queued: false,
+                    cold_boot: false,
                 }),
                 live: false,
             }))
@@ -303,7 +315,7 @@ struct Inner {
     keeper_stop: Stop,
     /// When an instance or a build last ended ([`Inner::quiet`]).
     last_work_ended: Mutex<Instant>,
-    _daemon_lock: crate::fsx::FileLock,
+    _daemon_lock: crate::store::DaemonLock,
 }
 
 /// The start's pre-warm of one snapshot.
@@ -388,16 +400,18 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
     fn release(&self, kind: &crate::manifest::HotKind, bytes: u64) {
         self.0.hot_env().release(kind, bytes);
     }
-    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
-        self.0.hot_env().stage(path, bytes)
+    fn stage(&self, to: &StagingDir, bytes: u64) -> Result<bool> {
+        self.0
+            .hot_env()
+            .stage_evicting(to, bytes, &mut |e| self.0.evict_idle_hot(&[], e))
     }
     fn stage_ahead(
         &self,
-        path: &Path,
+        to: &StagingDir,
         bytes: u64,
         room: Option<snapshots::hot::Hold>,
     ) -> snapshots::hot::Staging {
-        self.0.hot_env().stage_ahead(path, bytes, room)
+        self.0.hot_env().stage_ahead(to, bytes, room)
     }
     fn room(&self, parts: &[u64], what: instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
         self.0
@@ -483,25 +497,29 @@ fn not_running(l: &Listed) -> PropelError {
 impl Supervisor {
     /// Reconciles what a previous daemon left (spec §3.2), opens the slot pool and starts
     /// building its slots, and resumes pending disk tiers.
-    pub fn start(cfg: DaemonConfig) -> Result<Supervisor> {
+    pub fn start(mut cfg: DaemonConfig) -> Result<Supervisor> {
         crate::hugepool::set_static(cfg.static_hugepages);
-        let daemon_lock =
-            crate::fsx::try_lock_file(&cfg.store.daemon_lock())?.ok_or_else(|| PropelError::InUse {
-                kind: "daemon".into(),
-                id: cfg.store.run.display().to_string(),
-                dependents: vec!["another `propel-engine serve` (systemctl status propel)".into()],
-            })?;
+        // Before anything there is touched: what runs in these directories is another's until then.
+        let mut daemon_lock = cfg.store.claim(CLAIM_WAIT)?;
+        daemon_lock.sign(&crate::store::Daemon::new(
+            std::process::id(),
+            &cfg.store.home,
+            &cfg.socket,
+        ));
+        cfg.vmm = crate::vmm::settle(&cfg.vmm, &cfg.store.run)?;
+        #[cfg(target_os = "macos")]
+        leave_out_of_backups(&cfg.store);
         let disk = DiskJobs::new(cfg.store.clone(), super::disk::Placement::for_daemon(cfg.cgroup));
         if let Some(rt) = &cfg.gvisor {
             // A previous daemon's sandboxes: their `null-netns` mounts and netns, and roots
             // whose image is gone. The control port stays root's while this daemon runs.
-            let swept = crate::gvisor::linux::sweep(&cfg.store.instances())
-                + crate::gvisor::linux::sweep_roots(&rt.roots)
-                + crate::gvisor::linux::sweep_images(&cfg.store.shm().join(crate::gvisor::IMAGES_DIR));
+            let swept = crate::gvisor::host::sweep(&cfg.store.instances())
+                + crate::gvisor::host::sweep_roots(&rt.roots)
+                + crate::gvisor::host::sweep_images(&cfg.store.shm().join(crate::gvisor::IMAGES_DIR));
             if swept > 0 {
                 crate::logln!("propel-engine serve: reconcile: {swept} gVisor leftover(s) removed");
             }
-            crate::gvisor::linux::guard_control(&cfg.net.cidr(), true)?;
+            crate::gvisor::host::guard_control(&cfg.net.cidr(), true)?;
         }
         let mut report = reconcile::run(&cfg.store, cfg.net);
         // After the sweep (a mount would hide a previous daemon's leftovers under it): a daemon
@@ -541,7 +559,7 @@ impl Supervisor {
                 net: cfg.net,
                 size: cfg.max_instances as usize,
                 max_asleep: cfg.max_asleep as usize,
-                lock_dir: PathBuf::from(SLOT_LOCK_DIR),
+                lock_dir: lock_dir(),
                 netns_dir: PathBuf::from(crate::net::slots::NETNS_DIR),
                 bind: Ipv4Addr::LOCALHOST,
                 runner,
@@ -640,13 +658,43 @@ impl Supervisor {
             inner.start_prewarm();
         }
         inner.start_keeper();
+        #[cfg(target_os = "macos")]
+        inner.start_clocks();
         Ok(Supervisor { inner })
     }
 }
 
-/// The host's memory now, and what its size allows Propel's cache ([`super::keeper`]); `None` when
-/// `/proc/meminfo` doesn't say.
-fn host_memory() -> Option<(Limits, Memory)> {
+/// Gigabytes that change by the minute, and which a build makes again, stay out of the user's backups:
+/// the snapshots' memory, the snapshots and images themselves, and what runs. The volumes' worlds are
+/// backed up.
+#[cfg(target_os = "macos")]
+fn leave_out_of_backups(store: &Store) {
+    for dir in [
+        store.run.clone(),
+        store.disk_hot_dir(),
+        store.snapshots_dir(),
+        store.images_dir(),
+        crate::assets::AssetStore::new(&store.home).runtime,
+    ] {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = crate::macos::leave_out_of_backups(&dir) {
+            crate::logln!("propel-engine serve: {} stays in the backups: {e}", dir.display());
+        }
+    }
+}
+
+/// What hot tiers of `kind` take up, as the host has it now, and what its size allows Propel's cache
+/// ([`super::keeper`]): its memory, or the space on `store`'s disk for those on it. `None` when the
+/// system doesn't say.
+fn cache_room(kind: &crate::manifest::HotKind, store: &Store) -> Option<(Limits, Memory)> {
+    if !kind.takes_ram() {
+        let s = snapshots::hot::fs_space(&store.home)?;
+        let free = Memory {
+            available: s.free,
+            stalled: 0.0,
+        };
+        return Some((Limits::of_disk(s.total), free));
+    }
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let pressure = std::fs::read_to_string("/proc/pressure/memory").ok();
     let total = crate::probe::meminfo_value(&meminfo, "MemTotal")? << 10;
@@ -748,12 +796,19 @@ impl Inner {
             if self.cfg.gvisor.is_some() && kind != crate::manifest::HotKind::Tmpfs {
                 return Ok(None);
             }
+            let takes = if kind.takes_ram() {
+                m.artifacts.mem.bytes
+            } else {
+                m.artifacts.mem.nonzero_bytes
+            };
             // Not for the memory keeper to drop again.
             if !self.keeps_all()
-                && host_memory().is_some_and(|(l, mem)| l.short_by(mem.without(m.artifacts.mem.bytes)) > 0)
+                && self
+                    .cache_room()
+                    .is_some_and(|(l, mem)| l.short_by(mem.without(takes)) > 0)
             {
                 crate::logln!(
-                    "propel-engine serve: no pre-warm of {id}: it would leave the host short of memory"
+                    "propel-engine serve: no pre-warm of {id}: it would leave the host short of room for others"
                 );
                 return Ok(None);
             }
@@ -804,6 +859,11 @@ impl Inner {
         self.cfg.store.lock_exclusive()
     }
 
+    /// [`cache_room`] of this daemon's hot tiers.
+    fn cache_room(&self) -> Option<(Limits, Memory)> {
+        cache_room(&self.cfg.backing.hot_kind(), &self.cfg.store)
+    }
+
     /// Whether the memory keeper has nothing to give back on this host: the pool is static, and
     /// the hot tiers are on it.
     fn keeps_all(&self) -> bool {
@@ -812,7 +872,8 @@ impl Inner {
 
     /// Starts the memory keeper ([`super::keeper`]), until the shutdown.
     fn start_keeper(self: &Arc<Self>) {
-        let k = host_memory()
+        let k = self
+            .cache_room()
             .filter(|_| !self.keeps_all())
             .map(|(limits, _)| Keeper::new(limits));
         let me = self.clone();
@@ -827,18 +888,16 @@ impl Inner {
         }
     }
 
-    /// The memory keeper's loop: the host's memory every [`keeper::LOOK_EVERY`] while Propel holds
-    /// any it could give back; what it holds every [`keeper::TEND_EVERY`], and as soon as the host
-    /// gets short. No `k`: nothing it holds goes. The store is pruned every
+    /// The memory keeper's loop: the host's memory every so often ([`Keeper::nap`]); what Propel
+    /// holds of it every [`keeper::TEND_EVERY`], and as soon as the host gets short. No `k`: nothing it holds goes. The store is pruned every
     /// [`keeper::PRUNE_EVERY`].
     fn keep(&self, mut k: Option<Keeper>) {
         let (mut tended, mut was_short, mut holds) = (None::<Instant>, false, true);
         let mut prune_at = Instant::now() + keeper::PRUNE_FIRST;
         loop {
-            let nap = match k {
+            let nap = match &k {
                 None => prune_at.saturating_duration_since(Instant::now()),
-                Some(_) if holds => keeper::LOOK_EVERY,
-                Some(_) => keeper::TEND_EVERY,
+                Some(k) => k.nap(holds),
             };
             if self.keeper_stop.sleep(nap) {
                 return;
@@ -852,7 +911,9 @@ impl Inner {
                 prune_at = Instant::now() + next;
             }
             let Some(k) = k.as_mut() else { continue };
-            let Some((_, mem)) = host_memory() else { continue };
+            let Some((_, mem)) = self.cache_room() else {
+                continue;
+            };
             let short = k.is_short(mem);
             let due = tended.is_none_or(|t| t.elapsed() >= keeper::TEND_EVERY);
             if due || (short && !was_short) {
@@ -924,11 +985,11 @@ impl Inner {
         // instance is admitted, and until then nothing says whose those pages are.
         if (k.is_scarce(mem) || !self.disk.restores().in_flight())
             && k.hands_back(self.quiet(), mem)
-            && crate::instance::linux::spare_pages(self.run()) > 0
+            && crate::instance::host::spare_pages(self.run()) > 0
         {
             release_pool(self.run(), 0);
             freed = true;
-            mem = host_memory().map_or(mem, |(_, m)| m);
+            mem = self.cache_room().map_or(mem, |(_, m)| m);
         }
         // Nobody asks between the two, whose tier the list then wouldn't have.
         let (mut tiers, unwanted) = {
@@ -956,10 +1017,14 @@ impl Inner {
             if gone {
                 tiers.retain(|t| t.id != id);
                 freed = true;
-                mem = host_memory().map_or(mem, |(_, m)| m);
+                mem = self.cache_room().map_or(mem, |(_, m)| m);
             }
         }
-        for (id, why) in k.tend(&tiers, mem, Instant::now()) {
+        let wall = jiff::Timestamp::now();
+        for t in k.to_note(&tiers, wall) {
+            snapshots::note_in_use(store, &t.id);
+        }
+        for (id, why) in k.tend(&tiers, mem, Instant::now(), wall) {
             match evict(&id, why) {
                 Some(true) => freed = true,
                 Some(false) => k.stayed(&id, Instant::now()),
@@ -993,9 +1058,10 @@ impl Inner {
         release_pool(self.run(), crate::backing::pages_for(mem_mib.into()));
     }
 
-    /// The shutdown's last look: every hot tier a disk tier can re-warm goes.
+    /// The shutdown's last look: every hot tier a disk tier can re-warm goes, but for those on disk:
+    /// they take no RAM, and the next start restores from them at once.
     fn drop_hot_tiers(&self) {
-        if self.keeps_all() {
+        if self.keeps_all() || !self.cfg.backing.hot_kind().takes_ram() {
             return;
         }
         let store = &self.cfg.store;
@@ -1164,7 +1230,7 @@ impl Inner {
     /// reserved.
     fn precheck(&self, m: &Manifest, want: Option<&crate::manifest::HotKind>, count: u32) -> Result<()> {
         let mem = m.artifacts.mem.bytes;
-        let kind = want.cloned().unwrap_or(crate::manifest::HotKind::Tmpfs);
+        let kind = want.cloned().unwrap_or_else(crate::manifest::HotKind::file);
         let (hot_pages, hot_ram) = snapshots::hot::hot_room(&kind, mem);
         let mem_mib = match &self.cfg.gvisor {
             Some(_) => m.fingerprint.memory_mib,
@@ -1173,7 +1239,7 @@ impl Inner {
         let each = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
         let (pages, ram) = crate::checkpoint::room(each, count, hot_ram);
         let what = instance::RamUse::of(&each).unwrap_or(instance::RamUse::TmpfsHot);
-        crate::instance::linux::check_room(self.run(), hot_pages + pages, ram, what, &[]).map(drop)
+        crate::instance::host::check_room(self.run(), hot_pages + pages, ram, what, &[]).map(drop)
     }
 
     /// Whether `m`'s memory is only in the object store (no hot file, no ready disk tier): its
@@ -1239,7 +1305,7 @@ impl Inner {
     fn builder<'a>(
         &'a self,
         http: &'a crate::assets::download::Http,
-        hv: &'a crate::fc::vm::Firecracker,
+        hv: &'a crate::vm::host::HostVms,
         env: &'a EvictingHot<'a>,
         admission: &'a BuildAdmission,
     ) -> crate::build::Builder<'a> {
@@ -1249,6 +1315,7 @@ impl Inner {
                 http,
                 store: &self.cfg.store,
                 endpoints: crate::resolve::Endpoints::default(),
+                backend: self.cfg.backend,
             },
             hv,
             images: &crate::build::E2fs,
@@ -1261,9 +1328,9 @@ impl Inner {
         }
     }
 
-    fn hypervisor(&self) -> crate::fc::vm::Firecracker {
-        crate::fc::vm::Firecracker {
-            firecracker: self.cfg.assets.firecracker_path(),
+    fn hypervisor(&self) -> crate::vm::host::HostVms {
+        crate::vm::host::HostVms {
+            program: self.cfg.vmm.clone(),
             kernel: self.cfg.assets.kernel_path(),
             rootfs: self.cfg.assets.rootfs.path.clone(),
             net: self.cfg.net,
@@ -1323,7 +1390,7 @@ impl Inner {
         {
             return Err(PropelError::InvalidArgument(format!("snapshot {}: {why}", m.id)));
         }
-        let root = crate::gvisor::linux::ensure_root(rt, Path::new(&image.path))?;
+        let root = crate::gvisor::host::ensure_root(rt, Path::new(&image.path))?;
         let launch = crate::gvisor::read_launch(
             &root,
             Path::new(propel_proto::guest::SERVER_DIR.trim_start_matches('/')),
@@ -1406,7 +1473,7 @@ impl Inner {
             owner: None,
             snapshot: m.id.clone(),
             snapshot_name: m.name.clone(),
-            firecracker: self.cfg.assets.firecracker_path(),
+            program: self.cfg.vmm.clone(),
             vmstate: self.cfg.store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
             hot: p.hot.as_ref().map(|h| h.path.clone()).unwrap_or_default(),
             // A lazy remote restore is served by the UFFD handler, whatever the backing.
@@ -1442,6 +1509,7 @@ impl Inner {
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
             chunks: None,
+            drives: instance::drives(&m.artifacts, false),
             volume_disk: None,
             keep_slot: false,
             metadata: None,
@@ -1591,7 +1659,7 @@ impl Inner {
         turn: Option<Turn>,
         held: &mut Option<Placeholder>,
         deadline: Option<Instant>,
-    ) -> Result<crate::instance::linux::Live> {
+    ) -> Result<crate::instance::host::Live> {
         let dir = recorder.dir();
         let mut r = recorder.get();
         if !r.queued {
@@ -1699,12 +1767,12 @@ impl Inner {
     /// record to list), or a checkpoint took its VM.
     fn hold_ephemeral(
         &self,
-        mut live: crate::instance::linux::Live,
+        mut live: crate::instance::host::Live,
         ckpt: &checkpoint::Slot,
         mem_mib: u32,
     ) -> Option<Instance> {
         loop {
-            match live.hold_until(&|tick| ckpt.wait(tick)) {
+            match live.hold_until(&|| ckpt.offered()) {
                 Ended::Stopped => return None,
                 Ended::Crashed(r) => {
                     crate::logln!(
@@ -1788,7 +1856,7 @@ impl Inner {
     /// can't take what the kill frees. `None` (nothing held) if it can't be recorded.
     fn hold_for_successor(&self, spec: &SpawnSpec) -> Option<Placeholder> {
         let res = Reservation::for_backing(spec.memory_backing, spec.mem_mib);
-        crate::instance::linux::hold_room(self.run(), res)
+        crate::instance::host::hold_room(self.run(), res)
             .inspect_err(|e| crate::logln!("propel-engine serve: {}: its room isn't held: {e}", spec.id))
             .ok()
     }
@@ -1850,7 +1918,7 @@ impl Inner {
     /// caller that wants it gone too, `forget_instance`, finds it live again).
     fn kill_id(&self, id: &str) {
         let Some((stop, thread)) = guard(&self.table).live.get_mut(id).map(|l| {
-            l.stop.store(true, Ordering::SeqCst);
+            bell::raise(&l.stop);
             (Arc::clone(&l.stop), l.thread.take())
         }) else {
             return;
@@ -1937,7 +2005,7 @@ impl Inner {
         let builds = guard(&self.builds).len();
         let busy = self.busy();
         let reserved =
-            crate::instance::linux::outstanding_here(&crate::store::instances_dir(self.run()), &[]).0;
+            crate::instance::host::outstanding_here(&crate::store::instances_dir(self.run()), &[]).0;
         Health {
             status: HealthStatus::Ok,
             version: self.cfg.version.clone(),
@@ -1972,7 +2040,7 @@ impl Inner {
                 assets_hash: self.cfg.assets.assets_hash.to_string(),
                 firecracker: match self.cfg.backend {
                     propel_proto::api::BackendId::Firecracker => self.cfg.host.vmm.version.clone(),
-                    propel_proto::api::BackendId::Gvisor => String::new(),
+                    propel_proto::api::BackendId::Gvisor | propel_proto::api::BackendId::Hvf => String::new(),
                 },
                 gvisor: (self.cfg.backend == propel_proto::api::BackendId::Gvisor)
                     .then(|| self.cfg.host.vmm.version.clone()),
@@ -2152,6 +2220,7 @@ impl Backend for Supervisor {
             http: &http,
             store: &cfg.store,
             endpoints: crate::resolve::Endpoints::default(),
+            backend: cfg.backend,
         }
         .plugins(&list)
     }
@@ -2842,6 +2911,7 @@ impl Backend for Supervisor {
     fn create_network(&self, req: CreateNetworkRequest) -> Result<Network> {
         let inner = &self.inner;
         inner.refuse_if_shut()?;
+        inner.require(features::NETWORKS, "a network of instances")?;
         inner.groups.create(&req, &|arg| {
             // Running, or volume-backed and asleep (its wake attaches it).
             let l = inner.find(arg)?;
@@ -2888,7 +2958,7 @@ impl Backend for Supervisor {
         let durable: Vec<String> = {
             let t = guard(&inner.table);
             for l in t.live.values().filter(|l| l.durable.is_none()) {
-                l.stop.store(true, Ordering::SeqCst);
+                bell::raise(&l.stop);
             }
             t.live
                 .iter()
@@ -2903,7 +2973,7 @@ impl Backend for Supervisor {
                         crate::logln!("propel-engine serve: stopping unsaved: {e}");
                     }
                     if let Some(l) = guard(&inner.table).live.get(id) {
-                        l.stop.store(true, Ordering::SeqCst);
+                        bell::raise(&l.stop);
                     }
                 });
             }
@@ -2919,7 +2989,7 @@ impl Backend for Supervisor {
             t.live
                 .values_mut()
                 .filter_map(|l| {
-                    l.stop.store(true, Ordering::SeqCst);
+                    bell::raise(&l.stop);
                     l.thread.take()
                 })
                 .collect()
@@ -2944,8 +3014,8 @@ impl Backend for Supervisor {
         inner.pool.teardown();
         inner.groups.clear();
         if inner.cfg.gvisor.is_some() {
-            crate::gvisor::linux::sweep(&inner.cfg.store.instances());
-            let _ = crate::gvisor::linux::guard_control(&inner.cfg.net.cidr(), false);
+            crate::gvisor::host::sweep(&inner.cfg.store.instances());
+            let _ = crate::gvisor::host::guard_control(&inner.cfg.net.cidr(), false);
         }
         // Joined only now: what it may be in the middle of must not delay the saves above.
         if let Some(h) = guard(&inner.keeper).take() {

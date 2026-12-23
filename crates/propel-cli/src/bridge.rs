@@ -139,6 +139,32 @@ pub enum Policy {
     Lenient,
 }
 
+/// What a command does about a daemon that answered, in a VM or on this Mac ([`verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It is as it should be.
+    Current,
+    /// It isn't, and nothing is lost if it goes.
+    Replace,
+    /// It isn't and stays, but the command only reads or ends what it runs.
+    Drain,
+    Refuse,
+}
+
+/// The verdict on the daemon that answered `h`: `current` if it is of this build, and `replaceable` if this
+/// build has one to take its place.
+pub fn verdict(h: &Health, current: bool, replaceable: bool, policy: Policy) -> Verdict {
+    if current {
+        Verdict::Current
+    } else if !h.is_busy() && replaceable {
+        Verdict::Replace
+    } else if policy == Policy::Lenient && h.api == propel_proto::API_VERSION {
+        Verdict::Drain
+    } else {
+        Verdict::Refuse
+    }
+}
+
 /// How long the bridge waits for things.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -694,26 +720,26 @@ pub trait VmBridge: Send + Sync + std::fmt::Debug {
 
     /// The build-id handshake (step 3 above).
     fn handshake(&self, h: Health, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Health> {
-        if self.current(&h) {
-            return Ok(h);
-        }
-        let busy = h.is_busy();
-        if !busy && self.payload().present() {
-            say(&self.upgrading(Some(&h.build_id), self.build_id()));
-            return self.upgrade(say);
-        }
-        if policy == Policy::Lenient && h.api == propel_proto::API_VERSION {
-            say(&format!(
-                "warning: the daemon in {} is build {} (this propel-engine is {}); it is upgraded once it is idle",
-                self.name(),
-                h.build_id,
-                self.build_id()
-            ));
-            return Ok(h);
+        match verdict(&h, self.current(&h), self.payload().present(), policy) {
+            Verdict::Current => return Ok(h),
+            Verdict::Replace => {
+                say(&self.upgrading(Some(&h.build_id), self.build_id()));
+                return self.upgrade(say);
+            }
+            Verdict::Drain => {
+                say(&format!(
+                    "warning: the daemon in {} is build {} (this propel-engine is {}); it is upgraded once it is idle",
+                    self.name(),
+                    h.build_id,
+                    self.build_id()
+                ));
+                return Ok(h);
+            }
+            Verdict::Refuse => {}
         }
         Err(self.mismatch(
             &h,
-            if busy {
+            if h.is_busy() {
                 format!(
                     "it is busy ({} instance(s), {} build(s), {} background job(s)): let them finish or `propel-engine kill --all`, or `propel-engine vm upgrade --force` (kills them)",
                     h.instances,

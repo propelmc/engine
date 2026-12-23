@@ -4,6 +4,9 @@
 //!   `mmap` — hugetlbfs has no `write(2)` — with the pool grown first and read back, never
 //!   overcommitted ([`crate::hugepool`]).
 //! - **tmpfs** (UFFD backing): `/run/propel/shm/hot/<id>.mem`; staged in RAM, the dump is renamed into it.
+//! - **disk** (macOS itself): `hot/<id>.mem` in the home, a sparse file; staged beside it, the dump is
+//!   renamed into it. It takes disk space rather than RAM: what of it is in the file cache the
+//!   system can have back.
 //!
 //! All-zero 2 MiB pages are never written (a fresh hot file reads as zeros), which is also how
 //! `nonzero_bytes` is counted. [`scan_pages`] reads the staging file through a read-only mapping
@@ -29,8 +32,11 @@
 //! concurrent spawn's admission may take (holding `hot.lock` from boot to install instead would
 //! stall every spawn for the whole build).
 
+mod ahead;
+
 use crate::chunks::is_zero;
 use crate::manifest::HotKind;
+use crate::vm::StagingDir;
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -51,7 +57,12 @@ pub struct HotFile {
     inner: Inner,
     /// The room it was admitted with, while it fills ([`HotFile::holding`]).
     hold: Option<Hold>,
+    /// What was written to a new file on disk: the rest of it must stay holes ([`keep_holes`]).
+    written: Option<Written>,
 }
+
+/// The ranges written so far, as `(start, end)`, in no order.
+type Written = std::sync::Mutex<Vec<(u64, u64)>>;
 
 /// Room held against every other admission until it is dropped ([`HotEnv::room`], or what a
 /// [`HotFile`] holds until it is finished).
@@ -61,7 +72,7 @@ pub struct Hold {
     _what: Box<dyn std::any::Any + Send>,
 }
 
-/// Records which VM fills held room ([`crate::instance::linux::Placeholder::filler`]): what it has
+/// Records which VM fills held room ([`crate::instance::host::Placeholder::filler`]): what it has
 /// taken is gone from `MemAvailable`, so it must not count as promised too. `None`: no VM does
 /// (any more), and the room counts whole.
 pub type Filler = crate::vm::Hook<Option<crate::instance::Reservation>>;
@@ -149,6 +160,9 @@ impl HotFile {
         let io = |e| PropelError::io("create", path, e);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io)?;
+            if *kind == HotKind::Disk {
+                DiskDump::space(dir, len)?;
+            }
         }
         let _ = std::fs::remove_file(path);
         let f = std::fs::OpenOptions::new()
@@ -159,6 +173,12 @@ impl HotFile {
             .map_err(io)?;
         let inner = match kind {
             HotKind::Tmpfs => {
+                f.set_len(len).map_err(io)?;
+                Inner::File(f)
+            }
+            // Its room is taken now, all of it; what it doesn't need goes back once it is filled.
+            HotKind::Disk => {
+                let (f, _) = allocated(f, path, len)?;
                 f.set_len(len).map_err(io)?;
                 Inner::File(f)
             }
@@ -184,6 +204,7 @@ impl HotFile {
             len,
             inner,
             hold: None,
+            written: (*kind == HotKind::Disk).then(Written::default),
         })
     }
 
@@ -206,7 +227,7 @@ impl HotFile {
             )));
         }
         let inner = match kind {
-            HotKind::Tmpfs => Inner::File(f),
+            HotKind::Tmpfs | HotKind::Disk => Inner::File(f),
             #[cfg(target_os = "linux")]
             HotKind::Hugetlbfs if len > 0 => Inner::Map(linux::Mapping::shared(f, len as usize).map_err(io)?),
             #[cfg(target_os = "linux")]
@@ -223,6 +244,7 @@ impl HotFile {
             len,
             inner,
             hold: None,
+            written: None,
         })
     }
 
@@ -303,13 +325,21 @@ impl HotFile {
             path: &self.path,
             len: self.len,
             to,
+            written: self.written.as_ref(),
         }
     }
 
     /// Flushes and closes it.
     pub fn finish(self) -> Result<PathBuf> {
         match self.inner {
-            Inner::File(f) => crate::fsx::fsync(&f).map_err(|e| PropelError::io("sync", &self.path, e))?,
+            Inner::File(f) => {
+                let io = |e| PropelError::io("sync", &self.path, e);
+                if let Some(w) = self.written {
+                    let written = w.into_inner().unwrap_or_else(|p| p.into_inner());
+                    keep_holes(&f, self.len, written).map_err(io)?;
+                }
+                crate::fsx::fsync(&f).map_err(io)?;
+            }
             #[cfg(target_os = "linux")]
             Inner::Map(m) => drop(m),
         }
@@ -325,6 +355,7 @@ struct HotWriter<'a> {
     path: &'a Path,
     len: u64,
     to: Target<'a>,
+    written: Option<&'a Written>,
 }
 
 #[derive(Debug)]
@@ -466,9 +497,14 @@ impl HotWriter<'_> {
         self.check_range(off, data.len())?;
         match &self.to {
             Target::File(f) => {
-                for (a, b) in nonzero_runs(off, data) {
+                let runs = nonzero_runs(off, data);
+                for &(a, b) in &runs {
                     crate::fsx::write_all_at(f, &data[a..b], off + a as u64)
                         .map_err(|e| PropelError::io("write", self.path, e))?;
+                }
+                if let Some(w) = self.written {
+                    let runs = runs.iter().map(|&(a, b)| (off + a as u64, off + b as u64));
+                    w.lock().unwrap_or_else(|p| p.into_inner()).extend(runs);
                 }
                 Ok(())
             }
@@ -487,6 +523,28 @@ impl HotWriter<'_> {
             }
         }
     }
+}
+
+/// The gaps that writing only `written` leaves in a file of `len` bytes, ascending.
+fn gaps(len: u64, mut written: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    written.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut at = 0;
+    for (start, end) in written.into_iter().chain([(len, len)]) {
+        if start > at {
+            gaps.push((at, start));
+        }
+        at = at.max(end);
+    }
+    gaps
+}
+
+/// Gives back the room of what was not `written` of the new file `f`, and keeps it from taking any: APFS
+/// fills gaps with zeroes as it writes a file out, all but those it is told about.
+fn keep_holes(f: &std::fs::File, len: u64, written: Vec<(u64, u64)>) -> std::io::Result<()> {
+    gaps(len, written)
+        .into_iter()
+        .try_for_each(|(start, end)| ahead::keep_hole(f, start..end))
 }
 
 /// The block a tmpfs hot file skips when it is all zero: one 4 KiB page, the unit tmpfs
@@ -513,12 +571,41 @@ pub fn nonzero_runs(off: u64, data: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// The new file `f` at `path` with its `len` bytes taken ([`ahead::take_room`]). If it can't be, it is gone,
+/// and a full filesystem is the refusal [`no_dump_space`].
+fn allocated(f: std::fs::File, path: &Path, len: u64) -> Result<(std::fs::File, bool)> {
+    match ahead::take_room(&f, len) {
+        Ok(taken) => Ok((f, taken)),
+        Err(e) => {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            if e.kind() != std::io::ErrorKind::StorageFull {
+                return Err(PropelError::io("allocate", path, e));
+            }
+            let dir = path.parent().unwrap_or(path);
+            Err(no_dump_space(
+                &dir.display().to_string(),
+                ahead::room_wanted(len),
+                fs_space(dir).map_or(0, |s| s.free),
+            ))
+        }
+    }
+}
+
+/// The length of a file [`preallocate`] made for `len` bytes.
+#[cfg(test)]
+pub(crate) fn ahead_len(len: u64) -> u64 {
+    if ahead::SIZED { len } else { 0 }
+}
+
 /// Allocates `len` bytes for a memory dump at `path` (created, or replaced) before the VM writes
-/// it: Firecracker keeps a file of the right size and overwrites it in place, so its dump then
-/// never waits on tmpfs allocating (and, on a `huge=always` mount, it gets 2 MiB pages). The
-/// space is taken now — admitted with the staging copy — before any player is drained: a full
-/// filesystem refuses here (`capacity_exhausted`), never mid-dump. Where the filesystem can't
-/// allocate ahead at all, the file is only sized. Returns whether it allocated.
+/// it: Firecracker keeps a file of the right size and overwrites it in place, and so does the VM host
+/// on macOS, so its dump then never waits on the filesystem allocating (and, on a `huge=always`
+/// tmpfs, it gets 2 MiB pages). The space is taken now — admitted with the staging copy — before any
+/// player is drained: a full filesystem refuses here (`capacity_exhausted`), never mid-dump. Where
+/// the filesystem can't allocate ahead at all, the file is only sized. Returns whether it allocated.
+///
+/// On macOS the file stays empty ([`ahead::SIZED`]).
 pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
     let io = |e| PropelError::io("allocate", path, e);
     let _ = std::fs::remove_file(path);
@@ -527,37 +614,11 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
         .create_new(true)
         .open(path)
         .map_err(io)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let len_off = libc::off_t::try_from(len).map_err(|_| io(std::io::ErrorKind::InvalidInput.into()))?;
-        // SAFETY: fallocate on an open descriptor; it only allocates the file's blocks.
-        if len > 0 && unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, len_off) } != 0 {
-            let e = std::io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::EOPNOTSUPP | libc::ENOSYS) => {}
-                Some(libc::ENOSPC) => {
-                    drop(f);
-                    let _ = std::fs::remove_file(path);
-                    let dir = path.parent().unwrap_or(path);
-                    return Err(no_dump_space(
-                        &dir.display().to_string(),
-                        len,
-                        free_bytes(dir).unwrap_or(0),
-                    ));
-                }
-                _ => {
-                    drop(f);
-                    let _ = std::fs::remove_file(path);
-                    return Err(io(e));
-                }
-            }
-        } else if len > 0 {
-            return Ok(true);
-        }
+    let (f, taken) = allocated(f, path, len)?;
+    if !taken && ahead::SIZED {
+        f.set_len(len).map_err(io)?;
     }
-    f.set_len(len).map_err(io)?;
-    Ok(false)
+    Ok(taken)
 }
 
 /// What a refusal of [`no_dump_space`] is short of.
@@ -577,15 +638,24 @@ pub(crate) fn no_dump_space(dir: &str, need: u64, available: u64) -> PropelError
 /// Refuses ([`no_dump_space`]) unless `need` bytes are free on the filesystem holding `dir`; where
 /// it can't say, the allocation decides.
 fn dump_space(dir: &Path, need: u64) -> Result<()> {
-    match free_bytes(dir) {
-        Some(free) if free < need => Err(no_dump_space(&dir.display().to_string(), need, free)),
+    match fs_space(dir) {
+        Some(s) if s.free < need => Err(no_dump_space(&dir.display().to_string(), need, s.free)),
         _ => Ok(()),
     }
 }
 
-/// The bytes free (to an unprivileged writer) on the filesystem holding `dir`; `None` when unknown.
+/// The room on a filesystem, in bytes ([`fs_space`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsSpace {
+    /// Free to an unprivileged writer.
+    pub free: u64,
+    /// Its size.
+    pub total: u64,
+}
+
+/// The room on the filesystem holding `dir`; `None` when unknown.
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub fn fs_space(dir: &Path) -> Option<FsSpace> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
@@ -596,12 +666,16 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     // SAFETY: initialised by the successful call above.
     let st = unsafe { st.assume_init() };
     #[allow(clippy::useless_conversion)] // c_ulong / fsblkcnt_t: 32 bits on some targets
-    Some(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
+    let bytes = |blocks| u64::from(blocks).saturating_mul(u64::from(st.f_frsize));
+    Some(FsSpace {
+        free: bytes(st.f_bavail),
+        total: bytes(st.f_blocks),
+    })
 }
 
 /// Windows (never a dump's host): unknown.
 #[cfg(not(unix))]
-fn free_bytes(_: &Path) -> Option<u64> {
+pub fn fs_space(_: &Path) -> Option<FsSpace> {
     None
 }
 
@@ -618,7 +692,7 @@ pub struct HotInstall {
 }
 
 /// A read-only shared mapping of a whole file.
-struct View {
+pub(crate) struct View {
     ptr: *const u8,
     len: usize,
 }
@@ -639,7 +713,7 @@ impl View {
     }
 
     #[cfg(unix)]
-    fn map(f: &std::fs::File, len: usize) -> std::io::Result<View> {
+    pub(crate) fn map(f: &std::fs::File, len: usize) -> std::io::Result<View> {
         use std::os::fd::AsRawFd;
         // SAFETY: a fresh read-only mapping of `len` (> 0) bytes of an open file.
         let p = unsafe {
@@ -658,7 +732,7 @@ impl View {
         Ok(View { ptr: p.cast(), len })
     }
 
-    fn slice(&self) -> &[u8] {
+    pub(crate) fn slice(&self) -> &[u8] {
         // SAFETY: `ptr` maps `len` bytes for as long as `self` lives.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -682,7 +756,7 @@ impl Drop for View {
 /// say.
 pub fn data_extents(f: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
     let all = || if len == 0 { Vec::new() } else { vec![(0, len)] };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::fd::AsRawFd;
         let seek = |from: u64, whence| {
@@ -714,7 +788,7 @@ pub fn data_extents(f: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
         }
         extents
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = f;
         all()
@@ -818,9 +892,9 @@ fn each_page<S>(
     }
 }
 
-/// Makes a snapshot's `dump` its hot tier at `dst`, the dump consumed: one in RAM is renamed into a
-/// tmpfs hot tier (one filesystem, no copy); any other is copied into a file `env` makes room for
-/// first.
+/// Makes a snapshot's `dump` its hot tier at `dst`, the dump consumed: one that is a file like the
+/// tier's own is renamed (one filesystem, no copy); any other is copied into a file `env` makes room
+/// for first.
 pub fn install(env: &dyn HotEnv, kind: &HotKind, dump: Dump<'_>, dst: &Path) -> Result<HotInstall> {
     install_with(env, kind, dump, dst, None, &mut |len, vm| {
         env.create(kind, dst, len, vm)
@@ -840,13 +914,19 @@ pub fn install_with(
     let t = Instant::now();
     let mut alloc_ms = 0.0;
     let (bytes, nonzero_bytes) = match (kind, dump) {
-        (HotKind::Tmpfs, Dump::Ram(mem)) => {
+        (HotKind::Tmpfs | HotKind::Disk, Dump::InPlace { path: mem, .. }) => {
             drop(vm);
             env.check(kind)?;
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
             }
             let counted = scan_pages(mem, |_, _| Ok(()))?;
+            if *kind == HotKind::Disk {
+                // It outlives a crash of the host, so it must be whole after one.
+                std::fs::File::open(mem)
+                    .and_then(|f| crate::fsx::fsync(&f))
+                    .map_err(|e| PropelError::io("sync", mem, e))?;
+            }
             std::fs::rename(mem, dst).map_err(|e| PropelError::io("rename", mem, e))?;
             counted
         }
@@ -877,7 +957,7 @@ pub fn install_with(
 /// bytes)`. A failure leaves `hot`'s file for the caller to remove.
 pub fn fill(mut hot: HotFile, dump: Dump<'_>) -> Result<(u64, u64)> {
     let counted = match dump {
-        Dump::Ram(p) => hot.fill_from(p)?,
+        Dump::InPlace { path, .. } => hot.fill_from(path)?,
         Dump::Disk(_) => {
             let src = DumpReader::open(dump)?;
             let w = hot.writer();
@@ -920,7 +1000,7 @@ impl DiskDump {
     /// Refuses (`capacity_exhausted`) unless `need` bytes are free in `dir` and [`DUMP_HEADROOM`]
     /// beside them. Takes nothing.
     pub fn space(dir: &Path, need: u64) -> Result<()> {
-        dump_space(dir, need + DUMP_HEADROOM)
+        dump_space(dir, ahead::room_wanted(need).max(need + DUMP_HEADROOM))
     }
 
     /// Allocates `len` bytes for a dump at `path`. Refused (`capacity_exhausted`) unless
@@ -929,7 +1009,7 @@ impl DiskDump {
     pub fn allocate(path: &Path, len: u64) -> Result<DiskDump> {
         let dir = path.parent().unwrap_or(path);
         DiskDump::space(dir, len)?;
-        if !preallocate(path, len)? && len > 0 && cfg!(target_os = "linux") {
+        if !preallocate(path, len)? && len > 0 && ahead::TAKES {
             let _ = std::fs::remove_file(path);
             return Err(no_dump_space(
                 &format!("{} (its filesystem can't allocate space ahead)", dir.display()),
@@ -975,17 +1055,23 @@ impl DiskDump {
 /// Where a VM's memory was dumped, for [`fill`] and [`refill`].
 #[derive(Debug, Clone, Copy)]
 pub enum Dump<'a> {
-    /// A file in RAM (tmpfs): read through a mapping, its holes skipped.
-    Ram(&'a Path),
-    /// On the store's disk: read with `pread`, since a disk error under a mapping is a `SIGBUS`,
+    /// Beside the hot tiers of its kind, which it becomes one of by a rename; or, in RAM, is copied
+    /// into, read through a mapping, its holes skipped.
+    InPlace { path: &'a Path, on_disk: bool },
+    /// On the store's disk for want of RAM: read with `pread`, since a disk error under a mapping is a `SIGBUS`,
     /// which would end the daemon and every VM with it.
     Disk(&'a DiskDump),
 }
 
-impl Dump<'_> {
+impl<'a> Dump<'a> {
+    /// A file on tmpfs.
+    pub fn in_ram(path: &'a Path) -> Dump<'a> {
+        Dump::InPlace { path, on_disk: false }
+    }
+
     pub fn path(&self) -> &Path {
         match self {
-            Dump::Ram(p) => p,
+            Dump::InPlace { path, .. } => path,
             Dump::Disk(d) => &d.path,
         }
     }
@@ -993,8 +1079,8 @@ impl Dump<'_> {
     /// Where it is, as a snapshot's stats say it ([`crate::staging::STAT`]).
     pub fn place(&self) -> propel_proto::api::DumpStaging {
         match self {
-            Dump::Ram(_) => propel_proto::api::DumpStaging::Ram,
-            Dump::Disk(_) => propel_proto::api::DumpStaging::Disk,
+            Dump::InPlace { on_disk: false, .. } => propel_proto::api::DumpStaging::Ram,
+            Dump::InPlace { on_disk: true, .. } | Dump::Disk(_) => propel_proto::api::DumpStaging::Disk,
         }
     }
 
@@ -1002,7 +1088,7 @@ impl Dump<'_> {
     /// read may not be what was dumped.
     pub fn check_read(&self) -> Result<()> {
         match self {
-            Dump::Ram(_) => Ok(()),
+            Dump::InPlace { .. } => Ok(()),
             Dump::Disk(d) => d.check_written(),
         }
     }
@@ -1012,7 +1098,7 @@ impl Dump<'_> {
 struct DumpReader<'a> {
     dump: Dump<'a>,
     len: u64,
-    /// [`Dump::Ram`]'s mapping (none when empty) and the [`PAGE`]s that have data: a hole is never
+    /// [`Dump::InPlace`]'s mapping (none when empty) and the [`PAGE`]s that have data: a hole is never
     /// read through the mapping, which would allocate it.
     ram: Option<(View, Vec<u64>)>,
 }
@@ -1022,15 +1108,15 @@ impl<'a> DumpReader<'a> {
         let io = |what, e| PropelError::io(what, dump.path(), e);
         let opened;
         let f = match dump {
-            Dump::Ram(p) => {
-                opened = std::fs::File::open(p).map_err(|e| io("read", e))?;
+            Dump::InPlace { path, .. } => {
+                opened = std::fs::File::open(path).map_err(|e| io("read", e))?;
                 &opened
             }
             Dump::Disk(d) => &d.file,
         };
         let len = f.metadata().map_err(|e| io("read", e))?.len();
         let ram = match dump {
-            Dump::Ram(_) if len > 0 => {
+            Dump::InPlace { .. } if len > 0 => {
                 let view = View::map(f, len as usize).map_err(|e| io("map", e))?;
                 Some((view, extent_pages(&data_extents(f, len))))
             }
@@ -1053,10 +1139,10 @@ impl<'a> DumpReader<'a> {
                     .map_err(|e| PropelError::io("read", &d.path, e))?;
                 buf.as_slice()
             }
-            (Dump::Ram(_), Some((view, data))) if data.binary_search(&p).is_ok() => {
+            (Dump::InPlace { .. }, Some((view, data))) if data.binary_search(&p).is_ok() => {
                 &view.slice()[a as usize..b as usize]
             }
-            (Dump::Ram(_), _) => return Ok(None),
+            (Dump::InPlace { .. }, _) => return Ok(None),
         };
         Ok((!is_zero(data)).then_some(data))
     }
@@ -1230,6 +1316,12 @@ pub fn own_pages_of(pid: u32, hot: &Path) -> Option<Vec<bool>> {
     })
 }
 
+/// Nothing here tells: every page is compared.
+#[cfg(not(target_os = "linux"))]
+pub fn own_pages_of(_: u32, _: &Path) -> Option<Vec<bool>> {
+    None
+}
+
 /// The dump tmpfs's mount options, the first the kernel takes: `huge=always` (2 MiB pages: a
 /// 2 GiB dump into a preallocated file in ~0.15 s rather than ~0.8 s into a fresh 4 KiB one),
 /// else plain tmpfs. Only memory dumps live there: a small file on it would take a whole 2 MiB.
@@ -1393,17 +1485,18 @@ pub trait HotEnv {
     /// A hot file of `kind` and `bytes` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind, bytes: u64);
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
-    /// memory: [`preallocate`]), its room already held. Whether it allocated: the file then
-    /// holds that RAM itself. Nothing by default (tests, a store outside the real run dir: the
-    /// dump makes the file).
-    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
-        let _ = (path, bytes);
+    /// memory: [`preallocate`]) in `to`. In RAM its room is held already, and the file, once
+    /// allocated (`true`), holds that itself; on disk this is what admits it, idle hot tiers
+    /// evicted for it. Nothing by default (tests, a store outside the real run dir: the dump makes
+    /// the file).
+    fn stage(&self, to: &StagingDir, bytes: u64) -> Result<bool> {
+        let _ = (to, bytes);
         Ok(false)
     }
     /// [`HotEnv::stage`] while the caller goes on: 2 GiB of 2 MiB pages take the kernel over a
     /// second when it has to compact memory for them. `room` is what was held for the file.
-    fn stage_ahead(&self, path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
-        Staging::over(self.stage(path, bytes), room)
+    fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>) -> Staging {
+        Staging::over(self.stage(to, bytes), room)
     }
     /// Holds RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against every other
     /// admission: `parts` bytes, admitted together, each until its hold (in their order) drops.
@@ -1435,11 +1528,11 @@ impl HotEnv for PlainDirs {
     fn release(&self, _: &HotKind, _: u64) {}
 }
 
-/// The real host (root): `/run/propel/shm` and `/run/propel/hugetlbfs` are mounted before first
-/// use, and the 2 MiB pool grows for each hugetlbfs hot file and shrinks back when one is
+/// The real host. On Linux (root) `/run/propel/shm` and `/run/propel/hugetlbfs` are mounted before
+/// first use, and the 2 MiB pool grows for each hugetlbfs hot file and shrinks back when one is
 /// removed. Every step holds `/run/propel/hot.lock`, so concurrent builds never race a mount or
-/// both count the same free pages.
-#[cfg(target_os = "linux")]
+/// both count the same free pages. On macOS there is nothing to mount or to grow.
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub struct SystemHot {
     pub store: crate::store::Store,
@@ -1495,7 +1588,7 @@ pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
     crate::instance::ram_admits(avail, outstanding, bytes, crate::instance::RamUse::TmpfsHot)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl SystemHot {
     /// [`HotEnv::room`], short of room evicting with `evict` (the daemon's own eviction, which
     /// finishes pending disk tiers first) until it frees nothing more.
@@ -1510,7 +1603,7 @@ impl SystemHot {
             .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
             .collect();
         let placeholders = crate::instance::with_eviction(
-            || crate::instance::linux::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
+            || crate::instance::host::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
             evict,
         )?;
         Ok(parts
@@ -1521,6 +1614,24 @@ impl SystemHot {
                 Hold::new(ram, p).filled_by(filler)
             })
             .collect())
+    }
+
+    /// [`HotEnv::stage`], short of disk space evicting with `evict` until it frees nothing more.
+    pub fn stage_evicting(
+        &self,
+        to: &StagingDir,
+        bytes: u64,
+        evict: &mut dyn FnMut(&PropelError) -> bool,
+    ) -> Result<bool> {
+        let file = to.mem();
+        if !to.is_on_disk() {
+            return preallocate(&file, bytes);
+        }
+        let take = || {
+            DiskDump::space(to.path(), bytes)?;
+            preallocate(&file, bytes)
+        };
+        crate::instance::with_eviction(take, evict)
     }
 
     /// [`HotEnv::create`], short of room evicting with `evict` (the daemon's own eviction, which
@@ -1548,7 +1659,7 @@ impl SystemHot {
             admit_hot(
                 &self.pool(),
                 &|| {
-                    let (pages, ram) = crate::instance::linux::outstanding_here(&instances, &[]);
+                    let (pages, ram) = crate::instance::host::outstanding_here(&instances, &[]);
                     (pages, ram.saturating_sub(over.as_ref().map_or(0, Hold::ram)))
                 },
                 kind,
@@ -1562,7 +1673,7 @@ impl SystemHot {
             }
             // Sparse until filled: its RAM held, under the same lock, until then.
             let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
-            let p = crate::instance::linux::hold_room_locked(&self.store.run, res)?;
+            let p = crate::instance::host::hold_room_locked(&self.store.run, res)?;
             Ok(f.holding(Hold::new(bytes, p)))
         };
         crate::instance::with_eviction(attempt, evict)
@@ -1577,14 +1688,24 @@ impl SystemHot {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl HotEnv for SystemHot {
+    #[cfg(target_os = "linux")]
     fn mount(&self, kind: &HotKind) -> Result<()> {
         let _l = self.host_lock()?;
         linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
     }
+    #[cfg(target_os = "linux")]
     fn check(&self, kind: &HotKind) -> Result<()> {
         linux::require_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn mount(&self, _: &HotKind) -> Result<()> {
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn check(&self, _: &HotKind) -> Result<()> {
+        Ok(())
     }
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile> {
         let evict = self.evict;
@@ -1605,13 +1726,15 @@ impl HotEnv for SystemHot {
         } else {
             u64::MAX
         };
-        crate::instance::linux::release_up_to(&self.store.run, most);
+        crate::instance::host::release_up_to(&self.store.run, most);
     }
-    fn stage(&self, path: &Path, bytes: u64) -> Result<bool> {
-        preallocate(path, bytes)
+    fn stage(&self, to: &StagingDir, bytes: u64) -> Result<bool> {
+        self.stage_evicting(to, bytes, &mut |e| {
+            self.evict && crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
+        })
     }
-    fn stage_ahead(&self, path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
-        Staging::start(path, bytes, room)
+    fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>) -> Staging {
+        Staging::start(&to.mem(), bytes, room)
     }
 }
 
@@ -1796,7 +1919,7 @@ mod tests {
         let src = image(d.path());
         let want = std::fs::read(&src).unwrap();
         let dst = d.path().join("hot/snp.mem");
-        let r = install(&PlainDirs, &HotKind::Tmpfs, Dump::Ram(&src), &dst).unwrap();
+        let r = install(&PlainDirs, &HotKind::Tmpfs, Dump::in_ram(&src), &dst).unwrap();
         assert_eq!(r.bytes, want.len() as u64);
         assert_eq!(r.nonzero_bytes, 2 * PAGE + 100);
         assert!(!src.exists(), "staging is consumed");
@@ -1840,7 +1963,7 @@ mod tests {
             install(
                 &PlainDirs,
                 &HotKind::Tmpfs,
-                Dump::Ram(&d.path().join("missing")),
+                Dump::in_ram(&d.path().join("missing")),
                 &p
             )
             .is_err()
@@ -1851,16 +1974,16 @@ mod tests {
     fn a_staging_file_is_there_once_finished_and_never_outlives_its_drop() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("mem");
-        // Its room is held until the file holds its RAM itself, which only Linux allocates.
+        // Its room is held until the file holds its memory itself (always so on Linux).
         let held = std::sync::Arc::new(());
         let room = || Some(Hold::new(0, held.clone()));
         let left = Staging::start(&p, PAGE, room()).finish().unwrap();
-        assert!(left.is_none() || !cfg!(target_os = "linux"));
+        assert!(left.is_none() || !ahead::TAKES);
         assert_eq!(
             std::sync::Arc::strong_count(&held),
             1 + usize::from(left.is_some())
         );
-        assert_eq!(std::fs::metadata(&p).unwrap().len(), PAGE);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), ahead_len(PAGE));
         drop(left);
         // A failure is reported where it is waited for.
         let missing = d.path().join("none/mem");
@@ -1873,7 +1996,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!dir.exists());
         // Where nothing is allocated ahead, the dump needs its room still.
-        let left = PlainDirs.stage_ahead(&p, PAGE, room()).finish().unwrap();
+        let left = PlainDirs
+            .stage_ahead(&StagingDir::new(d.path()), PAGE, room())
+            .finish()
+            .unwrap();
         assert!(left.is_some());
     }
 
@@ -1918,7 +2044,7 @@ mod tests {
             if !disk {
                 std::fs::write(&dump, now).unwrap();
             }
-            let from = staged.as_ref().map_or(Dump::Ram(&dump), Dump::Disk);
+            let from = staged.as_ref().map_or(Dump::in_ram(&dump), Dump::Disk);
             let h = HotFile::open_existing(&HotKind::Tmpfs, &hot, was.len() as u64).unwrap();
             let touched = AtomicBool::new(false);
             let r = refill(h, from, own, nonzero(was), &touched).unwrap();
@@ -2020,7 +2146,7 @@ mod tests {
         assert!(!d.path().join("none").exists(), "nothing is created");
         let h = HotFile::open_existing(&HotKind::Tmpfs, &hot, 2 * PAGE).unwrap();
         let touched = AtomicBool::new(false);
-        let e = refill(h, Dump::Ram(&dump), None, 2 * PAGE, &touched).unwrap_err();
+        let e = refill(h, Dump::in_ram(&dump), None, 2 * PAGE, &touched).unwrap_err();
         assert!(e.to_string().contains("the dump"), "{e}");
         assert!(!touched.into_inner());
         assert!(dump.exists() && std::fs::read(&hot).unwrap() == mem(2, 0, |_| 1));
@@ -2030,9 +2156,9 @@ mod tests {
     fn a_dump_needs_the_space_it_takes() {
         let d = tempfile::tempdir().unwrap();
         dump_space(d.path(), 1).unwrap();
-        if free_bytes(d.path()).is_some() {
+        if let Some(room) = fs_space(d.path()) {
             // Never down to the last block: what else writes there keeps its room.
-            let all = free_bytes(d.path()).unwrap().saturating_sub(DUMP_HEADROOM / 2);
+            let all = room.free.saturating_sub(DUMP_HEADROOM / 2);
             let none = d.path().join("dump");
             let e = DiskDump::allocate(&none, all).unwrap_err();
             assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
@@ -2131,7 +2257,7 @@ garbage
         let src = d.path().join("mem2");
         std::fs::write(&src, &v).unwrap();
         let dst = d.path().join("huge/snp.mem");
-        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst).unwrap();
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::in_ram(&src), &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(std::fs::read(&dst).unwrap(), v);
         assert!(!src.exists());
@@ -2221,7 +2347,7 @@ garbage
         let h = HotFile::open_existing(&HotKind::Hugetlbfs, to, now.len() as u64).unwrap();
         let r = refill(
             h,
-            Dump::Ram(dump),
+            Dump::in_ram(dump),
             Some(&own),
             nonzero(&was),
             &AtomicBool::new(false),
@@ -2347,7 +2473,7 @@ garbage
         assert!(staged.exists());
         std::fs::remove_file(&staged).unwrap();
         let dst = store.hugetlb_hot("snp_TEST");
-        let r = install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst).unwrap();
+        let r = install(&env, &HotKind::Hugetlbfs, Dump::in_ram(&src), &dst).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (3 * PAGE, 2 * PAGE));
         assert_eq!(
             std::fs::read(&dst).unwrap(),
@@ -2366,7 +2492,7 @@ garbage
         assert!(resv() >= 1, "the unwritten page is reserved");
         std::fs::write(&src, &v).unwrap(); // `install` consumed it
         let dst2 = store.hugetlb_hot("snp_TEST2");
-        install(&env, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst2).unwrap();
+        install(&env, &HotKind::Hugetlbfs, Dump::in_ram(&src), &dst2).unwrap();
         for d in [&dst, &dst2] {
             std::fs::remove_file(d).unwrap();
             env.release(&HotKind::Hugetlbfs, v.len() as u64);
@@ -2403,6 +2529,39 @@ garbage
         v[3..13].fill(1);
         v[(5 * PAGE - 1) as usize] = 2;
         (p, v)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_gaps_are_what_was_not_written() {
+        assert_eq!(gaps(100, vec![]), [(0, 100)]);
+        assert_eq!(
+            gaps(100, vec![(60, 70), (0, 20), (20, 30), (65, 68)]),
+            [(30, 60), (70, 100)]
+        );
+        assert_eq!(gaps(100, vec![(0, 100)]), []);
+        assert_eq!(gaps(0, vec![]), []);
+    }
+
+    /// Without being told, APFS makes this one 256 MiB.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_on_disk_takes_only_the_room_of_what_it_holds() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let len = 256 << 20;
+        let mut h = HotFile::create(&HotKind::Disk, &d.path().join("h"), len).unwrap();
+        let data = vec![7; 64 << 10];
+        for at in (0..len).step_by(8 << 20) {
+            h.write_at(at, &data).unwrap();
+        }
+        let p = h.finish().unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        // SAFETY: an open file. (The unit tests' `fsync` does nothing.)
+        assert_eq!(unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&f)) }, 0);
+        let m = f.metadata().unwrap();
+        assert_eq!(m.len(), len);
+        assert!(m.blocks() * 512 < 4 << 20, "{} blocks", m.blocks());
     }
 
     #[cfg(unix)]
@@ -2462,7 +2621,7 @@ garbage
         assert_eq!((len, nz), (n * PAGE, want.len() as u64 * PAGE));
         // Byte for byte through the mapped writer (a regular file stands in for hugetlbfs).
         let dst = d.path().join("out/hot.mem");
-        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::Ram(&src), &dst);
+        let r = install(&PlainDirs, &HotKind::Hugetlbfs, Dump::in_ram(&src), &dst);
         #[cfg(target_os = "linux")]
         {
             let r = r.unwrap();
@@ -2795,19 +2954,49 @@ garbage
         let allocated = preallocate(&p, 3 * PAGE).unwrap();
         assert_eq!(
             std::fs::metadata(&p).unwrap().len(),
-            3 * PAGE,
-            "replaced, at its size"
+            ahead_len(3 * PAGE),
+            "replaced"
         );
         #[cfg(unix)]
         if allocated {
             use std::os::unix::fs::MetadataExt;
             assert!(std::fs::metadata(&p).unwrap().blocks() * 512 >= 3 * PAGE);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        assert!(allocated);
+        #[cfg(not(unix))]
         assert!(!allocated);
         assert!(std::fs::read(&p).unwrap().iter().all(|&b| b == 0));
         assert!(!preallocate(&d.path().join("empty"), 0).unwrap());
         assert!(preallocate(&d.path().join("no/such/dir/mem"), PAGE).is_err());
+    }
+
+    /// Where the dump goes to the store's disk, its space is what admits it.
+    #[cfg(unix)]
+    #[test]
+    fn a_dump_short_of_disk_space_has_idle_hot_tiers_evicted() {
+        let d = tempfile::tempdir().unwrap();
+        let env = SystemHot {
+            store: crate::store::Store::new(d.path(), &d.path().join("run")),
+            admit_ram: true,
+            evict: true,
+            lingering: false,
+        };
+        let to = StagingDir::beside(&HotKind::Disk, d.path());
+        let mut asked = 0;
+        let e = env
+            .stage_evicting(&to, 1 << 50, &mut |short| {
+                assert!(crate::snapshots::shortfall_mib(short).is_some_and(|m| m > 1 << 20));
+                asked += 1;
+                asked < 3
+            })
+            .unwrap_err();
+        assert_eq!(asked, 3, "until nothing more goes");
+        assert!(e.to_string().contains(DUMP_SPACE), "{e}");
+        assert!(!to.mem().exists());
+        // By itself it finds none to evict here.
+        assert!(env.stage(&to, 1 << 50).is_err());
+        assert!(env.stage(&to, PAGE).unwrap());
     }
 
     #[test]

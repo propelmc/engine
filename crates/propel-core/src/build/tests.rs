@@ -510,18 +510,18 @@ impl HotEnv for Pool {
     fn release(&self, kind: &HotKind, _: u64) {
         self.released.borrow_mut().push(kind.clone());
     }
-    fn stage(&self, _: &Path, _: u64) -> Result<bool> {
+    fn stage(&self, _: &crate::vm::StagingDir, _: u64) -> Result<bool> {
         self.allocates
             .get()
             .ok_or_else(|| no_room("the staging tmpfs", 0))
     }
     fn stage_ahead(
         &self,
-        path: &Path,
+        to: &crate::vm::StagingDir,
         bytes: u64,
         room: Option<snapshots::hot::Hold>,
     ) -> snapshots::hot::Staging {
-        let s = snapshots::hot::Staging::over(self.stage(path, bytes), room);
+        let s = snapshots::hot::Staging::over(self.stage(to, bytes), room);
         let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
         self.staged.borrow_mut().push((bytes >> 20, held));
         s
@@ -655,6 +655,7 @@ impl Fx {
                     modrinth: MODRINTH.into(),
                     ..Endpoints::default()
                 },
+                backend: propel_proto::api::BackendId::Firecracker,
             },
             hv: &self.hv,
             images: &self.images,
@@ -2729,12 +2730,13 @@ fn a_build_waits_for_room_for_each_vm_until_its_deadline() {
     fx.pool.refuse_room.set(true);
     *fx.admission.borrow_mut() = Some(BuildAdmission {
         gate: gate.clone(),
-        deadline: deadline(100),
+        // Long enough for a busy host to get to its first try.
+        deadline: deadline(1000),
     });
     let t = std::time::Instant::now();
     let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
     let e = r.unwrap_err();
-    assert!(t.elapsed() >= std::time::Duration::from_millis(100));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(900));
     let first = fx.pool.rooms.borrow()[0].iter().sum::<u64>();
     assert!(
         matches!(e, PropelError::CapacityExhausted { need, available: 0, .. } if need == first),

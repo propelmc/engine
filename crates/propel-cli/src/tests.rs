@@ -362,8 +362,9 @@ fn serve_plans_its_listeners_and_host_summary() {
     assert!(Cli::try_parse_from(["propel-engine", "serve", "--remote-push-hibernate"]).is_err());
     let l = crate::serve::listen_config(&ctx, &args(&["--http", "off"]), None).unwrap();
     assert_eq!((l.http, l.activation, l.idle_exit), (None, true, None));
+    assert_eq!(l.unix, ctx.run_dir.join("propel.sock"));
     let mut bad = args(&[]);
-    bad.listen = Host::Http("127.0.0.1:1".into());
+    bad.listen = Some(Host::Http("127.0.0.1:1".into()));
     assert_eq!(
         crate::serve::listen_config(&ctx, &bad, None).unwrap_err().code(),
         ErrorCode::InvalidArgument
@@ -468,9 +469,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     assert_eq!(crate::serve::headroom_short(&tf), Some((500, 1088)));
     // Not root (refused next anyway) or a daemon already running: nothing is touched.
     crate::serve::decide(&ctx(500, 2048, false), &args()).unwrap();
-    let running = propel_core::fsx::try_lock_file(&store.daemon_lock())
-        .unwrap()
-        .unwrap();
+    let running = store.try_claim().unwrap().unwrap();
     crate::serve::decide(&tight, &args()).unwrap();
     assert!(hot.exists());
     drop(running);
@@ -602,7 +601,7 @@ fn serve_defaults_enable_loopback_http_and_validate_flags() {
     use clap::Parser;
     let cli = Cli::try_parse_from(["propel-engine", "serve"]).unwrap();
     let Cmd::Serve(a) = cli.cmd else { panic!() };
-    assert_eq!(a.listen, Host::Unix("/run/propel/propel.sock".into()));
+    assert_eq!(a.listen, None, "the run directory's");
     assert_eq!(
         a.http,
         HttpListen::On("127.0.0.1:7171".parse().unwrap()),
@@ -669,10 +668,6 @@ fn hosts_parse_and_display() {
     }
     assert_eq!(parse_http("off").unwrap(), HttpListen::Off);
     assert!(parse_http("7171").is_err());
-    assert_eq!(
-        Host::daemon_socket(),
-        Host::Unix("/run/propel/propel.sock".into())
-    );
     // PROPEL_HOST is honoured (clap env) — checked through the parser directly.
     use clap::Parser;
     let cli = Cli::try_parse_from(["propel-engine", "--host", "unix:/tmp/a.sock", "version"]).unwrap();

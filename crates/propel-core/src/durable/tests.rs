@@ -61,9 +61,16 @@ fn env() -> Env {
     }
 }
 
+const UFFD: Option<MemoryBacking> = Some(MemoryBacking::Uffd4k);
+
 /// Hibernates `e.vol` at its current generation: a committed snapshot and the volume pointing
 /// at it, as a hibernate leaves them.
 fn hibernate(e: &Env) -> Manifest {
+    hibernate_as(e, None)
+}
+
+/// [`hibernate`], its memory kept as a hot tier of `kept`.
+fn hibernate_as(e: &Env, kept: Option<&HotKind>) -> Manifest {
     let lease = volume::acquire(&e.store, &e.vol.id).unwrap();
     let g = lease.advance("ins_01JQ9Z0000000000000000000A").unwrap();
     let v = lease.record().unwrap();
@@ -82,6 +89,8 @@ fn hibernate(e: &Env) -> Manifest {
     let staged = crate::staging::Staged::on_disk(&e.store, "hibernate-x", 4 << 20).unwrap();
     let mem = staged.dir().mem();
     let f = std::fs::OpenOptions::new().write(true).open(&mem).unwrap();
+    // (As the VM host does: on macOS the file made ahead is empty.)
+    f.set_len(4 << 20).unwrap();
     crate::fsx::write_all_at(&f, &[9], 3 << 20).unwrap();
     let files = crate::vm::SnapshotFiles {
         vmstate: vmstate.clone(),
@@ -89,14 +98,24 @@ fn hibernate(e: &Env) -> Manifest {
         pages_meta: None,
         create_ms: 1.0,
     };
-    crate::snapshots::commit_hibernate(
+    let report = crate::snapshots::commit_hibernate(
         &e.store,
         &mut m,
         &vmstate,
         staged.dump(&files),
         &crate::store::op_id(),
+        kept.map(|k| {
+            (
+                k,
+                &crate::snapshots::hot::PlainDirs as &dyn crate::snapshots::hot::HotEnv,
+            )
+        }),
     )
     .unwrap();
+    assert_eq!(
+        matches!(report, crate::snapshots::HibernateReport::Kept(n) if n == 2 << 20),
+        kept.is_some()
+    );
     assert_eq!(m.stats["staging"], "disk");
     assert_eq!(m.artifacts.mem.nonzero_bytes, 2 << 20);
     lease.sleep(&m.id).unwrap();
@@ -196,7 +215,7 @@ fn a_hibernate_waits_briefly_for_players_only_the_server_lists() {
 fn a_restore_pushes_past_the_metadata_version_its_snapshot_serves() {
     let e = env();
     let m = hibernate(&e);
-    let restore = WakePath::Restore(Box::new(m));
+    let restore = WakePath::Restore(Box::new(m), MemoryBacking::Uffd4k);
     assert_eq!(next_metadata_version(0, &restore), 6);
     assert_eq!(next_metadata_version(9, &restore), 10);
     assert_eq!(next_metadata_version(0, &WakePath::ColdBoot("x".into())), 1);
@@ -241,34 +260,67 @@ fn a_wake_restores_only_the_committed_eligible_snapshot() {
     let h = host();
     let cold = |p: WakePath| match p {
         WakePath::ColdBoot(why) => why,
-        WakePath::Restore(m) => panic!("restored {}", m.id),
+        WakePath::Restore(m, _) => panic!("restored {}", m.id),
     };
     // A fresh volume has nothing to restore.
-    let why = cold(wake_path(&e.store, &e.vol, InstanceState::Asleep, &h, true));
+    let why = cold(wake_path(&e.store, &e.vol, InstanceState::Asleep, &h, UFFD));
     assert!(why.contains("no committed"), "{why}");
     let m = hibernate(&e);
     let v = volume::load(&e.store, &e.vol.id).unwrap();
-    match wake_path(&e.store, &v, InstanceState::Asleep, &h, true) {
-        WakePath::Restore(r) => assert_eq!(r.id, m.id),
+    match wake_path(&e.store, &v, InstanceState::Asleep, &h, UFFD) {
+        WakePath::Restore(r, _) => assert_eq!(r.id, m.id),
         WakePath::ColdBoot(why) => panic!("{why}"),
     }
-    assert!(cold(wake_path(&e.store, &v, InstanceState::Stopped, &h, true)).contains("stopped"));
-    assert!(cold(wake_path(&e.store, &v, InstanceState::Asleep, &h, false)).contains("userfaultfd"));
+    assert!(cold(wake_path(&e.store, &v, InstanceState::Stopped, &h, UFFD)).contains("stopped"));
+    assert!(cold(wake_path(&e.store, &v, InstanceState::Asleep, &h, None)).contains("userfaultfd"));
     // Another host: ineligible.
     let mut other = h.clone();
     other.host_kernel.release = "other".into();
-    assert!(cold(wake_path(&e.store, &v, InstanceState::Asleep, &other, true)).contains("not eligible"));
+    assert!(cold(wake_path(&e.store, &v, InstanceState::Asleep, &other, UFFD)).contains("not eligible"));
     // The generation moved (a writer advanced it): stale, never restored.
     let lease = volume::acquire(&e.store, &e.vol.id).unwrap();
     lease.advance("ins_01JQ9Z0000000000000000000B").unwrap();
     drop(lease);
     let moved = volume::load(&e.store, &e.vol.id).unwrap();
-    let why = cold(wake_path(&e.store, &moved, InstanceState::Asleep, &h, true));
+    let why = cold(wake_path(&e.store, &moved, InstanceState::Asleep, &h, UFFD));
     assert!(why.contains("fingerprint.disk_generation"), "{why}");
     // A deleted snapshot falls back to a cold boot.
     std::fs::remove_dir_all(e.store.snapshot_dir(&m.id)).unwrap();
-    let why = cold(wake_path(&e.store, &v, InstanceState::Asleep, &h, true));
+    let why = cold(wake_path(&e.store, &v, InstanceState::Asleep, &h, UFFD));
     assert!(why.contains(&m.id), "{why}");
+}
+
+#[test]
+fn a_hibernate_may_keep_its_memory_on_disk_for_the_wake_to_map() {
+    assert_eq!(wake_backing(&HotKind::Disk, false), Some(MemoryBacking::File4k));
+    assert_eq!(wake_backing(&HotKind::Tmpfs, true), UFFD);
+    assert_eq!(wake_backing(&HotKind::Hugetlbfs, false), None);
+
+    let e = env();
+    let m = hibernate_as(&e, Some(&HotKind::Disk));
+    let hot = m.artifacts.mem.tiers.hot.as_ref().unwrap();
+    assert_eq!(hot.kind, HotKind::Disk);
+    assert_eq!(
+        std::path::Path::new(&hot.path),
+        e.store.hot_path(&HotKind::Disk, &m.id)
+    );
+    let mem = std::fs::read(&hot.path).unwrap();
+    assert_eq!((mem.len(), mem[3 << 20]), (4 << 20, 9));
+    // Its disk tier is a background job's; until then the wake has the hot file.
+    assert!(crate::snapshots::disk_pending(&m));
+    let v = volume::load(&e.store, &e.vol.id).unwrap();
+    let wake = || {
+        wake_path(
+            &e.store,
+            &v,
+            InstanceState::Asleep,
+            &host(),
+            Some(MemoryBacking::File4k),
+        )
+    };
+    assert!(matches!(wake(), WakePath::Restore(r, _) if r.id == m.id));
+    std::fs::remove_file(&hot.path).unwrap();
+    assert!(matches!(wake(), WakePath::ColdBoot(why) if why.contains("not eligible")));
 }
 
 #[test]

@@ -68,17 +68,29 @@ fn tokens_compare_in_constant_time_and_are_made_once() {
     let t = load_or_create_token(&p, None).unwrap();
     assert_eq!(t.len(), 64);
     assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+    let (_, mode) = modes(None);
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, mode);
     assert_eq!(load_or_create_token(&p, None).unwrap(), t, "kept");
-    // A world-readable token (copied in by hand) is kept but made 0640 again.
+    // A world-readable token (copied in by hand) is kept but made private again.
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(load_or_create_token(&p, None).unwrap(), t);
-    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, mode);
     // An empty file gets a new token; an unreadable one is an error.
     std::fs::write(&p, "\n").unwrap();
     assert_ne!(load_or_create_token(&p, None).unwrap(), t);
     let dir_as_file = d.path().join("lib");
     assert!(load_or_create_token(&dir_as_file, None).is_err());
+}
+
+#[test]
+fn a_daemon_is_its_users_alone_unless_a_group_shares_it() {
+    assert_eq!(modes(Some(1)), (0o660, 0o640));
+    let alone = if crate::is_root() {
+        (0o660, 0o640)
+    } else {
+        (0o600, 0o600)
+    };
+    assert_eq!(modes(None), alone);
 }
 
 #[test]
@@ -88,7 +100,10 @@ fn the_unix_socket_replaces_a_stale_file_but_never_a_live_daemon() {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(&p, "stale").unwrap();
     let l = bind_unix(&p, None).unwrap();
-    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o660);
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        modes(None).0
+    );
     assert_eq!(
         family(std::os::fd::AsRawFd::as_raw_fd(&l)),
         Some(libc::AF_UNIX as libc::sa_family_t)
@@ -252,6 +267,133 @@ fn an_idle_daemon_exits_by_itself_but_not_while_busy() {
         ["shutdown"],
         "shut down once, before returning"
     );
+}
+
+#[test]
+fn an_unused_daemon_that_is_asked_at_the_last_moment_stays() {
+    let d = tempfile::tempdir().unwrap();
+    let sock = d.path().join("propel.sock");
+    let _l = bind_unix(&sock, None).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ends = |unused: bool| {
+        rt.block_on(async {
+            tokio::join!(nobody_came(&sock, || unused), async {
+                tokio::time::sleep(LAST_CALL / 5).await;
+                assert!(!sock.exists(), "a new command must not find it");
+            })
+            .0
+        })
+    };
+    assert!(!ends(false));
+    std::os::unix::net::UnixStream::connect(&sock).expect("back");
+    assert!(ends(true));
+    unbind(&sock);
+    assert_eq!(
+        std::fs::read_dir(d.path()).unwrap().count(),
+        0,
+        "nothing left behind"
+    );
+}
+
+/// It is asked by a command of another build, or an uninstall: only the daemon knows whether it is unused.
+#[test]
+fn a_daemon_that_is_asked_to_ends_if_it_is_unused() {
+    let run = |fake: Arc<FakeBackend>, idle_exit| {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = ListenConfig {
+            unix: d.path().join("propel.sock"),
+            http: None,
+            token_path: d.path().join("api-token"),
+            group: None,
+            idle_exit,
+            activation: false,
+        };
+        let asked = Arc::new(Notify::new());
+        let (told, c) = (asked.clone(), cfg.clone());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let told = || Told {
+                stop: std::future::pending(),
+                end_if_unused: told,
+            };
+            run_told(fake, &c, told, move |_| ready_tx.send(()).unwrap())
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        (d, cfg.unix, asked, thread)
+    };
+    for idle_exit in [None, Some(Duration::from_secs(600))] {
+        let fake = FakeBackend::new();
+        fake.state().prepares_in_flight = 1;
+        let (_d, sock, asked, thread) = run(fake.clone(), idle_exit);
+        asked.notify_one();
+        std::thread::sleep(END_IF_UNUSED_WITHIN + Duration::from_millis(100));
+        assert!(!thread.is_finished() && sock.exists(), "a build runs");
+        // Asked and answered: it doesn't end later, when it would be unused.
+        fake.state().prepares_in_flight = 0;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!thread.is_finished());
+        // An answer that is only just over is no use.
+        let (_, code) = curl(&["--unix-socket", sock.to_str().unwrap(), "http://p/v1/health"]);
+        assert_eq!(code, 200);
+        asked.notify_one();
+        assert_eq!(
+            thread.join().unwrap().unwrap(),
+            ExitReason::Signal,
+            "no power-off"
+        );
+        assert!(!sock.exists());
+        assert_eq!(fake.state().calls.last().unwrap(), "shutdown");
+    }
+}
+
+/// Told to end, it is gone for whoever comes, and answers who was there before.
+#[test]
+fn a_daemon_takes_its_socket_away_before_it_stops_listening() {
+    use std::io::{Read as _, Write as _};
+    let fake = FakeBackend::new();
+    let d = start(fake.clone(), None);
+    let mut early = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+    let sock = d.sock.clone();
+    let ended = std::thread::spawn(move || d.stop());
+    while sock.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    early
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    early.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(!fake.state().calls.contains(&"shutdown".to_owned()));
+    assert_eq!(ended.join().unwrap().unwrap(), ExitReason::Signal);
+}
+
+#[test]
+fn a_server_that_wakes_as_an_unused_daemon_ends_keeps_it() {
+    let fake = FakeBackend::new();
+    let d = start(fake.clone(), Some(Duration::from_millis(1)));
+    let away = put_away(&d.sock);
+    while !away.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // No request: a player's join, which only the backend knows of.
+    fake.state().prepares_in_flight = 1;
+    while away.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(d.running() && d.sock.exists());
+    assert!(!fake.state().calls.contains(&"shutdown".to_owned()));
+    // Told to end in the middle of that, it leaves nothing either.
+    fake.state().prepares_in_flight = 0;
+    while !away.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sock = d.sock.clone();
+    let _ = d.stop().unwrap();
+    assert!(!sock.exists() && !away.exists());
 }
 
 #[test]

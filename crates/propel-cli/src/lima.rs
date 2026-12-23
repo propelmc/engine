@@ -378,7 +378,10 @@ impl Bridge {
     pub fn new(home: &Path, limactl: Arc<dyn Limactl>, payload: Payload, build_id: &str) -> Bridge {
         let lima_home = home.join("lima");
         Bridge {
-            socket: lima_home.join(VM).join("sock").join("propel.sock"),
+            socket: lima_home
+                .join(VM)
+                .join("sock")
+                .join(propel_core::daemon::listen::SOCKET_FILE),
             home: home.to_path_buf(),
             lima_home,
             limactl,

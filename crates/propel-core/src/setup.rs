@@ -1929,4 +1929,13 @@ mod tests {
             PathBuf::from("/etc/group")
         );
     }
+
+    #[test]
+    fn the_units_socket_is_the_default_run_dirs() {
+        let file = Path::new("/").join(RUNTIME_DIR);
+        assert_eq!(
+            Path::new(DAEMON_SOCKET),
+            file.join(crate::daemon::listen::SOCKET_FILE)
+        );
+    }
 }

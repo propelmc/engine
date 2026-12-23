@@ -583,7 +583,8 @@ impl Groups {
     /// `POST /v1/networks`. `resolve` turns a member's `instance` argument into a running
     /// instance's id. Refused: a bad or taken name, fewer than one proxy and one backend, an
     /// instance twice or already in another network, a backend without a `service` (or two with
-    /// one), a proxy with one. The rules of members that are ready go up before it returns.
+    /// one), a proxy with one. The rules of members that are ready go up before it returns. Asked
+    /// only where instances have a network namespace each (`features::NETWORKS`).
     pub fn create(
         &self,
         req: &CreateNetworkRequest,
@@ -769,7 +770,9 @@ impl Groups {
     pub fn clear(&self) {
         let mut st = self.lock();
         *st = State::default();
-        self.mgr().flush_host();
+        if self.net.plumbed() {
+            self.mgr().flush_host();
+        }
     }
 }
 

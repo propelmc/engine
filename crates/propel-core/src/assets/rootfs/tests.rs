@@ -413,7 +413,12 @@ fn sizing_and_uuid() {
     assert_ne!(u, uuid_for(&Digest::of(b"other")));
     assert_eq!(&u[14..15], "8", "version 8");
     assert!("89ab".contains(&u[19..20]), "RFC 4122 variant");
-    let args = mke2fs_args(Path::new("/b/root"), Path::new("/r/x.ext4"), &h, 612);
+    let args = crate::tool::mke2fs_args(
+        &mke2fs_options(&h),
+        Path::new("/b/root"),
+        Path::new("/r/x.ext4"),
+        612,
+    );
     assert_eq!(args[..8], *MKE2FS_FLAGS);
     assert_eq!(args[8..10], ["-U", &u]);
     assert!(args.contains(&format!("root_owner=0:0,hash_seed={u}")));

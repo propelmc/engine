@@ -1,0 +1,576 @@
+//! A VM on Linux (root): Firecracker with KVM, or a gVisor sandbox (`runsc`). `fc-spawner` starts
+//! either one in the instance directory; Firecracker then takes its orders over its API socket.
+
+use super::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, fresh_logs, restore_failure, snapshot_timeout};
+use crate::boot::{boot_failure, ms, stop_requested};
+use crate::fc::api::FcApi;
+use crate::fc::cgroup::{self, InstanceCgroup};
+use crate::fc::config::{self, BootConfig};
+use crate::fc::spawner::{SpawnSpec as Fork, Spawner};
+use crate::gvisor::host::Sandbox;
+use crate::gvisor::{GvisorBoot, SandboxSpec};
+use crate::instance::{
+    GvisorRestore, ID_PREFIX, Reservation, SpawnSpec, anon_bytes, hugetlb_anon_pages, load_body,
+    sandbox_bytes, sandbox_cgroup,
+};
+use crate::net::slots::Slot;
+use crate::pagesource::{ChunkSource, MappedFile, PageSource};
+use crate::uffd::linux::UffdServer;
+use crate::vm::{SnapshotFiles, StagingDir};
+use crate::{PropelError, Result};
+use propel_proto::api::{MemoryBacking, UffdStats};
+use std::fs::File;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const CGROUP_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a restoring sandbox's control port is tried.
+const GVISOR_CONTROL_RETRY: Duration = Duration::from_millis(2);
+
+/// Whether `pid` is running (not gone, not a zombie).
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(')')
+                .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
+
+/// A VM and what is its own. Dropped, it is killed and reaped, then its UFFD handler goes (nothing
+/// faults any more), its sandbox's host side, its cgroup, and the spawner thread last: a VM dies
+/// with the thread that forked it.
+#[derive(Debug)]
+pub struct Vm {
+    pid: u32,
+    dir: PathBuf,
+    slot: Slot,
+    child: Option<Child>,
+    uffd: Option<UffdServer>,
+    /// A gVisor sandbox's host side (its netns, state, image dir).
+    sandbox: Option<Sandbox>,
+    cgroup: Option<InstanceCgroup>,
+    spawner: Option<Spawner>,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.stop();
+        self.uffd.take();
+        self.sandbox.take();
+        if let Some(cg) = self.cgroup.take() {
+            let _ = cg.destroy(CGROUP_DESTROY_TIMEOUT);
+        }
+        self.spawner.take();
+    }
+}
+
+impl Vm {
+    /// Its logs and its cgroup, which is optional (§3.2): without a writable cgroup2 hierarchy the
+    /// VM runs without one ([`Vm::cgroup`]).
+    fn new(p: &Place<'_>) -> Result<(Vm, File)> {
+        let (_, serial) = fresh_logs(p.dir)?;
+        let cgroup = match p.cgroup {
+            true => InstanceCgroup::create(Path::new(cgroup::CGROUP_ROOT), p.id).ok(),
+            false => None,
+        };
+        let vm = Vm {
+            pid: 0,
+            dir: p.dir.to_path_buf(),
+            slot: *p.slot,
+            child: None,
+            uffd: None,
+            sandbox: None,
+            cgroup,
+            spawner: None,
+        };
+        Ok((vm, serial))
+    }
+
+    /// Starts `exe` and tells `started` its pid.
+    fn fork(
+        &mut self,
+        exe: &Path,
+        args: Vec<String>,
+        netns: Option<PathBuf>,
+        serial: File,
+        started: &mut dyn FnMut(u32),
+    ) -> Result<()> {
+        let spawner = Spawner::start().map_err(|e| PropelError::Internal(format!("fc-spawner: {e}")))?;
+        let child = spawner
+            .spawn(Fork {
+                exe: exe.to_path_buf(),
+                args,
+                cwd: self.dir.clone(),
+                netns,
+                cgroup: self.cgroup(),
+                output: Some(serial),
+            })
+            .map_err(|e| PropelError::Internal(format!("spawn {}: {e}", self.name())))?;
+        self.pid = child.id();
+        self.spawner = Some(spawner);
+        self.child = Some(child);
+        started(self.pid);
+        Ok(())
+    }
+
+    /// Starts Firecracker and waits until it takes orders, which it says it doesn't (`Err`'s
+    /// message) once it is gone or a stop was requested.
+    fn firecracker(
+        &mut self,
+        p: &Place<'_>,
+        serial: File,
+        started: &mut dyn FnMut(u32),
+    ) -> Result<std::result::Result<Duration, String>> {
+        self.fork(
+            p.program,
+            config::args(),
+            Some(p.slot.netns_path()),
+            serial,
+            started,
+        )?;
+        Ok(self
+            .api(API_TIMEOUT)
+            .wait_listening(API_TIMEOUT, || self.running() && !stop_requested()))
+    }
+
+    fn api(&self, timeout: Duration) -> FcApi {
+        FcApi::new(&self.dir.join(config::API_SOCK), timeout)
+    }
+
+    /// Boots `cfg`, in a gVisor sandbox instead of a Firecracker VM with `gvisor`; its guest is
+    /// up once it answers. `started` hears its pid.
+    pub fn boot(
+        p: &Place<'_>,
+        cfg: &BootConfig,
+        gvisor: Option<&GvisorBoot>,
+        started: &mut dyn FnMut(u32),
+    ) -> Result<(Vm, Started)> {
+        let (mut vm, serial) = Vm::new(p)?;
+        if let Some(g) = gvisor {
+            // `runsc run` in the foreground: the sandbox is up once its guest answers.
+            let sb = SandboxSpec {
+                cgroup: vm.cgroup(),
+                ..g.sandbox(p, cfg)
+            };
+            vm.sandbox = Some(Sandbox::prepare(&g.runsc, &sb, p.slot)?);
+            let at = Instant::now();
+            vm.fork(&g.runsc, sb.run_args(), None, serial, started)?;
+            return Ok((
+                vm,
+                Started {
+                    spawn: Duration::ZERO,
+                    configure: Duration::ZERO,
+                    run: Duration::ZERO,
+                    at,
+                },
+            ));
+        }
+        let spawn = vm.firecracker(p, serial, started)?.map_err(|m| {
+            // A stop, or a VM that died, explains the wait's end better than the wait itself.
+            vm.check("before the boot", &[])
+                .err()
+                .unwrap_or_else(|| boot_failure(m, p.dir, &[]))
+        })?;
+        let api = vm.api(API_TIMEOUT);
+        let put = |c: &config::Call| {
+            api.put(c.path, &c.body)
+                .map_err(|e| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
+        };
+        let calls = cfg.calls();
+        let (start, configure) = calls.split_last().expect("calls end with InstanceStart");
+        let t = Instant::now();
+        configure.iter().try_for_each(put)?;
+        let configure = t.elapsed();
+        let at = Instant::now();
+        put(start)?;
+        let run = at.elapsed();
+        Ok((
+            vm,
+            Started {
+                spawn,
+                configure,
+                run,
+                at,
+            },
+        ))
+    }
+
+    /// Restores `spec`, up to the point where its guest runs again. `started` hears its pid.
+    pub fn restore(p: &Place<'_>, spec: &SpawnSpec, started: &mut dyn FnMut(u32)) -> Result<(Vm, Started)> {
+        let (mut vm, serial) = Vm::new(p)?;
+        if let Some(g) = &spec.gvisor {
+            return vm.restore_gvisor(p, spec, g, serial, started);
+        }
+        if spec.memory_backing == MemoryBacking::Uffd4k {
+            // A durable wake pages its memory straight out of the disk tier's chunks: nothing of an
+            // asleep instance stays in RAM.
+            // A lazy remote restore's source was opened before the fork (`spec.pages`).
+            let source: Arc<dyn PageSource> = match (&spec.pages, &spec.chunks) {
+                (Some(p), _) => p.source.clone(),
+                (None, Some(chunks)) => Arc::new(ChunkSource::open(chunks)?),
+                (None, None) => Arc::new(MappedFile::open(&spec.hot)?),
+            };
+            vm.uffd = Some(UffdServer::start(
+                &p.dir.join(crate::uffd::SOCKET),
+                source,
+                API_TIMEOUT + LOAD_TIMEOUT,
+            )?);
+        }
+        let spawn = vm.firecracker(p, serial, started)?.map_err(|m| {
+            vm.check_restoring("before the snapshot load")
+                .err()
+                .unwrap_or_else(|| restore_failure(m, p.dir))
+        })?;
+        let at = Instant::now();
+        vm.api(LOAD_TIMEOUT)
+            .put(
+                "/snapshot/load",
+                &load_body(&spec.vmstate, spec.memory_backing, &spec.hot),
+            )
+            // Firecracker touches guest memory while it loads (device state): a remote chunk that
+            // couldn't be fetched fails the load, and is the reason, not the load's EAGAIN.
+            .map_err(|e| {
+                vm.cause()
+                    .unwrap_or_else(|| restore_failure(e.to_string(), p.dir))
+            })?;
+        let run = at.elapsed();
+        vm.check_restoring("during the snapshot load")?;
+        Ok((
+            vm,
+            Started {
+                spawn,
+                configure: Duration::ZERO,
+                run,
+                at,
+            },
+        ))
+    }
+
+    /// [`Vm::restore`] on gVisor: the sandbox netns rebuilt, the restore's image dir (hard links
+    /// into the hot tier), then `runsc restore --background=false` in the foreground; it is
+    /// restored once its guest's control port answers (every page is loaded by then).
+    fn restore_gvisor(
+        mut self,
+        p: &Place<'_>,
+        spec: &SpawnSpec,
+        g: &GvisorRestore,
+        serial: File,
+        started: &mut dyn FnMut(u32),
+    ) -> Result<(Vm, Started)> {
+        let sb = SandboxSpec {
+            id: p.id.to_owned(),
+            dir: p.dir.to_path_buf(),
+            root: g.root.clone(),
+            server_bind: None,
+            mode: propel_proto::guest::GuestMode::Run,
+            vcpus: g.vcpus,
+            mem_mib: spec.mem_mib,
+            run_mib: g.run_mib,
+            tmp_mib: g.tmp_mib,
+            slot: p.slot.n,
+            cgroup: self.cgroup(),
+        };
+        let mut sandbox = Sandbox::prepare(&g.runsc, &sb, p.slot)?;
+        sandbox.image = Some(g.image_dir.clone());
+        self.sandbox = Some(sandbox);
+        crate::gvisor::host::restore_image(&g.image_dir, &spec.vmstate, &g.pages_meta, &spec.hot)?;
+        let at = Instant::now();
+        self.fork(&g.runsc, sb.restore_args(&g.image_dir), None, serial, started)?;
+        let up = crate::vsock::connect_with(
+            &p.dir.join(config::VSOCK_UDS),
+            propel_proto::vsock::CONTROL_PORT,
+            API_TIMEOUT + LOAD_TIMEOUT,
+            GVISOR_CONTROL_RETRY,
+            || self.check_restoring("during the restore"),
+        )
+        .map_err(|e| match e {
+            PropelError::Timeout { .. } => {
+                restore_failure(format!("the restored guest never answered: {e}"), p.dir)
+            }
+            other => other,
+        })?;
+        drop(up);
+        Ok((self, Started::at_once(at)))
+    }
+
+    /// Its program's name, for messages.
+    pub fn name(&self) -> &'static str {
+        match self.sandbox {
+            Some(_) => "runsc",
+            None => "firecracker",
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Where the host reaches the guest's `port`, past the forwarder.
+    pub fn direct(&self, port: u16) -> SocketAddr {
+        self.slot.direct(port).into()
+    }
+
+    pub fn cgroup(&self) -> Option<PathBuf> {
+        self.cgroup.as_ref().map(|c| c.path.clone())
+    }
+
+    pub(super) fn running(&self) -> bool {
+        running(self.pid)
+    }
+
+    /// `None` while it runs, else how it ended.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.as_mut()?.try_wait().ok().flatten()
+    }
+
+    /// Why its memory can't be served any more, if so.
+    pub fn failed(&self) -> Option<String> {
+        self.uffd.as_ref()?.failed()
+    }
+
+    /// The page source's `remote_fetch_failed` behind that: it names the chunk, which explains the
+    /// VM's end better than the handler's stop.
+    pub fn cause(&self) -> Option<PropelError> {
+        self.uffd
+            .as_ref()?
+            .cause()
+            .filter(|e| e.code() == propel_proto::ErrorCode::RemoteFetchFailed)
+    }
+
+    /// How many of its page faults were served from its snapshot so far. `None`: nothing serves
+    /// them but the kernel.
+    pub fn demand_faults(&self) -> Option<u64> {
+        self.uffd.as_ref().map(UffdServer::demand_faults)
+    }
+
+    /// Where its memory came from so far; `login`: when its first player joined.
+    pub fn stats(&self, login: Option<Instant>) -> Option<UffdStats> {
+        self.uffd.as_ref().map(|u| u.stats(login))
+    }
+
+    /// Stops its CPUs, for good.
+    pub fn pause(&self) -> Result<()> {
+        match &self.sandbox {
+            Some(sb) => sb.pause(),
+            None => self
+                .api(API_TIMEOUT)
+                .pause()
+                .map_err(|e| PropelError::Internal(e.to_string())),
+        }
+    }
+
+    /// Writes the paused VM's full snapshot into `dst`: Firecracker's `snapshot/create`, or
+    /// `runsc checkpoint` (`checkpoint.img` as the vmstate, `pages.img` as the memory).
+    pub fn snapshot(&self, dst: &StagingDir, mem_mib: u32) -> Result<SnapshotFiles> {
+        let t = Instant::now();
+        let timeout = snapshot_timeout(mem_mib, dst.is_on_disk());
+        if let Some(sb) = &self.sandbox {
+            // Like Firecracker's snapshot/create: the whole memory is written.
+            sb.checkpoint(dst.path(), timeout)?;
+            let (vmstate, mem, meta) = crate::gvisor::host::checkpoint_files(dst.path());
+            return Ok(SnapshotFiles {
+                vmstate,
+                mem,
+                pages_meta: Some(meta),
+                create_ms: ms(t.elapsed()),
+            });
+        }
+        // A dump to disk takes long enough that a kill or the daemon's shutdown must not wait for it.
+        let stop = || dst.is_on_disk() && stop_requested();
+        self.api(timeout)
+            .put_unless("/snapshot/create", &config::snapshot_body(dst), &stop)
+            .map_err(|e| PropelError::Internal(format!("snapshot/create: {e}")))?;
+        Ok(SnapshotFiles {
+            vmstate: dst.vmstate(),
+            mem: dst.mem(),
+            pages_meta: None,
+            create_ms: ms(t.elapsed()),
+        })
+    }
+
+    /// SIGKILLs and reaps it; how it ended (`None`: it already was).
+    pub fn stop(&mut self) -> Option<ExitStatus> {
+        let mut c = self.child.take()?;
+        let _ = c.kill();
+        c.wait().ok()
+    }
+}
+
+// ---- what a previous daemon left --------------------------------------------------------------
+
+/// The process names an instance's VMM runs as: Firecracker, or the foreground `runsc` whose
+/// sandbox and gofer die with it (PDEATHSIG).
+const VMM_COMMS: [&str; 2] = ["firecracker", "runsc"];
+
+fn is_vmm(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| VMM_COMMS.contains(&c.trim()))
+}
+
+/// Whether `pid` is a Firecracker (or `runsc`) running in `dir` (its cwd), not a recycled pid —
+/// possibly another instance's.
+fn is_firecracker_of(pid: u32, dir: &Path) -> bool {
+    running(pid) && is_vmm(pid) && std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir)
+}
+
+/// Every process named `firecracker` (or `runsc`) whose cwd is under `root` (reconcile: a
+/// previous daemon's VMs or sandboxes that outlived it, their cgroup gone or never made).
+fn stray_firecrackers(root: &Path) -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| {
+            is_vmm(pid)
+                && std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(root))
+        })
+        .collect()
+}
+
+/// The program that runs this daemon's VMs, of `program`: that itself.
+pub fn settle(program: &Path, _: &Path) -> Result<PathBuf> {
+    Ok(program.to_path_buf())
+}
+
+/// Whether anything a previous daemon ran still does: in an instance cgroup, or in a directory
+/// under `instances`.
+pub fn any_left(instances: &Path) -> bool {
+    let mut cgroups = cgroup::leftovers(Path::new(cgroup::CGROUP_ROOT)).into_iter();
+    cgroups.any(|c| !c.procs().is_empty()) || !stray_firecrackers(instances).is_empty()
+}
+
+/// Kills whatever runs in an instance cgroup, a VM whose directory is already gone included; how
+/// many processes that were.
+pub fn end_known() -> u32 {
+    cgroup::leftovers(Path::new(cgroup::CGROUP_ROOT))
+        .iter()
+        .map(end_cgroup)
+        .sum()
+}
+
+fn end_cgroup(c: &InstanceCgroup) -> u32 {
+    let n = u32::try_from(c.procs().len()).unwrap_or(u32::MAX);
+    let _ = c.destroy(CGROUP_DESTROY_TIMEOUT);
+    n
+}
+
+/// Kills every VM running in a directory under `instances`; how many that were.
+pub fn end_strays(instances: &Path) -> u32 {
+    stray_firecrackers(instances).into_iter().map(end_pid).sum()
+}
+
+fn end_pid(pid: u32) -> u32 {
+    // SAFETY: SIGKILL to a Firecracker (or `runsc`) running in an instance directory.
+    unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+    1
+}
+
+/// Kills what instance dir `dir`, whose owner died, still runs (PDEATHSIG normally got it): `pid`,
+/// if that is still its VM, and its cgroup. How many processes that were.
+pub fn end_of(dir: &Path, pid: Option<u32>) -> u32 {
+    let own = pid.filter(|&p| is_firecracker_of(p, dir)).map_or(0, end_pid);
+    let id = dir.file_name().and_then(|n| n.to_str());
+    let cg = id
+        .filter(|n| n.starts_with(ID_PREFIX))
+        .map(|id| InstanceCgroup::of(Path::new(cgroup::CGROUP_ROOT), id))
+        .filter(|cg| cg.path.is_dir());
+    own + cg.map_or(0, |c| end_cgroup(&c))
+}
+
+// ---- memory -----------------------------------------------------------------------------------
+
+/// What a live instance's Firecracker has consumed of its reservation so far: copy-on-write
+/// hugepages, or anonymous bytes (a sandbox's: its own cgroup's anon and shmem). 0 when unknown (no
+/// pid yet, or `/proc` unreadable), which only ever over-reserves.
+pub fn consumed(r: &Reservation) -> u64 {
+    match *r {
+        Reservation::Hugepages { fc_pid: Some(p), .. } => {
+            std::fs::read_to_string(format!("/proc/{p}/numa_maps"))
+                .map(|s| hugetlb_anon_pages(&s))
+                .unwrap_or(0)
+        }
+        Reservation::Ram { fc_pid: Some(p), .. } => {
+            std::fs::read_to_string(format!("/proc/{p}/smaps_rollup"))
+                .map(|s| anon_bytes(&s))
+                .unwrap_or(0)
+        }
+        Reservation::Sandbox { pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/cgroup"))
+            .ok()
+            .and_then(|c| {
+                let cg = sandbox_cgroup(&c)?;
+                std::fs::read_to_string(Path::new(cgroup::CGROUP_ROOT).join(cg).join("memory.stat")).ok()
+            })
+            .map_or(0, |s| sandbox_bytes(&s)),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_tells_live_from_gone_and_zombie() {
+        assert!(running(std::process::id()));
+        assert!(!running(u32::MAX));
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        // Unreaped: a zombie once it exits.
+        let t = Instant::now();
+        while running(pid) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.wait().unwrap();
+        assert!(!running(pid));
+    }
+
+    #[test]
+    fn only_an_instances_own_firecracker_is_killed_by_pid() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(
+            !is_firecracker_of(std::process::id(), d.path()),
+            "not named firecracker"
+        );
+        assert!(!is_firecracker_of(u32::MAX, d.path()));
+        assert!(stray_firecrackers(d.path()).is_empty());
+        assert!(!is_vmm(std::process::id()) && !is_vmm(u32::MAX));
+    }
+
+    /// A `runsc` running in an instance dir is the instance's: a script of that name (its comm)
+    /// blocked on its stdin stands in for one.
+    #[test]
+    fn a_runsc_in_an_instance_dir_is_found_and_matched() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("runsc");
+        crate::testkit::write_exe(&bin, "#!/bin/sh\nread -r _ || :\n");
+        let dir = d.path().join("ins");
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = std::process::Command::new(&bin)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // `spawn` returns as the exec closes its files, just before the kernel renames the process.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !is_vmm(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(is_vmm(pid));
+        assert!(is_firecracker_of(pid, &dir));
+        assert!(!is_firecracker_of(pid, d.path()), "another instance's dir");
+        assert_eq!(stray_firecrackers(d.path()), vec![pid]);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}

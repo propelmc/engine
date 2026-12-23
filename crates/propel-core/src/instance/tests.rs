@@ -35,7 +35,7 @@ fn spec() -> SpawnSpec {
         owner: None,
         snapshot: "snp_X".into(),
         snapshot_name: Some("lobby".into()),
-        firecracker: "/fc".into(),
+        program: "/fc".into(),
         vmstate: "/v".into(),
         hot: "/h".into(),
         memory_backing: MemoryBacking::Uffd4k,
@@ -56,12 +56,33 @@ fn spec() -> SpawnSpec {
         run_dir: "/run/propel".into(),
         cgroup: true,
         chunks: None,
+        drives: Vec::new(),
         volume_disk: None,
         keep_slot: false,
         metadata: None,
         metadata_version: 1,
         pages: None,
         gvisor: None,
+    }
+}
+
+#[test]
+fn a_restored_guest_gets_its_root_filesystem_then_its_server_or_volume() {
+    let mut a = crate::manifest::tests::sample().artifacts;
+    let drive = |path: &str, read_only| Drive {
+        path: path.into(),
+        read_only,
+    };
+    let of = |role: &str| {
+        let i = a.images.iter().find(|i| i.role.as_str() == role).unwrap();
+        drive(&i.path, true)
+    };
+    let (rootfs, server) = (of("rootfs"), of("server"));
+    // In the guest's order whatever the manifest's.
+    for _ in 0..2 {
+        assert_eq!(drives(&a, false), [rootfs.clone(), server.clone()]);
+        assert_eq!(drives(&a, true), [rootfs.clone(), drive("vol.ext4", false)]);
+        a.images.reverse();
     }
 }
 
@@ -447,10 +468,10 @@ fn rm_force_kills_running_instances_but_not_spawns_in_flight() {
 #[test]
 fn a_volumes_cold_boot_never_holds_its_template() {
     let snp = "snp_01JQ7Z0000000000000000000A";
-    let vol = |backing| {
+    let vol = |cold_boot| {
         let mut r = record(A, None, InstanceState::Ready);
         r.instance.volume = Some("vol_01JQ7Z0000000000000000000A".into());
-        r.instance.memory_backing = backing;
+        r.cold_boot = cold_boot;
         Listed {
             id: A.to_owned(),
             dir: PathBuf::from("/x"),
@@ -458,11 +479,11 @@ fn a_volumes_cold_boot_never_holds_its_template() {
             live: true,
         }
     };
-    let cold = [vol(propel_proto::api::MemoryBacking::File4k)];
+    let cold = [vol(true)];
     assert_eq!(dependents_in(&cold, snp).count(), 0);
     assert!(force_victims(&cold, snp).is_empty());
     // A restore from its hibernate snapshot reads it.
-    let restored = [vol(propel_proto::api::MemoryBacking::Uffd4k)];
+    let restored = [vol(false)];
     assert_eq!(force_victims(&restored, snp), [A]);
 }
 
@@ -679,8 +700,11 @@ fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
         sandbox_cgroup(&own),
         Some(format!("propel/instances/{id}").as_str())
     );
-    let build = "0::/propel/instances/bld-01JAAAAAAA\n";
-    assert_eq!(sandbox_cgroup(build), Some("propel/instances/bld-01JAAAAAAA"));
+    let build = "0::/propel/instances/bld-01JQ7Z0000000000000000000A\n";
+    assert_eq!(
+        sandbox_cgroup(build),
+        Some("propel/instances/bld-01JQ7Z0000000000000000000A")
+    );
     assert_eq!(sandbox_cgroup("0::/system.slice/propel.service\n"), None);
     assert_eq!(sandbox_cgroup("0::/\n"), None);
     // Its anon and shmem (the memfd), never its page cache.
@@ -699,8 +723,8 @@ fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
 fn a_gvisor_spawn_spec_records_its_backend() {
     use propel_proto::api::BackendId;
     let mut s = spec();
-    assert_eq!(s.backend(), BackendId::Firecracker);
-    assert_eq!(initial_record(&s).instance.backend, BackendId::Firecracker);
+    assert_eq!(s.backend(), crate::vm::MICROVMS);
+    assert_eq!(initial_record(&s).instance.backend, crate::vm::MICROVMS);
     s.memory_backing = MemoryBacking::Memfd;
     s.gvisor = Some(GvisorRestore {
         runsc: "/r/runsc".into(),

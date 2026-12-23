@@ -293,7 +293,12 @@ fn without_setup_it_is_daemon_unreachable() {
         assert_eq!(r.code, 3, "{args:?}: {}", r.err);
         let e = r.error().error;
         assert_eq!(e.code, ErrorCode::DaemonUnreachable);
-        assert!(e.message.contains("sudo propel-engine setup"), "{}", e.message);
+        let fix = if cfg!(target_os = "macos") {
+            "`propel-engine setup`"
+        } else {
+            "sudo propel-engine setup"
+        };
+        assert!(e.message.contains(fix), "{}", e.message);
     }
     // A socket that can't be reached for another reason than nothing listening (here a path
     // too long for a socket address) is reported, not hidden.

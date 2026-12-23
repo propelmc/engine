@@ -419,3 +419,26 @@ fn a_renewed_blob_is_as_young_as_a_fresh_upload() {
     // One that isn't there: nothing to do.
     s.renew_blob(&Sha256Hex([5; 32]));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_run_directory_must_leave_room_for_its_sockets() {
+    // As deep as it may be, a server's socket can be made in it, and one byte deeper it can't.
+    let d = tempfile::tempdir_in("/tmp").unwrap();
+    let deep = |n: usize| d.path().join("r".repeat(n));
+    let most = (1..200)
+        .take_while(|n| run_dir_fits(&deep(*n)).is_ok())
+        .last()
+        .unwrap();
+    for (n, fits) in [(most, true), (most + 1, false)] {
+        let sock = longest_socket(&deep(n));
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        assert_eq!(std::os::unix::net::UnixListener::bind(&sock).is_ok(), fits, "{n}");
+    }
+    let e = run_dir_fits(&deep(most + 1)).unwrap_err().to_string();
+    let len = deep(most).as_os_str().len();
+    assert!(
+        e.contains(&format!("at most {len} bytes")) && e.contains("PROPEL_RUN_DIR"),
+        "{e}"
+    );
+}

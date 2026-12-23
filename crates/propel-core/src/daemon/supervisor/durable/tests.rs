@@ -45,6 +45,7 @@ fn record(n: u32, state: InstanceState, vol: Option<&str>) -> Record {
         metadata: None,
         metadata_version: 0,
         queued: false,
+        cold_boot: false,
     }
 }
 

@@ -17,6 +17,7 @@ fn resolver<'a>(h: &'a Http, store: &'a Store) -> Resolver<'a> {
         http: h,
         store,
         endpoints: Endpoints::default(),
+        backend: propel_proto::api::BackendId::Firecracker,
     }
 }
 

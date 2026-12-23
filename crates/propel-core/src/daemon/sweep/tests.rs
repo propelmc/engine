@@ -39,17 +39,17 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     // Scratch: a bake's image, temp siblings in images, blobs and a snapshot dir; real files
     // beside them stay.
     touch(&store.image_tmp("op_3"), 1);
-    touch(&store.images_dir().join(".x.ext4.tmp"), 1);
+    touch(&store.images_dir().join(".x.ext4.1-0.tmp"), 1);
     touch(&store.images_dir().join("sha256-keep.ext4"), 1);
-    touch(&store.blobs_dir().join(".blob.tmp"), 1);
+    touch(&store.blobs_dir().join(".blob.1-0.tmp"), 1);
     touch(&store.blobs_dir().join("keep"), 1);
-    touch(&store.sha512_index_dir().join(".entry.tmp"), 1);
+    touch(&store.sha512_index_dir().join(".entry.1-0.tmp"), 1);
     touch(&store.sha512_index_dir().join("keep"), 1);
-    touch(&store.sha1_index_dir().join(".entry.tmp"), 1);
-    touch(&store.servers_index_dir().join(".entry.tmp"), 1);
+    touch(&store.sha1_index_dir().join(".entry.1-0.tmp"), 1);
+    touch(&store.servers_index_dir().join(".entry.1-0.tmp"), 1);
     touch(&store.servers_index_dir().join("keep"), 1);
     let a = snapshot(&store, A, 4096);
-    touch(&store.snapshot_dir(A).join(".mem.chunks.tmp"), 1);
+    touch(&store.snapshot_dir(A).join(".mem.chunks.1-0.tmp"), 1);
     // An older daemon's pre-warm record names B (A has a record of its own already): carried
     // over to B at its time, then gone.
     snapshots::mark_restored(&store, A);

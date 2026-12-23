@@ -638,7 +638,7 @@ pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
     .iter()
     .any(|f| a.starts_with(f))
     {
-        Some("set the heap with java.heap (Propel sets -Xms = -Xmx)")
+        Some("set the heap with java.heap")
     } else if a.starts_with("-javaagent:")
         && crate::assets::rootfs::AGENT_FILE_STEMS
             .iter()

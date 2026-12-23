@@ -102,7 +102,7 @@ impl Fx {
         let installed = hot::install(
             &PlainDirs,
             &HotKind::Tmpfs,
-            hot::Dump::Ram(&shm.join("mem")),
+            hot::Dump::in_ram(&shm.join("mem")),
             &self.store.shm_hot(&m.id),
         )
         .unwrap();
@@ -1360,15 +1360,16 @@ fn ensure_hot_uses_rehydrates_or_converts_the_hot_tier() {
     // Evicted: rehydrated from the disk tier (verified), timed.
     std::fs::remove_file(&tmpfs).unwrap();
     let r = ensure_hot(&fx.store, &mut m, None, &env, &mut |_| Ok(())).unwrap();
-    assert_eq!(r.kind, HotKind::Tmpfs);
+    let file = fx.store.hot_path(&HotKind::file(), &m.id);
+    assert_eq!((&r.kind, &r.path), (&HotKind::file(), &file));
     assert!(r.warm_ms.is_some());
-    assert_eq!(std::fs::read(&tmpfs).unwrap(), want);
+    assert_eq!(std::fs::read(&file).unwrap(), want);
     drop(r);
 
     // Present on hugetlbfs but tmpfs wanted (file-4k): copied over, the old file removed.
     let huge = fx.store.hugetlb_hot(&m.id);
     std::fs::create_dir_all(huge.parent().unwrap()).unwrap();
-    std::fs::rename(&tmpfs, &huge).unwrap();
+    std::fs::rename(&file, &huge).unwrap();
     let mut rec = m.artifacts.mem.tiers.hot.clone().unwrap();
     rec.kind = HotKind::Hugetlbfs;
     rec.path = huge.to_string_lossy().into_owned();
@@ -1790,6 +1791,42 @@ fn a_cooled_snapshot_leaves_ram_only_when_nothing_needs_it_there() {
     for m in [&pending, &busy, &only, &held] {
         assert!(hot(&m.id), "{:?}", m.name);
     }
+}
+
+/// A server may run for days from a hot tier on disk: that counts as use of it, and doesn't change when
+/// its snapshot was last restored.
+#[test]
+fn a_hot_tier_on_disk_is_in_use_for_as_long_as_that_is_noted() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let mut m = fx.with_disk(Some("a"), 1, 1);
+    let other = fx.with_disk(Some("b"), 2, 2);
+    let p = s.hot_path(&HotKind::Disk, &m.id);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::rename(s.shm_hot(&m.id), &p).unwrap();
+    let hot = m.artifacts.mem.tiers.hot.as_mut().unwrap();
+    (hot.kind, hot.path) = (HotKind::Disk, p.display().to_string());
+    write_manifest(s, &m).unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    let file = std::fs::File::options().write(true).open(&p).unwrap();
+    file.set_modified(long_ago).unwrap();
+    let now = |id: &str| hot_tiers(s).into_iter().find(|t| t.id == id).unwrap();
+    assert_eq!(now(&m.id).last_in_use, now(&m.id).used);
+    restored_ago(s, &m.id, 3600);
+    restored_ago(s, &other.id, 60);
+    let first = |s| idle_hot(s, None, &Ok(())).remove(0).id;
+    assert_eq!(first(s), m.id);
+    let used = now(&m.id).used;
+    note_in_use(s, &m.id);
+    let t = now(&m.id);
+    assert!(t.used == used && t.last_in_use > used, "{t:?}");
+    assert_eq!(first(s), other.id);
+    assert_eq!(
+        now(&other.id).last_in_use,
+        now(&other.id).used,
+        "in RAM: its restores"
+    );
+    note_in_use(s, "snp_gone");
 }
 
 #[test]
@@ -2355,8 +2392,8 @@ fn pin_hot_checks_room_for_a_warm_and_evicts_when_refused() {
     .unwrap();
     assert!(r.warm_ms.is_some());
     assert_eq!((asked, evicted), (2, 1));
+    std::fs::remove_file(&r.path).unwrap();
     drop(r);
-    std::fs::remove_file(s.shm_hot(&a.id)).unwrap();
     let e = pin_hot(s, &mut a, None, &PlainDirs, |_| Err(short()), |_| false).unwrap_err();
     assert_eq!(e.code(), ErrorCode::CapacityExhausted);
     // The warm itself refused (its hot file's room): evicted for, then returned.
@@ -2843,7 +2880,7 @@ fn a_crash_during_a_hand_over_leaves_only_orphans() {
         let s = &fx.store;
         let mut p = fx.with_disk(Some("p"), 1, 1);
         let from = on_hugetlbfs(&fx, &mut p);
-        let to = s.hugetlb_hot("snp_NEW");
+        let to = s.hugetlb_hot(&crate::store::snapshot_id());
         let dump = s.disk_dump_staging("op_1");
         std::fs::create_dir_all(&dump).unwrap();
         std::fs::write(dump.join("mem"), b"half a dump").unwrap();

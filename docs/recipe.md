@@ -122,8 +122,8 @@ errors therefore have no `(at byte N)`, but they still name the field.
 errors stop at the first problem. Validation collects every problem and reports them all at once:
 
 ```text
-error[recipe_invalid]: invalid recipe ./propel.toml: java.args[0] "-Xmx2G": set the heap with java.heap (Propel sets -Xms = -Xmx); ...
-  - java.args[0] "-Xmx2G": set the heap with java.heap (Propel sets -Xms = -Xmx)
+error[recipe_invalid]: invalid recipe ./propel.toml: java.args[0] "-Xmx2G": set the heap with java.heap; ...
+  - java.args[0] "-Xmx2G": set the heap with java.heap
   - java.args[1] "-XX:+UseZGC": ZGC is not supported in v0.1 (OOM at -Xmx3G in 4 GiB, 2x G1 MSPT); use the default G1
   - network.ports: 25565 is not allowed (the game port is always exposed)
 ```
@@ -334,7 +334,7 @@ sha256 changes only when its content does.
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `memory_mib` | integer | `2048` | Even, in 512..=262144. Guest memory, and the working set `--memory-backing auto` sizes for. |
+| `memory_mib` | integer | `2048` | Even, in 512..=262144. Guest memory, and the working set `--memory-backing auto` sizes for. A Mac without a Linux VM runs up to 63488. |
 | `vcpus` | integer | `2` | 1..=64. |
 | `run_mib` | integer | `768` | ≥ 64. Size cap of the guest's `/run` tmpfs, which holds the overlay upper layer and the Paper log. |
 | `tmp_mib` | integer | `256` | ≥ 16. Size cap of the guest's `/tmp` tmpfs. |
@@ -343,7 +343,7 @@ sha256 changes only when its content does.
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `heap` | string | `memory_mib / 2` | A size such as `"1G"` or `"1536M"`; see [Sizes](#sizes). It sets both `-Xms` and `-Xmx`, and must be smaller than `vm.memory_mib`. |
+| `heap` | string | `memory_mib / 2` | A size such as `"1G"` or `"1536M"`; see [Sizes](#sizes). It sets `-Xmx` and, but on [`hvf`](api-v1.md#backends), `-Xms`, and must be smaller than `vm.memory_mib`. |
 | `args` | array of strings | `[]` | Extra JVM flags, appended after Propel's own. Validated as listed below. |
 
 Each entry of `java.args` must start with `-`; it is then trimmed and refused if it matches one of these rules:
@@ -354,7 +354,7 @@ Each entry of `java.args` must start with `-`; it is then trimmed and refused if
 | `-XX:+UseZGC` | exact | ZGC is not supported in v0.1 (OOM at `-Xmx3G` in 4 GiB, 2x G1 MSPT); use the default G1. |
 | `-XX:+AlwaysPreTouch` | exact | Pulls the whole heap back in on every restore. |
 | `-XX:G1PeriodicGCInterval…` | prefix | Pulls the whole heap back in on wake. |
-| `-Xms…`, `-Xmx…`, `-XX:MaxHeapSize=…`, `-XX:InitialHeapSize=…`, `-XX:MinHeapSize=…` | prefix | Set the heap with `java.heap` (Propel sets `-Xms` = `-Xmx`). |
+| `-Xms…`, `-Xmx…`, `-XX:MaxHeapSize=…`, `-XX:InitialHeapSize=…`, `-XX:MinHeapSize=…` | prefix | Set the heap with `java.heap`. |
 | `-javaagent:…` whose value contains `propel-guard-agent` or `propel-renew-agent` | prefix + substring | Propel always installs its own agents; a second copy rewrites the same classes again. |
 | `-Djava.security.properties=…` | prefix | Propel owns `java.security.properties` (the DNS cache TTL override). |
 | `-XX:+UseSerialGC…`, `-XX:+UseParallelGC…`, `-XX:+UseShenandoahGC…` | prefix | Only G1 is measured for snapshot/restore in v0.1. |
@@ -539,7 +539,7 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 | Value | Derived as |
 |---|---|
 | Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `java.args` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000 -DPaper.WorkerThreadCount=<vcpus − 1, at least 3> -XX:MaxNewSize=<an eighth of the heap, at least 128M>`. |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |

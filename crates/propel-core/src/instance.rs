@@ -26,6 +26,7 @@
 //! counts as nothing when unreadable, which only ever over-reserves. `uffd-4k` and `file-4k`
 //! guests promise `mem_mib` of RAM the same way, checked against `MemAvailable`.
 
+use crate::manifest::ImageRole;
 use crate::{PropelError, Result};
 use propel_proto::api::{ClockFrom, Instance, InstanceState, MemoryBacking};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,13 @@ pub fn instance_id() -> String {
 
 pub fn is_instance_id(s: &str) -> bool {
     crate::store::is_id(ID_PREFIX, s)
+}
+
+/// Whether `name` is one VM's, as its directory beside the instances ([`crate::store::instances_dir`])
+/// and its cgroup are named: an instance's, a build's or a debug boot's. (In a run directory that the
+/// user named may be others.)
+pub fn is_vm_id(name: &str) -> bool {
+    is_instance_id(name) || crate::build::is_build_vm_id(name) || crate::boot::is_debug_id(name)
 }
 
 /// `CLOCK_MONOTONIC` in ns: one clock for every process on this boot, never stepped, so
@@ -116,10 +124,15 @@ pub struct SpawnSpec {
     pub owner: Option<String>,
     pub snapshot: String,
     pub snapshot_name: Option<String>,
-    pub firecracker: PathBuf,
+    /// The program that runs it (gVisor's is in `gvisor`).
+    pub program: PathBuf,
     pub vmstate: PathBuf,
-    /// The hot file: mapped by Firecracker, or served by the UFFD handler (uffd-4k).
+    /// The hot file: mapped by the VM's program, or served by the UFFD handler (uffd-4k).
     pub hot: PathBuf,
+    /// The drives, in the guest's order: the root filesystem, then the server's image or the
+    /// volume. Firecracker reads their paths in the vmstate; the macOS VM host is told them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<Drive>,
     pub memory_backing: MemoryBacking,
     pub mem_mib: u32,
     /// Guest ports in host-port order: the game port first, then the recipe's extra ports.
@@ -188,9 +201,40 @@ impl SpawnSpec {
     pub fn backend(&self) -> propel_proto::api::BackendId {
         match self.gvisor {
             Some(_) => propel_proto::api::BackendId::Gvisor,
-            None => propel_proto::api::BackendId::Firecracker,
+            None => crate::vm::MICROVMS,
         }
     }
+}
+
+/// A drive of a restored VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drive {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+/// The drives of a snapshot's guest ([`SpawnSpec::drives`]): its images, or with a `volume` that
+/// (linked in the instance directory) in the server image's place.
+pub fn drives(a: &crate::manifest::Artifacts, volume: bool) -> Vec<Drive> {
+    let of = |role: &ImageRole| a.images.iter().find(|i| i.role == *role);
+    let image = |i: &crate::manifest::ImageRef| Drive {
+        path: PathBuf::from(&i.path),
+        read_only: true,
+    };
+    let second = if volume {
+        Some(Drive {
+            path: PathBuf::from(propel_proto::guest::VOLUME_DRIVE),
+            read_only: false,
+        })
+    } else {
+        of(&ImageRole::Server).map(image)
+    };
+    of(&ImageRole::Rootfs)
+        .map(image)
+        .into_iter()
+        .chain(second)
+        .collect()
 }
 
 /// What a gVisor restore needs besides the snapshot's checkpoint and hot pages.
@@ -263,6 +307,9 @@ pub struct Record {
     /// though the snapshot is still in use for `rm` and `prune` ([`dependents_in`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// Volume-backed: its VM boots the volume's own disk, rather than restore a hibernate's snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cold_boot: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -301,8 +348,7 @@ impl Record {
     /// the volume's template but boots the volume's own disk, so removing the template never
     /// touches it.
     pub fn reads_snapshot(&self) -> bool {
-        self.instance.volume.is_none()
-            || self.instance.memory_backing != propel_proto::api::MemoryBacking::File4k
+        !self.cold_boot
     }
 }
 
@@ -431,7 +477,7 @@ impl Recorder {
         let mut r = r.clone();
         r.metadata = g.metadata.take();
         r.metadata_version = g.metadata_version;
-        let _ = crate::fsx::write_json(&self.dir.join(RECORD), &r, 0o644);
+        let _ = crate::fsx::write_json_volatile(&self.dir.join(RECORD), &r, 0o644);
         g.clone_from(&r);
         r
     }
@@ -441,7 +487,7 @@ impl Recorder {
         let mut g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         g.metadata = metadata;
         g.metadata_version = version;
-        let _ = crate::fsx::write_json(&self.dir.join(RECORD), &*g, 0o644);
+        let _ = crate::fsx::write_json_volatile(&self.dir.join(RECORD), &*g, 0o644);
     }
 
     pub fn get(&self) -> Record {
@@ -494,6 +540,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
         metadata: spec.metadata.clone(),
         metadata_version: 0,
         queued: false,
+        cold_boot: false,
     }
 }
 
@@ -722,10 +769,12 @@ impl Reservation {
                 bytes,
                 pid: Some(pid),
             },
-            propel_proto::api::BackendId::Firecracker => Reservation::Ram {
-                bytes,
-                fc_pid: Some(pid),
-            },
+            propel_proto::api::BackendId::Firecracker | propel_proto::api::BackendId::Hvf => {
+                Reservation::Ram {
+                    bytes,
+                    fc_pid: Some(pid),
+                }
+            }
         }
     }
 
@@ -771,15 +820,10 @@ pub fn hugetlb_anon_pages(numa_maps: &str) -> u64 {
         .sum()
 }
 
-/// A sandbox's own cgroup in its `/proc/<pid>/cgroup`: one named by an instance id or a build
-/// VM's ([`crate::build::is_build_vm_id`]). `None` when it ran without one, e.g. in the daemon's
-/// service cgroup, whose usage is every sandbox's.
+/// A sandbox's own cgroup in its `/proc/<pid>/cgroup` ([`is_vm_id`]). `None` when it ran without
+/// one, e.g. in the daemon's service cgroup, whose usage is every sandbox's.
 pub fn sandbox_cgroup(proc_cgroup: &str) -> Option<&str> {
-    cgroup_of(proc_cgroup).filter(|p| {
-        p.rsplit('/')
-            .next()
-            .is_some_and(|id| is_instance_id(id) || crate::build::is_build_vm_id(id))
-    })
+    cgroup_of(proc_cgroup).filter(|p| p.rsplit('/').next().is_some_and(is_vm_id))
 }
 
 /// What a sandbox's cgroup holds of its own memory, from its `memory.stat`: `anon` plus
@@ -918,7 +962,7 @@ pub fn admit_ram(
 /// unconsumed `(pages, bytes)`, read afresh at each check, since they keep faulting): a 2 MiB
 /// pool grown for its worst case (never past what 4 KiB guests were promised in RAM), or RAM
 /// checked against `MemAvailable` ([`admit_ram`]) — else `capacity_exhausted`. The daemon's
-/// [`linux::admit`] runs it under the hot-tier lock; the host model (`hostmodel`, a test) runs it
+/// [`host::admit`] runs it under the hot-tier lock; the host model (`hostmodel`, a test) runs it
 /// against a simulated host.
 pub fn admit_on(
     sys: &dyn crate::hugepool::PoolSys,
@@ -1007,8 +1051,8 @@ pub fn mem_available(meminfo: &str) -> Option<u64> {
     crate::probe::meminfo_value(meminfo, "MemAvailable").map(|kb| kb << 10)
 }
 
-#[cfg(target_os = "linux")]
-pub mod linux;
+#[cfg(unix)]
+pub mod host;
 
 /// Instance directories as the daemon leaves them, for tests across modules.
 #[cfg(test)]
@@ -1050,6 +1094,7 @@ pub(crate) mod testing {
             metadata: None,
             metadata_version: 0,
             queued: false,
+            cold_boot: false,
         }
     }
 

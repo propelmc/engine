@@ -434,7 +434,7 @@ fn start(exe: &Path, start: Start, disks: Vec<Disk>) -> Result<Vm, Error> {
         egress: false,
     };
     let clone = matches!(spec.start, Start::Restore { .. });
-    let host = Host::start(command(exe, dir.path()), &spec, WAIT)?;
+    let host = Host::start(command(exe, dir.path()), &spec, WAIT, || ())?;
     Ok(Vm { dir, host, clone })
 }
 
@@ -805,7 +805,7 @@ fn what_cannot_start_says_why() {
         ports: vec![],
         egress: false,
     };
-    let e = Host::start(command(exe, d.path()), &spec, WAIT).unwrap_err();
+    let e = Host::start(command(exe, d.path()), &spec, WAIT, || ()).unwrap_err();
     assert!(
         e.to_string().contains("isn't signed for Apple's hypervisor"),
         "{e}"

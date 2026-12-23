@@ -17,6 +17,7 @@ use crate::recipe::{
 };
 use crate::velocity;
 use crate::{PropelError, Result};
+use propel_proto::api::BackendId;
 use propel_proto::guest::{LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -299,9 +300,24 @@ pub struct ResolvedRecipe {
 
 /// Propel's fixed JVM flags followed by the recipe's (spec §4.2).
 pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
-    let heap = crate::recipe::MemSize { mib: heap_mib };
+    jvm_args_on(
+        BackendId::Firecracker,
+        crate::recipe::DEFAULT_VCPUS,
+        heap_mib,
+        extra,
+    )
+}
+
+/// [`jvm_args`] on `backend`, for a VM of `vcpus` CPUs. On macOS a server only costs the memory it uses, in pages of 16 KiB: its
+/// JVM starts with a small heap and gives back what it no longer needs. (With 2 MiB pages, or behind
+/// gVisor, that saves nothing: a heap of one size is quicker there.)
+pub fn jvm_args_on(backend: BackendId, vcpus: u32, heap_mib: u32, extra: &[String]) -> Vec<String> {
+    let mib = |mib| crate::recipe::MemSize { mib };
+    let heap = mib(heap_mib);
+    let lean = backend == BackendId::Hvf;
+    let start = if lean { mib(heap_mib.min(192)) } else { heap };
     let mut args = vec![
-        format!("-Xms{heap}"),
+        format!("-Xms{start}"),
         format!("-Xmx{heap}"),
         "-XX:+UseG1GC".to_owned(),
         format!("-javaagent:/{}", rootfs::AGENT_PATH),
@@ -313,6 +329,33 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
         format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
     ];
+    if lean {
+        args.extend(
+            [
+                "-XX:MinHeapFreeRatio=20",
+                "-XX:MaxHeapFreeRatio=40",
+                // A marking walks the whole heap, and what follows moves much of it: every page of it
+                // becomes the server's own. Only once it is nearly full, not when G1 guesses it might be.
+                "-XX:-G1UseAdaptiveIHOP",
+                "-XX:InitiatingHeapOccupancyPercent=85",
+                // Memory that was freed goes back, the compiler's above all.
+                "-XX:+UnlockExperimentalVMOptions",
+                "-XX:TrimNativeHeapInterval=3000",
+            ]
+            .map(str::to_owned),
+        );
+        // Paper starts a chunk worker for every fourth CPU, and its VM has few of them: at least as many
+        // as it starts on a Mac. With 6 CPUs, 5 instead of 3 make new chunks 12 % faster.
+        args.push(format!(
+            "-DPaper.WorkerThreadCount={}",
+            vcpus.saturating_sub(1).max(3)
+        ));
+        // New objects take turns in a small part of the heap, not in all that is free.
+        args.push(format!(
+            "-XX:MaxNewSize={}",
+            mib((heap_mib / 8).max(128).min(heap_mib))
+        ));
+    }
     args.extend(extra.iter().cloned());
     args
 }
@@ -358,9 +401,21 @@ pub fn dest_conflict(artifacts: &[Artifact]) -> Option<String> {
 impl ResolvedRecipe {
     /// The bake input, so the EULA must be accepted (`validate_for_build`). Everything in the
     /// result is JCS-safe, which makes [`Self::recipe_hash`] infallible.
+    #[cfg(test)]
     pub fn new(recipe: &Recipe, res: &Resolution) -> Result<Self> {
+        ResolvedRecipe::new_on(BackendId::Firecracker, recipe, res)
+    }
+
+    /// `recipe` with everything it names resolved, for a server on `backend`.
+    pub fn new_on(backend: BackendId, recipe: &Recipe, res: &Resolution) -> Result<Self> {
         recipe.validate_for_build(None)?;
         let invalid = |msg: String| PropelError::recipe_invalid(None, msg);
+        if let Some(e) = (backend == BackendId::Hvf)
+            .then(|| crate::macos::too_large(recipe.vm.memory_mib))
+            .flatten()
+        {
+            return Err(invalid(e));
+        }
         let rs = &res.server;
         if rs.kind != recipe.server.kind || rs.version != recipe.server.version().unwrap_or_default() {
             return Err(PropelError::internal(format!(
@@ -523,7 +578,7 @@ impl ResolvedRecipe {
             vm: recipe.vm.clone(),
             java: ResolvedJava {
                 heap_mib,
-                args: jvm_args(heap_mib, &recipe.java.args),
+                args: jvm_args_on(backend, recipe.vm.vcpus, heap_mib, &recipe.java.args),
             },
             network: ResolvedNetwork {
                 ports: recipe.network.ports.clone(),

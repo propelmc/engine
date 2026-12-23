@@ -139,7 +139,7 @@ pub fn hot_need(mode: MemoryBacking) -> Option<crate::manifest::HotKind> {
     match mode {
         MemoryBacking::Hugetlb2m => Some(crate::manifest::HotKind::Hugetlbfs),
         // gVisor restores from the uncompressed checkpoint, a plain file on tmpfs.
-        MemoryBacking::File4k | MemoryBacking::Memfd => Some(crate::manifest::HotKind::Tmpfs),
+        MemoryBacking::File4k | MemoryBacking::Memfd => Some(crate::manifest::HotKind::file()),
         MemoryBacking::Uffd4k => None,
     }
 }
@@ -154,10 +154,10 @@ pub fn request_for_hot(kind: &crate::manifest::HotKind) -> BackingRequest {
 }
 
 impl BackingDecision {
-    /// The hot tier snapshots are kept on under this backing: hugetlbfs for 2 MiB hugepages,
-    /// tmpfs otherwise.
+    /// The hot tier snapshots are kept on under this backing: hugetlbfs for 2 MiB hugepages, a
+    /// plain file otherwise.
     pub fn hot_kind(&self) -> crate::manifest::HotKind {
-        hot_need(self.mode).unwrap_or(crate::manifest::HotKind::Tmpfs)
+        hot_need(self.mode).unwrap_or(crate::manifest::HotKind::file())
     }
 }
 

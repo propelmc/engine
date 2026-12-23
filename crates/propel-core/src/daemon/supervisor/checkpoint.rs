@@ -1,9 +1,10 @@
-//! `POST /v1/instances/{id}/checkpoint` on Linux ([`crate::checkpoint`] has the rules).
+//! `POST /v1/instances/{id}/checkpoint` ([`crate::checkpoint`] has the rules).
 //!
 //! The request's thread admits a memory plan ([`rules::admit`], on [`Host`]) under a [`super::Turn`]
-//! ahead of the queue, and its successor under one of its own room, so what the old VM frees goes to its successor alone: a fresh hot file, or
-//! the parent's taken over, and where the dump goes ([`Staged`], made before anyone is drained: a
-//! `huge=always` tmpfs for a hugetlbfs hot tier, or the store's disk), allocated. It runs the
+//! ahead of the queue, and its successor under one of its own room, so what the old VM frees goes to its
+//! successor alone: a fresh hot file, or the parent's taken over, and where the dump goes ([`Staged`],
+//! made before anyone is drained: beside the hot tier or, short of RAM on Linux, on the store's disk),
+//! allocated. It runs the
 //! guest's `prep` (GC) only when asked — before any player is drained, never while they wait —
 //! reserves the slot, drains it ([`super::handoff`]) and hands a [`Job`] to the instance's own
 //! thread, which owns the VM: it holds new connections, waits until the server lists nobody,
@@ -14,7 +15,7 @@
 //!
 //! The request's timeout bounds each wait of its own (its turn, the drain, the successor, the
 //! forks), not their sum: a dump through the store's disk takes as long as the disk does
-//! ([`crate::fc::vm::snapshot_timeout`]), and the successor gets all of its time after it.
+//! ([`crate::vmm::snapshot_timeout`]), and the successor gets all of its time after it.
 //!
 //! Failure cleanup: refused before the pause, the VM is `ready` again and its gate live (held
 //! reconnects spliced back into it); after it, the dropped [`super::handoff::Handoff`] and
@@ -24,10 +25,10 @@
 //! that file until it is killed, so it is written only after its thread reported the dump: by
 //! then the VM is reaped.
 
-use super::{Inner, Knobs, Order, guard, not_running, send_transfers};
+use super::{EvictingHot, Inner, Knobs, Order, guard, not_running, send_transfers};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
-use crate::instance::linux::{Live as Vm, Placeholder, check_room};
+use crate::instance::host::{Live as Vm, Placeholder, check_room};
 use crate::instance::{self, Reservation, SpawnSpec};
 use crate::manifest::HotKind;
 use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
@@ -42,7 +43,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the server gets to list nobody once its players were drained.
@@ -87,13 +88,7 @@ pub(super) struct Capture {
 /// closes it when it ends, so a job offered too late is refused at once (never left waiting
 /// for a thread that will not take it).
 #[derive(Debug, Clone, Default)]
-pub(super) struct Slot(Arc<Shared>);
-
-#[derive(Debug, Default)]
-struct Shared {
-    state: Mutex<SlotState>,
-    offered: Condvar,
-}
+pub(super) struct Slot(Arc<Mutex<SlotState>>);
 
 #[derive(Debug, Default)]
 struct SlotState {
@@ -104,36 +99,35 @@ struct SlotState {
 impl Slot {
     /// Hands `job` to the instance's thread; `Err` gives it back when that thread has ended.
     pub(super) fn offer(&self, job: Job) -> std::result::Result<(), Job> {
-        let mut g = guard(&self.0.state);
+        let mut g = guard(&self.0);
         if g.closed {
             return Err(job);
         }
         g.job = Some(job);
-        self.0.offered.notify_all();
+        drop(g);
+        crate::bell::ring();
         Ok(())
     }
 
-    /// The thread's side: waits at most `tick` for a job; whether there is one.
-    pub(super) fn wait(&self, tick: Duration) -> bool {
-        let g = guard(&self.0.state);
-        let waited = self.0.offered.wait_timeout_while(g, tick, |s| s.job.is_none());
-        waited.unwrap_or_else(|p| p.into_inner()).0.job.is_some()
+    /// The thread's side: whether a job waits for it.
+    pub(super) fn offered(&self) -> bool {
+        guard(&self.0).job.is_some()
     }
 
     /// The waiting job, if any (the thread's side, or a request that gave up).
     pub(super) fn take(&self) -> Option<Job> {
-        guard(&self.0.state).job.take()
+        guard(&self.0).job.take()
     }
 
     /// Whether the instance's thread has ended.
     pub(super) fn closed(&self) -> bool {
-        guard(&self.0.state).closed
+        guard(&self.0).closed
     }
 
     /// The thread ends: a waiting job is dropped (its request sees its sender go) and later
     /// offers are refused.
     pub(super) fn close(&self) {
-        let mut g = guard(&self.0.state);
+        let mut g = guard(&self.0);
         g.closed = true;
         g.job = None;
     }
@@ -245,16 +239,9 @@ fn ms(t: Instant) -> f64 {
 
 /// The guest's `prep` (GC, dropped caches) over instance `id`'s control socket `uds`: best
 /// effort, logged on failure (fewer pages to copy is all it buys).
-fn prep(id: &str, uds: &Path) {
-    let r = Control::connect(uds, CONTROL_TIMEOUT).and_then(|(mut c, _)| {
-        c.call::<PrepResult>(
-            Op::Prep {
-                gc: true,
-                drop_caches: true,
-            },
-            PREP_TIMEOUT,
-        )
-    });
+fn prep(backend: propel_proto::api::BackendId, id: &str, uds: &Path) {
+    let r = Control::connect(uds, CONTROL_TIMEOUT)
+        .and_then(|(mut c, _)| c.call::<PrepResult>(crate::vm::prep(backend), PREP_TIMEOUT));
     if let Err(e) = r {
         crate::logln!("propel-engine serve: checkpoint {id}: prep: {e}");
     }
@@ -351,18 +338,18 @@ impl Inner {
         })
     }
 
-    /// The dump's file in RAM, its room `room` held already: allocated now, the dump only copies
-    /// (~0.2 s for 2 GiB into 2 MiB tmpfs pages rather than ~0.8 s into fresh 4 KiB ones).
+    /// The dump's file beside the hot tiers, its room `room` held already: allocated now, the dump
+    /// only copies (~0.2 s for 2 GiB into 2 MiB tmpfs pages rather than ~0.8 s into fresh 4 KiB ones).
     /// Returns what must stay held until the hot tier is filled.
-    fn stage_in_ram(
+    fn stage_beside_hot(
         &self,
         kind: &HotKind,
         op: &str,
         mem: u64,
         room: Option<Placeholder>,
     ) -> Result<(Staged, Option<Placeholder>)> {
-        Staged::allocated_in_ram(self.cfg.store.mem_staging(kind, op), room, |file| {
-            Ok(self.cfg.gvisor.is_none() && self.hot_env().stage(file, mem)?)
+        Staged::allocated_beside_hot(kind, self.cfg.store.mem_staging(kind, op), room, |to| {
+            Ok(self.cfg.gvisor.is_none() && EvictingHot(self).stage(to, mem)?)
         })
     }
 
@@ -535,13 +522,18 @@ impl Inner {
         let t = Instant::now();
         let (staged, staging_room) = match admitted.dump {
             Some(staged) => (staged, None),
-            None => self.stage_in_ram(&kind, &op, mem_bytes, admitted.staging_room)?,
+            None => self.stage_beside_hot(&kind, &op, mem_bytes, admitted.staging_room)?,
         };
         timings.stage = Some(ms(t));
+        // What it is reported as: beside the hot tiers may be on disk too.
+        let mem_plan = rules::MemPlan {
+            staging: staged.dir().place(),
+            ..mem_plan
+        };
         // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play.
         if req.prep {
             let t = Instant::now();
-            prep(&l.id, &l.dir.join(crate::fc::config::VSOCK_UDS));
+            prep(self.cfg.backend, &l.id, &l.dir.join(crate::fc::config::VSOCK_UDS));
             timings.prep = Some(ms(t));
         }
 
@@ -555,7 +547,7 @@ impl Inner {
         // New connections are held while the memory is written out and, through a disk, read
         // back; whatever ends the checkpoint earlier lets them go.
         let deadline = within();
-        let snapshot_limit = crate::fc::vm::snapshot_timeout(mem_mib, mem_plan.on_disk());
+        let snapshot_limit = crate::vmm::snapshot_timeout(mem_mib, staged.dir().is_on_disk());
         let hold_until = deadline + snapshot_limit * 2;
         let blink = Instant::now();
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
@@ -589,7 +581,7 @@ impl Inner {
         // The instance's own room, held for its successor from before the pause: what its VM's
         // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
         let room = carry_on
-            .then(|| crate::instance::linux::hold_room(self.run(), fork))
+            .then(|| crate::instance::host::hold_room(self.run(), fork))
             .and_then(|r| {
                 r.inspect_err(|e| crate::logln!("propel-engine serve: {succ_id}: its room isn't held: {e}"))
                     .ok()
@@ -884,14 +876,13 @@ mod tests {
     #[test]
     fn a_slot_hands_one_job_to_its_thread_and_refuses_once_closed() {
         let slot = Slot::default();
-        let no_wait = Duration::ZERO;
-        assert!(!slot.wait(no_wait) && !slot.closed());
+        assert!(!slot.offered() && !slot.closed());
         let (j, rx) = job();
         slot.offer(j).unwrap();
-        assert!(slot.wait(no_wait));
+        assert!(slot.offered());
         // The thread takes it and answers; a request that gave up makes `finish` say so.
         let taken = slot.take().unwrap();
-        assert!(!slot.wait(no_wait) && slot.take().is_none());
+        assert!(!slot.offered() && slot.take().is_none());
         drop(rx);
         assert!(!taken.finish(Err(PropelError::Internal("x".into()))));
 
@@ -899,7 +890,7 @@ mod tests {
         let (j, rx) = job();
         slot.offer(j).unwrap();
         slot.close();
-        assert!(slot.closed() && !slot.wait(no_wait));
+        assert!(slot.closed() && !slot.offered());
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -907,7 +898,7 @@ mod tests {
         // A job offered after it ended is given back, never left for nobody.
         let (j, _rx) = job();
         assert!(slot.offer(j).is_err());
-        assert!(!slot.wait(no_wait));
+        assert!(!slot.offered());
     }
 
     #[test]
@@ -917,13 +908,19 @@ mod tests {
             let slot = slot.clone();
             std::thread::spawn(move || {
                 let t = Instant::now();
-                (slot.wait(Duration::from_secs(60)), t.elapsed())
+                loop {
+                    let heard = crate::bell::heard();
+                    if slot.offered() {
+                        return t.elapsed();
+                    }
+                    crate::bell::wait(heard, Duration::from_secs(60));
+                }
             })
         };
         let (j, _rx) = job();
         slot.offer(j).unwrap();
-        let (found, after) = thread.join().unwrap();
-        assert!(found && after < Duration::from_secs(30), "{after:?}");
+        let after = thread.join().unwrap();
+        assert!(after < Duration::from_secs(30), "{after:?}");
     }
 
     /// A checkpoint that ends before its commit: a fresh hot file is removed, a parent's goes back

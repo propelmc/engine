@@ -572,6 +572,99 @@ fn mac(chip: Option<&str>, os: Option<&str>, lima: Option<&str>) -> DoctorReport
 }
 
 #[test]
+fn what_propels_own_vms_need_of_a_mac() {
+    let facts = |chip: &str, os: &str| MacFacts {
+        chip: Some(chip.into()),
+        macos_version: Some(os.into()),
+        ..MacFacts::default()
+    };
+    let assets = |state| AssetsStatus {
+        state,
+        provider: crate::assets::ProviderKind::LocalBuild,
+        expected: None,
+        installed: None,
+        summary: "the assets".into(),
+        detail: None,
+    };
+    let tool = std::path::Path::new("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs");
+    let disk = |free: u64, total: u64| {
+        Some(crate::snapshots::hot::FsSpace {
+            free: free << 30,
+            total: total << 30,
+        })
+    };
+    let good = macos_native_report(
+        &facts("Apple M1", "15.0"),
+        true,
+        Some(tool),
+        disk(100, 1000),
+        assets(AssetsState::Installed),
+    );
+    assert_eq!(good.backend, Some(propel_proto::api::BackendId::Hvf));
+    assert!(good.failure().is_none() && good.macos.is_some());
+    assert!(good.checks.iter().all(|c| c.status == Status::Pass), "{good:?}");
+    assert!(good.checks.iter().all(|c| c.id != "lima"));
+    // Everything that can be missing, each with its remedy.
+    let bad = macos_native_report(
+        &facts("Intel(R) Core(TM) i9", "14.7"),
+        false,
+        None,
+        disk(13, 1000),
+        assets(AssetsState::Missing),
+    );
+    for (id, status, says, fix) in [
+        ("apple_silicon", Status::Fail, "needs Apple silicon", "Linux host"),
+        (
+            "macos",
+            Status::Fail,
+            "14.7: Propel needs macOS 15",
+            "update macOS",
+        ),
+        ("hypervisor", Status::Fail, "runs no virtual machines", "hosts it"),
+        (
+            "e2fsprogs",
+            Status::Fail,
+            "not installed",
+            crate::tool::E2FSPROGS_FIX,
+        ),
+        ("assets", Status::Fail, "not installed", NATIVE_SETUP),
+    ] {
+        let c = bad.checks.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.status, status, "{id}");
+        assert!(c.summary.contains(says), "{id}: {}", c.summary);
+        assert!(c.fix.as_deref().unwrap().contains(fix), "{id}: {:?}", c.fix);
+    }
+    let disk = bad.checks.iter().find(|c| c.id == "disk").unwrap();
+    assert_eq!(disk.status, Status::Warn);
+    assert!(disk.summary.starts_with("13 GiB free"), "{}", disk.summary);
+    assert!(bad.failure().is_some());
+    let unknown = macos_native_report(
+        &MacFacts::default(),
+        true,
+        None,
+        None,
+        assets(AssetsState::Missing),
+    );
+    assert!(unknown.checks.iter().all(|c| c.id != "disk"));
+    assert!(unknown.checks[1].summary.contains("unknown version"));
+    // What fails there is what `serve` refuses, in the same words.
+    require_native(&facts("Apple M1", "15.0"), true).unwrap();
+    for (m, vms, id) in [
+        (facts("Intel(R) Core(TM) i9", "15.0"), true, "apple_silicon"),
+        (facts("Apple M1", "14.7"), true, "macos"),
+        (facts("Apple M1", "15.0"), false, "hypervisor"),
+    ] {
+        let e = require_native(&m, vms).unwrap_err();
+        let row = macos_native_report(&m, vms, Some(tool), None, assets(AssetsState::Installed));
+        let row = row.checks.iter().find(|c| c.id == id).unwrap();
+        let crate::PropelError::EnvUnsupported { message, remedy } = e else {
+            panic!("{e}");
+        };
+        assert_eq!((message, remedy), (row.summary.clone(), row.fix.clone()));
+    }
+}
+
+#[test]
 fn macos_requirements() {
     let r = mac(
         Some("Apple M3 Pro"),

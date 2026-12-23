@@ -3,11 +3,9 @@
 //! transport that refuses the network, and a provider that installs stand-in assets.
 
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth, load_fake_probe};
+use crate::testkit::{FakeProvider, payload};
 use propel_core::assets::download::{HttpResponse, Transport};
-use propel_core::assets::installed::InstalledFile;
-use propel_core::assets::{
-    AssetPlan, AssetProvider, AssetStore, DownloadStats, GuestPayload, Progress, ProviderKind, RuntimeAssets,
-};
+use propel_core::assets::{AssetStore, GuestPayload};
 use propel_core::macos::MacFacts;
 use propel_core::probe::{HostFacts, KvmAccess, KvmFacts};
 use propel_core::setup::Runner;
@@ -17,7 +15,7 @@ use propel_core::{PropelError, Result};
 use propel_proto::{ErrorBody, ErrorCode};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 const GOLDEN: &str = concat!(
@@ -72,64 +70,6 @@ impl Transport for NoNetwork {
     }
 }
 
-/// Installs three small files (runsc and the rootfs for gVisor) and reports four downloads.
-#[derive(Clone, Debug, Default)]
-struct FakeProvider(Arc<AtomicUsize>);
-impl AssetProvider for FakeProvider {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::LocalBuild
-    }
-    fn ensure(
-        &self,
-        plan: &AssetPlan,
-        store: &AssetStore,
-        p: &dyn Progress,
-    ) -> Result<(RuntimeAssets, DownloadStats)> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        p.step("Downloading the fakes");
-        let put = |rel: &str, body: &[u8]| {
-            let path = store.runtime.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
-            InstalledFile::record(&path)
-        };
-        let hash = plan.assets_hash();
-        Ok((
-            RuntimeAssets {
-                assets_hash: hash,
-                // A gVisor plan: runsc instead of Firecracker and its kernel.
-                firecracker: match plan.gvisor {
-                    None => Some(put("firecracker/fc", b"fc")?),
-                    Some(_) => None,
-                },
-                kernel: match plan.gvisor {
-                    None => Some(put("kernel/vmlinux", b"kernel")?),
-                    Some(_) => None,
-                },
-                runsc: match plan.gvisor {
-                    Some(_) => Some(put("gvisor/runsc", b"runsc")?),
-                    None => None,
-                },
-                rootfs: put("rootfs/root.ext4", b"rootfs")?,
-            },
-            DownloadStats {
-                downloads: 4,
-                bytes: 3 << 20,
-                cached: 0,
-            },
-        ))
-    }
-}
-
-fn payload() -> Result<GuestPayload> {
-    Ok(GuestPayload {
-        guest_init: b"\x7fELF init".to_vec(),
-        agent_jar: b"PK jar".to_vec(),
-        flush_jar: b"PK flush".to_vec(),
-        renew_jar: b"PK renew".to_vec(),
-    })
-}
-
 fn stub_payload() -> Result<GuestPayload> {
     Err(PropelError::EnvUnsupported {
         message: "dev build without guest init".into(),
@@ -154,7 +94,7 @@ struct Run {
 
 impl Host {
     fn new(probe: HostSnapshot) -> Host {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testkit::short_dir();
         // The binary setup runs as (`Ctx::for_tests`): a system binary, writable by root alone.
         let bin = dir.path().join("sys/usr/local/bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -193,6 +133,7 @@ impl Host {
             sudo_user: Some("dev".into()),
             payload: self.payload,
             provider: Some(Box::new(self.provider.clone())),
+            native: crate::native::installed(&self.home()),
             ..Ctx::for_tests(self.dir.path())
         }
     }
@@ -816,9 +757,179 @@ fn serve_refuses_file_4k_where_it_stalls() {
         let r = Host::new(golden(name)).run(&["serve", "--memory-backing", b]);
         assert!(r.err.contains("no runtime assets under"), "{name} {b}: {}", r.err);
     }
-    let r = Host::new(mac("Apple M3", "15.0", None)).run(&["serve", "--memory-backing", "file-4k"]);
+}
+
+#[test]
+fn serve_on_a_mac_runs_its_own_vms_or_says_what_is_missing() {
+    let serve = |host: HostSnapshot, args: &[&str]| {
+        let mut all = vec!["serve"];
+        all.extend_from_slice(args);
+        let mut h = Host::new(host);
+        h.root = false;
+        h.run(&all)
+    };
+    // What only a Linux host has, before anything else is looked at.
+    for (args, code, says) in [
+        (
+            ["--backend", "firecracker"],
+            8,
+            "Firecracker and gVisor need Linux",
+        ),
+        (["--backend", "gvisor"], 8, "leave --backend out"),
+        (
+            ["--memory-backing", "file-4k"],
+            2,
+            "always maps its snapshot's file",
+        ),
+    ] {
+        let r = serve(mac("Apple M3", "15.0", None), &args);
+        // The host may be a Mac that is itself a VM, which is said first.
+        if !r.err.contains("runs no virtual machines") {
+            assert_eq!(r.code, code, "{args:?}: {}", r.err);
+            assert!(r.err.contains(says), "{args:?}: {}", r.err);
+        }
+    }
+    for (chip, os, says) in [
+        ("Intel(R) Core(TM) i9", "15.0", "needs Apple silicon"),
+        ("Apple M1", "14.7", "needs macOS 15"),
+        ("Apple M1", "?", "needs macOS 15"),
+    ] {
+        let r = serve(mac(chip, os, None), &[]);
+        assert_eq!(r.code, 8, "{chip} {os}");
+        assert!(r.err.contains(says), "{chip} {os}: {}", r.err);
+    }
+    // An M1 will do: it goes on to the runtime assets, `--backend hvf` named or not.
+    for args in [&[][..], &["--backend", "hvf"]] {
+        let r = serve(mac("Apple M1", "15.0", None), args);
+        assert!(
+            r.err.contains("no runtime assets under") || r.err.contains("runs no virtual machines"),
+            "{}",
+            r.err
+        );
+    }
+    // And elsewhere there is no such backend.
+    let r = serve(golden("aws-kvm-nested.json"), &["--backend", "hvf"]);
     assert_eq!(r.code, 8);
-    assert!(r.err.contains("the Lima bridge runs the daemon"), "{}", r.err);
+    assert!(r.err.contains("macOS"), "{}", r.err);
+}
+
+/// The whole of it on a Mac: Propel's own VMs set up, looked over and removed again.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_runs_propel_by_itself_once_set_up_so() {
+    let mut h = Host::new(mac("Apple M1", "15.0", None));
+    h.root = false;
+    let set_up = || h.home().join("runtime/hvf.lock.json").is_file();
+    let r = h.run(&["setup", "--backend", "hvf", "--json"]);
+    if !propel_core::macos::hypervisor() || propel_core::tool::e2fsprogs("mke2fs").is_err() {
+        // Said before anything is downloaded.
+        assert_eq!((r.code, h.installs(), set_up()), (8, 0, false), "{}", r.err);
+        return;
+    }
+    assert_eq!(r.code, 0, "{}", r.err);
+    let v = json(&r.out);
+    assert_eq!(
+        (&v["schema"], &v["backend"]),
+        (&"propel.setup/v1".into(), &"hvf".into())
+    );
+    assert_eq!((&v["fresh"], v.get("system")), (&true.into(), None));
+    assert!(set_up());
+    // `auto` is it from now on, and what is there stays.
+    let r = h.run(&["setup"]);
+    assert_eq!((r.code, h.installs()), (0, 1), "{}", r.err);
+    assert!(
+        r.out.contains("already installed") && r.out.contains("starts with the next command"),
+        "{}",
+        r.out
+    );
+    let r = h.run(&["setup", "--backend", "gvisor"]);
+    assert_eq!(r.code, 8);
+    assert!(r.err.contains("in the Lima VM instead"), "{}", r.err);
+    let r = h.run(&["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.contains("its daemon starts on demand") && !r.out.contains("Lima"),
+        "{}",
+        r.out
+    );
+    assert_eq!(h.runner.take(), [""; 0], "nothing of the system is touched");
+
+    // Uninstalled, its data stays until it is to go too; what isn't Propel's always does.
+    std::fs::create_dir_all(h.home().join("volumes/w")).unwrap();
+    std::fs::write(h.home().join("mine"), "").unwrap();
+    let r = h.run(&["uninstall"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.contains("Kept the daemon's data") && !r.out.contains("sudo"),
+        "{}",
+        r.out
+    );
+    assert!(!set_up() && h.home().join("volumes/w").is_dir());
+    // The client is one of a Lima VM again, yet the data left is this Mac's own.
+    let lima = tempfile::tempdir().unwrap();
+    let b = crate::testkit::bridge(
+        lima.path(),
+        crate::testkit::FakeLima::new(&crate::testkit::lima_socket(lima.path())),
+        "b1",
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let ctx = Ctx {
+        bridge: Some(Arc::new(b)),
+        ..h.ctx()
+    };
+    let args = ["propel-engine", "uninstall", "--purge"];
+    let code = crate::run_with(args, || Ok(ctx), &mut out, &mut err);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let left: Vec<_> = std::fs::read_dir(h.home())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["mine"]);
+}
+
+/// What couldn't work is said before anything is made for it: root, whose files its user couldn't use,
+/// and a run directory whose sockets nothing could reach.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_refuses_root_and_too_deep_a_run_directory_at_once() {
+    let mut h = Host::new(mac("Apple M1", "15.0", None));
+    let too_deep = |h: &Host| Ctx {
+        run_dir: h.dir.path().join("r".repeat(90)),
+        ..h.ctx()
+    };
+    let run = |ctx: Ctx, args: &[&str]| crate::testkit::run_ctx(|| Ok(ctx), args);
+    for (root, says) in [
+        (true, "without sudo"),
+        (false, "set PROPEL_RUN_DIR to a shorter one"),
+    ] {
+        h.root = root;
+        let r = run(too_deep(&h), &["setup", "--backend", "hvf"]);
+        assert_eq!((r.code, h.installs()), (8, 0), "{}", r.err);
+        assert!(r.err.contains(says), "{}", r.err);
+    }
+    // One that is set up says so too, whatever it is asked.
+    let record = h.home().join("runtime/hvf.lock.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(record, "{}").unwrap();
+    for (root, says) in [
+        (true, "without sudo"),
+        (false, "set PROPEL_RUN_DIR to a shorter one"),
+    ] {
+        h.root = root;
+        let r = run(too_deep(&h), &["ls"]);
+        assert_eq!(r.code, 8, "{}", r.err);
+        assert!(r.err.contains(says), "{}", r.err);
+        let r = run(too_deep(&h), &["doctor"]);
+        assert!(r.out.contains("Its place") && r.out.contains(says), "{}", r.out);
+    }
+    // But it can be removed from anywhere.
+    let r = run(too_deep(&h), &["uninstall"]);
+    assert_eq!(
+        (r.code, h.home().join("runtime").exists()),
+        (0, false),
+        "{}",
+        r.err
+    );
 }
 
 // ---- ctx ----
@@ -840,6 +951,17 @@ fn fake_probe_files_load_and_bad_ones_are_invalid_arguments() {
     assert!(e.to_string().contains("PROPEL_FAKE_PROBE="), "{e}");
     let e = load_fake_probe(&d.path().join("missing.json")).unwrap_err();
     assert_eq!(e.exit_code(), 2);
+}
+
+#[test]
+fn the_run_dir_is_the_systems_or_on_a_mac_the_users() {
+    let home = Path::new("/home/u/.propel");
+    let want = if cfg!(target_os = "macos") {
+        home.join("run")
+    } else {
+        PathBuf::from("/run/propel")
+    };
+    assert_eq!(crate::ctx::default_run(home), want);
 }
 
 #[test]

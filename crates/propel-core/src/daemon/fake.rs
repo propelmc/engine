@@ -486,6 +486,7 @@ impl Backend for FakeBackend {
                 http: &http,
                 store: &store,
                 endpoints: crate::resolve::Endpoints::default(),
+                backend: propel_proto::api::BackendId::Firecracker,
             }
             .plugins(&list);
         }

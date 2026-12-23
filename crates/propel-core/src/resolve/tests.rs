@@ -151,6 +151,7 @@ fn resolve_uploaded(
             modrinth: MODRINTH.into(),
             ..Endpoints::default()
         },
+        backend: propel_proto::api::BackendId::Firecracker,
     };
     let mut log = Vec::new();
     r.resolve(
@@ -271,6 +272,7 @@ fn the_plugins_api_is_asked_beside_the_servers_and_the_servers_error_comes_first
                 modrinth: MODRINTH.into(),
                 ..Endpoints::default()
             },
+            backend: propel_proto::api::BackendId::Firecracker,
         };
         let mut log = Vec::new();
         let req = Request {

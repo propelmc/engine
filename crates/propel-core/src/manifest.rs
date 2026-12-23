@@ -168,7 +168,31 @@ pub struct ImageRef {
     pub extra: Extra,
 }
 
-open_enum!(pub HotKind { Hugetlbfs => "hugetlbfs", Tmpfs => "tmpfs" });
+open_enum!(
+    /// What a hot tier's file is on: 2 MiB pages, RAM, or (macOS) the store's disk, whose page cache
+    /// every restore shares.
+    pub HotKind { Hugetlbfs => "hugetlbfs", Tmpfs => "tmpfs", Disk => "disk" }
+);
+
+impl HotKind {
+    /// Every kind there is.
+    pub const ALL: [HotKind; 3] = [HotKind::Hugetlbfs, HotKind::Tmpfs, HotKind::Disk];
+
+    /// Whether such a file takes the host's RAM for as long as it is there. A volume's hibernate
+    /// keeps its memory as a hot tier only where it doesn't: a sleeping world takes none.
+    pub fn takes_ram(&self) -> bool {
+        *self != HotKind::Disk
+    }
+
+    /// The kind of a hot tier that is a plain file, on this system.
+    pub fn file() -> HotKind {
+        if cfg!(target_os = "macos") {
+            HotKind::Disk
+        } else {
+            HotKind::Tmpfs
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotTier {

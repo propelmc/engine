@@ -281,7 +281,7 @@ fn hold(
 ) -> Result<()> {
     use propel_core::assets::AssetStore;
     use propel_core::assets::installed::InstalledAssets;
-    use propel_core::boot::linux::{BootSpec, Instance};
+    use propel_core::boot::host::{BootSpec, Instance};
     use propel_core::net::slots::SlotNet;
     use propel_proto::guest::GuestMode;
 
@@ -310,7 +310,7 @@ fn hold(
         Server::Image => (a.server.clone(), boot::read_launch(&a.server)?.network),
     };
     let spec = BootSpec {
-        firecracker: assets.firecracker_path(),
+        program: assets.firecracker_path(),
         kernel: assets.kernel_path(),
         rootfs: assets.rootfs.path.clone(),
         server_image: std::path::absolute(&image).map_err(|e| PropelError::io("resolve", &image, e))?,

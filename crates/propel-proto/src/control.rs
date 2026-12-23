@@ -95,9 +95,14 @@ pub enum Op {
     LogsFollow {
         from: u64,
     },
+    /// Makes the guest's memory small before a snapshot. `tidy` also gives back what the JVM's
+    /// allocator keeps, and has the kernel put its free memory together and report it to the host in
+    /// smaller pieces from then on: where the host's pages are small, what a clone frees goes back.
     Prep {
         gc: bool,
         drop_caches: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tidy: bool,
     },
     Shutdown {
         timeout_ms: u64,
@@ -644,8 +649,17 @@ mod tests {
                 Op::Prep {
                     gc: true,
                     drop_caches: false,
+                    tidy: false,
                 },
                 json!({"id":1,"op":"prep","gc":true,"drop_caches":false}),
+            ),
+            (
+                Op::Prep {
+                    gc: true,
+                    drop_caches: true,
+                    tidy: true,
+                },
+                json!({"id":1,"op":"prep","gc":true,"drop_caches":true,"tidy":true}),
             ),
             (
                 Op::Shutdown { timeout_ms: 30000 },
@@ -696,7 +710,8 @@ mod tests {
     #[test]
     fn every_op_has_the_spec_wire_shape_and_round_trips() {
         let ops = all_ops();
-        assert_eq!(ops.len(), KNOWN_OPS.len());
+        let named: std::collections::BTreeSet<_> = ops.iter().map(|(op, _)| op.name()).collect();
+        assert_eq!(named.len(), KNOWN_OPS.len());
         for (op, wire) in ops {
             assert!(KNOWN_OPS.contains(&op.name()));
             let req = Request {

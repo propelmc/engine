@@ -10,6 +10,7 @@
 //!   the per-CPU bits of leaf 1 EBX (initial APIC id, CLFLUSH/count fields) masked.
 //! - **aarch64:** `MIDR_EL1`/`REVIDR_EL1` from sysfs where present, plus `/proc/cpuinfo`'s
 //!   `Features` and `CPU implementer/part/variant/revision`.
+//! - **macOS:** `sysctl`'s CPU model, family and optional features.
 
 use crate::digest::Digest;
 use crate::eligibility::HostFacts;
@@ -127,6 +128,25 @@ pub fn arm_identity(midr: Option<&str>, revidr: Option<&str>, cpuinfo: &str) -> 
     }
 }
 
+/// The identity of a Mac's CPU: its model, family and features, of `sysctl`'s `name: value` lines.
+pub fn mac_identity(sysctl: &str) -> CpuIdentity {
+    let f = cpuinfo_fields(sysctl);
+    let features = f
+        .iter()
+        .filter(|(k, v)| k.starts_with("hw.optional.") && *v != "0")
+        .map(|(k, v)| format!("{}={v}", k.trim_start_matches("hw.optional.")))
+        .collect();
+    CpuIdentity::Aarch64 {
+        midr_el1: None,
+        revidr_el1: None,
+        implementer: Some("Apple".into()),
+        part: f.get("machdep.cpu.brand_string").cloned(),
+        variant: f.get("hw.cpufamily").cloned(),
+        revision: f.get("hw.cpusubfamily").cloned(),
+        features,
+    }
+}
+
 /// `firecracker --version` → `1.18.0` (from `Firecracker v1.18.0`).
 pub fn parse_fc_version(out: &str) -> Option<String> {
     out.lines().find_map(|l| {
@@ -189,7 +209,7 @@ pub fn uname() -> HostKernel {
 
 /// This CPU's identity.
 #[cfg(target_arch = "x86_64")]
-pub fn cpu_identity() -> CpuIdentity {
+pub fn cpu_identity() -> Result<CpuIdentity> {
     use std::arch::x86_64::__cpuid_count;
     // CPUID exists on every x86_64 CPU (the intrinsic is safe).
     let v = __cpuid_count(0, 0);
@@ -210,16 +230,51 @@ pub fn cpu_identity() -> CpuIdentity {
         })
         .collect();
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    x86_identity(&String::from_utf8_lossy(&vendor), &cpuinfo, &raw)
+    Ok(x86_identity(&String::from_utf8_lossy(&vendor), &cpuinfo, &raw))
 }
 
-#[cfg(target_arch = "aarch64")]
-pub fn cpu_identity() -> CpuIdentity {
+/// This CPU's identity. An error, rather than one that holds nothing: a snapshot would be bound to that.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub fn cpu_identity() -> Result<CpuIdentity> {
+    const SYSCTL: &str = "/usr/sbin/sysctl";
+    let names = [
+        "machdep.cpu.brand_string",
+        "hw.cpufamily",
+        "hw.cpusubfamily",
+        "hw.optional",
+    ];
+    let out = std::process::Command::new(SYSCTL)
+        .args(names)
+        .output()
+        .map_err(|e| PropelError::io("run", std::path::Path::new(SYSCTL), e))?;
+    let id = mac_identity(&String::from_utf8_lossy(&out.stdout));
+    match &id {
+        CpuIdentity::Aarch64 {
+            part: Some(_),
+            features,
+            ..
+        } if out.status.success() && !features.is_empty() => Ok(id),
+        _ => Err(PropelError::Internal(format!(
+            "{SYSCTL} {} doesn't say which CPU this is ({}): {}",
+            names.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
+/// This CPU's identity.
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+pub fn cpu_identity() -> Result<CpuIdentity> {
     let reg = |r: &str| {
         std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu0/regs/identification/{r}")).ok()
     };
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    arm_identity(reg("midr_el1").as_deref(), reg("revidr_el1").as_deref(), &cpuinfo)
+    Ok(arm_identity(
+        reg("midr_el1").as_deref(),
+        reg("revidr_el1").as_deref(),
+        &cpuinfo,
+    ))
 }
 
 /// The current host's [`HostFacts`] for the installed runtime assets.
@@ -228,24 +283,39 @@ pub fn current(assets: &crate::assets::installed::InstalledAssets) -> Result<Hos
         message: format!("unsupported architecture {}", std::env::consts::ARCH),
         remedy: None,
     })?;
-    type Parse = fn(&str) -> Option<String>;
-    let (name, bin, parse, want): (&str, _, Parse, &str) = match assets.backend {
-        BackendId::Firecracker => (
+    let vmm = match assets.backend {
+        BackendId::Firecracker => installed(
             "firecracker",
-            &assets.firecracker,
+            assets.firecracker.as_ref(),
             parse_fc_version,
             "Firecracker v<version>",
-        ),
-        BackendId::Gvisor => (
+        )?,
+        BackendId::Gvisor => installed(
             "gvisor",
-            &assets.runsc,
+            assets.runsc.as_ref(),
             parse_runsc_version,
             "runsc version <release>",
-        ),
+        )?,
+        BackendId::Hvf => vm_host()?,
     };
-    let bin = bin
-        .as_ref()
-        .ok_or_else(|| PropelError::Internal(format!("the {name} install records no binary")))?;
+    Ok(HostFacts {
+        vmm,
+        host_kernel: uname(),
+        cpu_fingerprint: cpu_identity()?.fingerprint(),
+        arch,
+        assets_hash: assets.assets_hash,
+    })
+}
+
+/// The installed program `bin`, which says its version (`parse`d from what it prints; `want` is
+/// that line).
+fn installed(
+    name: &str,
+    bin: Option<&crate::assets::installed::InstalledFile>,
+    parse: fn(&str) -> Option<String>,
+    want: &str,
+) -> Result<Vmm> {
+    let bin = bin.ok_or_else(|| PropelError::Internal(format!("the {name} install records no binary")))?;
     let out = std::process::Command::new(&bin.path)
         .arg("--version")
         .output()
@@ -256,17 +326,34 @@ pub fn current(assets: &crate::assets::installed::InstalledAssets) -> Result<Hos
             bin.path.display()
         ))
     })?;
-    Ok(HostFacts {
-        vmm: Vmm {
-            name: name.into(),
-            version,
-            sha256: bin.sha256,
-            extra: Default::default(),
-        },
-        host_kernel: uname(),
-        cpu_fingerprint: cpu_identity().fingerprint(),
-        arch,
-        assets_hash: assets.assets_hash,
+    Ok(Vmm {
+        name: name.into(),
+        version,
+        sha256: bin.sha256,
+        extra: Default::default(),
+    })
+}
+
+/// The macOS VM host is part of Propel itself. What a snapshot needs of it is that it reads the
+/// snapshot's format ([`propel_vmhost::SNAPSHOT_FORMAT`], which changes with anything a guest could
+/// notice), so that stands for the program: snapshots outlive an upgrade that keeps it.
+#[cfg(target_os = "macos")]
+fn vm_host() -> Result<Vmm> {
+    let name = "propel-vm-host";
+    let version = propel_vmhost::SNAPSHOT_FORMAT.to_string();
+    Ok(Vmm {
+        name: name.into(),
+        sha256: crate::digest::Sha256Hex::of(format!("{name} {version}").as_bytes()),
+        version,
+        extra: Default::default(),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn vm_host() -> Result<Vmm> {
+    Err(PropelError::EnvUnsupported {
+        message: "Propel's own VM host runs on macOS only".into(),
+        remedy: None,
     })
 }
 
@@ -393,7 +480,10 @@ mod tests {
     fn this_host_has_an_identity_and_a_kernel() {
         let k = uname();
         assert!(!k.release.is_empty() && !k.version.is_empty());
-        assert_eq!(cpu_identity().fingerprint(), cpu_identity().fingerprint());
+        assert_eq!(
+            cpu_identity().unwrap().fingerprint(),
+            cpu_identity().unwrap().fingerprint()
+        );
     }
 
     // Firecracker and uname are the Linux daemon's.
@@ -455,6 +545,42 @@ mod tests {
                 .to_string()
                 .contains("runsc version <release>")
         );
+    }
+
+    #[test]
+    fn a_macs_cpu_is_its_model_family_and_features() {
+        let m3 = "machdep.cpu.brand_string: Apple M3 Pro\nhw.cpufamily: 1598941843\n\
+                  hw.cpusubfamily: 5\nhw.optional.arm.FEAT_SME: 0\nhw.optional.arm.FEAT_AES: 1\n\
+                  hw.optional.arm.SP_LS64: 0\nhw.optional.floatingpoint: 1\n";
+        let id = mac_identity(m3);
+        let CpuIdentity::Aarch64 { part, features, .. } = &id else {
+            panic!("{id:?}")
+        };
+        assert_eq!(part.as_deref(), Some("Apple M3 Pro"));
+        assert_eq!(features, &["arm.FEAT_AES=1", "floatingpoint=1"]);
+        for (from, to) in [
+            ("M3", "M4"),
+            ("SME: 0", "SME: 1"),
+            ("subfamily: 5", "subfamily: 2"),
+        ] {
+            assert_ne!(
+                mac_identity(&m3.replace(from, to)).fingerprint(),
+                id.fingerprint()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_vm_host_is_known_by_its_format_not_its_binary() {
+        let h = vm_host().unwrap();
+        assert_eq!(h.name, "propel-vm-host");
+        assert_eq!(h.version, propel_vmhost::SNAPSHOT_FORMAT.to_string());
+        let CpuIdentity::Aarch64 { part, features, .. } = cpu_identity().unwrap() else {
+            return;
+        };
+        assert!(part.is_some_and(|p| p.starts_with("Apple ")));
+        assert!(!features.is_empty());
     }
 
     #[test]

@@ -9,8 +9,8 @@
 //! snapshots and kills the VM (its memory dumped into RAM, or short of it onto the store's disk:
 //! [`crate::staging`]), compresses its memory into a disk-tier-only snapshot and commits it, then
 //! the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in `instances.d`). A
-//! wake restores that snapshot through userfaultfd straight from its chunks when it is still
-//! eligible (the generation rule) and cold-boots the volume otherwise.
+//! wake restores that snapshot (on Linux through userfaultfd straight from its chunks, on macOS from its hot
+//! file, written from them if it's gone) when it is still eligible (the generation rule) and cold-boots the volume otherwise.
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
@@ -26,10 +26,12 @@ use super::{CONTROL_TIMEOUT, EvictingHot, Inner, Live, Table, guard};
 use crate::boot::{stop_requested, with_cancel};
 use crate::durable::{self, WakePath};
 use crate::fsx::LockKind;
-use crate::instance::linux::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, restore};
+use crate::instance::host::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, restore};
 use crate::instance::{self, Record, Recorder, SpawnSpec};
+use crate::manifest::HotKind;
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
-use crate::snapshots::hot::{DiskDump, Hold, HotEnv as _};
+use crate::snapshots::HibernateReport;
+use crate::snapshots::hot::{DiskDump, Hold, HotEnv};
 use crate::staging::{DumpHost, DumpOf, Staged};
 use crate::volume::{self, Lease, VolumeRecord};
 use crate::{PropelError, Result};
@@ -315,8 +317,10 @@ impl DumpHost for Dumping<'_> {
         EvictingHot(self.inner).room(parts, what)
     }
     fn in_ram(&mut self, copy: Option<Hold>) -> Result<(Staged, Option<Hold>)> {
-        let dir = self.inner.cfg.store.shm_staging(self.op);
-        Staged::allocated_in_ram(dir, copy, |file| self.inner.hot_env().stage(file, self.mem))
+        // One that is kept is staged where its hot tier will be.
+        let kind = self.inner.kept_hot().unwrap_or(HotKind::Tmpfs);
+        let dir = self.inner.cfg.store.mem_staging(&kind, self.op);
+        Staged::allocated_beside_hot(&kind, dir, copy, |to| EvictingHot(self.inner).stage(to, self.mem))
     }
     fn disk_space(&mut self, need: u64) -> Result<()> {
         DiskDump::space(&self.inner.cfg.store.snapshots_dir(), need)
@@ -327,6 +331,16 @@ impl DumpHost for Dumping<'_> {
 }
 
 impl Inner {
+    /// The kind of hot tier a hibernate keeps its memory as ([`HotKind::takes_ram`]).
+    fn kept_hot(&self) -> Option<HotKind> {
+        Some(self.cfg.backing.hot_kind()).filter(|k| !k.takes_ram())
+    }
+
+    /// What a wake here restores on ([`durable::wake_backing`]).
+    fn wake_backing(&self) -> Option<MemoryBacking> {
+        durable::wake_backing(&self.cfg.backing.hot_kind(), self.cfg.uffd)
+    }
+
     pub(super) fn persist(&self, r: &Record) {
         if let Err(e) = instance::persist(&self.cfg.store, r) {
             crate::logln!(
@@ -336,19 +350,23 @@ impl Inner {
         }
     }
 
-    /// The spec of one VM of `b`: a restore of the hibernate snapshot from its chunks, or a cold
-    /// boot of the volume.
+    /// The spec of one VM of `b`: a restore of the hibernate snapshot, from its chunks or from the
+    /// hot file it kept ([`Inner::kept_hot`]), or a cold boot of the volume.
     fn durable_spec(&self, b: &Boot, path: &WakePath) -> SpawnSpec {
         let store = &self.cfg.store;
         let i = &b.record.instance;
         let template = &b.vol.template;
+        let hot = match path {
+            WakePath::Restore(m, _) => self.kept_hot().map(|k| store.hot_path(&k, &m.id)),
+            WakePath::ColdBoot(_) => None,
+        };
         let (snapshot, vmstate, chunks, backing, log_offset, mem) = match path {
-            WakePath::Restore(m) => (
+            WakePath::Restore(m, backing) => (
                 m.id.clone(),
                 store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
                 // No local disk tier: the memory pages in from the object store (`pages`).
-                crate::snapshots::disk_ready(m).then(|| store.snapshot_dir(&m.id)),
-                MemoryBacking::Uffd4k,
+                (hot.is_none() && crate::snapshots::disk_ready(m)).then(|| store.snapshot_dir(&m.id)),
+                *backing,
                 m.stats
                     .get(crate::build::SNAPSHOT_LOG_OFFSET)
                     .and_then(serde_json::Value::as_u64),
@@ -369,9 +387,9 @@ impl Inner {
             owner: i.owner.clone(),
             snapshot,
             snapshot_name: None,
-            firecracker: self.cfg.assets.firecracker_path(),
+            program: self.cfg.vmm.clone(),
             vmstate,
-            hot: PathBuf::new(),
+            hot: hot.unwrap_or_default(),
             memory_backing: backing,
             mem_mib: u32::try_from(mem >> 20).unwrap_or(u32::MAX),
             ports: durable::ports(&b.vol),
@@ -390,6 +408,10 @@ impl Inner {
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
             chunks,
+            drives: match path {
+                WakePath::Restore(m, _) => instance::drives(&m.artifacts, true),
+                WakePath::ColdBoot(_) => Vec::new(),
+            },
             volume_disk: Some(volume::disk(store, &b.vol.id)),
             keep_slot: on_join(&b.record),
             metadata: b.record.metadata.clone(),
@@ -558,34 +580,51 @@ impl Inner {
             // A hibernate snapshot whose memory is only in the object store pages in lazily: its
             // source is opened (and leased) before the slot, the generation or a fork, so a
             // store that can't serve it leaves the instance as it was.
-            if let WakePath::Restore(m) = &path
+            if let WakePath::Restore(m, _) = &path
                 && spec.chunks.is_none()
+                && !spec.maps_hot()
             {
                 spec.pages = Some(self.remote_pages(m)?);
             }
             let mut r = recorder.get();
             r.instance.snapshot.clone_from(&spec.snapshot);
             r.instance.memory_backing = spec.memory_backing;
+            r.cold_boot = matches!(path, WakePath::ColdBoot(_));
             r.instance.log_offset = spec.log_offset.or(Some(0));
             recorder.put(&r);
-            // Its previous slot (and so its address) when free, else any. A volume's restore
-            // maps no hot tier (`hot` is empty): nothing is pinned.
-            let (p, _) = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
+            // Its previous slot (and so its address) when free, else any. A hot file its
+            // hibernate kept is pinned until the VM has mapped it.
+            let restoring = matches!(path, WakePath::Restore(..));
+            let admitted = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
                 Err(e) if spec.slot.is_some() && e.code() == propel_proto::ErrorCode::InUse => {
                     spec.slot = None;
-                    self.admit(&spec, &dir, None, &mut None, b.deadline)?
+                    self.admit(&spec, &dir, None, &mut None, b.deadline)
                 }
-                p => p?,
+                admitted => admitted,
             };
+            let (p, hot) = match admitted {
+                // Its saved memory is damaged or gone. The volume has the world.
+                Err(e)
+                    if restoring
+                        && e.code() == propel_proto::ErrorCode::RestoreFailed
+                        && !stop_requested() =>
+                {
+                    path = WakePath::ColdBoot(e.to_string());
+                    continue;
+                }
+                admitted => admitted?,
+            };
+            if let Some(h) = &hot {
+                spec.hot.clone_from(&h.path);
+            }
             // The slot it holds, recorded before anything can fail: its end lets it go (or
             // makes it the gateway) by the record.
             let mut r = recorder.get();
             r.instance.slot = Some(u32::from(p.slot.n));
             recorder.put(&r);
             let generation = b.lease.advance(id)?;
-            let restoring = matches!(path, WakePath::Restore(_));
             let attempt = match &path {
-                WakePath::Restore(m) => {
+                WakePath::Restore(m, _) => {
                     crate::logln!(
                         "propel-engine serve: {id}: restoring {} onto volume {} generation {generation}",
                         m.id,
@@ -601,6 +640,7 @@ impl Inner {
                     cold_boot(&spec, &boot, &dir, recorder, p)
                 }
             };
+            drop(hot);
             // A remote fetch that failed after the fork is unrecoverable (spec §3.3): the
             // generation moved on, so the instance stops and its next wake cold-boots.
             let fallback = |e: &PropelError| {
@@ -653,13 +693,7 @@ impl Inner {
     fn hold_durable(&self, mut live: Vm, b: &Boot, recorder: &Recorder, ctl: &Ctl, mem_mib: u32) -> Outcome {
         let id = b.record.instance.id.clone();
         loop {
-            let wait = |tick| {
-                ctl.pending() || {
-                    std::thread::sleep(tick);
-                    ctl.pending()
-                }
-            };
-            match live.hold_until(&wait) {
+            match live.hold_until(&|| ctl.pending()) {
                 Ended::Stopped => {
                     let _ = b.lease.release();
                     if self.shut.load(Ordering::SeqCst) {
@@ -844,13 +878,7 @@ impl Inner {
         // 3. Prep (best effort): fewer live pages to compress.
         phase(HibernatePhase::Prep, None);
         let t = Instant::now();
-        if let Err(e) = c.call::<PrepResult>(
-            Op::Prep {
-                gc: true,
-                drop_caches: true,
-            },
-            PREP_TIMEOUT,
-        ) {
+        if let Err(e) = c.call::<PrepResult>(crate::vm::prep(self.cfg.backend), PREP_TIMEOUT) {
             crate::logln!("propel-engine serve: hibernate {id}: prep: {e}");
         }
         timings.prep = Some(crate::boot::ms(t.elapsed()));
@@ -885,13 +913,17 @@ impl Inner {
             op: &op,
             mem: mem_bytes,
         };
-        let admitted = match crate::staging::admit(&mut host, DumpOf::Hibernate, mem_bytes) {
+        // One that keeps its memory stages it where the disk's copy would go.
+        let of = DumpOf::Hibernate {
+            disk: self.kept_hot().is_none(),
+        };
+        let admitted = match crate::staging::admit(&mut host, of, mem_bytes) {
             Ok(a) => a,
             Err(e) => return Err(self.back_to_ready(live, e)),
         };
         let staged = admitted.staged;
-        let on_disk = staged.dir().is_on_disk();
-        if on_disk {
+        let short = staged.for_want_of_ram();
+        if short {
             crate::logln!("propel-engine serve: hibernate {id}: {}", crate::staging::ON_DISK);
         }
 
@@ -901,7 +933,7 @@ impl Inner {
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
         phase(
             HibernatePhase::Snapshot,
-            on_disk.then(|| crate::staging::ON_DISK.to_owned()),
+            short.then(|| crate::staging::ON_DISK.to_owned()),
         );
         let (files, _) = paused
             .snapshot_and_kill(staged.dir(), &mut || {})
@@ -929,19 +961,25 @@ impl Inner {
             log_offset,
             mds_version,
         );
-        let report =
-            crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, staged.dump(&files), &op)
-                .map_err(|e| (None, e))?;
+        let kept = self.kept_hot();
+        let env = self.hot_env();
+        let hot = kept.as_ref().map(|k| (k, &env as &dyn HotEnv));
+        let dump = staged.dump(&files);
+        let report = crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, dump, &op, hot)
+            .map_err(|e| (None, e))?;
         drop(staged);
         timings.compress = Some(crate::boot::ms(t.elapsed()));
         phase(
             HibernatePhase::Commit,
-            Some(format!(
-                "{} of {} page(s), {} MiB",
-                report.stored_pages,
-                report.total_pages,
-                report.bytes >> 20
-            )),
+            Some(match &report {
+                HibernateReport::Compressed(r) => format!(
+                    "{} of {} page(s), {} MiB",
+                    r.stored_pages,
+                    r.total_pages,
+                    r.bytes >> 20
+                ),
+                HibernateReport::Kept(bytes) => format!("{} MiB", bytes >> 20),
+            }),
         );
         let t = Instant::now();
         b.lease.sleep(&m.id).map_err(|e| (None, e))?;
@@ -955,7 +993,10 @@ impl Inner {
         r.instance.uffd = None;
         r.instance.error = None;
         r.instance.log_offset = log_offset;
-        r.instance.memory_backing = MemoryBacking::Uffd4k;
+        // A wake that can't restore boots.
+        let backing = self.wake_backing();
+        r.cold_boot = backing.is_none();
+        r.instance.memory_backing = backing.unwrap_or(MemoryBacking::File4k);
         if status.is_some() {
             r.gateway_status = status;
         }
@@ -964,6 +1005,9 @@ impl Inner {
         r.instance.timings_ms = timings;
         recorder.put(&r);
         self.persist(&r);
+        if matches!(report, HibernateReport::Kept(_)) {
+            self.disk.start(&m.id);
+        }
         drop(held);
         crate::logln!(
             "propel-engine serve: hibernate {id}: asleep as {} (generation {}) in {:.1} ms",
@@ -1009,6 +1053,7 @@ impl Inner {
         if let Some(remote) = &self.cfg.remote {
             remote.cancel_push(previous);
         }
+        self.disk.cancel(previous);
         let r = store
             .lock_within(LockKind::Exclusive, SUPERSEDED_PATIENCE, || ())
             .and_then(|_l| crate::snapshots::rm(store, previous, Some(&self.cfg.host), &self.hot_env()));
@@ -1166,7 +1211,13 @@ impl Inner {
                 std::thread::sleep(volume::LOCK_RETRY);
             };
             let vol = lease.record()?;
-            let path = durable::wake_path(store, &vol, InstanceState::Ready, &self.cfg.host, self.cfg.uffd);
+            let path = durable::wake_path(
+                store,
+                &vol,
+                InstanceState::Ready,
+                &self.cfg.host,
+                self.wake_backing(),
+            );
             let mut record = self.new_record(&vol, name, req.clock_offset_ms, req.inject_entropy);
             record.metadata.clone_from(&req.metadata);
             record.instance.owner.clone_from(&req.owner);
@@ -1219,7 +1270,7 @@ impl Inner {
             owner: None,
             snapshot: vol.template.id.clone(),
             snapshot_name: None,
-            firecracker: PathBuf::new(),
+            program: PathBuf::new(),
             vmstate: PathBuf::new(),
             hot: PathBuf::new(),
             memory_backing: MemoryBacking::File4k,
@@ -1240,6 +1291,7 @@ impl Inner {
             run_dir: self.run().to_path_buf(),
             cgroup: false,
             chunks: None,
+            drives: Vec::new(),
             volume_disk: None,
             keep_slot: false,
             metadata: None,
@@ -1248,6 +1300,7 @@ impl Inner {
             gvisor: None,
         };
         let mut r = instance::initial_record(&spec);
+        r.cold_boot = true;
         r.instance.volume = Some(vol.id.clone());
         r.instance.volume_name.clone_from(&vol.name);
         r
@@ -1311,7 +1364,8 @@ impl Inner {
                         r.instance.id
                     )));
                 }
-                let path = durable::wake_path(store, &vol, r.instance.state, &self.cfg.host, self.cfg.uffd);
+                let path =
+                    durable::wake_path(store, &vol, r.instance.state, &self.cfg.host, self.wake_backing());
                 let mut record = r.clone();
                 record.instance.state = InstanceState::Waking;
                 record.instance.error = None;
@@ -1423,6 +1477,8 @@ impl Inner {
                 });
             }
             *job = Some(Job { req, events: tx });
+            drop(job);
+            crate::bell::ring();
         }
         loop {
             match rx.recv() {

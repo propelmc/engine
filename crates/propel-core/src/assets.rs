@@ -325,7 +325,8 @@ impl AssetPlan {
         }
     }
 
-    /// The plan for `backend`; gVisor needs the lock's `[gvisor]` (`env_unsupported` without).
+    /// The plan for `backend`; gVisor needs the lock's `[gvisor]` (`env_unsupported` without), and
+    /// macOS' own VMs take the kernel and no Firecracker.
     pub fn for_backend(
         lock: &AssetLock,
         arch: Arch,
@@ -338,16 +339,16 @@ impl AssetPlan {
                 message: "this assets lock pins no gVisor release ([gvisor])".into(),
                 remedy: Some("use the embedded lock, or add [gvisor] to --assets-lock".into()),
             })?;
-            plan.backend = backend;
             plan.gvisor = Some((g.version.clone(), g.get(arch).clone()));
         }
+        plan.backend = backend;
         Ok(plan)
     }
 
     /// The canonical object `assets_hash` is the JCS digest of. Inputs only: every upstream
     /// sha256, the guest payload digests, the rootfs build version and layout — no URLs, no
-    /// provider. A gVisor plan covers `runsc` instead of Firecracker and the kernel (a schema of
-    /// its own, so the two hashes never collide).
+    /// provider. A gVisor plan covers `runsc` instead of Firecracker and the kernel, one for macOS
+    /// no Firecracker (each a schema of its own, so the hashes never collide).
     pub fn hash_inputs(&self) -> Value {
         if let Some((version, g)) = &self.gvisor {
             return json!({
@@ -355,6 +356,19 @@ impl AssetPlan {
                 "arch": self.arch,
                 "rootfs_build": self.rootfs_build,
                 "gvisor": { "version": version, "sha256": g.sha256, "binary_sha256": g.binary_sha256 },
+                "jdk": { "version": self.jdk_version, "sha256": self.jdk.sha256, "strip": self.jdk.strip },
+                "fonts": self.font_inputs(),
+                "base": self.base_inputs(),
+                "guest": self.guest_inputs(),
+                "rootfs": rootfs::layout(),
+            });
+        }
+        if self.backend == BackendId::Hvf {
+            return json!({
+                "schema": "propel.assets.hvf/v1",
+                "arch": self.arch,
+                "rootfs_build": self.rootfs_build,
+                "kernel": { "version": self.kernel_version, "sha256": self.kernel.sha256 },
                 "jdk": { "version": self.jdk_version, "sha256": self.jdk.sha256, "strip": self.jdk.strip },
                 "fonts": self.font_inputs(),
                 "base": self.base_inputs(),
@@ -414,16 +428,21 @@ impl AssetPlan {
                 self.jdk_version, self.fonts.version, self.base_image
             );
         }
+        let vmm = match self.backend {
+            BackendId::Hvf => String::new(),
+            _ => format!("Firecracker {}, ", self.firecracker_version),
+        };
         format!(
-            "Firecracker {}, kernel {}, Temurin {}, DejaVu {}, {}",
-            self.firecracker_version,
-            self.kernel_version,
-            self.jdk_version,
-            self.fonts.version,
-            self.base_image
+            "{vmm}kernel {}, Temurin {}, DejaVu {}, {}",
+            self.kernel_version, self.jdk_version, self.fonts.version, self.base_image
         )
     }
 }
+
+/// The records of what is installed ([`AssetStore::installed_lock_for`]).
+pub(crate) const FIRECRACKER_RECORD: &str = "assets.lock.json";
+pub(crate) const GVISOR_RECORD: &str = "gvisor.lock.json";
+pub(crate) const HVF_RECORD: &str = "hvf.lock.json";
 
 /// `$PROPEL_HOME/runtime/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,8 +522,9 @@ impl AssetStore {
     /// The record of `backend`'s install: both may be installed side by side.
     pub fn installed_lock_for(&self, backend: BackendId) -> PathBuf {
         match backend {
-            BackendId::Firecracker => self.runtime.join("assets.lock.json"),
-            BackendId::Gvisor => self.runtime.join("gvisor.lock.json"),
+            BackendId::Firecracker => self.runtime.join(FIRECRACKER_RECORD),
+            BackendId::Gvisor => self.runtime.join(GVISOR_RECORD),
+            BackendId::Hvf => self.runtime.join(HVF_RECORD),
         }
     }
 }

@@ -50,11 +50,15 @@ pub struct Ctx {
     pub run_dir: PathBuf,
     /// `$PROPEL_API_TOKEN`: the bearer token for `--host` (otherwise read from the token file).
     pub api_token: Option<String>,
-    /// Start a session daemon when none answers on the default socket (root on Linux).
+    /// Start a session daemon when none answers on the default socket (root on Linux, and
+    /// [`Ctx::native`]).
     pub autostart: bool,
     /// The bridge to the daemon's VM: `Some` on macOS (Lima, `propel-vm`, spec §5.5) and Windows
     /// (WSL2, the `propel` distro, spec §5.6); `None` on Linux, where it runs natively.
     pub bridge: Option<Arc<dyn crate::bridge::VmBridge>>,
+    /// This Mac runs the daemon itself ([`crate::native`]): commands pass the bridge by, which is
+    /// then only there for a VM an earlier setup left ([`Ctx::daemon_bridge`]).
+    pub native: bool,
     /// Where a command without `--host` reaches the daemon when there is no bridge: `None` is
     /// the Unix socket in the run dir; an `ADDR` is its token-authenticated TCP listener (Windows
     /// has no Unix socket to the daemon: the CLI's tests serve their fake daemon there on TCP).
@@ -90,6 +94,16 @@ pub fn default_home(env_home: Option<PathBuf>, user_home: Option<PathBuf>) -> Pa
     } else {
         // The daemon's state directory, the one the unit names and a purge removes.
         Path::new("/").join(propel_core::setup::STATE_DIR)
+    }
+}
+
+/// What the daemon keeps while it runs: `/run/propel`, which a restart empties; on macOS, where the
+/// daemon is the user's and no such place exists, `run` in `$PROPEL_HOME`.
+pub fn default_run(propel_home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        propel_home.join("run")
+    } else {
+        PathBuf::from(propel_core::store::RUN_DIR)
     }
 }
 
@@ -143,12 +157,17 @@ impl Ctx {
             Some(p) => Some(load_fake_probe(&PathBuf::from(p))?),
             None => None,
         };
-        let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| PathBuf::from(propel_core::store::RUN_DIR));
+        let env_dir = |k: &str| {
+            let dir = std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)?;
+            // Absolute: a daemon that a command starts works elsewhere.
+            Some(std::path::absolute(&dir).unwrap_or(dir))
+        };
         let propel_home = default_home(
             std::env::var_os("PROPEL_HOME").map(PathBuf::from),
             user_home(|k| std::env::var_os(k)),
         );
+        let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| default_run(&propel_home));
+        let native = crate::native::installed(&propel_home);
         Ok(Ctx {
             fake_probe,
             bridge: platform_bridge(&propel_home),
@@ -168,7 +187,8 @@ impl Ctx {
             api_token: std::env::var("PROPEL_API_TOKEN")
                 .ok()
                 .and_then(|t| clean_token(&t)),
-            autostart: cfg!(target_os = "linux") && propel_core::is_root(),
+            autostart: native || (cfg!(target_os = "linux") && propel_core::is_root()),
+            native,
         })
     }
 
@@ -192,9 +212,21 @@ impl Ctx {
             run_dir: dir.join("run"),
             api_token: None,
             autostart: false,
+            native: false,
             bridge: None,
             local_http: None,
         }
+    }
+
+    /// The bridge the daemon is reached through, if it is reached through one.
+    pub fn daemon_bridge(&self) -> Option<&Arc<dyn crate::bridge::VmBridge>> {
+        self.bridge.as_ref().filter(|_| !self.native)
+    }
+
+    /// The bridge's own directory, which its first setup makes.
+    pub fn bridge_home(&self) -> Option<PathBuf> {
+        let lock = self.bridge.as_ref()?.lock_path();
+        lock.parent().map(Path::to_path_buf)
     }
 
     /// The snapshot store.
@@ -237,8 +269,8 @@ fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
-    HostSnapshot::Macos(propel_core::macos::collect())
+fn real_probe(depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
+    HostSnapshot::Macos(propel_core::macos::collect(depth == ProbeDepth::Full))
 }
 
 pub fn load_fake_probe(p: &std::path::Path) -> Result<HostSnapshot> {

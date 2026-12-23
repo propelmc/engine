@@ -1,6 +1,6 @@
 //! Volume-backed instances (spec §2.2–§2.6): what a hibernate snapshot records and how a wake
-//! chooses between restoring it and cold-booting the volume. The Linux side — the instance
-//! thread that boots, holds, hibernates and wakes — is `daemon::supervisor::durable`.
+//! chooses between restoring it and cold-booting the volume. The instance thread that boots, holds,
+//! hibernates and wakes is `daemon::supervisor::durable`.
 //!
 //! States: `starting`/`waking` → `ready` → `hibernating` → `asleep` (a committed snapshot that
 //! matches the volume's generation) or, on any failure before the commit, `stopped` (no eligible
@@ -9,12 +9,12 @@
 use crate::assets::installed::InstalledFile;
 use crate::eligibility::HostFacts;
 use crate::manifest::{
-    DiskGeneration, DiskMode, ImageRef, ImageRole, Lifecycle, Manifest, SnapshotState, Tiers,
+    DiskGeneration, DiskMode, HotKind, ImageRef, ImageRole, Lifecycle, Manifest, SnapshotState, Tiers,
 };
 use crate::store::Store;
 use crate::volume::VolumeRecord;
 use jiff::{SignedDuration, Timestamp};
-use propel_proto::api::InstanceState;
+use propel_proto::api::{InstanceState, MemoryBacking};
 use propel_proto::guest::LaunchEgress;
 use serde_json::{Map, json};
 
@@ -100,7 +100,7 @@ pub fn hibernate_manifest(
 /// poll captured in the snapshot always wakes.
 pub fn next_metadata_version(record: u64, path: &WakePath) -> u64 {
     let served = match path {
-        WakePath::Restore(m) => crate::checkpoint::metadata_version(m),
+        WakePath::Restore(m, _) => crate::checkpoint::metadata_version(m),
         WakePath::ColdBoot(_) => 0,
     };
     record.max(served) + 1
@@ -151,25 +151,38 @@ pub fn egress(v: &VolumeRecord) -> LaunchEgress {
     }
 }
 
+/// What a wake maps its memory on: the hot file its hibernate kept, where hot files are on disk
+/// and take no RAM (`hot`; macOS), else pages served from the chunks where the host has
+/// userfaultfd. `None`: a wake cold-boots.
+pub fn wake_backing(hot: &HotKind, uffd: bool) -> Option<MemoryBacking> {
+    if hot.takes_ram() {
+        uffd.then_some(MemoryBacking::Uffd4k)
+    } else {
+        Some(MemoryBacking::File4k)
+    }
+}
+
 /// How a wake (or a re-attach) brings a volume's VM up.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WakePath {
-    /// Restore the committed hibernate snapshot from its disk tier.
-    Restore(Box<Manifest>),
+    /// Restore the committed hibernate snapshot, from its disk tier or the hot file it kept
+    /// ([`wake_backing`]).
+    Restore(Box<Manifest>, MemoryBacking),
     /// Boot the volume from scratch, and why.
     ColdBoot(String),
 }
 
 /// Decides how instance (in `state`) wakes volume `v`: from its committed snapshot when the
 /// instance went to sleep cleanly (`asleep`, or a re-attach of a free volume), that snapshot is
-/// still eligible here (the generation rule included) and the host can serve it from chunks
-/// (`uffd`); otherwise a cold boot. Never an older snapshot than the committed one.
+/// still eligible here (the generation rule included) and the host has a `backing` to restore a
+/// wake on ([`wake_backing`]); otherwise a cold boot. Never an older snapshot than the committed
+/// one.
 pub fn wake_path(
     store: &Store,
     v: &VolumeRecord,
     state: InstanceState,
     host: &HostFacts,
-    uffd: bool,
+    backing: Option<MemoryBacking>,
 ) -> WakePath {
     if state == InstanceState::Stopped {
         return WakePath::ColdBoot("the instance stopped without a hibernate snapshot".into());
@@ -189,10 +202,10 @@ pub fn wake_path(
             fields.join(", ")
         ));
     }
-    if !uffd {
-        return WakePath::ColdBoot("userfaultfd is unavailable to serve the snapshot from its chunks".into());
+    match backing {
+        Some(b) => WakePath::Restore(Box::new(m), b),
+        None => WakePath::ColdBoot("userfaultfd is unavailable to serve the snapshot from its chunks".into()),
     }
-    WakePath::Restore(Box::new(m))
 }
 
 /// The committed hibernate snapshot of volume `v` when the only thing keeping an `asleep`

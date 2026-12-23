@@ -68,8 +68,10 @@ use std::time::Duration;
 /// The argument that makes `propel-engine` a VM host. The one after it is the process id of whoever
 /// wants the VM: it ends with that one.
 pub const COMMAND: &str = "vm-host";
-/// What the program must be signed with for macOS to let it run VMs.
+/// What the program must be signed with for macOS to let it run VMs: a list of one, [`ENTITLEMENT`].
 pub const ENTITLEMENTS: &str = include_str!("../entitlements.plist");
+/// The right to use Apple's Hypervisor.framework.
+pub const ENTITLEMENT: &str = "com.apple.security.hypervisor";
 
 /// Writes `line` to standard error, which is this process's log, in one piece.
 fn log(line: &str) {

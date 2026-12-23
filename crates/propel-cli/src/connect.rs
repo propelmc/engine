@@ -9,6 +9,8 @@
 //!   [`VmBridge::probe`], which changes nothing: no lock, no start, no upgrade, no token
 //!   mirrored. A sleeping VM is `running: false` and left asleep, and a daemon of another build
 //!   is reported as it is.
+//! - **macOS, the daemon on the Mac itself** ([`crate::native`]): as on Linux, its Unix socket, the
+//!   daemon started if none runs and an idle one of another build replaced.
 //! - **Linux** (the daemon's Unix socket, or `--host` / `PROPEL_HOST`): `GET /v1/health`, which
 //!   socket activation (or, for root without systemd, a session daemon) answers. `--no-start`
 //!   never wakes a daemon ([`awake_local`]): when the target is the socket `propel.socket`
@@ -123,9 +125,14 @@ pub fn connect(
     o: Out,
     err: &mut dyn Write,
 ) -> Result<Connection> {
-    match (host, &ctx.bridge) {
+    match (host, ctx.daemon_bridge()) {
         (None, Some(b)) => bridged(b.as_ref(), no_start, o, err),
-        _ => direct(ctx, host, no_start),
+        _ => {
+            if ctx.native && host.is_none() && !no_start {
+                crate::client::connect(ctx, None, Policy::Strict, o, err)?;
+            }
+            direct(ctx, host, no_start)
+        }
     }
 }
 

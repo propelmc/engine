@@ -61,13 +61,6 @@ impl fmt::Display for Host {
     }
 }
 
-impl Host {
-    /// The Linux daemon's socket.
-    pub fn daemon_socket() -> Host {
-        Host::Unix(PathBuf::from(propel_core::setup::DAEMON_SOCKET))
-    }
-}
-
 pub fn parse_host(s: &str) -> Result<Host, String> {
     if let Some(p) = s.strip_prefix("unix:") {
         if p.is_empty() {
@@ -91,7 +84,8 @@ pub fn parse_host(s: &str) -> Result<Host, String> {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Install runtime assets and the daemon (Linux), or the Lima bridge (macOS).
+    /// Install what Propel runs servers with: on Linux runtime assets and the daemon, on macOS and
+    /// Windows the VM that runs it, on macOS with `--backend hvf` the assets alone.
     Setup(SetupArgs),
     /// Scaffold a starter propel.toml.
     Init(InitArgs),
@@ -196,7 +190,8 @@ pub struct SetupArgs {
     /// Reinstall even if assets verify.
     #[arg(long)]
     pub force: bool,
-    /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor.
+    /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor; on a Mac the Lima
+    /// VM, unless `hvf` is what it has.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
 }
@@ -216,7 +211,8 @@ pub struct UninstallArgs {
     pub force: bool,
     /// Also delete the daemon's data (snapshots, images, volumes): on Linux /var/lib/propel and
     /// /run/propel; on macOS and Windows the VM, which holds it (refused without --purge), and
-    /// the bridge's state (Lima's own state, the rootfs download).
+    /// the bridge's state (Lima's own state, the rootfs download); on a Mac that runs the daemon
+    /// itself, what is under ~/.propel, and the VM of an earlier setup.
     #[arg(long)]
     pub purge: bool,
 }
@@ -224,7 +220,7 @@ pub struct UninstallArgs {
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Which backend to check: `auto` is Firecracker where KVM works, else gVisor (pass the
-    /// one `propel-engine setup --backend` installed).
+    /// one `propel-engine setup --backend` installed); on a Mac, what it is set up for.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
 }
@@ -238,6 +234,8 @@ pub enum BackendArg {
     Firecracker,
     /// gVisor sandboxes (`runsc`, no KVM needed; no page sharing).
     Gvisor,
+    /// Propel's own microVMs on macOS (Hypervisor.framework; no Lima, no root).
+    Hvf,
 }
 
 #[derive(Debug, Args)]
@@ -734,7 +732,7 @@ pub struct DebugBootArgs {
 
 #[derive(Debug, Args)]
 pub struct InstanceArg {
-    /// The instance directory (default: the only one under /run/propel/instances).
+    /// The instance directory (default: the only one in the run dir's `instances`).
     #[arg(long, value_name = "DIR", env = "PROPEL_INSTANCE_DIR")]
     pub instance: Option<PathBuf>,
 }
@@ -912,9 +910,9 @@ pub fn parse_http(s: &str) -> Result<HttpListen, String> {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// API socket.
-    #[arg(long, value_name = "unix:PATH", default_value_t = Host::daemon_socket(), value_parser = parse_host)]
-    pub listen: Host,
+    /// API socket [default: `propel.sock` in the run directory: /run/propel, on macOS ~/.propel/run].
+    #[arg(long, value_name = "unix:PATH", value_parser = parse_host)]
+    pub listen: Option<Host>,
     /// Token-authenticated HTTP listener (`off` to disable).
     #[arg(long, value_name = "ADDR|off", default_value = DEFAULT_HTTP, value_parser = parse_http)]
     pub http: HttpListen,
@@ -933,7 +931,7 @@ pub struct ServeArgs {
     #[arg(long, requires = "idle_exit", conflicts_with = "session")]
     pub idle_poweroff: bool,
     /// What runs instances, decided once at start: `auto` is Firecracker where KVM works,
-    /// else gVisor when `propel-engine setup` installed it.
+    /// else gVisor when `propel-engine setup` installed it; on macOS it is Propel's own microVMs.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
     #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]
@@ -982,7 +980,7 @@ pub const DEFAULT_MAX_ASLEEP: u32 = 64;
 impl ServeArgs {
     /// Cross-flag rules clap can't express.
     pub fn validate(&self) -> Result<(), String> {
-        if let Host::Http(_) = self.listen {
+        if let Some(Host::Http(_)) = self.listen {
             return Err("--listen takes unix:PATH (use --http for TCP)".into());
         }
         if let HttpListen::On(addr) = self.http

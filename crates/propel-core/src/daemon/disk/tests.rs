@@ -144,7 +144,7 @@ fn a_disk_tier_being_written_counts_as_pending_and_keeps_the_daemon_busy() {
 fn restores_in_flight_hold_compression_until_they_end() {
     let r = Arc::new(Restores::default());
     assert!(!r.active());
-    r.wait_idle(&AtomicBool::new(false)); // none: at once
+    assert!(!r.wait_idle(&AtomicBool::new(false))); // none: at once
     let a = r.begin();
     let b = r.begin();
     assert!(r.active());
@@ -170,7 +170,7 @@ fn restores_in_flight_hold_compression_until_they_end() {
         Rushing(&jobs)
     };
     assert!(!jobs.restores().active());
-    jobs.restores().wait_idle(&AtomicBool::new(false));
+    assert!(jobs.restores().wait_idle(&AtomicBool::new(false)));
     drop(rushing);
     assert!(jobs.restores().active());
     drop(restoring);

@@ -1528,7 +1528,9 @@ fn without_a_daemon_every_command_exits_3_with_the_fix() {
         let r = run_ctx(ctx, args);
         assert_eq!(r.code, 3, "{args:?}: {}", r.err);
         // Windows has no Unix socket to start: its client names the TCP fix instead.
-        let fix = if cfg!(unix) {
+        let fix = if cfg!(target_os = "macos") {
+            "(`propel-engine setup` sets one up on this Mac)"
+        } else if cfg!(unix) {
             "sudo systemctl start propel.socket"
         } else {
             "reaches daemons over TCP only (`--host http://ADDR`)"

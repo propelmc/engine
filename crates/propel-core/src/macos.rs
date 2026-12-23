@@ -1,7 +1,8 @@
-//! macOS client requirements (spec §5.5): Apple silicon and macOS ≥ 15, and `limactl` ≥ 2.0.
-//! An Apple M3 or later runs Firecracker under nested virtualization; on an M1/M2 the Lima VM has
-//! no `/dev/kvm` and its daemon runs the gVisor backend (unmeasured there); plus the host shape the Lima VM's defaults derive from
-//! (performance cores, RAM). Parsing is pure; [`collect`] runs the commands.
+//! What Propel needs of a Mac (spec §5.5, §5.7): Apple silicon and macOS ≥ 15, and `limactl` ≥ 2.0 unless
+//! it runs its VMs itself ([`hypervisor`]). In the Lima VM, an Apple M3 or later runs Firecracker under
+//! nested virtualization; on an M1/M2 it has no `/dev/kvm` and its daemon runs the gVisor backend
+//! (unmeasured there). Plus the host shape that VM's defaults derive from (performance cores, RAM).
+//! Parsing is pure; [`collect`] asks the system, which starts a process only for Lima's version.
 
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -10,9 +11,10 @@ use std::process::Command;
 pub struct MacFacts {
     /// `sysctl -n machdep.cpu.brand_string`, e.g. `Apple M3 Pro`.
     pub chip: Option<String>,
-    /// `sw_vers -productVersion`, e.g. `15.3.1`.
+    /// `sysctl -n kern.osproductversion`, e.g. `15.3.1`.
     pub macos_version: Option<String>,
-    /// First line of `limactl --version`, e.g. `limactl version 2.0.3`; `None` if not on PATH.
+    /// First line of `limactl --version`, e.g. `limactl version 2.0.3`; `None` if not on PATH, or
+    /// not asked for.
     pub limactl: Option<String>,
     /// `sysctl -n hw.perflevel0.physicalcpu` (performance cores), else `hw.physicalcpu`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,16 +36,105 @@ fn first_line(cmd: &str, args: &[&str]) -> Option<String> {
         .filter(|l| !l.is_empty())
 }
 
-pub fn collect() -> MacFacts {
-    let sysctl = |k: &str| first_line("sysctl", &["-n", k]);
+/// The host's facts; `lima` asks for its version too (a process, tens of milliseconds).
+pub fn collect(lima: bool) -> MacFacts {
     MacFacts {
-        chip: sysctl("machdep.cpu.brand_string"),
-        macos_version: first_line("sw_vers", &["-productVersion"]),
-        limactl: first_line("limactl", &["--version"]),
+        chip: sysctl("machdep.cpu.brand_string").and_then(text),
+        macos_version: sysctl("kern.osproductversion").and_then(text),
+        limactl: lima.then(|| first_line("limactl", &["--version"])).flatten(),
         perf_cores: sysctl("hw.perflevel0.physicalcpu")
             .or_else(|| sysctl("hw.physicalcpu"))
-            .and_then(|s| s.parse().ok()),
-        memory_bytes: sysctl("hw.memsize").and_then(|s| s.parse().ok()),
+            .and_then(number)
+            .and_then(|n| u32::try_from(n).ok()),
+        memory_bytes: sysctl("hw.memsize").and_then(number),
+    }
+}
+
+/// A sysctl's string.
+fn text(b: Vec<u8>) -> Option<String> {
+    let s = String::from_utf8(b).ok()?;
+    let s = s.trim_end_matches('\0').trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+/// A sysctl's integer: 32 or 64 bits.
+fn number(b: Vec<u8>) -> Option<u64> {
+    match b.len() {
+        4 => Some(u32::from_ne_bytes(b.try_into().ok()?).into()),
+        8 => Some(u64::from_ne_bytes(b.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// The value of the sysctl `name`, as the kernel has it.
+#[cfg(target_os = "macos")]
+fn sysctl(name: &str) -> Option<Vec<u8>> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut value = vec![0u8; 256];
+    let mut len = value.len();
+    // SAFETY: at most `len` bytes are written to `value`, and how many they were to `len`.
+    let r = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    value.truncate(len);
+    (r == 0).then_some(value)
+}
+
+/// Only a Mac has these.
+#[cfg(not(target_os = "macos"))]
+fn sysctl(_: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// Whether the system runs virtual machines for this process (Hypervisor.framework).
+pub fn hypervisor() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return propel_vmhost::supported();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    false
+}
+
+/// What is wrong with a VM of `memory_mib` on a Mac, if anything is: the VM host has a limit of its own.
+pub fn too_large(memory_mib: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let most = propel_vmhost::MOST_MEMORY_MIB;
+    #[cfg(not(target_os = "macos"))]
+    let most = u64::MAX;
+    (u64::from(memory_mib) > most)
+        .then(|| format!("vm.memory_mib: a server on macOS has up to {most} MiB, not {memory_mib}"))
+}
+
+/// Marks the directory `p`, with all it holds, as left out of the user's backups: the extended
+/// attribute `tmutil addexclusion` sets, which goes with the directory wherever it is moved.
+#[cfg(target_os = "macos")]
+pub fn leave_out_of_backups(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+    /// The binary property list of the string `com.apple.backupd`.
+    const VALUE: &[u8] = b"bplist00\x5f\x10\x11com.apple.backupd\x08\
+        \0\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x1c";
+    let path = std::ffi::CString::new(p.as_os_str().as_bytes())?;
+    // SAFETY: both names are NUL-terminated, and the value is as long as it says.
+    let r = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            NAME.as_ptr(),
+            VALUE.as_ptr().cast(),
+            VALUE.len(),
+            0,
+            0,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -224,11 +315,56 @@ mod tests {
     #[test]
     fn collect_never_panics() {
         // Real values on macOS; all `None`/absent elsewhere.
-        let f = collect();
+        let f = collect(false);
+        assert_eq!(f.limactl, None, "not asked for");
         if cfg!(target_os = "macos") {
-            assert!(f.perf_cores.is_some() && f.memory_bytes.is_some(), "{f:?}");
+            assert!(f.perf_cores.is_some_and(|n| n < 1000), "{f:?}");
+            assert!(f.memory_bytes.is_some_and(|b| b >= 4 << 30), "{f:?}");
+            assert!(f.chip.is_some(), "{f:?}");
+            assert!(
+                f.macos_version.as_deref().and_then(parse_version).is_some(),
+                "{f:?}"
+            );
+            assert_eq!(sysctl("no.such.name"), None);
         } else {
             assert_eq!(f.macos_version, None);
         }
+        assert!(collect(true).perf_cores == f.perf_cores);
+    }
+
+    #[test]
+    fn a_sysctls_value_is_a_string_or_a_number() {
+        assert_eq!(text(b"Apple M3 Pro\0".to_vec()).as_deref(), Some("Apple M3 Pro"));
+        assert_eq!(text(b"\0".to_vec()), None);
+        assert_eq!(number(6u32.to_ne_bytes().to_vec()), Some(6));
+        assert_eq!(number((36u64 << 30).to_ne_bytes().to_vec()), Some(36 << 30));
+        assert_eq!(number(vec![1, 2]), None);
+    }
+
+    /// The very mark `tmutil addexclusion` leaves.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn time_machine_leaves_a_marked_directory_out() {
+        let d = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (d.path().join("ours"), d.path().join("theirs"));
+        let mark = |p: &std::path::Path| {
+            let args = ["-px", "com.apple.metadata:com_apple_backup_excludeItem"];
+            let out = Command::new("/usr/bin/xattr").args(args).arg(p).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        for p in [&ours, &theirs] {
+            std::fs::create_dir(p).unwrap();
+            assert_eq!(mark(p), "");
+        }
+        let r = Command::new("/usr/bin/tmutil")
+            .arg("addexclusion")
+            .arg(&theirs)
+            .status();
+        assert!(r.unwrap().success());
+        leave_out_of_backups(&ours).unwrap();
+        leave_out_of_backups(&ours).unwrap();
+        assert!(!mark(&ours).is_empty());
+        assert_eq!(mark(&ours), mark(&theirs));
+        leave_out_of_backups(&d.path().join("absent")).unwrap_err();
     }
 }

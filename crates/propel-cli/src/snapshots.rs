@@ -33,6 +33,7 @@ pub fn installed_assets_for(ctx: &Ctx, backend: propel_proto::api::BackendId) ->
         remedy: Some(match backend {
             propel_proto::api::BackendId::Firecracker => "sudo propel-engine setup".into(),
             propel_proto::api::BackendId::Gvisor => "sudo propel-engine setup --backend gvisor".into(),
+            propel_proto::api::BackendId::Hvf => propel_core::doctor::NATIVE_SETUP.into(),
         }),
     })
 }

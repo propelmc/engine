@@ -1,5 +1,6 @@
-//! Network slots (spec §4.3): one persistent netns per running VM, so every clone keeps the
-//! identical guest identity (`172.16.0.2`, `06:00:AC:10:00:02`) and still gets its own address.
+//! Network slots (spec §4.3): on macOS a block of ports and nothing more, on Linux one persistent
+//! netns per running VM, so every clone keeps the identical guest identity (`172.16.0.2`,
+//! `06:00:AC:10:00:02`) and still gets its own address.
 //!
 //! Slot `n`: netns `propel-s<n>` holding `tap0` (`172.16.0.1/30`) and the veth end `pvn<n>`
 //! (`10.201.<n>.2/24`); the host end `pvh<n>` is `10.201.<n>.1/24`. Inbound traffic to
@@ -31,8 +32,18 @@ pub use crate::recipe::PORTS_PER_SLOT;
 /// The largest slot count: slot `n` is `10.201.<n>.0/24`, so `n < 256`.
 pub const MAX_SLOTS: u16 = 256;
 pub const NETNS_DIR: &str = "/run/netns";
-/// One `<n>.lock` per slot in use (see [`Slot::lock`]).
-pub const SLOT_LOCK_DIR: &str = "/run/propel/slots";
+
+/// One `<n>.lock` per slot in use (see [`Slot::lock`]), whatever store its daemon has: a slot is
+/// the host's. On macOS it is only a block of ports, which each user's daemons share out among
+/// themselves.
+pub fn lock_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        std::env::temp_dir().join("propel-slots")
+    } else {
+        PathBuf::from("/run/propel/slots")
+    }
+}
+
 const PREFIX: &str = "propel-s";
 /// Host chains holding the `nat` egress filter rules, jumped to from the top of `FORWARD` and
 /// `INPUT`, so their order is Propel's alone.
@@ -41,19 +52,31 @@ pub const INPUT_CHAIN: &str = "PROPEL-INPUT";
 
 /// The guest's link in its slot netns: Firecracker's `tap0`, or gVisor's `gv0`, a veth whose
 /// peer `eth0` lives in the sandbox's own netns `propel-g<n>` (rebuilt for every sandbox, see
-/// [`crate::gvisor`]). Every rule names it, so both get the same DNAT and isolation.
+/// [`crate::gvisor`]). Every rule names it, so both get the same DNAT and isolation. On macOS the
+/// VM's own program is its network: a slot has no netns, and nothing is run for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GuestLink {
     #[default]
     Tap,
     Veth,
+    Inside,
 }
 
 impl GuestLink {
+    /// The link of `backend`'s guests.
+    pub fn of(backend: propel_proto::api::BackendId) -> GuestLink {
+        match backend {
+            propel_proto::api::BackendId::Firecracker => GuestLink::Tap,
+            propel_proto::api::BackendId::Gvisor => GuestLink::Veth,
+            propel_proto::api::BackendId::Hvf => GuestLink::Inside,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             GuestLink::Tap => TAP,
             GuestLink::Veth => propel_proto::guest::GVISOR_LINK,
+            GuestLink::Inside => "none",
         }
     }
 }
@@ -71,12 +94,17 @@ impl Default for SlotNet {
         SlotNet {
             base: Ipv4Addr::new(10, 201, 0, 0),
             port_base: PORT_BASE,
-            link: GuestLink::Tap,
+            link: GuestLink::default(),
         }
     }
 }
 
 impl SlotNet {
+    /// Whether a slot has a netns, plumbed with commands.
+    pub fn plumbed(&self) -> bool {
+        self.link != GuestLink::Inside
+    }
+
     pub fn slot(&self, n: u16) -> Result<Slot, String> {
         if n >= MAX_SLOTS {
             return Err(format!("slot {n} is out of range (0..{MAX_SLOTS})"));
@@ -302,7 +330,17 @@ impl Slot {
     }
 
     pub fn exists(&self) -> bool {
-        self.netns_path().exists()
+        self.exists_in(Path::new(NETNS_DIR))
+    }
+
+    /// Whether its netns is in `netns_dir`; one that needs none has none.
+    pub fn exists_in(&self, netns_dir: &Path) -> bool {
+        self.net.plumbed() && netns_dir.join(self.netns()).exists()
+    }
+
+    /// Whether a VM can be put in it: its netns is in `netns_dir`, if it needs one.
+    pub fn is_ready_in(&self, netns_dir: &Path) -> bool {
+        !self.net.plumbed() || self.exists_in(netns_dir)
     }
 }
 
@@ -399,7 +437,8 @@ fn host_nat_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Builds slots and toggles their egress.
+/// Builds slots and toggles their egress. Runs nothing where they have no netns
+/// ([`SlotNet::plumbed`]): egress is then the VM's own matter.
 pub struct SlotManager<'a> {
     pub net: SlotNet,
     pub runner: &'a dyn Runner,
@@ -416,6 +455,9 @@ impl std::fmt::Debug for SlotManager<'_> {
 impl SlotManager<'_> {
     /// A clean slot: any leftover (a crashed run) is torn down first, then built from nothing.
     pub fn ensure(&self, slot: &Slot) -> crate::Result<()> {
+        if !self.net.plumbed() {
+            return Ok(());
+        }
         self.teardown(slot);
         for c in slot.create_plan() {
             if let Err(e) = run(self.runner, &c) {
@@ -428,6 +470,9 @@ impl SlotManager<'_> {
 
     /// Best effort: every step runs even if an earlier one failed (it may be half built).
     pub fn teardown(&self, slot: &Slot) {
+        if !self.net.plumbed() {
+            return;
+        }
         for c in slot.teardown_plan() {
             let _ = run(self.runner, &c);
         }
@@ -443,6 +488,9 @@ impl SlotManager<'_> {
     /// The slot's half of [`SlotManager::set_egress`] alone: its default route. The host side
     /// of `nat` must already be in place ([`SlotManager::ensure_host_nat`]).
     pub fn route_egress(&self, slot: &Slot, e: LaunchEgress) -> crate::Result<()> {
+        if !self.net.plumbed() {
+            return Ok(());
+        }
         for c in slot.egress_plan(e) {
             run(self.runner, &c)?;
         }
@@ -450,6 +498,9 @@ impl SlotManager<'_> {
     }
 
     pub fn release(&self, slot: &Slot) {
+        if !self.net.plumbed() {
+            return;
+        }
         for c in slot.release_plan() {
             let _ = run(self.runner, &c);
         }
@@ -459,6 +510,9 @@ impl SlotManager<'_> {
     /// Idempotent. A chain whose contents aren't all there (a crash mid-build) is flushed and
     /// rebuilt in order; a missing jump goes to the top of its built-in chain.
     pub fn ensure_host_nat(&self) -> crate::Result<()> {
+        if !self.net.plumbed() {
+            return Ok(());
+        }
         // Its check-then-rebuild must not interleave with another caller's (the pool's first
         // `nat` lease and a network group's first rule): a half-rebuilt chain fails open.
         let _one = host_nat_lock();
@@ -494,6 +548,9 @@ impl SlotManager<'_> {
     /// Removes the host side of `nat` egress (best effort; each rule until `-D` fails, in case
     /// of duplicates).
     pub fn remove_host_nat(&self) {
+        if !self.net.plumbed() {
+            return;
+        }
         let _one = host_nat_lock();
         let delete_all = |r: &HostRule| {
             for _ in 0..8 {

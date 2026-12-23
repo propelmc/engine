@@ -93,8 +93,13 @@ pub struct Host {
 
 impl Host {
     /// Starts the program `c` as a VM's host (its working directory and standard error are the caller's
-    /// to set) and returns once the VM runs.
-    pub fn start(mut c: Command, spec: &Spec, p: Patience<'_>) -> Result<Host, Error> {
+    /// to set) and returns once the VM runs. `gone` is called when it has ended, however it did.
+    pub fn start(
+        mut c: Command,
+        spec: &Spec,
+        p: Patience<'_>,
+        gone: impl FnOnce() + Send + 'static,
+    ) -> Result<Host, Error> {
         c.args([crate::COMMAND, &std::process::id().to_string()]);
         // Its own process group: a Ctrl-C meant for its parent doesn't end it first.
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).process_group(0);
@@ -117,6 +122,8 @@ impl Host {
             let mut g = lock(&tell.0);
             *g = Some(child.wait().unwrap_or_default());
             tell.1.notify_all();
+            drop(g);
+            gone();
         };
         if let Err(e) = crate::small_thread("vm-end", reap) {
             // SAFETY: this process's own child, which nobody else reaps.
@@ -299,7 +306,7 @@ mod tests {
 
     /// A host played by a shell script.
     fn host(script: &str) -> Result<Host, Error> {
-        Host::start(sh(script), &spec(), YES)
+        Host::start(sh(script), &spec(), YES, || ())
     }
 
     #[test]
@@ -341,14 +348,25 @@ mod tests {
             Err(Error::Failed(_))
         ));
         let c = Command::new("/nonexistent/host");
-        let e = Host::start(c, &spec(), YES).unwrap_err();
+        let e = Host::start(c, &spec(), YES, || ()).unwrap_err();
         assert!(e.to_string().contains("failed: "), "{e}");
         assert_eq!(Error::Ended(None).to_string(), "the VM host ended");
     }
 
     #[test]
+    fn its_end_is_told_once_it_can_be_seen() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let c = sh(r#"read s; echo '{"ready":{"ports":[]}}'; read a; exit 3"#);
+        let h = Host::start(c, &spec(), YES, move || tell.send(()).unwrap()).unwrap();
+        assert!(told.try_recv().is_err() && h.ended().is_none());
+        assert!(h.pause(YES).is_err());
+        told.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(h.ended().unwrap().code(), Some(3));
+    }
+
+    #[test]
     fn nobody_waits_for_ever() {
-        let start = |p| Host::start(sh("read s; exec sleep 60"), &spec(), p).unwrap_err();
+        let start = |p| Host::start(sh("read s; exec sleep 60"), &spec(), p, || ()).unwrap_err();
         let t = Instant::now();
         let most = Duration::from_millis(50);
         assert!(matches!(start(Patience { most, ..YES }), Error::GaveUp));

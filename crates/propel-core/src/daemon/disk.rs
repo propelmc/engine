@@ -10,7 +10,7 @@
 //! ~0.4 s on an idle host. It never competes with live VMs ([`Placement`]): where an idle cgroup
 //! can be made (`cpu.idle = 1`, beside the instances' cgroups) it runs in a helper process
 //! there (`propel-engine debug compress`), which only gets CPU no VM wants; elsewhere on the
-//! daemon's threads at nice 19. And it waits while a restore is in flight ([`Restores`]): between
+//! daemon's threads at nice 19 (on macOS in the utility class). And it waits while a restore is in flight ([`Restores`]): between
 //! pages on threads, the helper stopped (`SIGSTOP`) until the restores are done.
 //!
 //! A tier written makes its idle hot tier evictable: [`DiskJobs::on_written`] tells the daemon,
@@ -32,7 +32,7 @@ const POLL: Duration = Duration::from_millis(10);
 /// Where a disk tier's compression runs.
 #[derive(Debug, Clone)]
 pub enum Placement {
-    /// The daemon's own threads, at nice 19 when `nice` (tests: as they are).
+    /// The daemon's own threads, behind all other work when `nice` (tests: as they are).
     Threads { nice: bool },
     /// A helper process (`exe debug compress`), moved into `cgroup` before it runs: an idle
     /// cgroup ([`crate::fc::cgroup::IdleCgroup`]).
@@ -68,7 +68,7 @@ impl Placement {
     }
 
     /// An idle cgroup's `cpu.idle` (`false` while a rush needs its jobs done: they then weigh
-    /// as any cgroup does). Threads at nice 19 are left as they are.
+    /// as any cgroup does). Threads rank themselves ([`set_priority`]).
     fn set_idle(&self, idle: bool) {
         #[cfg(target_os = "linux")]
         if let Placement::Helper { cgroup, .. } = self
@@ -146,8 +146,8 @@ impl Restores {
     }
 
     /// Returns once compression may go on ([`Restores::active`] false), or at once when
-    /// `cancel` is set.
-    pub fn wait_idle(&self, cancel: &AtomicBool) {
+    /// `cancel` is set. Whether a rush is on.
+    pub fn wait_idle(&self, cancel: &AtomicBool) -> bool {
         let mut n = self.lock();
         while n.restores > 0 && n.rushes == 0 && !cancel.load(Ordering::SeqCst) {
             n = self
@@ -156,6 +156,7 @@ impl Restores {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
+        n.rushes > 0
     }
 }
 
@@ -245,11 +246,18 @@ impl DiskJobs {
     fn run(&self, id: &str, cancel: &AtomicBool, generation: u64) {
         let r = match &self.placement {
             Placement::Threads { nice } => {
-                if *nice {
-                    // Its compression threads inherit it.
-                    lower_priority();
-                }
-                let pause = || self.restores.wait_idle(cancel);
+                let rank = |rushed: bool| {
+                    if *nice {
+                        set_priority(rushed);
+                    }
+                };
+                rank(false);
+                // Called on each compression thread before a page.
+                let pause = || {
+                    let _rushed = self.restores.wait_idle(cancel);
+                    #[cfg(target_os = "macos")]
+                    rank(_rushed);
+                };
                 snapshots::finish_disk_tier(&self.store, id, cancel, &|mem, out, c| {
                     snapshots::compress_here(mem, out, c, &pause)
                 })
@@ -370,14 +378,29 @@ impl DiskJobs {
     }
 }
 
-/// `nice 19` for the calling thread and the threads it starts (Linux: a thread is its own task;
-/// elsewhere nothing, as `setpriority` would renice the whole process).
-fn lower_priority() {
+/// Puts the calling thread behind everything else that runs. On Linux that is `nice 19`, which the
+/// threads it starts inherit, and `rushed` changes nothing. On macOS each thread sets its own: the
+/// class of work nobody waits for, which may run on the slow cores alone, or the default one while
+/// `rushed` (a request waits for the result). `setpriority` would renice the whole process there.
+fn set_priority(rushed: bool) {
     #[cfg(target_os = "linux")]
     // SAFETY: setpriority on the calling thread.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let class = if rushed {
+            libc::qos_class_t::QOS_CLASS_DEFAULT
+        } else {
+            libc::qos_class_t::QOS_CLASS_UTILITY
+        };
+        // SAFETY: it changes the calling thread alone.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(class, 0);
+        }
+    }
+    let _ = rushed;
 }
 
 /// The helper process side (Linux).

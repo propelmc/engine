@@ -125,12 +125,21 @@ pub fn unmount_null_netns(under: &Path) -> usize {
         let Ok(c) = std::ffi::CString::new(m.as_os_str().as_encoded_bytes()) else {
             continue;
         };
-        // SAFETY: umount2 of a path we own, with a valid C string.
-        if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } == 0 {
-            n += 1;
-        }
+        n += usize::from(detach(&c));
     }
     n
+}
+
+#[cfg(target_os = "linux")]
+fn detach(mount: &std::ffi::CStr) -> bool {
+    // SAFETY: umount2 of a path we own, with a valid C string.
+    unsafe { libc::umount2(mount.as_ptr(), libc::MNT_DETACH) == 0 }
+}
+
+/// Only Linux has network namespaces to unmount.
+#[cfg(not(target_os = "linux"))]
+fn detach(_: &std::ffi::CStr) -> bool {
+    false
 }
 
 /// A restore's image dir for checkpoint files in `snapshot_dir` and hot pages `hot`: `dir`
@@ -369,5 +378,5 @@ pub fn checkpoint_files(dst: &Path) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

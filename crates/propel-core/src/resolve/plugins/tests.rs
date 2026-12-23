@@ -31,6 +31,7 @@ fn run(store: &Store, http: &Http, req: &ResolvePluginsRequest) -> Result<Resolv
             modrinth: MODRINTH.into(),
             ..Endpoints::default()
         },
+        backend: propel_proto::api::BackendId::Firecracker,
     };
     r.plugins(&PluginList::parse(req)?)
 }
@@ -346,6 +347,7 @@ fn every_server_gets_the_plugins_of_its_loader() {
             http: &h,
             store: &store,
             endpoints: Endpoints::default(),
+            backend: propel_proto::api::BackendId::Firecracker,
         };
         let url = r.modrinth_url(&list.jar_kind(), "x");
         url.rsplit_once('?')

@@ -215,9 +215,18 @@ pub fn temp_sibling(path: &Path) -> PathBuf {
     parent_dir(path).join(format!(".{name}.{}-{n}.tmp", std::process::id()))
 }
 
-/// Whether a file name is a [`temp_sibling`]: a crashed writer's leftover.
+/// The name of what `name` was to become, if it is a [`temp_sibling`]'s: `.<name>.<pid>-<n>.tmp`. (Other
+/// programs have hidden files that end in `.tmp` too.)
+pub fn temp_sibling_of(name: &str) -> Option<&str> {
+    let (of, unique) = name.strip_prefix('.')?.strip_suffix(".tmp")?.rsplit_once('.')?;
+    let (pid, n) = unique.split_once('-')?;
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (!of.is_empty() && number(pid) && number(n)).then_some(of)
+}
+
+/// Whether a file name is a [`temp_sibling`]'s: a crashed writer's leftover.
 pub fn is_temp_sibling(name: &str) -> bool {
-    name.starts_with('.') && name.ends_with(".tmp")
+    temp_sibling_of(name).is_some()
 }
 
 /// `f.sync_all()`, the one fsync every writer goes through. propel-core's Unix unit tests skip
@@ -365,11 +374,42 @@ pub enum LockKind {
     Shared,
 }
 
+/// Creates `dir`, and what is missing above it, for this user alone (as Unix has it). One that is there
+/// stays as it is.
+pub fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir).map_err(|e| PropelError::io("mkdir", dir, e))
+}
+
 /// A locked file; dropping it releases the lock, at once. Closing the file alone would not: a
 /// child another thread forks (any `Command`) holds a copy of the descriptor until its `exec`,
 /// and an `flock` lasts until every copy is closed or one of them unlocks it.
 #[derive(Debug)]
 pub struct FileLock(File);
+
+impl FileLock {
+    /// Writes `text` into the file, in place of what is there: who finds it locked can read it.
+    pub fn note(&mut self, text: &str) -> std::io::Result<()> {
+        self.0.set_len(0)?;
+        write_all_at(&self.0, text.as_bytes(), 0)
+    }
+
+    /// Whether the locked file is still the one at `path`: a lock on one that was removed since excludes
+    /// nobody who comes later. (Always, where a file that is open can't be removed.)
+    pub fn is_at(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: std::io::Result<std::fs::Metadata>| m.ok().map(|m| (m.dev(), m.ino()));
+            id(self.0.metadata()).is_some_and(|own| id(std::fs::metadata(path)) == Some(own))
+        }
+        #[cfg(not(unix))]
+        path.exists()
+    }
+}
 
 impl Drop for FileLock {
     fn drop(&mut self) {
@@ -456,17 +496,37 @@ fn lock_waiting(path: &Path, lock: fn(&File) -> std::io::Result<()>) -> Result<F
     Ok(FileLock(f))
 }
 
-/// [`write_atomic`] of `v` as pretty JSON with a trailing newline.
-pub fn write_json(path: &Path, v: &impl serde::Serialize, mode: u32) -> Result<()> {
+fn json(v: &impl serde::Serialize) -> Result<Vec<u8>> {
     let mut b = serde_json::to_vec_pretty(v).map_err(PropelError::internal)?;
     b.push(b'\n');
-    write_atomic(path, &b, mode)
+    Ok(b)
+}
+
+/// [`write_atomic`] of `v` as pretty JSON with a trailing newline.
+pub fn write_json(path: &Path, v: &impl serde::Serialize, mode: u32) -> Result<()> {
+    write_atomic(path, &json(v)?, mode)
+}
+
+/// [`write_json`] of what a restart of the machine voids: nothing is flushed, so after a power cut the
+/// file may be empty or torn. (On Linux it is in a tmpfs. On a Mac's disk a flush takes 3 ms, and a
+/// server's start would wait for 16 of them.)
+pub fn write_json_volatile(path: &Path, v: &impl serde::Serialize, mode: u32) -> Result<()> {
+    write_beside(path, &json(v)?, mode, |tmp| {
+        chmod(tmp, mode)?;
+        rename(tmp, path).map_err(|e| PropelError::io("write", path, e))
+    })
 }
 
 /// Publishes `bytes` at `path` with `mode`: written to a temp sibling, fsynced, renamed over
 /// `path`, then the directory fsynced. Readers see the old file or the new one, never a torn
 /// one, and the new one survives a crash once this returns.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    write_beside(path, bytes, mode, |tmp| publish(tmp, path, mode))
+}
+
+/// Writes `bytes` to a new [`temp_sibling`] of `path`, which `put` moves there; nothing is left of it if
+/// that fails.
+fn write_beside(path: &Path, bytes: &[u8], mode: u32, put: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let dir = parent_dir(path);
     std::fs::create_dir_all(dir).map_err(|e| PropelError::io("mkdir", dir, e))?;
     let tmp = temp_sibling(path);
@@ -481,7 +541,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     })();
     let guard = RemoveOnDrop::new(&tmp);
     result.map_err(|e| PropelError::io("write", path, e))?;
-    publish(&tmp, path, mode)?;
+    put(&tmp)?;
     guard.disarm();
     Ok(())
 }
@@ -489,6 +549,44 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volatile_record_is_whole_for_who_reads_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub/state.json");
+        for v in [1, 2] {
+            write_json_volatile(&p, &v, 0o600).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{v}\n"));
+        }
+        if cfg!(unix) {
+            assert_eq!(mode_of(&std::fs::metadata(&p).unwrap()) & 0o777, 0o600);
+        }
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        std::fs::write(d.path().join("dir/f"), "").unwrap();
+        assert!(write_json_volatile(&d.path().join("dir"), &1, 0o600).is_err());
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            2,
+            "nothing is left of it"
+        );
+    }
+
+    #[test]
+    fn a_private_directory_is_its_owners() {
+        let d = tempfile::tempdir().unwrap();
+        create_private_dir(&d.path().join("a/b")).unwrap();
+        create_private_dir(&d.path().join("a/b")).unwrap();
+        if cfg!(unix) {
+            for dir in ["a", "a/b"] {
+                assert_eq!(
+                    mode_of(&std::fs::metadata(d.path().join(dir)).unwrap()) & 0o777,
+                    0o700
+                );
+            }
+        }
+        std::fs::write(d.path().join("f"), "").unwrap();
+        assert!(create_private_dir(&d.path().join("f/b")).is_err());
+    }
 
     #[test]
     fn write_atomic_publishes_with_the_mode_and_leaves_no_temp() {
@@ -746,7 +844,21 @@ mod tests {
         assert_eq!(a.parent(), Some(Path::new("/x")));
         assert!(a.file_name().unwrap().to_str().unwrap().starts_with(".y.toml."));
         assert!(is_temp_sibling(a.file_name().unwrap().to_str().unwrap()));
-        assert!(!is_temp_sibling("y.toml") && !is_temp_sibling(".hidden"));
+        assert_eq!(
+            temp_sibling_of(a.file_name().unwrap().to_str().unwrap()),
+            Some("y.toml")
+        );
+        for other in [
+            "y.toml",
+            ".hidden",
+            ".cache.tmp",
+            ".x.1.tmp",
+            ".x.a-1.tmp",
+            "..1-0.tmp",
+            ".1-0.tmp",
+        ] {
+            assert!(!is_temp_sibling(other), "{other}");
+        }
         assert_eq!(parent_dir(Path::new("f")), Path::new("."));
     }
 }

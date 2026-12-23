@@ -92,13 +92,16 @@ impl MemoryBacking {
 }
 
 /// What runs an instance (`Health.backend`, `Instance.backend`), decided once when the daemon
-/// starts: a Firecracker microVM on a host with KVM, else a gVisor (`runsc`) sandbox.
+/// starts: a Firecracker microVM on a host with KVM, else a gVisor (`runsc`) sandbox; on macOS a
+/// microVM of Propel's own VM host.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendId {
     #[default]
     Firecracker,
     Gvisor,
+    /// Apple's Hypervisor.framework.
+    Hvf,
 }
 
 impl BackendId {
@@ -106,14 +109,16 @@ impl BackendId {
         match self {
             BackendId::Firecracker => "firecracker",
             BackendId::Gvisor => "gvisor",
+            BackendId::Hvf => "hvf",
         }
     }
 
-    /// Its name in prose: `Firecracker`, `gVisor`.
+    /// Its name in prose: `Firecracker`, `gVisor`, `Hypervisor.framework`.
     pub fn title(self) -> &'static str {
         match self {
             BackendId::Firecracker => "Firecracker",
             BackendId::Gvisor => "gVisor",
+            BackendId::Hvf => "Hypervisor.framework",
         }
     }
 }
@@ -318,35 +323,41 @@ pub mod features {
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 10] = [
+    pub const ALL_BACKENDS: [&str; 9] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
         INSTANCES_OWNER,
-        NETWORKS,
         PLUGINS_RESOLVE,
         SNAPSHOTS_COOL,
         SNAPSHOTS_FAIL_ON_LOG,
         SNAPSHOTS_PRUNE_GRACE,
         SNAPSHOTS_WAIT_CAPACITY,
     ];
-    /// What only Firecracker offers: the daemon refuses each on gVisor (`env_unsupported`).
-    pub const FIRECRACKER_ONLY: [&str; 6] = [
+    /// What only a microVM offers: the daemon refuses each on gVisor (`env_unsupported`).
+    pub const MICROVMS_ONLY: [&str; 4] = [
         INSTANCES_CHECKPOINT,
-        INSTANCES_CHECKPOINT_LEAN,
         INSTANCES_CLOCK_FROM,
         INSTANCES_CLOCK_OFFSET,
-        SNAPSHOTS_REMOTE,
         VOLUMES,
     ];
+    /// What only Firecracker offers.
+    pub const FIRECRACKER_ONLY: [&str; 2] = [INSTANCES_CHECKPOINT_LEAN, SNAPSHOTS_REMOTE];
+    /// What only Linux offers: its slots have a network namespace each.
+    pub const LINUX_ONLY: [&str; 1] = [NETWORKS];
 
     /// The features of a daemon running `backend`, sorted.
     pub fn for_backend(backend: BackendId) -> Vec<String> {
-        let only = match backend {
-            BackendId::Firecracker => &FIRECRACKER_ONLY[..],
-            BackendId::Gvisor => &[],
+        let some: &[&[&str]] = match backend {
+            BackendId::Firecracker => &[&MICROVMS_ONLY, &FIRECRACKER_ONLY, &LINUX_ONLY],
+            BackendId::Gvisor => &[&LINUX_ONLY],
+            BackendId::Hvf => &[&MICROVMS_ONLY],
         };
-        let mut v: Vec<String> = ALL_BACKENDS.iter().chain(only).map(|&f| f.to_owned()).collect();
+        let mut v: Vec<String> = ALL_BACKENDS
+            .iter()
+            .chain(some.iter().copied().flatten())
+            .map(|&f| f.to_owned())
+            .collect();
         v.sort_unstable();
         v
     }
@@ -2104,7 +2115,25 @@ mod tests {
                 "snapshots.wait_capacity"
             ]
         );
-        for f in features::ALL_BACKENDS.iter().chain(&features::FIRECRACKER_ONLY) {
+        assert_eq!(
+            features::for_backend(BackendId::Hvf),
+            [
+                "blobs",
+                "guest.renew_entropy",
+                "instances.checkpoint",
+                "instances.clock_from",
+                "instances.clock_offset",
+                "instances.metadata",
+                "instances.owner",
+                "plugins.resolve",
+                "snapshots.cool",
+                "snapshots.fail_on_log",
+                "snapshots.prune_grace",
+                "snapshots.wait_capacity",
+                "volumes"
+            ]
+        );
+        for f in features::for_backend(BackendId::Firecracker) {
             assert!(
                 f.bytes()
                     .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
@@ -2506,7 +2535,7 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(m).unwrap(), json!(m.to_string()));
         }
-        for b in [BackendId::Firecracker, BackendId::Gvisor] {
+        for b in [BackendId::Firecracker, BackendId::Gvisor, BackendId::Hvf] {
             assert_eq!(serde_json::to_value(b).unwrap(), json!(b.to_string()));
         }
         for e in [

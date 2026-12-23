@@ -28,6 +28,10 @@ sha2.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+# On Apple silicon it is a VM's host too, one process per VM.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+propel-vmhost.workspace = true
+
 [dev-dependencies]
 propel-core = { workspace = true, features = ["testkit"] }
 assert_cmd.workspace = true

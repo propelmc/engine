@@ -55,6 +55,11 @@ Crates (`crates/`); module docs hold the detail.
   stdout/stderr and `ctx.rs::Ctx` injects the machine, so CLI tests run in-process against
   `testkit.rs`'s fake-backed daemon (`PROPEL_FAKE_PROBE=<file>` replaces the probe). `lima.rs` and
   `wsl.rs` are the bridges over `bridge.rs::VmBridge`. `--json` prints the API's object unchanged.
+- **`propel-vmhost`** — the VM host for macOS on Apple silicon: `propel-engine vm-host` is one VM on
+  Hypervisor.framework that boots, pauses, snapshots and restores the guest Firecracker runs on
+  Linux, a process per VM. No daemon uses it yet. All but `hv`, `cpu`, `machine`, `pages` and `program` is
+  portable Unix code with unit tests; `crates/propel-cli/tests/vm_host.rs` runs real VMs (hosted CI
+  Macs run none: run it on yours).
 - **`propel-guest-init`** — guest PID 1: std + libc + `propel-proto`, no async runtime.
 - **`xtask`** — reproducible jars, `dist`, `lima-dev`, `it --lima`, a release's `engine-manifest`.
 
@@ -101,7 +106,7 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation is one
   netns per VM, and the vsock socket is the relative `v.sock` in the instance dir.
 - **A guest never opens a connection to the host or another slot,** whatever its egress; `nat`
-  reaches the public internet only (`net::slots::NAT_BLOCKED`). The one exception is a network
+  reaches the public internet only (`propel_proto::egress::NAT_BLOCKED`). The one exception is a network
   group's proxy → its backends' game port, one way, through the service address (`net::groups`);
   its rules come down before a member's slot returns to the pool.
 - **Admission before fork:** a spawn admits its worst case under `hot.lock` (every hugepage pool

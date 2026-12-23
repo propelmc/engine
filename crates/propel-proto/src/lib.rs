@@ -10,6 +10,7 @@
 //! - [`guest`]: the fixed guest identity, the kernel cmdline and `.propel/launch.json`.
 //! - [`api`]: HTTP/JSON API v1 DTOs.
 //! - [`mds`]: the per-instance metadata service's limits and shapes.
+//! - [`egress`]: what no guest reaches.
 //! - [`error`]: the stable error-code vocabulary with its HTTP status and CLI exit-code mapping.
 //! - [`open_enum!`]: string enums that preserve values a newer writer added.
 
@@ -17,6 +18,7 @@ mod open_enum;
 
 pub mod api;
 pub mod control;
+pub mod egress;
 pub mod error;
 pub mod guest;
 pub mod line;

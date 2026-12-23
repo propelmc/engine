@@ -73,6 +73,10 @@ jobs:
           linux=target/dist/aarch64-unknown-linux-musl/propel-engine
           file "$d/propel-engine" | tee /dev/stderr | grep 'Mach-O 64-bit executable arm64' > /dev/null
           file "$linux" | tee /dev/stderr | grep -E 'ELF 64-bit.*aarch64.*(statically linked|static-pie linked)' > /dev/null
+          # Signed to run VMs (`propel-engine vm-host`), which `cargo build` alone doesn't do.
+          codesign --verify --strict "$d/propel-engine"
+          codesign -d --entitlements - --xml "$d/propel-engine" > entitlements.xml
+          grep -F com.apple.security.hypervisor entitlements.xml > /dev/null
           "$d/propel-engine" version --json | tee version.json
           jq -e --arg s "$(shasum -a 256 "$linux" | awk '{print $1}')" \
                 --arg a "$(awk '{print $1}' guest/agent/SHA256)" \

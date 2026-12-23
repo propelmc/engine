@@ -5,6 +5,7 @@ members = [
     "crates/propel-core",
     "crates/propel-cli",
     "crates/propel-guest-init",
+    "crates/propel-vmhost",
     "xtask",
 ]
 
@@ -18,6 +19,7 @@ publish = false
 propel-proto = { path = "crates/propel-proto" }
 propel-core = { path = "crates/propel-core" }
 propel-guest-init = { path = "crates/propel-guest-init" }
+propel-vmhost = { path = "crates/propel-vmhost" }
 anyhow = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 hex = "0.4"

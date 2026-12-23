@@ -1,0 +1,23 @@
+[package]
+name = "propel-vmhost"
+description = "The VM host of Propel on macOS: one small VM per process, on Hypervisor.framework."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+libc.workspace = true
+propel-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The user-mode TCP/IP stack behind the guest's network card (`net`): pure Rust, and only what one
+# IPv4 link needs.
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

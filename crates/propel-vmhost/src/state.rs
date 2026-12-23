@@ -277,12 +277,13 @@ mod tests {
         }
         let f = tempfile::tempfile().unwrap();
         assert_eq!(save_memory(&m, &f, PAGE, &[]).unwrap(), 4 * PAGE);
+        // Looked at first: on Linux's tmpfs, reading a hole through a mapping fills it.
+        let h = holes(&f, PAGE).unwrap();
         let back = GuestMem::map(START, pages * PAGE, Some(&f)).unwrap();
         let (mut a, mut b) = (vec![0; (pages * PAGE) as usize], vec![1; (pages * PAGE) as usize]);
         m.get(START, &mut a).unwrap();
         back.get(START, &mut b).unwrap();
         assert!(a == b);
-        let h = holes(&f, PAGE).unwrap();
         assert_eq!(h.len() as u64, pages);
         for i in [0, 200, 201, 511] {
             assert!(!h[i], "{i}");

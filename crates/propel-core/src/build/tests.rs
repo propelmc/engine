@@ -70,6 +70,9 @@ struct FakeHv {
     saves_player: Cell<bool>,
     /// A directory (with a file in it) where the player's data file goes: `forget_player` fails.
     unremovable_player: Cell<bool>,
+    /// A file in the fake server's directory that changes how it ticks (`fake_vm`): `no-ticks`, `stuck`,
+    /// `silent`.
+    ticks: Cell<Option<&'static str>>,
     /// The protocol the boot's readiness ping saw.
     protocol: Cell<i64>,
     /// Stands in for the gVisor backend: no prep, a `pages_meta.img` with the checkpoint.
@@ -91,6 +94,7 @@ impl FakeHv {
             logs_leaving: Cell::new(true),
             saves_player: Cell::new(true),
             unremovable_player: Cell::new(false),
+            ticks: Cell::new(None),
             protocol: Cell::new(777),
             gvisor: Cell::new(false),
             bake_serves: Cell::new(false),
@@ -268,6 +272,9 @@ impl FakeHv {
     fn start(&self, spec: &VmSpec) -> FakeRunning {
         spec.started.tell(1);
         let vm = fake_vm(0, 0, true, LP_CREATED);
+        if let Some(f) = self.ticks.get() {
+            std::fs::write(vm.dir.path().join(f), b"").unwrap();
+        }
         let server_dir = vm.dir.path().join("server");
         for f in WARMUP_FILES.iter().filter(|_| self.saves_player.get()) {
             let p = server_dir.join(f);
@@ -854,6 +861,7 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         "warmup_ms",
         "warmup_join_ms",
         "warmup_join_play_ms",
+        "warmup_join_unload_ms",
         "settle_ms",
         "pause_ms",
         "snapshot_create_ms",
@@ -903,9 +911,26 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         format!("PropelWarmup left; removed 3 ({})", WARMUP_FILES.join(", ")),
         "{msgs:?}"
     );
+    assert_eq!(
+        msgs[4], "running 300 ticks at once, so PropelWarmup's chunks unload",
+        "{msgs:?}"
+    );
     // boot.log: the Paper log (warmup included) and the serial tail.
     let log = std::fs::read_to_string(fx.store.snapshot_dir(&m.id).join(store::BOOT_LOG)).unwrap();
     assert!(log.contains("PropelWarmup left the game"), "{log}");
+    let said = |what: &str| log.find(what).unwrap_or_else(|| panic!("no {what:?} in {log}"));
+    assert!(
+        said("PropelWarmup left the game") < said("Sprint completed"),
+        "{log}"
+    );
+    assert!(
+        said("Sprint completed") < said("No tick sprint in progress"),
+        "{log}"
+    );
+    assert!(
+        said("No tick sprint in progress") < said("Saved the game"),
+        "{log}"
+    );
     assert!(log.contains("Done (1.0s)!"), "{log}");
     assert!(log.contains("base was successfully created"), "{log}");
     assert!(log.contains("# serial (tail)\n[    0.1] serial line"), "{log}");
@@ -1094,6 +1119,42 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
     assert_eq!(fx.calls().kills, 2);
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
+}
+
+/// Unloading the warmup player's chunks early only spares the restored servers work: a server that
+/// can't, or doesn't finish, still gets its snapshot. Its sprint is stopped if it can be, and whoever
+/// builds is told.
+#[test]
+fn a_server_that_cannot_sprint_is_built_all_the_same() {
+    for (how, why, stopped) in [
+        ("no-ticks", "the server doesn't know `tick sprint 300`", false),
+        (
+            "stuck",
+            "the server wasn't done with `tick sprint 300` after 1 s",
+            true,
+        ),
+        (
+            "silent",
+            "the server wasn't done with `tick sprint 300` after 1 s",
+            false,
+        ),
+    ] {
+        let fx = Fx::new();
+        fx.hv.ticks.set(Some(how));
+        let (r, msgs) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let m = r.unwrap().manifest;
+        assert!(m.stats.contains_key("warmup_join_unload_ms"), "{how}");
+        let told = format!("PropelWarmup's chunks may still be loaded: {why}. ");
+        assert!(msgs.iter().any(|(_, m)| m.starts_with(&told)), "{how}: {msgs:?}");
+        let log = std::fs::read_to_string(fx.store.snapshot_dir(&m.id).join(store::BOOT_LOG)).unwrap();
+        assert_eq!(
+            log.contains("Interrupted the current tick sprint"),
+            stopped,
+            "{how}: {log}"
+        );
+        assert!(!log.contains("Saved the game"), "{how}: {log}");
+        fx.assert_clean();
+    }
 }
 
 /// The warmup join's failures fail the build like a failed warmup line (the VM is killed,

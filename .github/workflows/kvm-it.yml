@@ -604,6 +604,10 @@ jobs:
           # before the snapshot, then its player files removed.
           jq -e '.stats.warmup_join_ms > 0 and .stats.warmup_join_play_ms > 0 and .stats.settle_ms < 10000' build1.json
           grep -F 'PropelWarmup left the game' boot-1.log
+          # Its chunks are unloaded and saved once, here: a server that words these answers otherwise is
+          # built all the same, but every restored one then needs a third more memory.
+          grep -F 'Sprint completed' boot-1.log
+          grep -F 'Saved the game' boot-1.log
           # Committed state only: no staging, no scratch, no VM.
           test -z "$(sudo ls -A /var/lib/propel/snapshots/.staging 2>/dev/null)"
           test -z "$(sudo ls -A /run/propel/shm/staging 2>/dev/null)"

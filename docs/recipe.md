@@ -426,6 +426,12 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
    `<level-name>/players/data/`, `<uuid>.json` in `players/stats/` and `players/advancements/`
    (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
    player's entry in `usercache.json`;
+5. runs 300 ticks as fast as the server can (`tick sprint 300`), then `save-all flush`. Paper unloads
+   and saves a player's chunks 10 s after it left; this way that is done once, in the build, and not by
+   every restored server, in CPU time and memory of its own. A server without these commands (Folia)
+   goes on without them, and so does one that takes longer than 20 s for its ticks or 60 s for its
+   save; the build says so. With a `delay-chunk-unloads-by` above 15 s (Paper's world settings) the
+   chunks stay loaded, and each restored server unloads them itself;
 
 and then settles and preps as usual, so a freshly restored server has no `PropelWarmup` player
 file and no `usercache.json` entry. Paper's in-memory user cache still holds the name, though: a
@@ -433,6 +439,11 @@ restored server that saves `usercache.json` again (on a graceful stop, or when i
 player's profile) may write back a harmless `PropelWarmup` name → UUID line, never a player file.
 A kick, a timeout or a missing `left the game` line fails the build with `boot_failed` and the log
 since the join; `warmup_join = false` builds without it.
+The world is 300 ticks (15 s) older for step 5. They run in a world that a `warmup` line froze
+(`tick freeze`) too, which stays frozen afterwards; they take the place of a `tick sprint` that a
+`warmup` line left running; and mobs, plugin timers and whatever else the `warmup` lines set going move
+on by as much. A snapshot that must hold the exact moment after its `warmup` lines needs
+`warmup_join = false`.
 The join is an offline login, so an `online-mode` server refuses it, and a white-list would kick
 it: both turn the default off. `warmup_join = true` with `white-list = true` is accepted, but the
 build then fails unless the whitelist admits the player: bring a `whitelist.json` through

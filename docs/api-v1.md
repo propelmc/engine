@@ -915,6 +915,7 @@ shortened):
 {"event":"progress","phase":"warmup","msg":"warmup join as PropelWarmup (protocol 777)"}
 {"event":"progress","phase":"warmup","msg":"joined in … ms (… packets in Play); waiting for PropelWarmup to leave"}
 {"event":"progress","phase":"warmup","msg":"PropelWarmup left; removed 4 (world/players/data/eb5abcb6-ece6-3229-9839-f210e856f29f.dat, …, usercache.json)"}
+{"event":"progress","phase":"warmup","msg":"running 300 ticks at once, so PropelWarmup's chunks unload"}
 {"event":"progress","phase":"settle","msg":"settling 3 s"}
 {"event":"progress","phase":"settle"}
 …

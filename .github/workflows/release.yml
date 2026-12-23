@@ -95,6 +95,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: x86_64-pc-windows-msvc
+          save-if: false # only this tag could read it
       - run: PROPEL_LINUX_X86_64="$PWD/linux/propel-engine-x86_64-unknown-linux-musl" cargo xtask dist --target x86_64-pc-windows-msvc
       - name: the binary reports the tag's version and embeds that daemon
         run: |
@@ -125,6 +126,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-xtask
+          save-if: false # only this tag could read it
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*

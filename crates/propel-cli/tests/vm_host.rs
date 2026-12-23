@@ -684,6 +684,27 @@ fn a_vm_ends_with_whoever_wanted_it() {
 }
 
 #[test]
+fn a_vm_keeps_nothing_open_that_it_inherited() {
+    let Some(exe) = program() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = command(Path::new("/bin/sh"), dir.path());
+    // The shell's own output is open as its fourth file in the VM host, whose output is elsewhere.
+    host.args(["-c", r#"exec 4>&1 >out; exec "$0" "$1" "$2""#]);
+    host.arg(exe).arg(propel_vmhost::COMMAND);
+    host.arg(std::process::id().to_string());
+    host.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut host = host.spawn().unwrap();
+    let mut out = host.stdout.take().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tell.send(out.read_to_end(&mut Vec::new()).is_ok()));
+    let closed = told.recv_timeout(Duration::from_secs(20));
+    let still_runs = host.try_wait().unwrap().is_none();
+    drop(host.stdin.take());
+    assert!(end(&mut host).success());
+    assert_eq!((closed, still_runs), (Ok(true), true));
+}
+
+#[test]
 fn a_vm_ends_with_its_parent_though_somebody_else_has_its_input() {
     let Some(exe) = program() else { return };
     let dir = tempfile::tempdir().unwrap();

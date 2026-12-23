@@ -33,6 +33,7 @@ pub fn run(
     }));
     // SAFETY: a client that hung up must not end the VM (`main` sets the default for pipes).
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    close_others();
     crate::more_files();
     let Some(parent) = parent.and_then(|p| p.parse().ok()) else {
         crate::log("a VM host is told the process id of who wants the VM");
@@ -87,6 +88,22 @@ pub fn run(
             crate::log(&format!("the VM failed: {e}"));
             1
         }
+    }
+}
+
+/// Closes every file but the input, the output and the log. Whatever `parent` was just opening in another
+/// thread is here too, since macOS has no way to open one that isn't inherited from the start; a VM runs for
+/// days, and would keep a port or a connection of that one's open for as long.
+fn close_others() {
+    let open = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    let others: Vec<i32> = open
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in others {
+        // SAFETY: nothing here has opened a file yet, and the one the directory was read with is closed
+        // already: closing that number again is an error nobody minds.
+        unsafe { libc::close(fd) };
     }
 }
 

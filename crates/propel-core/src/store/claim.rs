@@ -241,10 +241,13 @@ mod tests {
         Store::new(&d.join(home), &d.join(run))
     }
 
+    #[cfg(unix)]
     fn daemon(s: &Store) -> Daemon {
         Daemon::new(std::process::id(), &s.home, &s.run.join("propel.sock"))
     }
 
+    /// (No daemon runs on Windows, where nobody can read a file that is locked.)
+    #[cfg(unix)]
     #[test]
     fn one_daemon_has_a_run_directory_and_on_a_mac_a_home() {
         let d = tempfile::tempdir().unwrap();

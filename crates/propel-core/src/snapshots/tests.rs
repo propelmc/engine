@@ -1794,7 +1794,8 @@ fn a_cooled_snapshot_leaves_ram_only_when_nothing_needs_it_there() {
 }
 
 /// A server may run for days from a hot tier on disk: that counts as use of it, and doesn't change when
-/// its snapshot was last restored.
+/// its snapshot was last restored. (No daemon runs on Windows, where a file opened to read keeps its time.)
+#[cfg(unix)]
 #[test]
 fn a_hot_tier_on_disk_is_in_use_for_as_long_as_that_is_noted() {
     let fx = Fx::new();

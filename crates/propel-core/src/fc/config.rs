@@ -268,6 +268,8 @@ mod tests {
         );
     }
 
+    /// The host's paths, joined as where Firecracker runs.
+    #[cfg(unix)]
     #[test]
     fn the_api_bodies_match_firecracker_1_18() {
         let dst = crate::vm::StagingDir::new("/run/propel/shm/staging/op_1");

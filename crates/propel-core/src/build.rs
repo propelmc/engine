@@ -1431,7 +1431,6 @@ impl Builder<'_> {
             if let Some(play_ms) = warmup_join(&h, &mut ctl, r, progress)? {
                 timings.insert("warmup_join_play".to_owned(), play_ms);
                 timings.insert("warmup_join".to_owned(), ms_since(t));
-                boot::stop_checkpoint("after the warmup join")?;
                 let t = Instant::now();
                 progress(
                     BuildPhase::Warmup,
@@ -1440,10 +1439,14 @@ impl Builder<'_> {
                         crate::mc::join::WARMUP_PLAYER
                     ),
                 );
-                if let Err(e) = unload_join(&h.vsock()) {
-                    crate::logln!(
-                        "build: {e}; servers restored from this snapshot unload those chunks themselves"
+                if let Some(why) = unload_join(&h.vsock())? {
+                    let what = format!(
+                        "{}'s chunks may still be loaded: {why}. Each server started from this snapshot then \
+                         unloads them itself, and uses more memory for it",
+                        crate::mc::join::WARMUP_PLAYER
                     );
+                    crate::logln!("build: {what}");
+                    progress(BuildPhase::Warmup, what);
                 }
                 timings.insert("warmup_join_unload".to_owned(), ms_since(t));
             }
@@ -1885,29 +1888,53 @@ fn warmup_join(
     Ok(Some(joined.play_ms))
 }
 
-/// Paper keeps a leaving player's chunks for 10 s (200 ticks), then unloads and saves them.
+/// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
+/// unloads and saves them.
 const UNLOAD_TICKS: u32 = 300;
-/// The most each command of [`unload_join`] takes.
-pub const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// The most each `tick` command of [`unload_join`] takes.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// The most its save takes. A server that still saves when the snapshot is taken goes on with it in every
+/// restore, before it does anything else.
+const UNLOAD_SAVE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 /// Has the server unload and save what the warmup join loaded, now and not 10 s later. Left to the
 /// settle, which is shorter, every server restored from the snapshot does it again: in CPU time, and in
-/// memory of its own for each page it writes. A server that doesn't know these commands (Folia) says so
-/// at once.
-fn unload_join(uds: &Path) -> Result<()> {
-    let ask = |line: &str, answer: &str| {
-        let answer = format!("{answer}|Unknown or incomplete command|Unknown command|Incorrect argument");
-        let answer = regex::Regex::new(&answer).map_err(PropelError::internal)?;
-        crate::vsock::console_exec(uds, line, Some(&answer), WARMUP_IDLE, UNLOAD_TIMEOUT)
+/// memory of its own for each page it writes. That is all that is lost if the server can't, so it is no
+/// error: what kept it from it is returned. Folia doesn't know these commands and says so at once.
+fn unload_join(uds: &Path) -> Result<Option<String>> {
+    // `None`: the server answered with `done`.
+    let ask = |line: &str, done: &str, timeout: Duration| -> Result<Option<String>> {
+        boot::stop_checkpoint("after the warmup join")?;
+        // At the start of a message: a plugin may log such words in the middle of one.
+        let unknown = "(?:^|: )(?:Unknown or incomplete command|Unknown command|Incorrect argument)";
+        let done = regex::Regex::new(done).map_err(PropelError::internal)?;
+        let answer = regex::Regex::new(&format!("{done}|{unknown}")).map_err(PropelError::internal)?;
+        let said = crate::vsock::console_exec(uds, line, Some(&answer), WARMUP_IDLE, timeout);
+        Ok(match said {
+            Ok(x) if x.lines.last().is_some_and(|l| done.is_match(l)) => None,
+            Ok(_) => Some(format!("the server doesn't know `{line}`")),
+            Err(PropelError::ExpectNotMatched { .. }) => Some(format!(
+                "the server wasn't done with `{line}` after {} s",
+                timeout.as_secs()
+            )),
+            Err(e) => Some(format!("`{line}` failed: {e}")),
+        })
     };
-    let sprint = ask(&format!("tick sprint {UNLOAD_TICKS}"), "Sprint completed");
-    // Whatever came of it: no snapshot of a server that still sprints.
-    ask(
+    let sprint = ask(
+        &format!("tick sprint {UNLOAD_TICKS}"),
+        "Sprint completed",
+        UNLOAD_TIMEOUT,
+    )?;
+    // Whatever came of it: a server that still sprinted would do so in every restore.
+    let stop = ask(
         "tick sprint stop",
         "Interrupted the current tick sprint|No tick sprint in progress",
+        UNLOAD_TIMEOUT,
     )?;
-    sprint?;
-    ask("save-all flush", "Saved the game").map(drop)
+    if let Some(why) = sprint.or(stop) {
+        return Ok(Some(why));
+    }
+    ask("save-all flush", "Saved the game", UNLOAD_SAVE_TIMEOUT)
 }
 
 /// The fix a failed warmup join names.

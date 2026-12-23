@@ -452,10 +452,10 @@ pub struct SnapshotSpec {
 }
 
 /// The default `snapshot.settle`: the pause before the snapshot, after the server is ready and
-/// its warmup (join) done, so the work the join left (its chunks unloading and, on a first
-/// start, their first save) lands before the pause instead of in every restore. Half a second
-/// left that work to the restores: on a first-start image, `uffd` restores faulted half as many
-/// pages again before their first SLP (IT-8 median 178 → 337 ms).
+/// its warmup (join) done, so what the server still does after both happens before the pause
+/// instead of in every restore. Half a second left that work to the restores: on a first-start
+/// image, `uffd` restores faulted half as many pages again before their first SLP (IT-8 median
+/// 178 → 337 ms).
 pub const DEFAULT_SETTLE_MS: u64 = 3000;
 
 impl Default for SnapshotSpec {

@@ -134,8 +134,9 @@ pub struct FakeVm {
 }
 
 /// The stand-in server: prints Paper's Done line, answers each console line with the real
-/// LuckPerms line (for `lp …`) or an echo, and exits 0 on `stop`. It sprints and saves as Paper does;
-/// with a file `no-ticks` in its directory it knows neither (Folia), with `stuck` it never says it is done.
+/// LuckPerms line (for `lp …`) or an echo, and exits 0 on `stop`. It sprints and saves as Paper does.
+/// A file in its directory changes that: with `no-ticks` it knows neither command (Folia), with `stuck`
+/// its sprint ends only when it is stopped, and with `silent` it answers none of them.
 const SERVER: &str = r#"echo "[12:00:00 INFO]: Done (1.0s)! For help, type \"help\""
 while read -r l; do
   case "$l" in
@@ -144,11 +145,15 @@ while read -r l; do
     quiet) ;;
     late) sleep 0.6; echo "[12:00:01 INFO]: late" ;;
     tick\ sprint*|save-all*)
-      if [ -e no-ticks ]; then echo "[12:00:01 INFO]: Unknown or incomplete command. See below for error"
-      elif [ "$l" = "tick sprint stop" ]; then echo "[12:00:01 INFO]: No tick sprint in progress"
-      elif [ -e stuck ]; then echo "[12:00:01 INFO]: > $l"
+      ended="[12:00:01 INFO]: Sprint completed with 5000 ticks per second, or 0.2 ms per tick"
+      if [ -e silent ]; then :
+      elif [ -e no-ticks ]; then echo "[12:00:01 INFO]: Unknown or incomplete command. See below for error"
       elif [ "$l" = "save-all flush" ]; then echo "[12:00:01 INFO]: Saved the game"
-      else echo "[12:00:01 INFO]: Sprint completed with 5000 ticks per second, or 0.2 ms per tick"; fi ;;
+      elif [ "$l" != "tick sprint stop" ]; then
+        echo "[12:00:01 INFO]: The game is sprinting"
+        [ -e stuck ] || echo "$ended"
+      elif [ -e stuck ]; then echo "$ended"; echo "[12:00:01 INFO]: Interrupted the current tick sprint"
+      else echo "[12:00:01 INFO]: No tick sprint in progress"; fi ;;
     crlf) printf '[12:00:01 INFO]: crlf\r\n\377\376\n' ;;
     *) echo "[12:00:01 INFO]: > $l"; echo "[12:00:01 INFO]: second" ;;
   esac

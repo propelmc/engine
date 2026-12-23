@@ -70,7 +70,8 @@ struct FakeHv {
     saves_player: Cell<bool>,
     /// A directory (with a file in it) where the player's data file goes: `forget_player` fails.
     unremovable_player: Cell<bool>,
-    /// A file in the fake server's directory that changes how it ticks (`fake_vm`): `no-ticks`, `stuck`.
+    /// A file in the fake server's directory that changes how it ticks (`fake_vm`): `no-ticks`, `stuck`,
+    /// `silent`.
     ticks: Cell<Option<&'static str>>,
     /// The protocol the boot's readiness ping saw.
     protocol: Cell<i64>,
@@ -1121,22 +1122,37 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
 }
 
 /// Unloading the warmup player's chunks early only spares the restored servers work: a server that
-/// can't, or doesn't finish, still gets its snapshot, and never one that is still sprinting.
+/// can't, or doesn't finish, still gets its snapshot. Its sprint is stopped if it can be, and whoever
+/// builds is told.
 #[test]
 fn a_server_that_cannot_sprint_is_built_all_the_same() {
-    for (how, stopped, saved) in [("no-ticks", false, false), ("stuck", true, false)] {
+    for (how, why, stopped) in [
+        ("no-ticks", "the server doesn't know `tick sprint 300`", false),
+        (
+            "stuck",
+            "the server wasn't done with `tick sprint 300` after 1 s",
+            true,
+        ),
+        (
+            "silent",
+            "the server wasn't done with `tick sprint 300` after 1 s",
+            false,
+        ),
+    ] {
         let fx = Fx::new();
         fx.hv.ticks.set(Some(how));
-        let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let (r, msgs) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
         let m = r.unwrap().manifest;
         assert!(m.stats.contains_key("warmup_join_unload_ms"), "{how}");
+        let told = format!("PropelWarmup's chunks may still be loaded: {why}. ");
+        assert!(msgs.iter().any(|(_, m)| m.starts_with(&told)), "{how}: {msgs:?}");
         let log = std::fs::read_to_string(fx.store.snapshot_dir(&m.id).join(store::BOOT_LOG)).unwrap();
         assert_eq!(
-            log.contains("No tick sprint in progress"),
+            log.contains("Interrupted the current tick sprint"),
             stopped,
             "{how}: {log}"
         );
-        assert_eq!(log.contains("Saved the game"), saved, "{how}: {log}");
+        assert!(!log.contains("Saved the game"), "{how}: {log}");
         fx.assert_clean();
     }
 }

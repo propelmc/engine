@@ -290,9 +290,10 @@ pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
     None
 }
 
-/// The `level-seed` a single-boot image pins when the recipe sets none: derived from its bake
-/// key, so every image of the recipe — and a volume's first start from it — generates the same
-/// world (a baked image carries its world instead).
+/// The `level-seed` a single-boot image pins when the recipe sets none: derived from its server
+/// without the plugins ([`ResolvedRecipe::seed_key`]), so every image of the recipe — and a volume's
+/// first start from it — generates the same world, with other plugins too (a baked image carries
+/// its world instead).
 pub fn pinned_seed(key: &Digest) -> i64 {
     i64::from_le_bytes(key.0[..8].try_into().expect("8 bytes"))
 }
@@ -553,7 +554,7 @@ pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir:
     };
     if plan.kind == ImageKind::FirstStart && !staged_world && !r.properties.contains_key("level-seed") {
         let mut props = server_properties(r);
-        props.push_str(&format!("level-seed={}\n", pinned_seed(&plan.key)));
+        props.push_str(&format!("level-seed={}\n", pinned_seed(&r.seed_key())));
         write("server.properties", props.as_bytes())?;
     }
     crate::fsx::write_atomic(&dir.join(LAUNCH_PATH), &plan.launch.to_json(), 0o644)

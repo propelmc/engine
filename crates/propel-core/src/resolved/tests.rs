@@ -493,6 +493,38 @@ fn the_launch_config_carries_args_network_tmpfs_and_debug_exec() {
 }
 
 #[test]
+fn a_recipe_has_one_seed_whatever_its_plugins() {
+    // The example has a plugin and a file for it in `plugins/`; without them the bake runs offline.
+    let full = resolved(&spec_example());
+    let mut bare = full.clone();
+    bare.artifacts.retain(|a| !a.dest.starts_with("plugins/"));
+    assert!(bare.artifacts.len() + 1 < full.artifacts.len());
+    assert_eq!(bare.seed_key(), full.seed_key());
+    // Nor does it change with what a world has nothing to do with.
+    for (from, to) in [
+        ("heap = \"1G\"", "heap = \"768M\""),
+        ("memory_mib = 2048", "memory_mib = 4096"),
+        ("egress = \"none\"", "egress = \"nat\""),
+    ] {
+        let other = resolved(&spec_example().replace(from, to));
+        assert_eq!(other.seed_key(), full.seed_key(), "{from} → {to}");
+    }
+
+    let other = resolved(&spec_example().replace("\"view-distance\" = 6", "\"view-distance\" = 8"));
+    assert_ne!(other.seed_key(), full.seed_key(), "its properties");
+    let mut other = full.clone();
+    other.server.sha256 = sha(9);
+    assert_ne!(other.seed_key(), full.seed_key(), "its server");
+    let mut other = full.clone();
+    other.artifacts.push(Artifact {
+        role: ArtifactRole::File,
+        dest: "world/datapacks/a.zip".into(),
+        sha256: sha(9),
+    });
+    assert_ne!(other.seed_key(), full.seed_key(), "its files");
+}
+
+#[test]
 fn the_bake_key_covers_the_image_content_and_the_assets_only() {
     let assets: Digest = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
     let other_assets: Digest = format!("sha256:{}", "cd".repeat(32)).parse().unwrap();

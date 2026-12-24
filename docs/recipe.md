@@ -785,9 +785,10 @@ With the server patched, Propel skips the bake boot when nothing needs it: no pl
 `"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = false` goes single-boot with plugins all the same (they get no egress on their first start), and `snapshot.bake = true` asks for the bake boot. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
-image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from
-that key) unless the recipe sets one, so a volume created from it generates the same world on its
-first start. A single-boot image starts from a cached base world (below) only when the recipe
+image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from the
+server, its properties and its files, but from nothing in `plugins/`) unless the recipe sets one, so
+a volume created from it generates the same world on its first start, and so does a build with
+other plugins. A single-boot image starts from a cached base world (below) only when the recipe
 sets `level-seed` itself: a cached world generated from another seed would make the image's
 content depend on the cache.
 

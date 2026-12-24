@@ -52,6 +52,9 @@ pub const DEFAULT_BUKKIT_YML: &str = "# Written by Propel: every connection arri
 # change it.\n\
 settings:\n  connection-throttle: -1\n";
 
+/// What destinations of plugins and their files start with.
+pub const PLUGINS_DIR: &str = "plugins/";
+
 /// Every file Propel writes with a default the recipe may replace: server-dir path → content.
 /// Only the Paper family reads `bukkit.yml`.
 pub const DEFAULT_FILES: &[(&str, &str)] = &[(BUKKIT_YML, DEFAULT_BUKKIT_YML)];
@@ -727,6 +730,24 @@ impl ResolvedRecipe {
     /// inputs on the same runtime assets always reuse one baked image.
     pub fn bake_key(&self, assets_hash: &Digest) -> Digest {
         self.bake_key_with(assets_hash, &self.launch_config(), ImageKind::Baked)
+    }
+
+    /// What a single-boot image's `level-seed` is derived from where the recipe sets none: the
+    /// server, its properties and its files, but nothing under `plugins/` and nothing that plugins
+    /// change (the bake's egress in `launch.json`, whether there is a bake). So a recipe has one world
+    /// whichever plugins it lists, and one with the server it is without them.
+    pub fn seed_key(&self) -> Digest {
+        let files: Vec<&Artifact> = self
+            .artifacts
+            .iter()
+            .filter(|a| !a.dest.starts_with(PLUGINS_DIR))
+            .collect();
+        let v = json!({
+            "server": self.server,
+            "properties": self.properties,
+            "artifacts": files,
+        });
+        Digest::of(&crate::jcs::canonical_bytes(&v).expect("resolved recipes contain only JCS-safe values"))
     }
 
     /// The bake key of an image that starts with `launch` and is of `kind`.

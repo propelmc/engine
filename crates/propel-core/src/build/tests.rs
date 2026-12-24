@@ -2971,7 +2971,7 @@ mod fast {
             let r = b.manifest_recipe(&fx);
             let key = r.bake_key_with(&fx.host.assets_hash, &l, ImageKind::FirstStart);
             assert!(
-                p["server.properties"].contains(&format!("level-seed={}\n", pinned_seed(&key))),
+                p["server.properties"].contains(&format!("level-seed={}\n", pinned_seed(&r.seed_key()))),
                 "{}",
                 p["server.properties"]
             );

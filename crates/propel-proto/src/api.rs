@@ -1279,7 +1279,8 @@ pub struct Timings {
     /// `hibernate`: the guest's `flush` (plugin save + `sync`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush: Option<f64>,
-    /// `hibernate`: the guest's `prep` (GC + drop caches).
+    /// `hibernate`: the guest's `prep` (GC + drop caches) while the instance is still `ready`, and the
+    /// caches dropped once more after the flush.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep: Option<f64>,
     /// `hibernate`: pause → snapshot written → VM killed.
@@ -1564,9 +1565,10 @@ impl Default for HibernateRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HibernatePhase {
+    Prep,
+    /// Only when players are kicked.
     Drain,
     Flush,
-    Prep,
     Pause,
     Snapshot,
     Compress,
@@ -1577,9 +1579,9 @@ pub enum HibernatePhase {
 
 impl HibernatePhase {
     pub const ALL: [HibernatePhase; 8] = [
+        HibernatePhase::Prep,
         HibernatePhase::Drain,
         HibernatePhase::Flush,
-        HibernatePhase::Prep,
         HibernatePhase::Pause,
         HibernatePhase::Snapshot,
         HibernatePhase::Compress,
@@ -1589,9 +1591,9 @@ impl HibernatePhase {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            HibernatePhase::Prep => "prep",
             HibernatePhase::Drain => "drain",
             HibernatePhase::Flush => "flush",
-            HibernatePhase::Prep => "prep",
             HibernatePhase::Pause => "pause",
             HibernatePhase::Snapshot => "snapshot",
             HibernatePhase::Compress => "compress",

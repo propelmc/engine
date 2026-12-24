@@ -318,10 +318,17 @@ fn a_threads_cancel_flag_stops_only_its_own_operation() {
                 "{e}"
             );
         }
-        // Nested: the inner flag rules inside, the outer one again after.
+        // Nested: the inner flag ends only what runs inside, the outer one all of it.
         flag.store(false, Ordering::SeqCst);
         with_cancel(inner.clone(), || assert!(cancelled()));
         assert!(!cancelled());
+        inner.store(false, Ordering::SeqCst);
+        with_cancel(inner.clone(), || {
+            assert!(!cancelled() && Arc::ptr_eq(&current_cancel(), &inner));
+            flag.store(true, Ordering::SeqCst);
+            assert!(cancelled());
+            flag.store(false, Ordering::SeqCst);
+        });
         // A nested operation run under the current flag is cancelled with its caller.
         assert!(Arc::ptr_eq(&current_cancel(), &flag));
         with_cancel(current_cancel(), || {

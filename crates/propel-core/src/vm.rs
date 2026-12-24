@@ -69,6 +69,28 @@ pub fn settle(
     }
 }
 
+/// How long [`drop_caches`] may take.
+const DROP_CACHES: Duration = Duration::from_secs(5);
+
+/// Has the guest behind `control`, settled before, drop what saving its world has brought back into its
+/// page cache. It only makes the snapshot smaller, so any failure but a stop is logged.
+pub fn drop_caches(id: &str, control: &mut Control) -> Result<()> {
+    let op = propel_proto::control::Op::Prep {
+        gc: false,
+        drop_caches: true,
+        tidy: false,
+    };
+    let stop: &dyn Fn() -> bool = &crate::boot::stop_requested;
+    match control.call_unless::<PrepResult>(op, DROP_CACHES, Some(stop)) {
+        Err(e) if stop() => Err(e),
+        Err(e) => {
+            crate::logln!("propel-engine serve: {id}: dropping its page cache: {e}");
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
 /// `server_busy` of an instance whose server gave no answer to a status ping for `within`.
 pub fn silent(id: &str, within: Duration) -> PropelError {
     PropelError::ServerBusy {
@@ -312,8 +334,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    /// [`settle`] with a guest that answers its one request with `reply` (nothing: never).
-    fn settled(reply: &'static str, within: Duration) -> Result<()> {
+    /// `f` with a guest that answers its one request with `reply` (nothing: never).
+    fn asked(reply: &'static str, f: impl FnOnce(&mut Control) -> Result<()>) -> Result<()> {
         let (host, guest) = UnixStream::pair().unwrap();
         let answers = std::thread::spawn(move || {
             let mut asked = String::new();
@@ -323,9 +345,23 @@ mod tests {
             guest
         });
         let mut c = Control::on(host).unwrap();
-        let r = settle("ins_1", &mut c, MICROVMS, within);
+        let r = f(&mut c);
         drop(answers.join().unwrap());
         r
+    }
+
+    fn settled(reply: &'static str, within: Duration) -> Result<()> {
+        asked(reply, |c| settle("ins_1", c, MICROVMS, within))
+    }
+
+    #[test]
+    fn a_page_cache_that_stays_refuses_nothing() {
+        const FAILED: &str =
+            "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"timeout\",\"message\":\"a slow disk\"}}\n";
+        asked(FAILED, |c| drop_caches("ins_1", c)).unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let r = crate::boot::with_cancel(stop, || asked("", |c| drop_caches("ins_1", c)));
+        assert!(r.unwrap_err().to_string().contains("stopped (cancelled) during"));
     }
 
     #[test]

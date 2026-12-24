@@ -539,6 +539,15 @@ pub fn not_ready(instance: &str, state: propel_proto::api::InstanceState) -> Pro
     }
 }
 
+/// Refuses a `hibernate` without `kick` of an instance with `players` online (`None`: nobody can say).
+pub fn nobody_online(instance: &str, players: Option<usize>) -> Result<()> {
+    match players {
+        Some(0) => Ok(()),
+        Some(n) => Err(players_connected(instance, u32::try_from(n).unwrap_or(u32::MAX))),
+        None => Err(players_unknown(instance)),
+    }
+}
+
 /// `hibernate` with players connected and no `kick`.
 pub fn players_connected(instance: &str, players: u32) -> PropelError {
     PropelError::InUse {
@@ -550,8 +559,8 @@ pub fn players_connected(instance: &str, players: u32) -> PropelError {
     }
 }
 
-/// A hibernate refused because the server's player list couldn't be read (no status answer).
-pub fn players_unknown(instance: &str) -> PropelError {
+/// A hibernate refused because the server's status says nothing about its players.
+fn players_unknown(instance: &str) -> PropelError {
     PropelError::InUse {
         kind: "instance".into(),
         id: instance.to_owned(),

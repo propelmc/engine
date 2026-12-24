@@ -5,14 +5,20 @@
 //! reaches it through: the requests waiting for it to be ready (concurrent wakes share one restore) and
 //! a pending hibernate, which the thread picks up between two monitor ticks. Before it forks a VM that
 //! writes the volume, the thread holds the volume's lease and has advanced its generation
-//! ([`volume::Lease::advance`]). A hibernate flushes the world, has the server settle (a busy one runs
-//! on instead: `vm::settle`), pauses, snapshots and kills the VM (its memory dumped into RAM, or short
-//! of it onto the store's disk: [`crate::staging`]), compresses its memory into a disk-tier-only
-//! snapshot and commits it, then the volume (`committed_snapshot`, no lease), then the instance
-//! (`asleep`, in `instances.d`). A wake restores that snapshot (on Linux through userfaultfd straight
-//! from its chunks, on macOS from its hot file, written from them if it's gone) when it is still
-//! eligible (the generation rule) and cold-boots the volume otherwise, and says why
+//! ([`volume::Lease::advance`]). A wake restores the snapshot of the last hibernate (on Linux through
+//! userfaultfd straight from its chunks, on macOS from its hot file, written from them if it's gone)
+//! when it is still eligible (the generation rule) and cold-boots the volume otherwise, and says why
 //! (`cold_boot_reason`).
+//!
+//! **A hibernate** is in three parts. What takes long or may refuse it comes first, while the instance
+//! is `ready` and played on: the server settles (a busy one isn't saved: `vm::settle`), room is made for
+//! its memory ([`crate::staging`]), and its players are gone or kicked. Then, `hibernating`, new
+//! connections wait for a few seconds: the world is flushed, what that left in the page cache dropped,
+//! and the server answers once more. Until here it is refused as if nothing had been, and a kill or a
+//! shutdown calls it off and flushes the world itself ([`Inner::flush_before_kill`]). From the pause on
+//! the VM is gone either way: its memory is dumped and compressed into a disk-tier-only snapshot, which
+//! is committed, then the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in
+//! `instances.d`).
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
@@ -20,12 +26,12 @@
 //! **Wake on join.** With its policy's `on_join` (the default), the instance keeps its slot
 //! across its VMs, and while it has none the slot's forwarder is its gateway
 //! ([`crate::net::forward::Sleep`], [`Inner::gateway`]): status pings answered from the status
-//! the server last gave (captured once it is ready and again before each hibernate's pause), and
-//! the first admitted login calls [`Inner::wake`] — the same wake as the API's — on a thread of
-//! its own. The gateway comes back on the same slot after a daemon restart (reconcile).
+//! the server last gave (captured once it is ready and again before each hibernate's pause), without
+//! its players, and the first admitted login calls [`Inner::wake`] — the same wake as the API's — on a
+//! thread of its own. The gateway comes back on the same slot after a daemon restart (reconcile).
 
 use super::{CONTROL_TIMEOUT, EvictingHot, Inner, Live, Table, guard};
-use crate::boot::{stop_requested, with_cancel};
+use crate::boot::{ms, stop_checkpoint, stop_requested, with_cancel};
 use crate::durable::{self, WakePath};
 use crate::fsx::LockKind;
 use crate::instance::host::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, restore};
@@ -34,8 +40,10 @@ use crate::manifest::HotKind;
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::snapshots::HibernateReport;
 use crate::snapshots::hot::{DiskDump, Hold, HotEnv};
-use crate::staging::{DumpHost, DumpOf, Staged};
+use crate::staging::{Admitted, DumpHost, DumpOf, Staged};
+use crate::store::StoreLock;
 use crate::volume::{self, Lease, VolumeRecord};
+use crate::vsock::Control;
 use crate::{PropelError, Result};
 
 use propel_proto::api::{
@@ -55,9 +63,10 @@ use std::time::{Duration, Instant};
 const KICK: &str = "kick @a The server is going to sleep";
 /// How long a kick waits for the players' sessions to end.
 const KICK_WAIT: Duration = Duration::from_secs(5);
-/// What a server gets for its `prep` when the request's budget leaves less.
-const PREP_LEAST: Duration = Duration::from_secs(30);
-/// How long it gets to answer a status ping, before that and after.
+/// What a server gets for its `prep`, and its clients for their wait after it, when the request's
+/// budget leaves less.
+const LEAST: Duration = Duration::from_secs(30);
+/// How long a server gets to answer a status ping each time a hibernate asks for one.
 const ANSWER: Duration = Duration::from_secs(10);
 /// How long a `kill` (or a shutdown) of a ready volume-backed instance gives its flush.
 pub(super) const KILL_FLUSH: Duration = Duration::from_secs(30);
@@ -132,8 +141,8 @@ pub(super) struct Ctl {
     /// The volume it writes.
     pub volume: String,
     job: Mutex<Option<Job>>,
-    /// A hibernate was accepted and has not answered yet (taken from `job` or not).
-    hibernating: AtomicBool,
+    /// The hibernate accepted and not answered yet (taken from `job` or not).
+    hibernate: Mutex<Hibernate>,
     /// Requests waiting for its first report (spawn, wake): `None` once it reported.
     waiters: Mutex<Option<Vec<mpsc::Sender<Result<Instance>>>>>,
     /// A wake policy set while the VM runs (`PUT …/wake`): its record takes it when it ends.
@@ -145,7 +154,7 @@ impl Ctl {
         Ctl {
             volume,
             job: Mutex::new(None),
-            hibernating: AtomicBool::new(false),
+            hibernate: Mutex::default(),
             waiters: Mutex::new(Some(vec![first])),
             policy: Mutex::new(None),
         }
@@ -177,12 +186,50 @@ impl Ctl {
     fn pending(&self) -> bool {
         guard(&self.job).is_some()
     }
+
+    /// Calls off a hibernate that hasn't paused the VM yet. `false`: it has, and ends with its snapshot.
+    fn call_off(&self) -> bool {
+        match &*guard(&self.hibernate) {
+            Hibernate::None => true,
+            Hibernate::Running(off) => {
+                crate::bell::raise(off);
+                true
+            }
+            Hibernate::Paused => false,
+        }
+    }
+
+    /// The hibernate pauses the VM now, unless it was called off or a stop came first.
+    fn pausing(&self) -> Result<()> {
+        let mut h = guard(&self.hibernate);
+        stop_checkpoint("before the pause")?;
+        *h = Hibernate::Paused;
+        Ok(())
+    }
+}
+
+/// A hibernate, as a kill sees it.
+#[derive(Debug, Default)]
+enum Hibernate {
+    #[default]
+    None,
+    /// The VM runs; the flag calls it off.
+    Running(Arc<AtomicBool>),
+    Paused,
 }
 
 #[derive(Debug)]
 struct Job {
     req: HibernateRequest,
     events: mpsc::Sender<Event>,
+    /// Called off ([`Ctl::call_off`]).
+    off: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn phase(&self, p: HibernatePhase, m: Option<String>) {
+        let _ = self.events.send(Event::Phase(p, m));
+    }
 }
 
 #[derive(Debug)]
@@ -313,6 +360,28 @@ pub(super) fn reconcile(store: &crate::store::Store) -> (Vec<Record>, u32, u32) 
     let released = volume::release_stale(store, &|_| false);
     volume::sweep_staging(store);
     (kept, u32::try_from(released.len()).unwrap_or(u32::MAX), stopped_n)
+}
+
+/// What a hibernate takes while its instance is `ready`, and holds until it is asleep.
+struct Room {
+    /// The store, shared, from before the staging files to the instance's commit: no prune removes the
+    /// staging files or sees the snapshot uncommitted, and no `rm` removes it before the instance points
+    /// at it.
+    _store: StoreLock,
+    /// Names its staging files.
+    op: String,
+    /// Where guest memory is staged until it is compressed.
+    admitted: Admitted<Hold, Staged>,
+}
+
+/// What a hibernate learns of the VM right before its pause.
+struct Last {
+    /// What the gateway serves while the server sleeps.
+    status: serde_json::Value,
+    /// Where the woken instance's log starts.
+    log_offset: Option<u64>,
+    /// The metadata version its RAM serves (no `PUT` lands while it is `hibernating`).
+    mds_version: u64,
 }
 
 /// Where a hibernate's memory is staged ([`crate::staging::admit`]).
@@ -749,10 +818,9 @@ impl Inner {
                         live = *l;
                         continue;
                     };
-                    let done = self.hibernate_live(*l, &job, b, recorder, mem_mib);
-                    if matches!(done, Err((Some(_), _))) {
-                        ctl.hibernating.store(false, Ordering::SeqCst);
-                    }
+                    let done = with_cancel(job.off.clone(), || {
+                        self.hibernate_live(*l, &job, b, recorder, ctl, mem_mib)
+                    });
                     match done {
                         Ok(r) => {
                             let i = r.instance.clone();
@@ -762,6 +830,16 @@ impl Inner {
                             };
                         }
                         Err((Some(l), e)) => {
+                            *guard(&ctl.hibernate) = Hibernate::None;
+                            // Players are no news: an idle server's keeper asks again and again.
+                            if e.code() != propel_proto::ErrorCode::InUse {
+                                crate::logln!("propel-engine serve: hibernate {id}: refused: {e}");
+                            }
+                            // Ended by a kill, it is answered as one that comes after it would be.
+                            let e = match job.off.load(Ordering::SeqCst) || stop_requested() {
+                                true => volume::not_ready(&id, InstanceState::Killing),
+                                false => e,
+                            };
                             let _ = job.events.send(Event::Done(Box::new(Err(e))));
                             live = *l;
                         }
@@ -785,175 +863,38 @@ impl Inner {
     }
 
     /// Hibernates `live` (spec §2.4). An error with the VM handed back left it `ready` (refused, its
-    /// flush failed, or its server is busy); one without came after the pause.
-    #[allow(clippy::too_many_lines)]
+    /// flush failed, its server is busy, or it was called off); one without came after the pause.
     fn hibernate_live(
         &self,
         mut live: Vm,
         job: &Job,
         b: &Boot,
         recorder: &Recorder,
+        ctl: &Ctl,
         mem_mib: u32,
     ) -> std::result::Result<Record, (Option<Box<Vm>>, PropelError)> {
         let store = &self.cfg.store;
         let t0 = Instant::now();
         let id = live.record().instance.id.clone();
         let deadline = t0 + Duration::from_millis(job.req.timeout_ms.max(1));
-        let phase = |p: HibernatePhase, m: Option<String>| {
-            let _ = job.events.send(Event::Phase(p, m));
-        };
+        let phase = |p, m| job.phase(p, m);
         let mut timings = Timings::default();
-
-        // A server that doesn't answer now won't for what follows either.
-        if let Err(e) = live.answer(ANSWER) {
-            return Err((Some(Box::new(live)), e));
-        }
-
-        // 1. Players: refused, or kicked and waited out. Counted before the gate is touched
-        // (any change of it ends every forwarded session); the server's own count covers
-        // players that never passed the forwarder (a network group's proxy).
-        let count = || {
-            let forwarded = live.players().len();
-            (
-                forwarded,
-                durable::players_online(forwarded, || live.status_json()),
-            )
+        let room = match self.while_ready(&live, job, mem_mib, deadline, &mut timings) {
+            Ok(r) => r,
+            Err(e) => return Err((Some(Box::new(live)), e)),
         };
-        let online = || count().1;
-        let players = durable::players_settled(count, Instant::now() + LEAVE_GRACE, KICK_POLL);
-        if players != Some(0) {
-            if job.req.players == HibernatePlayers::Refuse {
-                let e = match players {
-                    Some(n) => volume::players_connected(&id, u32::try_from(n).unwrap_or(u32::MAX)),
-                    None => volume::players_unknown(&id),
-                };
-                return Err((Some(Box::new(live)), e));
-            }
-            let t = Instant::now();
-            let n = players.map_or_else(String::new, |n| format!("{n} "));
-            phase(HibernatePhase::Drain, Some(format!("kicking {n}player(s)")));
-            // Kicked by the server, so they see why (the gate is held only after the wait).
-            if let Err(e) =
-                crate::vsock::console_lines(&live.vsock(), &[KICK.into()], Instant::now() + CONTROL_TIMEOUT)
-            {
-                crate::logln!("propel-engine serve: hibernate {id}: kick: {e}");
-            }
-            // Past the wait, the flush still saves what anyone left behind.
-            let until = Instant::now() + KICK_WAIT;
-            while online() != Some(0) && Instant::now() < until {
-                std::thread::sleep(KICK_POLL);
-            }
-            timings.drain = Some(crate::boot::ms(t.elapsed()));
-        }
-        // New connections wait from here; the old instance's end refuses them.
-        live.hold_clients(deadline);
-        // A player who joined between the count and the hold was cut by it: a plain hibernate
-        // asks the server once more and refuses (its clients let back in) rather than go on.
-        if job.req.players == HibernatePlayers::Refuse {
-            match durable::players_online(0, || live.status_json()) {
-                Some(0) => {}
-                Some(n) => {
-                    let e = volume::players_connected(&id, u32::try_from(n).unwrap_or(u32::MAX));
-                    return Err(self.back_to_ready(live, e));
-                }
-                None => {
-                    let e = volume::players_unknown(&id);
-                    return Err(self.back_to_ready(live, e));
-                }
-            }
-        }
-        {
-            // A `PUT …/metadata` in flight lands (and persists) first; later ones see
-            // `hibernating` and are refused, so none persists over the `asleep` record. The
-            // records are written with this instance's key marked busy, not under the registry's
-            // lock: no other instance's push or freeze waits on these writes.
-            let quiet = self.mds.quiet(&live.record().instance.id);
-            live.record_mut().instance.state = InstanceState::Hibernating;
-            let _running = quiet.begin();
-            live.save();
-            self.persist(live.record());
-        }
-
-        // 2. Flush: the world saved and synced to the volume, or nothing happens.
-        phase(HibernatePhase::Flush, None);
-        let t = Instant::now();
-        let flushed =
-            crate::vsock::Control::connect(&live.vsock(), CONTROL_TIMEOUT).and_then(|(mut c, _)| {
-                let f: FlushResult = c.call(
-                    Op::Flush {
-                        timeout_ms: u64::try_from(FLUSH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-                    },
-                    FLUSH_TIMEOUT + CONTROL_TIMEOUT,
-                )?;
-                Ok((c, f))
-            });
-        let (mut c, f) = match flushed {
-            Ok(x) => x,
-            Err(e) => return Err(self.back_to_ready(live, e)),
+        let last = self.to_the_pause(&mut live, job, deadline, &mut timings);
+        let last = match last.and_then(|l| ctl.pausing().map(|()| l)) {
+            Ok(l) => l,
+            Err(e) => return Err((Some(self.back_to_ready(live)), e)),
         };
-        timings.flush = Some(crate::boot::ms(t.elapsed()));
-        crate::logln!(
-            "propel-engine serve: hibernate {id}: flushed ({} ms save, {} ms sync, {})",
-            f.flush_ms,
-            f.sync_ms,
-            f.mechanism
-        );
-
-        // 3. Prep: fewer live pages to compress, and a server too busy for it stays up. Its status is
-        // what the gateway serves while it sleeps, nobody online.
-        phase(HibernatePhase::Prep, None);
-        let t = Instant::now();
-        let left = deadline.saturating_duration_since(t);
-        let within = left.clamp(PREP_LEAST, PREP_TIMEOUT);
-        let settled =
-            crate::vm::settle(&id, &mut c, self.cfg.backend, within).and_then(|()| live.answer(ANSWER));
-        let status = match settled {
-            Ok(s) => s,
-            Err(e) => return Err(self.back_to_ready(live, e)),
-        };
-        timings.prep = Some(crate::boot::ms(t.elapsed()));
-        // The metadata version its RAM serves (no `PUT` lands while it is `hibernating`).
-        let mds_version = live.record().metadata_version;
-        // Where the woken instance's log starts.
-        let log_offset = c
-            .logs(u64::MAX, 1, CONTROL_TIMEOUT)
-            .map(|r| r.next)
-            .ok()
-            .or(live.record().instance.log_offset);
-        drop(c);
-
-        // The store, shared, from before the staging files to the instance's commit: no prune
-        // removes the staging files or sees the snapshot uncommitted, and no `rm` removes it before
-        // the instance points at it. Taken while the VM can still go back to `ready`.
-        let patience = deadline
-            .saturating_duration_since(Instant::now())
-            .min(crate::store::STORE_WAIT);
-        let held = match store.lock_within(LockKind::Shared, patience, || ()) {
-            Ok(h) => h,
-            Err(e) => return Err(self.back_to_ready(live, e)),
-        };
-        // Where guest memory is staged until it is compressed, admitted before the pause, or the VM
-        // goes back to `ready`.
-        let op = format!("hibernate-{}", crate::store::snapshot_id());
-        let mem_bytes = u64::from(mem_mib) << 20;
-        let mut host = Dumping {
-            inner: self,
-            op: &op,
-            mem: mem_bytes,
-        };
-        // One that keeps its memory stages it where the disk's copy would go.
-        let of = DumpOf::Hibernate {
-            disk: self.kept_hot().is_none(),
-        };
-        let admitted = match crate::staging::admit(&mut host, of, mem_bytes) {
-            Ok(a) => a,
-            Err(e) => return Err(self.back_to_ready(live, e)),
-        };
+        let Room {
+            _store: held,
+            op,
+            admitted,
+        } = room;
         let staged = admitted.staged;
         let short = staged.for_want_of_ram();
-        if short {
-            crate::logln!("propel-engine serve: hibernate {id}: {}", crate::staging::ON_DISK);
-        }
 
         // 4. Pause, 5. snapshot: the VM dies either way from here.
         phase(HibernatePhase::Pause, None);
@@ -968,7 +909,7 @@ impl Inner {
             .map_err(|e| (None, e))?;
         // The VM is gone and the copy is in `MemAvailable` itself.
         drop(admitted.copy);
-        timings.snapshot = Some(crate::boot::ms(t.elapsed()));
+        timings.snapshot = Some(ms(t.elapsed()));
         // Everything the VM wrote is on the host's disk before a snapshot that depends on it
         // commits.
         let disk = volume::disk(store, &b.vol.id);
@@ -986,8 +927,8 @@ impl Inner {
             &self.cfg.host,
             &self.cfg.assets.rootfs,
             &id,
-            log_offset,
-            mds_version,
+            last.log_offset,
+            last.mds_version,
         );
         let kept = self.kept_hot();
         let env = self.hot_env();
@@ -996,7 +937,7 @@ impl Inner {
         let report = crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, dump, &op, hot)
             .map_err(|e| (None, e))?;
         drop(staged);
-        timings.compress = Some(crate::boot::ms(t.elapsed()));
+        timings.compress = Some(ms(t.elapsed()));
         phase(
             HibernatePhase::Commit,
             Some(match &report {
@@ -1021,14 +962,14 @@ impl Inner {
         r.instance.uffd = None;
         r.instance.cold_boot_reason = None;
         r.instance.error = None;
-        r.instance.log_offset = log_offset;
+        r.instance.log_offset = last.log_offset;
         // A wake that can't restore boots.
         let backing = self.wake_backing();
         r.cold_boot = backing.is_none();
         r.instance.memory_backing = backing.unwrap_or(MemoryBacking::File4k);
-        r.gateway_status = Some(status);
-        timings.commit = Some(crate::boot::ms(t.elapsed()));
-        timings.hibernate = Some(crate::boot::ms(t0.elapsed()));
+        r.gateway_status = Some(last.status);
+        timings.commit = Some(ms(t.elapsed()));
+        timings.hibernate = Some(ms(t0.elapsed()));
         r.instance.timings_ms = timings;
         recorder.put(&r);
         self.persist(&r);
@@ -1057,17 +998,163 @@ impl Inner {
         Ok(r)
     }
 
-    /// A hibernate refused before its pause: the VM `ready` again, its clients let in.
-    fn back_to_ready(&self, mut live: Vm, e: PropelError) -> (Option<Box<Vm>>, PropelError) {
+    /// All of a hibernate that takes long, and nearly all that can refuse it, while the instance is
+    /// `ready` and played on: its server settles, its memory gets room, and nobody is online any more.
+    fn while_ready(
+        &self,
+        live: &Vm,
+        job: &Job,
+        mem_mib: u32,
+        deadline: Instant,
+        timings: &mut Timings,
+    ) -> Result<Room> {
+        let store = &self.cfg.store;
+        let id = live.record().instance.id.as_str();
+        let kick = job.req.players == HibernatePlayers::Kick;
+        // Counted before the gate is touched (any change of it ends every forwarded session); the
+        // server's own count covers players that never passed the forwarder (a network group's proxy).
+        let count = || {
+            let forwarded = live.players().len();
+            let online = durable::players_online(forwarded, || live.answer(ANSWER))?;
+            Ok((forwarded, online))
+        };
+        let players = || durable::players_settled(count, Instant::now() + LEAVE_GRACE, KICK_POLL);
+
+        // Asked now too: a refusal shouldn't cost the players a garbage collection.
+        if kick {
+            live.answer(ANSWER)?;
+        } else {
+            volume::nobody_online(id, players()?)?;
+        }
+
+        // 1. Prep: fewer live pages to compress, and a server too busy for it stays up.
+        job.phase(HibernatePhase::Prep, None);
+        let t = Instant::now();
+        let (mut c, _) = Control::connect(&live.vsock(), CONTROL_TIMEOUT)?;
+        let within = deadline.saturating_duration_since(t).clamp(LEAST, PREP_TIMEOUT);
+        crate::vm::settle(id, &mut c, self.cfg.backend, within)?;
+        live.answer(ANSWER)?;
+        timings.prep = Some(ms(t.elapsed()));
+
+        let patience = deadline
+            .saturating_duration_since(Instant::now())
+            .min(crate::store::STORE_WAIT);
+        let held = store.lock_within(LockKind::Shared, patience, || ())?;
+        let op = format!("hibernate-{}", crate::store::snapshot_id());
+        let mem = u64::from(mem_mib) << 20;
+        let mut host = Dumping {
+            inner: self,
+            op: &op,
+            mem,
+        };
+        // One that keeps its memory stages it where the disk's copy would go.
+        let of = DumpOf::Hibernate {
+            disk: self.kept_hot().is_none(),
+        };
+        let admitted = crate::staging::admit(&mut host, of, mem)?;
+        if admitted.staged.for_want_of_ram() {
+            crate::logln!("propel-engine serve: hibernate {id}: {}", crate::staging::ON_DISK);
+        }
+
+        // 2. Players: refused, or kicked and waited out.
+        let online = players()?;
+        if !kick {
+            volume::nobody_online(id, online)?;
+        } else if online != Some(0) {
+            let t = Instant::now();
+            let n = online.map_or_else(String::new, |n| format!("{n} "));
+            job.phase(HibernatePhase::Drain, Some(format!("kicking {n}player(s)")));
+            // Kicked by the server, so they see why (the gate is held only after the wait).
+            if let Err(e) =
+                crate::vsock::console_lines(&live.vsock(), &[KICK.into()], Instant::now() + CONTROL_TIMEOUT)
+            {
+                crate::logln!("propel-engine serve: hibernate {id}: kick: {e}");
+            }
+            // Past the wait, the flush still saves what anyone left behind.
+            let until = Instant::now() + KICK_WAIT;
+            while count()?.1 != Some(0) && Instant::now() < until {
+                stop_checkpoint("while its players were kicked")?;
+                std::thread::sleep(KICK_POLL);
+            }
+            timings.drain = Some(ms(t.elapsed()));
+        }
+        Ok(Room {
+            _store: held,
+            op,
+            admitted,
+        })
+    }
+
+    /// The last steps of a hibernate before the pause, a few seconds: new connections wait, the world is
+    /// saved, and the server answers once more.
+    fn to_the_pause(
+        &self,
+        live: &mut Vm,
+        job: &Job,
+        deadline: Instant,
+        timings: &mut Timings,
+    ) -> Result<Last> {
+        let id = live.record().instance.id.clone();
+        // The server's own count: whoever is on its list isn't there through the forwarder any more.
+        let nobody = |status: &serde_json::Value| match job.req.players {
+            HibernatePlayers::Refuse => volume::nobody_online(&id, durable::players_listed(status)),
+            HibernatePlayers::Kick => Ok(()),
+        };
+        // New connections wait from here; the old instance's end refuses them.
+        live.hold_clients(deadline.max(Instant::now() + LEAST));
+        // A player who joined between the count and the hold was cut by it.
+        nobody(&live.answer(ANSWER)?)?;
+        {
+            // A `PUT …/metadata` in flight lands (and persists) first; later ones see
+            // `hibernating` and are refused, so none persists over the `asleep` record. The
+            // records are written with this instance's key marked busy, not under the registry's
+            // lock: no other instance's push or freeze waits on these writes.
+            let quiet = self.mds.quiet(&id);
+            live.record_mut().instance.state = InstanceState::Hibernating;
+            let _running = quiet.begin();
+            live.save();
+            self.persist(live.record());
+        }
+
+        // 3. Flush: the world saved and synced to the volume, or nothing happens.
+        job.phase(HibernatePhase::Flush, None);
+        let t = Instant::now();
+        let (mut c, _) = Control::connect(&live.vsock(), CONTROL_TIMEOUT)?;
+        let flush = Op::Flush {
+            timeout_ms: u64::try_from(FLUSH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+        };
+        let within = FLUSH_TIMEOUT + CONTROL_TIMEOUT;
+        let f: FlushResult = c.call_unless(flush, within, Some(&stop_requested))?;
+        timings.flush = Some(ms(t.elapsed()));
         crate::logln!(
-            "propel-engine serve: hibernate {}: refused: {e}",
-            live.record().instance.id
+            "propel-engine serve: hibernate {id}: flushed ({} ms save, {} ms sync, {})",
+            f.flush_ms,
+            f.sync_ms,
+            f.mechanism
         );
+
+        // What that read and wrote is in the page cache again.
+        let t = Instant::now();
+        crate::vm::drop_caches(&id, &mut c)?;
+        let status = live.answer(ANSWER)?;
+        // One who came through a network group's proxy meanwhile.
+        nobody(&status)?;
+        *timings.prep.get_or_insert_default() += ms(t.elapsed());
+        let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
+        Ok(Last {
+            status,
+            log_offset: log_offset.or(live.record().instance.log_offset),
+            mds_version: live.record().metadata_version,
+        })
+    }
+
+    /// A hibernate refused on its way to the pause: the VM `ready` again, its clients let in.
+    fn back_to_ready(&self, mut live: Vm) -> Box<Vm> {
         live.open_clients();
         live.record_mut().instance.state = InstanceState::Ready;
         live.save();
         self.persist(live.record());
-        (Some(Box::new(live)), e)
+        Box::new(live)
     }
 
     /// Removes `previous`, the hibernate snapshot the new one supersedes (a cleanup: a busy
@@ -1093,30 +1180,32 @@ impl Inner {
         }
     }
 
-    /// Saves live volume-backed instance `id`'s world before a kill or a shutdown cuts it off.
-    /// `Ok` when there is nothing to save (no volume, not `ready`, its JVM already gone, or its
-    /// VM ended meanwhile); `flush_failed` when the world could not be saved and its VM hasn't
-    /// ended. A save covers the world up to its end: what players do in the moments between it
-    /// and the VM stopping is not kept.
+    /// Saves live volume-backed instance `id`'s world before a kill or a shutdown cuts it off; a
+    /// hibernate that hasn't paused its VM yet is called off. `Ok` when there is nothing to save (no
+    /// volume, not up yet, a hibernate past its pause, its JVM already gone, or its VM ended
+    /// meanwhile); `flush_failed` when the world could not be saved and its VM hasn't ended. A save
+    /// covers the world up to its end: what players do in the moments between it and the VM stopping
+    /// is not kept.
     pub(super) fn flush_before_kill(&self, id: &str) -> Result<()> {
         let dir = instance::dir_of(self.run(), id);
-        let ready = || {
-            guard(&self.table).live.get(id).is_some_and(|l| {
-                l.durable.is_some() && l.recorder.get().instance.state == InstanceState::Ready
-            })
-        };
-        if !ready() {
+        let up = guard(&self.table).live.get(id).is_some_and(|l| {
+            let state = l.recorder.get().instance.state;
+            matches!(state, InstanceState::Ready | InstanceState::Hibernating)
+                && l.durable.as_ref().is_some_and(|ctl| ctl.call_off())
+        });
+        if !up {
             return Ok(());
         }
-        let r = crate::vsock::Control::connect(&dir.join(crate::fc::config::VSOCK_UDS), CONTROL_TIMEOUT)
-            .and_then(|(mut c, _)| {
+        let r = Control::connect(&dir.join(crate::fc::config::VSOCK_UDS), CONTROL_TIMEOUT).and_then(
+            |(mut c, _)| {
                 c.call::<FlushResult>(
                     Op::Flush {
                         timeout_ms: u64::try_from(KILL_FLUSH.as_millis()).unwrap_or(u64::MAX),
                     },
                     KILL_FLUSH + CONTROL_TIMEOUT,
                 )
-            });
+            },
+        );
         match r {
             Ok(_) => Ok(()),
             // No JVM left to save anything: what the volume holds is all there is.
@@ -1500,15 +1589,19 @@ impl Inner {
                 return Err(volume::not_ready(&l.id, state));
             }
             let mut job = guard(&ctl.job);
-            // Taken from `job`, a hibernate still runs (kicking players, before `hibernating`).
-            if job.is_some() || ctl.hibernating.swap(true, Ordering::SeqCst) {
+            let mut hibernate = guard(&ctl.hibernate);
+            // Taken from `job`, it still runs, `ready` for most of its time.
+            if !matches!(*hibernate, Hibernate::None) {
                 return Err(PropelError::InUse {
                     kind: "instance".into(),
                     id: l.id.clone(),
                     dependents: vec!["a hibernate already running".into()],
                 });
             }
-            *job = Some(Job { req, events: tx });
+            let off = Arc::new(AtomicBool::new(false));
+            *hibernate = Hibernate::Running(off.clone());
+            drop(hibernate);
+            *job = Some(Job { req, events: tx, off });
             drop(job);
             crate::bell::ring();
         }

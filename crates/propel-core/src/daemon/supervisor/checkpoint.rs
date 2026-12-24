@@ -47,7 +47,6 @@ use std::time::{Duration, Instant};
 
 /// How long the server gets to list nobody once its players were drained.
 const PLAYERS_GONE: Duration = Duration::from_secs(5);
-const PLAYERS_POLL: Duration = Duration::from_millis(20);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the request waits for its instance's report beyond what the report's own waits may
 /// take (the server listing nobody, the control socket, the snapshot).
@@ -268,27 +267,23 @@ impl Inner {
         // New connections wait from here (a drained gate is handed off already).
         live.hold_clients(job.hold_until);
         // No player's session is in the snapshot: the server saw them all leave.
-        let until = Instant::now() + PLAYERS_GONE;
-        loop {
-            let status = live.status_json();
-            if status.as_ref().is_some_and(rules::nobody_online) {
-                break;
-            }
-            if Instant::now() >= until {
-                let e = match status {
-                    Some(_) => PropelError::InUse {
-                        kind: "instance".into(),
-                        id: id.clone(),
-                        dependents: vec![format!(
-                            "the server still lists players {} s after they were drained",
-                            PLAYERS_GONE.as_secs()
-                        )],
-                    },
-                    None => crate::vm::silent(&id, PLAYERS_GONE),
-                };
-                return Err(back(live, e));
-            }
-            std::thread::sleep(PLAYERS_POLL);
+        let gone = live
+            .status_when(PLAYERS_GONE, rules::nobody_online)
+            .and_then(|s| {
+                if rules::nobody_online(&s) {
+                    return Ok(());
+                }
+                Err(PropelError::InUse {
+                    kind: "instance".into(),
+                    id: id.clone(),
+                    dependents: vec![format!(
+                        "the server still lists players {} s after they were drained",
+                        PLAYERS_GONE.as_secs()
+                    )],
+                })
+            });
+        if let Err(e) = gone {
+            return Err(back(live, e));
         }
         // No `prep` here: a full dump writes every byte whatever the GC freed, so it would only
         // lengthen the blink (`prep: true` runs it before the drain instead).

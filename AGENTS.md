@@ -165,6 +165,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **Advance before write:** a VM that writes a volume forks only after `volume.lock`, `generation +=
   1`, the lease and `volume.json` are committed. A hibernate snapshot restores only onto its own
   generation, else the volume cold-boots.
+- **A hibernate does what is slow or may refuse it while `ready`** (`prep`, the store, room for its
+  dump), then holds clients and flushes: a refusal costs no player anything. Until the pause a kill or
+  a shutdown calls it off (`Ctl::call_off`) and flushes itself.
 - **A hibernate commits in order** (manifest → `volume.json` → record, under a shared `store.lock`
   taken before the pause; the superseded snapshot removed only after). A failure before the pause
   leaves `ready`, after it `stopped` with the volume intact; a refused wake stays `asleep`.

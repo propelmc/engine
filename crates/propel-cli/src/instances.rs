@@ -1222,9 +1222,9 @@ pub fn asleep_lines(i: &Instance, s: Style, sole: bool) -> Vec<String> {
             .to_owned(),
     ];
     let parts: Vec<String> = [
+        ("prep", t.prep),
         ("drain", t.drain),
         ("flush", t.flush),
-        ("prep", t.prep),
         ("snapshot", t.snapshot),
         ("compress", t.compress),
         ("commit", t.commit),

@@ -122,8 +122,32 @@ fn concurrent_waiters_share_one_report() {
     *guard(&ctl.job) = Some(Job {
         req: HibernateRequest::default(),
         events: tx,
+        off: Arc::default(),
     });
     assert!(ctl.pending());
+}
+
+/// A kill calls a hibernate off as long as its VM runs; from the pause on it leaves it be.
+#[test]
+fn a_hibernate_is_called_off_only_before_its_pause() {
+    let (tx, _rx) = mpsc::channel();
+    let ctl = Ctl::new("vol_x".into(), tx);
+    assert!(ctl.call_off(), "none runs");
+    let begin = || {
+        let off = Arc::new(AtomicBool::new(false));
+        *guard(&ctl.hibernate) = Hibernate::Running(off.clone());
+        off
+    };
+    let off = begin();
+    assert!(ctl.call_off() && off.load(Ordering::SeqCst));
+    with_cancel(off, || {
+        let e = ctl.pausing().unwrap_err();
+        assert!(e.to_string().contains("before the pause"), "{e}");
+        assert!(ctl.call_off(), "its VM still runs");
+    });
+    let off = begin();
+    with_cancel(off.clone(), || ctl.pausing().unwrap());
+    assert!(!ctl.call_off() && !off.load(Ordering::SeqCst));
 }
 
 #[test]

@@ -274,6 +274,10 @@ impl Write for Deadline<'_> {
     }
 }
 
+/// How long a server gets to answer one status ping, wherever it has to: a loaded one may take a while,
+/// and one that is saved because it answered within this has to count as awake again by it.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Pings `addr`; `timeout` bounds the whole exchange (connect and both round trips).
 pub fn ping(addr: SocketAddr, timeout: Duration) -> Result<SlpResult, SlpError> {
     ping_with(addr, timeout, timeout)

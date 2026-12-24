@@ -426,6 +426,40 @@ pub enum Store {
     Memory,
 }
 
+/// How a build made a snapshot ([`features::SNAPSHOTS_LAYERS`]): `layering` in the snapshot and its
+/// manifest, where its recipe has plugins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layering {
+    /// Whether it is a base that got the plugins which changed while its server ran. Else every plugin
+    /// started with the server.
+    pub used: bool,
+    /// The base's id. It may be gone since: the snapshot doesn't need it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The plugins that were loaded into it, in the order they were enabled in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub late: Vec<String>,
+    /// What may be otherwise than after a start with them, a line each: the errors they logged among it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+    /// Why it wasn't, in a word. Expect one that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The same in a sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Layering {
+    /// The reason of a build whose recipe forbids it (`snapshot.layers = false`).
+    pub const DISABLED: &str = "disabled";
+
+    pub fn is_disabled(&self) -> bool {
+        self.reason.as_deref() == Some(Self::DISABLED)
+    }
+}
+
 /// `POST /v1/snapshots`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

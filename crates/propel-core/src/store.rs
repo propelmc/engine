@@ -13,6 +13,8 @@
 //!             patched/sha256-<key>.json          its record, written last ([`crate::paperclip`])
 //!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
+//!             layers/sha256-<key>.json          what is remembered of a server's plugins from build to
+//!                                               build ([`crate::layers::Record`])
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json,mem.first.json}
 //!             snapshots/<id>/restored           empty: its mtime is when an instance restored
 //!                                               from it last came up
@@ -39,6 +41,7 @@
 //!                                               of the host ([`Store::claim_host`])
 //!             locks/bake-<key>.lock             one bake per bake key at a time
 //!             locks/patch-<key>.lock            one patch of a Paperclip at a time
+//!             locks/layers-<key>.lock           one writer of a server's record at a time
 //!             propel.sock                       the daemon's socket
 //!             start.lock                        held while a session daemon is started or replaced
 //!             propel-serve.log{,.1}             a session daemon's log, and the one's before it
@@ -334,6 +337,18 @@ impl Store {
     /// One writer or reader of a cached world at a time.
     pub fn world_lock(&self, key: &Digest) -> PathBuf {
         self.run.join("locks").join(format!("world-{}.lock", key.hex()))
+    }
+    /// What is remembered of a server that is built again and again ([`crate::layers::Record`]), by its
+    /// [`crate::layers::server_key`].
+    pub fn layers_dir(&self) -> PathBuf {
+        self.home.join("layers")
+    }
+    pub fn layers_record(&self, key: &Digest) -> PathBuf {
+        self.layers_dir().join(format!("{}.json", key.file_stem()))
+    }
+    /// One writer of a record at a time.
+    pub fn layers_lock(&self, key: &Digest) -> PathBuf {
+        self.run.join("locks").join(format!("layers-{}.lock", key.hex()))
     }
     pub fn world_tmp(&self, op: &str) -> PathBuf {
         self.worlds_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.tar"))

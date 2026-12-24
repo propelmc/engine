@@ -600,6 +600,28 @@ fn ms_since(t: Instant) -> f64 {
     boot::ms(t.elapsed())
 }
 
+/// One of the files that a build recorded its recipe in.
+fn recorded<T: serde::de::DeserializeOwned>(store: &Store, hash: &Digest, file: &str) -> Result<T> {
+    let p = store.recipe_dir(hash).join(file);
+    let b = std::fs::read(&p).map_err(|e| PropelError::NotFound {
+        kind: "recipe".into(),
+        id: format!("{} ({e}); rebuild it with `propel-engine build`", p.display()),
+    })?;
+    serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+}
+
+/// The recipe with this hash, as a build of it recorded it.
+pub fn recorded_recipe(store: &Store, hash: &Digest) -> Result<ResolvedRecipe> {
+    let r: ResolvedRecipe = recorded(store, hash, store::RECIPE_JSON)?;
+    if r.recipe_hash() != *hash {
+        return Err(PropelError::Internal(format!(
+            "{} doesn't hash to its directory's name",
+            store.recipe_dir(hash).join(store::RECIPE_JSON).display()
+        )));
+    }
+    Ok(r)
+}
+
 /// The run-mode readiness of a recipe.
 pub fn ready_of(r: &ResolvedRecipe) -> Result<Ready> {
     Ok(match &r.snapshot.ready {
@@ -686,23 +708,8 @@ impl Builder<'_> {
         let _lock = self.store.lock_shared()?;
         self.hot_env.mount(&self.hot_kind)?;
         let hash = &stale.fingerprint.recipe_hash;
-        let dir = self.store.recipe_dir(hash);
-        fn read<T: serde::de::DeserializeOwned>(dir: &Path, f: &str) -> Result<T> {
-            let p = dir.join(f);
-            let b = std::fs::read(&p).map_err(|e| PropelError::NotFound {
-                kind: "recipe".into(),
-                id: format!("{} ({e}); rebuild it with `propel-engine build`", p.display()),
-            })?;
-            serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
-        }
-        let r: ResolvedRecipe = read(&dir, store::RECIPE_JSON)?;
-        if r.recipe_hash() != *hash {
-            return Err(PropelError::Internal(format!(
-                "{} doesn't hash to its directory's name",
-                dir.join(store::RECIPE_JSON).display()
-            )));
-        }
-        let lock: Lock = read(&dir, store::LOCK_JSON)?;
+        let r = recorded_recipe(self.store, hash)?;
+        let lock: Lock = recorded(self.store, hash, store::LOCK_JSON)?;
         let eff = Effective {
             name: stale.name.clone(),
             max_age_s: stale.max_age_s,

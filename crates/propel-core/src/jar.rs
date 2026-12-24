@@ -453,6 +453,124 @@ pub fn world_hook(path: &std::path::Path) -> Option<String> {
     (!found).then(|| "it has no plugin.yml or paper-plugin.yml".to_owned())
 }
 
+/// What a plugin's jar says of itself, as far as [`crate::layers`] has to know it. Names are
+/// [`plugin_key`]s, but `name` itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub name: String,
+    pub provides: Vec<String>,
+    /// The plugins it is loaded after, whether it needs them or not.
+    pub after: Vec<String>,
+    /// Those that it wants to be loaded before.
+    pub before: Vec<String>,
+    /// Why only a starting server can load it.
+    pub needs_start: Option<String>,
+    /// Paper downloads libraries for it.
+    pub has_libraries: bool,
+}
+
+/// A plugin's name as the server compares it.
+pub fn plugin_key(name: &str) -> String {
+    name.replace(' ', "_").to_lowercase()
+}
+
+/// The plugin that the jar at `path` is, or why that isn't clear.
+pub fn plugin_info(path: &std::path::Path) -> Result<PluginInfo, String> {
+    let mut jar = open(path)?;
+    let mut doc = |name: &str| -> Result<Option<String>, String> {
+        let b = jar.read(name, MAX_TEXT)?;
+        Ok(b.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    };
+    let (paper, bukkit) = (doc("paper-plugin.yml")?, doc("plugin.yml")?);
+    // The server reads its name in Paper's, if it has one.
+    let (file, main) = match (&paper, &bukkit) {
+        (Some(p), _) => ("paper-plugin.yml", p),
+        (None, Some(b)) => ("plugin.yml", b),
+        (None, None) => return Err("it has no plugin.yml or paper-plugin.yml".into()),
+    };
+    let Yaml::Value(name) = yaml_top_level(main, "name") else {
+        return Err(format!("Propel can't read the name in its {file}"));
+    };
+    let mut info = PluginInfo {
+        name: unquote(&name).replace(' ', "_"),
+        needs_start: world_hook(path),
+        ..PluginInfo::default()
+    };
+    let names = |file: &str, doc: &Option<String>, key: &str| match doc {
+        Some(d) => yaml_names(d, key).ok_or_else(|| format!("Propel can't read {key} in its {file}")),
+        None => Ok(Vec::new()),
+    };
+    for key in ["depend", "softdepend"] {
+        info.after.extend(names("plugin.yml", &bukkit, key)?);
+    }
+    info.before = names("plugin.yml", &bukkit, "loadbefore")?;
+    // Whom Paper's names, and what else is said there about them: a word too many does no harm.
+    for key in ["dependencies", "load-before", "load-after"] {
+        info.after.extend(names("paper-plugin.yml", &paper, key)?);
+    }
+    for (file, doc) in [("plugin.yml", &bukkit), ("paper-plugin.yml", &paper)] {
+        info.provides.extend(names(file, doc, "provides")?);
+        info.has_libraries |= !names(file, doc, "libraries")?.is_empty();
+    }
+    if let Some(p) = &paper {
+        if yaml_top_level(p, "loader") != Yaml::Absent {
+            info.needs_start
+                .get_or_insert("its paper-plugin.yml has a loader".into());
+        }
+        if bukkit.is_none() {
+            info.needs_start
+                .get_or_insert("it has only a paper-plugin.yml".into());
+        }
+    }
+    Ok(info)
+}
+
+/// The words in the list, or the map, that is the value of top-level key `key`, as [`plugin_key`]s:
+/// none without the key. `None` where they aren't clear.
+fn yaml_names(doc: &str, key: &str) -> Option<Vec<String>> {
+    let doc = yaml_text(doc);
+    if !is_block_mapping(&doc) {
+        return None;
+    }
+    let lines: Vec<&str> = doc.lines().collect();
+    let Some((at, value)) = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| Some((i, value_of(l, key)?)))
+    else {
+        return Some(Vec::new());
+    };
+    let (mut words, mut open) = (Vec::new(), 0);
+    for (i, line) in std::iter::once(value)
+        .chain(lines[at + 1..].iter().copied())
+        .enumerate()
+    {
+        // The next key ends it, but not within brackets.
+        if i > 0 && open == 0 && !line.is_empty() && !line.starts_with([' ', '\t', '-', '#']) {
+            break;
+        }
+        let line = if line.trim_start().starts_with('#') {
+            ""
+        } else {
+            without_comment(line)
+        };
+        open += line.matches(['[', '{']).count();
+        open = open.saturating_sub(line.matches([']', '}']).count());
+        for word in line.split(['[', ']', '{', '}', ',', ':', '"', '\'']) {
+            let word = word.trim();
+            let word = word.strip_prefix('-').unwrap_or(word).trim_start();
+            match word.chars().next() {
+                None => {}
+                Some(_) if word == "~" || word == "null" => {}
+                Some('*' | '&' | '!' | '|' | '>' | '?' | '<') => return None,
+                Some(_) => words.push(plugin_key(word)),
+            }
+        }
+    }
+    Some(words)
+}
+
 /// A YAML scalar without its quotes.
 fn unquote(v: &str) -> &str {
     ['"', '\'']
@@ -472,44 +590,59 @@ enum Yaml {
     Unclear,
 }
 
+/// `doc` without a byte-order mark, its lines ended by `\n`.
+fn yaml_text(doc: &str) -> String {
+    let doc = doc.strip_prefix('\u{feff}').unwrap_or(doc);
+    doc.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Whether a line of YAML says anything.
+fn yaml_content(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && !t.starts_with('#') && t != "---"
+}
+
+/// Whether `doc` is a block mapping, which starts at column 0. Anything else (flow, indented, a
+/// directive) isn't read.
+fn is_block_mapping(doc: &str) -> bool {
+    !doc.lines()
+        .find(|l| yaml_content(l))
+        .is_some_and(|l| l.starts_with([' ', '\t', '{', '[', '%', '!', '&', '?']))
+}
+
+/// What follows `key:` where `line` is that key's, plain or quoted, at the top level.
+fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")]
+        .iter()
+        .find_map(|k| line.strip_prefix(k.as_str()))?;
+    let v = rest.trim_start_matches([' ', '\t']).strip_prefix(':')?;
+    (v.is_empty() || v.starts_with([' ', '\t'])).then_some(v)
+}
+
+fn without_comment(line: &str) -> &str {
+    match line.find(" #").or_else(|| line.find("\t#")) {
+        Some(i) => &line[..i],
+        None => line,
+    }
+}
+
 /// The scalar of top-level key `key` (plain or quoted) in a YAML document (enough for the one
 /// flat key read here; a nested key is not top-level). A repeated key is its last value, as
 /// SnakeYAML reads it. A BOM and any line ending (`\n`, `\r\n`, `\r`) read as SnakeYAML does.
 fn yaml_top_level(doc: &str, key: &str) -> Yaml {
-    let doc = doc.strip_prefix('\u{feff}').unwrap_or(doc);
-    let doc = doc.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = doc.lines().collect();
-    let content = |l: &str| {
-        let t = l.trim();
-        !t.is_empty() && !t.starts_with('#') && t != "---"
-    };
-    // A block mapping starts at column 0; anything else (flow, indented, a directive) isn't read.
-    if lines
-        .iter()
-        .find(|l| content(l))
-        .is_some_and(|l| l.starts_with([' ', '\t', '{', '[', '%', '!', '&', '?']))
-    {
+    let doc = yaml_text(doc);
+    if !is_block_mapping(&doc) {
         return Yaml::Unclear;
     }
-    let keys = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")];
+    let lines: Vec<&str> = doc.lines().collect();
     for (i, l) in lines.iter().enumerate().rev() {
-        let Some(rest) = keys.iter().find_map(|k| l.strip_prefix(k.as_str())) else {
+        let Some(v) = value_of(l, key) else {
             continue;
         };
-        let Some(v) = rest.trim_start_matches([' ', '\t']).strip_prefix(':') else {
-            continue;
-        };
-        if !v.is_empty() && !v.starts_with([' ', '\t']) {
-            continue;
-        }
-        let v = match v.find(" #").or_else(|| v.find("\t#")) {
-            Some(i) => &v[..i],
-            None => v,
-        };
-        let v = v.trim();
+        let v = without_comment(v).trim();
         if v.is_empty() || v.starts_with('#') {
             // `key:` alone is null, unless its value continues on the next (indented) line.
-            let next = lines[i + 1..].iter().find(|l| content(l));
+            let next = lines[i + 1..].iter().find(|l| yaml_content(l));
             return if next.is_some_and(|n| n.starts_with([' ', '\t', '-'])) {
                 Yaml::Unclear
             } else {

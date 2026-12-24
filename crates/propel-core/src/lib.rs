@@ -15,8 +15,8 @@
 //! - The boot stack: [`boot`] (a cold boot, end to end), [`vmm`] (the program that runs one VM),
 //!   [`fc`] (Firecracker's API, config, spawner and cgroups), `thp` (a guest's 2 MiB pages, Linux),
 //!   [`net`] (slots and the forwarder), [`vsock`] (host end of the STEP and control channels),
-//!   [`late_plugins`] (plugins for a server that runs), [`console`] (ANSI stripping for `--expect`),
-//!   [`mc`] (the Server List Ping client).
+//!   [`late_plugins`] (plugins for a server that runs) and [`layers`] (which of them a build may load so),
+//!   [`console`] (ANSI stripping for `--expect`), [`mc`] (the Server List Ping client).
 
 pub mod assets;
 pub mod backing;
@@ -46,6 +46,7 @@ pub mod instance;
 pub mod jar;
 pub mod jcs;
 pub mod late_plugins;
+pub mod layers;
 pub mod lock;
 pub mod log;
 pub mod macos;

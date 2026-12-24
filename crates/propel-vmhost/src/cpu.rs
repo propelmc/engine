@@ -9,12 +9,17 @@ use crate::state::Cpu;
 const START_CPSR: u64 = 0x3c5;
 
 /// Makes the calling thread the guest's CPU `i`; its registers, and where the framework says why it came
-/// back from the guest.
-pub fn create(hv: &'static Hv, i: usize) -> Result<(Regs, *const hv::Exit), String> {
+/// back from the guest. `behind`: it gives way to what somebody waits for ([`crate::wire::Spec::behind`]).
+pub fn create(hv: &'static Hv, i: usize, behind: bool) -> Result<(Regs, *const hv::Exit), String> {
     let (mut cpu, mut exit) = (0, std::ptr::null());
+    let class = if behind {
+        libc::qos_class_t::QOS_CLASS_UTILITY
+    } else {
+        libc::qos_class_t::QOS_CLASS_USER_INITIATED
+    };
     // SAFETY: live places for the answers, then calls on this thread's own new CPU.
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        libc::pthread_set_qos_class_self_np(class, 0);
         check(
             (hv.hv_vcpu_create)(&raw mut cpu, &raw mut exit, std::ptr::null_mut()),
             "create a CPU",

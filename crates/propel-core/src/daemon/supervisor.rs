@@ -1362,6 +1362,7 @@ impl Inner {
             net: self.cfg.net,
             instances: crate::store::instances_dir(self.run()),
             cgroup: self.cfg.cgroup,
+            behind: false,
             gvisor: self.cfg.gvisor.clone(),
         }
     }

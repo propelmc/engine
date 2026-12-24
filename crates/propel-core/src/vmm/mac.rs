@@ -140,6 +140,7 @@ impl Vm {
             disks,
             ports: p.ports.to_vec(),
             egress: p.egress == LaunchEgress::Nat,
+            behind: p.behind,
         };
         let at = Instant::now();
         // Who holds the VM sees its end at once.
@@ -654,6 +655,7 @@ mod tests {
             disks: vec![],
             ports: vec![],
             egress: false,
+            behind: false,
         };
         let host = Host::start(c, &spec, patience(API_TIMEOUT), || ()).unwrap();
         let mut vm = Vm {

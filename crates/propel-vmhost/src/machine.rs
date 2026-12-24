@@ -164,6 +164,8 @@ pub struct Parts {
     pub disks: Vec<(File, bool)>,
     pub console: Log,
     pub end: Sender<End>,
+    /// [`crate::wire::Spec::behind`].
+    pub behind: bool,
 }
 
 /// How many bytes one CPU's part of the interrupt controller takes.
@@ -290,7 +292,7 @@ impl Machine {
         devices.push(vsock.clone());
         devices.push(shared(Rng, &mem, &irq, board::line(devices.len())));
         let pages = Arc::new(Pages::new(snapshot));
-        let (p, end) = (pages.clone(), parts.end.clone());
+        let (p, end, behind) = (pages.clone(), parts.end.clone(), parts.behind);
         let take_back = move |m: &GuestMem, at, len| match p.free(hv, m, at, len) {
             Ok(()) => Ok(()),
             Err(Failed::Kept(e)) => Err(e),
@@ -327,7 +329,7 @@ impl Machine {
             std::thread::Builder::new()
                 .name(format!("cpu{i}"))
                 .stack_size(256 << 10)
-                .spawn(move || match cpu::create(m.hv, i) {
+                .spawn(move || match cpu::create(m.hv, i, behind) {
                     Ok((r, exit)) => {
                         lock(&m.cpus).all[i].0 = r.cpu;
                         let _ = made.send(Ok(()));

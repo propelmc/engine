@@ -41,6 +41,8 @@ pub struct Place<'a> {
     pub program: &'a Path,
     /// In a cgroup of its own, where one can be made (Linux).
     pub cgroup: bool,
+    /// It gives way to every other VM (a base being made, [`crate::daemon::bases`]).
+    pub behind: bool,
     pub egress: LaunchEgress,
     /// The guest ports the host reaches ([`Vm::direct`]), the game port first.
     pub ports: &'a [u16],

@@ -374,6 +374,7 @@ mod tests {
             disks: vec![],
             ports: vec![1, 2],
             egress: false,
+            behind: false,
         }
     }
 

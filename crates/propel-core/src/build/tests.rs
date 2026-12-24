@@ -10,8 +10,8 @@ use crate::resolve::tests::{
 };
 use crate::snapshots::hot::PAGE;
 use crate::vm::StagingDir;
-use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
-use propel_guest_init::testkit::{FakeVm, fake_vm, renew_agent};
+use crate::vm::{BakeReport, CloneSpec, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
+use propel_guest_init::testkit::{FakeVm, fake_vm, load_agent, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -41,6 +41,10 @@ enum Fail {
     Boot,
     Pause,
     Snapshot,
+    /// A base can't be restored.
+    Restore,
+    /// Nor a server that got plugins be made a snapshot of.
+    PauseClone,
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +56,9 @@ struct Calls {
     /// Every boot's [`VmSpec::fast_boot`], the bakes' included, in order.
     fast_boots: Vec<bool>,
     boots: Vec<VmSpec>,
+    clones: Vec<CloneSpec>,
+    /// The files that each clone was to load.
+    loads: Vec<Vec<String>>,
     kills: u32,
     snapshots: u32,
     /// The chunks the agent in the JVM was asked to hold, and `left` when the warmup player left.
@@ -84,6 +91,10 @@ struct FakeHv {
     gvisor: Cell<bool>,
     /// A bake boots a serving fake VM for its `during` (a pre-join).
     bake_serves: Cell<bool>,
+    /// What a clone's load agent answers: that it loaded every jar, without this.
+    load_says: Cell<Option<&'static str>>,
+    /// What a clone's server logs as it loads plugins.
+    load_logs: Cell<Option<&'static str>>,
 }
 
 impl FakeHv {
@@ -104,6 +115,8 @@ impl FakeHv {
             protocol: Cell::new(777),
             gvisor: Cell::new(false),
             bake_serves: Cell::new(false),
+            load_says: Cell::new(None),
+            load_logs: Cell::new(None),
         }
     }
 }
@@ -224,6 +237,36 @@ impl Hypervisor for FakeHv {
         Ok(Box::new(self.start(spec)))
     }
 
+    fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>> {
+        self.calls.lock().unwrap().clones.push(spec.clone());
+        if self.fail.get() == Fail::Restore {
+            return Err(PropelError::Internal("snapshot/load: 400 boom".into()));
+        }
+        let mut vm = self.start_as(&spec.id, &spec.started, true);
+        if self.fail.get() == Fail::PauseClone {
+            vm.fail = Fail::Pause;
+        }
+        let (calls, says, logs) = (self.calls.clone(), self.load_says.get(), self.load_logs.get());
+        let guest = vm._vm.guest.clone();
+        std::fs::create_dir_all(vm._vm.dir.path().join("server")).unwrap();
+        load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
+            let files: Vec<String> = tree(dir).into_keys().collect();
+            if let Some(line) = logs {
+                guest.java.console(line).unwrap();
+                propel_guest_init::testkit::wait_for_line(&guest.logs, line);
+            }
+            let jar = |f: &String| Some(f.strip_prefix("plugins/")?.strip_suffix(".jar")?.to_uppercase());
+            let loaded = files
+                .iter()
+                .filter_map(jar)
+                .map(|n| format!("loaded\t{n}\t1.0\n"));
+            let all = loaded.collect::<String>() + "problem\t[A] no database\nok\n";
+            calls.lock().unwrap().loads.push(files);
+            says.map_or(all, str::to_owned)
+        });
+        Ok(Box::new(vm))
+    }
+
     fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
         self.calls.lock().unwrap().bake_egress.push(spec.egress);
         self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
@@ -276,7 +319,11 @@ impl FakeHv {
     /// A running fake VM for `spec`: the guest's control server over a fake vsock, a fake game
     /// server on its direct address.
     fn start(&self, spec: &VmSpec) -> FakeRunning {
-        spec.started.tell(1);
+        self.start_as(&spec.id, &spec.started, matches!(spec.ready, Ready::Slp))
+    }
+
+    fn start_as(&self, id: &str, started: &Started, pings: bool) -> FakeRunning {
+        started.tell(1);
         let vm = fake_vm(0, 0, true, LP_CREATED);
         if let Some(f) = self.ticks.get() {
             std::fs::write(vm.dir.path().join(f), b"").unwrap();
@@ -317,12 +364,12 @@ impl FakeHv {
             }
         });
         // Like Firecracker's: an instance dir that outlives the VM, holding the vsock and logs.
-        let dir = self.instances.path().join(&spec.id);
+        let dir = self.instances.path().join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&vm.uds, dir.join(propel_proto::guest::VSOCK_UDS)).unwrap();
         std::fs::write(dir.join(crate::fc::config::SERIAL_LOG), "[    0.1] serial line\n").unwrap();
         let handle = VmHandle {
-            id: spec.id.clone(),
+            id: id.to_owned(),
             dir,
             pid: 1,
             slot: 3,
@@ -331,7 +378,7 @@ impl FakeHv {
             boot_ms: 1500.0,
             paper_done_secs: Some(1.0),
             // A log readiness never pinged: the warmup join pings for the protocol itself.
-            slp: matches!(spec.ready, Ready::Slp).then(|| SlpResult {
+            slp: pings.then(|| SlpResult {
                 address: game.to_string(),
                 version: "Paper 26.3".into(),
                 protocol: self.protocol.get(),

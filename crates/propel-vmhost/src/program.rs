@@ -187,7 +187,12 @@ fn start(s: Spec, end: Sender<End>) -> Result<(Arc<Machine>, Vec<u16>), String> 
         ));
     }
     let console = Log::open(SERIAL_LOG.as_ref()).map_err(|e| failed(SERIAL_LOG, e))?;
-    let parts = Parts { disks, console, end };
+    let parts = Parts {
+        disks,
+        console,
+        end,
+        behind: s.behind,
+    };
     let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| failed(&p.display().to_string(), e));
     let m = match s.start {
         Start::Boot {

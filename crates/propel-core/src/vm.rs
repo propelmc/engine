@@ -201,6 +201,32 @@ pub struct VmSpec {
     pub started: Started,
 }
 
+/// A snapshot to restore as a VM that the next snapshot is made of.
+#[derive(Debug, Clone)]
+pub struct CloneSpec {
+    pub id: String,
+    pub vmstate: PathBuf,
+    pub memory: CloneMemory,
+    /// As for any restore ([`crate::instance::drives`]).
+    pub drives: Vec<crate::instance::Drive>,
+    pub mem_mib: u32,
+    pub egress: LaunchEgress,
+    pub extra_ports: Vec<u16>,
+    /// From its clock step to the server's first answer.
+    pub ready_timeout: Duration,
+    pub started: Started,
+}
+
+/// Where a [`CloneSpec`]'s memory is read from. What the VM writes is its own either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneMemory {
+    /// The snapshot's hot file, which is mapped.
+    Hot(PathBuf),
+    /// The directory of a snapshot whose disk tier is read as the VM needs it, page by page, into RAM
+    /// that is all the VM's: it takes the room that a boot does.
+    Chunks(PathBuf),
+}
+
 /// A ready VM.
 #[derive(Debug, Clone)]
 pub struct VmHandle {
@@ -212,7 +238,7 @@ pub struct VmHandle {
     pub direct: SocketAddr,
     /// The Paper log offset where readiness was reached.
     pub log_offset: u64,
-    /// Fork → ready.
+    /// Fork → ready. Of a restored VM: until its server answered.
     pub boot_ms: f64,
     pub paper_done_secs: Option<f64>,
     pub slp: Option<SlpResult>,
@@ -332,6 +358,9 @@ pub trait Hypervisor {
     }
     /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;
+    /// Restores a snapshot, returned once its server answers. It has the host's time then and random
+    /// numbers of its own, and nobody told it who it is.
+    fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>>;
     /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
     /// kills the VM and fails the bake. The image is left for the caller to fsck.

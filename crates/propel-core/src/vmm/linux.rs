@@ -85,6 +85,10 @@ impl Vm {
             true => InstanceCgroup::create(Path::new(cgroup::CGROUP_ROOT), p.id).ok(),
             false => None,
         };
+        // Without one, or on a kernel that doesn't know this, its nice value alone says so: its starter's.
+        if let Some(cg) = cgroup.as_ref().filter(|_| p.behind) {
+            let _ = cg.set_idle();
+        }
         let vm = Vm {
             pid: 0,
             dir: p.dir.to_path_buf(),

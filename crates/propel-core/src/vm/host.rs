@@ -1,17 +1,23 @@
 //! [`Hypervisor`] over what runs VMs here ([`crate::vmm`]): a cold boot is [`Instance::boot`] in the
-//! first free slot, a snapshot is written by the paused VM, which is then killed. There is no call
-//! that moves a VM back to running.
+//! first free slot, a build's clone the same restore that an instance gets, without what makes one of
+//! it (no forwarder, no metadata). A snapshot is written by the paused VM, which is then killed. There
+//! is no call that moves a VM back to running.
 
 use crate::boot::host::{BootSpec, Held, Instance};
 use crate::boot::{boot_failure, ms};
 use crate::gvisor::GvisorBoot;
-use crate::net::slots::{MAX_SLOTS, SlotNet};
+use crate::instance::SpawnSpec;
+use crate::net::slots::{MAX_SLOTS, SlotManager, SlotNet, lock_dir};
+use crate::setup::RealRunner;
 use crate::vm::{
-    BakeReport, Exited, Hypervisor, PausedVm, Ready, RunningVm, SnapshotFiles, StagingDir, VmHandle, VmSpec,
+    BakeReport, CloneMemory, CloneSpec, Exited, Hypervisor, PausedVm, Ready, RunningVm, SnapshotFiles,
+    StagingDir, VmHandle, VmSpec,
 };
+use crate::vmm::{Place, Vm};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
-use propel_proto::guest::GuestMode;
+use propel_proto::api::MemoryBacking;
+use propel_proto::guest::{GAME_PORT, GuestMode};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,6 +34,8 @@ pub struct HostVms {
     /// Instance dirs live under it (`/run/propel/instances`).
     pub instances: PathBuf,
     pub cgroup: bool,
+    /// Its VMs give way to every other ([`crate::vmm::Place::behind`]).
+    pub behind: bool,
     /// gVisor instead: sandboxes from this runtime (`program`, `kernel` and `rootfs`
     /// unused).
     pub gvisor: Option<crate::gvisor::Runtime>,
@@ -52,6 +60,7 @@ impl HostVms {
             dir: self.instances.join(&s.id),
             id: s.id.clone(),
             cgroup: self.cgroup,
+            behind: self.behind,
             ready_timeout: s.ready_timeout,
             forward: false,
             ready_log: match &s.ready {
@@ -65,13 +74,19 @@ impl HostVms {
 
     /// Boots in the first slot nobody holds.
     fn boot_any(&self, s: &VmSpec, mode: GuestMode, gvisor: Option<GvisorBoot>) -> Result<Instance> {
+        self.in_any_slot(&s.id, |slot| {
+            Instance::boot(&self.spec_with(s, mode, slot, gvisor.clone()))
+        })
+    }
+
+    /// What `start` makes of the first slot nobody holds, for the VM `id`.
+    fn in_any_slot<T>(&self, id: &str, start: impl Fn(u16) -> Result<T>) -> Result<T> {
         for slot in 0..MAX_SLOTS {
-            let spec = self.spec_with(s, mode, slot, gvisor.clone());
-            match Instance::boot(&spec) {
+            match start(slot) {
                 Err(PropelError::InUse { kind, .. }) if kind == crate::net::slots::SLOT_KIND => continue,
                 Err(e) => {
                     // The error carries the logs' tails; the dir has nothing else.
-                    let _ = std::fs::remove_dir_all(&spec.dir);
+                    let _ = std::fs::remove_dir_all(self.instances.join(id));
                     return Err(e);
                 }
                 ok => return ok,
@@ -84,6 +99,103 @@ impl HostVms {
             available: 0,
             retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
         })
+    }
+
+    /// Restores `s` in slot `n`.
+    fn restore_in(&self, s: &CloneSpec, n: u16) -> Result<HeldVm> {
+        let t = Instant::now();
+        let slot = self.net.slot(n).map_err(PropelError::InvalidArgument)?;
+        let lock = slot.lock(&lock_dir())?;
+        let dir = self.instances.join(&s.id);
+        std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
+        let mut held = Held::new(slot, dir.clone(), lock);
+        let slots = SlotManager {
+            net: self.net,
+            runner: &RealRunner,
+        };
+        slots.ensure(&slot)?;
+        slots.set_egress(&slot, s.egress)?;
+        let spec = self.restore_spec(s);
+        let place = Place {
+            id: &s.id,
+            dir: &dir,
+            slot: &slot,
+            program: &self.program,
+            cgroup: self.cgroup,
+            behind: self.behind,
+            egress: s.egress,
+            ports: &spec.ports,
+        };
+        let (vm, _) = Vm::restore(&place, &spec, &mut |pid| s.started.tell(pid))?;
+        let vm = held.vm.insert(vm);
+        let slp = crate::instance::host::settle_in(vm, &s.id, s.ready_timeout)?;
+        let handle = VmHandle {
+            id: s.id.clone(),
+            dir,
+            pid: vm.pid(),
+            slot: n,
+            direct: vm.direct(GAME_PORT),
+            log_offset: 0,
+            boot_ms: ms(t.elapsed()),
+            paper_done_secs: None,
+            slp: Some(slp),
+        };
+        Ok(HeldVm {
+            handle,
+            _control: None,
+            held,
+            mem_mib: s.mem_mib,
+        })
+    }
+
+    /// `s` as an instance's restore is asked for. What isn't about the VM isn't read.
+    fn restore_spec(&self, s: &CloneSpec) -> SpawnSpec {
+        let (hot, chunks) = match &s.memory {
+            CloneMemory::Hot(file) => (file.clone(), None),
+            CloneMemory::Chunks(dir) => (PathBuf::new(), Some(dir.clone())),
+        };
+        SpawnSpec {
+            id: s.id.clone(),
+            name: None,
+            owner: None,
+            snapshot: String::new(),
+            snapshot_name: None,
+            program: self.program.clone(),
+            vmstate: s.vmstate.clone(),
+            hot,
+            drives: s.drives.clone(),
+            memory_backing: if chunks.is_some() {
+                MemoryBacking::Uffd4k
+            } else {
+                MemoryBacking::File4k
+            },
+            mem_mib: s.mem_mib,
+            ports: std::iter::once(GAME_PORT)
+                .chain(s.extra_ports.iter().copied())
+                .collect(),
+            egress: s.egress,
+            slot: None,
+            clock_offset_ms: 0,
+            clock_from: Default::default(),
+            inject_entropy: true,
+            wait_ready: true,
+            timeout_ms: crate::error::duration_ms(s.ready_timeout),
+            started_mono_ns: 0,
+            warm_ms: None,
+            queued_ms: None,
+            log_offset: None,
+            created_at: None,
+            run_dir: PathBuf::new(),
+            cgroup: self.cgroup,
+            chunks,
+            huge_blocks: false, // of a hot file; chunks have that size
+            volume_disk: None,
+            keep_slot: false,
+            metadata: None,
+            metadata_version: 1,
+            pages: None,
+            gvisor: None,
+        }
     }
 
     /// A run-mode gVisor boot of `image`: its sandbox root (built once per image).
@@ -203,6 +315,17 @@ impl Hypervisor for HostVms {
         let inst = self.boot_any(spec, GuestMode::Run, g)?;
         let handle = handle(&inst);
         Ok(Box::new(inst.into_vm(handle, spec.mem_mib)))
+    }
+
+    fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>> {
+        if self.gvisor.is_some() {
+            return Err(PropelError::EnvUnsupported {
+                message: "a gVisor sandbox isn't restored for a build".into(),
+                remedy: None,
+            });
+        }
+        let vm = self.in_any_slot(&spec.id, |slot| self.restore_in(spec, slot))?;
+        Ok(Box::new(vm))
     }
 
     fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
@@ -332,6 +455,7 @@ mod tests {
             net: SlotNet::default(),
             instances: "/run/propel/instances".into(),
             cgroup: true,
+            behind: false,
             gvisor: None,
         };
         let spec = VmSpec {

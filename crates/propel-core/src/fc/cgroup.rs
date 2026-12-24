@@ -103,6 +103,12 @@ impl InstanceCgroup {
         }
     }
 
+    /// Its processes only get CPU that no other cgroup wants from now on (`cpu.idle = 1`), as long as the
+    /// cpu controller is on for it ([`IdleCgroup::create`]).
+    pub fn set_idle(&self) -> io::Result<()> {
+        std::fs::write(self.path.join("cpu.idle"), "1")
+    }
+
     pub fn procs(&self) -> Vec<i32> {
         std::fs::read_to_string(self.path.join("cgroup.procs"))
             .unwrap_or_default()

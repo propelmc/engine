@@ -432,6 +432,7 @@ fn start(exe: &Path, start: Start, disks: Vec<Disk>) -> Result<Vm, Error> {
         disks,
         ports: vec![25565],
         egress: false,
+        behind: false,
     };
     let clone = matches!(spec.start, Start::Restore { .. });
     let host = Host::start(command(exe, dir.path()), &spec, WAIT, || ())?;
@@ -641,6 +642,7 @@ fn first_line(dir: &Path) -> String {
         disks: vec![],
         ports: vec![],
         egress: true,
+        behind: false,
     };
     serde_json::to_string(&spec).unwrap() + "\n"
 }
@@ -821,6 +823,7 @@ fn what_cannot_start_says_why() {
         disks: vec![],
         ports: vec![],
         egress: false,
+        behind: true,
     };
     let e = Host::start(command(exe, d.path()), &spec, WAIT, || ()).unwrap_err();
     assert!(

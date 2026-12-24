@@ -23,6 +23,9 @@ pub struct Spec {
     pub ports: Vec<u16>,
     /// Whether the guest reaches the internet.
     pub egress: bool,
+    /// Whether its CPUs give way to everything that somebody waits for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind: bool,
 }
 
 /// The game port of another VM's guest, for this one's to connect to. No port of this machine is ever
@@ -105,6 +108,7 @@ mod tests {
             }],
             ports: vec![25565],
             egress: true,
+            behind: false,
         };
         let line = serde_json::to_string(&s).unwrap();
         assert_eq!(

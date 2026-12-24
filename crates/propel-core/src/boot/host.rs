@@ -54,6 +54,8 @@ pub struct BootSpec {
     pub id: String,
     /// Place the VM in its own cgroup when a cgroup2 hierarchy is writable.
     pub cgroup: bool,
+    /// [`crate::vmm::Place::behind`].
+    pub behind: bool,
     pub ready_timeout: Duration,
     /// Bind the slot's host ports and forward them once ready (run mode). A build's snapshot
     /// boot has no clients, so it doesn't.
@@ -235,6 +237,7 @@ impl Instance {
             slot: &slot,
             program: &spec.program,
             cgroup: spec.cgroup,
+            behind: spec.behind,
             egress: spec.egress,
             ports: &guest_ports,
         };

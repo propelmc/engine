@@ -1,0 +1,8 @@
+loaded	LuckPerms	5.5.71
+loaded	My_Plugin	1.0 "b"
+problem	[LuckPerms] no database
+ok
+unable	this server takes no plugins
+refused	A needs B
+failed	A didn't enable
+broken	no memory

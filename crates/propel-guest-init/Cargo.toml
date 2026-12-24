@@ -19,6 +19,8 @@ propel-proto.workspace = true
 serde.workspace = true
 # Already in the binary through propel-proto; `forget_player` edits usercache.json with it.
 serde_json.workspace = true
+# The files of `load_plugins` are checked against theirs.
+sha2.workspace = true
 tempfile = { workspace = true, optional = true }
 
 [lints]

@@ -985,6 +985,32 @@ fn the_run_dir_is_the_systems_or_on_a_mac_the_users() {
     assert_eq!(crate::ctx::default_run(home), want);
 }
 
+/// A home reached through a link is the same home, so it has one name: what snapshots record stays theirs.
+#[cfg(unix)]
+#[test]
+fn a_home_has_one_name() {
+    let d = tempfile::tempdir().unwrap();
+    let top = d.path().canonicalize().unwrap();
+    let link = top.join("link");
+    std::fs::create_dir(top.join("disk")).unwrap();
+    std::os::unix::fs::symlink(top.join("disk"), &link).unwrap();
+    let at = |home: PathBuf, run: Option<PathBuf>| {
+        crate::ctx::dirs(move |k| match k {
+            "PROPEL_HOME" => Some(home.clone().into()),
+            "PROPEL_RUN_DIR" => run.clone().map(Into::into),
+            _ => None,
+        })
+    };
+    let real = at(top.join("disk/propel"), None);
+    assert_eq!(real.0, top.join("disk/propel"));
+    // Before the home is there, and once it is.
+    assert_eq!(at(link.join("propel"), None), real);
+    std::fs::create_dir(&real.0).unwrap();
+    assert_eq!(at(link.join("propel"), None), real);
+    let run = at(link.join("propel"), Some(link.join("run"))).1;
+    assert_eq!(run, top.join("disk/run"));
+}
+
 #[test]
 fn propel_home_defaults() {
     use crate::ctx::default_home;

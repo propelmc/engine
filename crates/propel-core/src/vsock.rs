@@ -347,6 +347,12 @@ pub fn control_error(e: ControlError) -> PropelError {
 /// The message of a closed control channel (a dead guest), so callers can tell it apart.
 pub const CHANNEL_CLOSED: &str = "guest closed the control channel";
 
+fn too_many_stale(request: &str) -> PropelError {
+    PropelError::Internal(format!(
+        "guest sent {MAX_STALE_FRAMES} frames that don't answer {request}"
+    ))
+}
+
 fn io_err(e: io::Error) -> PropelError {
     if is_timeout(&e) {
         PropelError::timeout("the guest control channel", Duration::ZERO)
@@ -361,6 +367,9 @@ fn io_err(e: io::Error) -> PropelError {
 pub const MAX_STALE_FRAMES: usize = 256;
 /// How often [`Control::call_unless`] asks whether to stop.
 const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// How often a long exchange asks whether it is to go on ([`Control::next_for`]).
+const POLL: Duration = Duration::from_millis(100);
 
 /// A socket whose every `read` waits only until one shared deadline: a guest that trickles a
 /// byte at a time can't stretch a call past it (a per-read timeout restarts with each byte).
@@ -493,13 +502,79 @@ impl Control {
                 GuestFrame::Reply(Reply::Err { id: 0, error }) => return Err(control_error(error)),
                 // A stale frame from an abandoned request.
                 _ if stale < MAX_STALE_FRAMES => stale += 1,
-                _ => {
-                    return Err(PropelError::Internal(format!(
-                        "guest sent {MAX_STALE_FRAMES} frames that don't answer `{name}`"
-                    )));
-                }
+                _ => return Err(too_many_stale(&format!("`{name}`"))),
             }
         }
+    }
+
+    /// Sends a request whose reply takes more than one frame ([`Control::next_for`]); its id.
+    pub(crate) fn request(&mut self, op: Op, timeout: Duration) -> Result<u64> {
+        let _ = self
+            .w
+            .set_write_timeout(Some(timeout.max(Duration::from_millis(1))));
+        self.send(op)
+    }
+
+    /// The next frame for request `id`: an event, or the reply, after at most [`MAX_STALE_FRAMES`]
+    /// others. `abort` is asked every [`POLL`]; `None` at the deadline.
+    pub(crate) fn next_for(
+        &mut self,
+        id: u64,
+        deadline: Instant,
+        abort: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<GuestFrame>> {
+        let mut stale = 0;
+        loop {
+            abort()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            self.r.get_mut().deadline = Some(deadline.min(now + POLL));
+            match self.frame() {
+                Ok(GuestFrame::Reply(r)) if r.id() == 0 || r.id() == id => {
+                    return Ok(Some(GuestFrame::Reply(r)));
+                }
+                Ok(GuestFrame::Event { id: of, event }) if of == id => {
+                    return Ok(Some(GuestFrame::Event { id, event }));
+                }
+                Ok(_) if stale == MAX_STALE_FRAMES => return Err(too_many_stale("the request")),
+                Ok(_) => stale += 1,
+                Err(PropelError::Timeout { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Writes `bytes` as they are. `abort` is asked every [`POLL`]; `false` at the deadline.
+    pub(crate) fn send_raw(
+        &mut self,
+        mut bytes: &[u8],
+        deadline: Instant,
+        abort: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
+        let _ = self.w.set_write_timeout(Some(POLL));
+        while !bytes.is_empty() {
+            abort()?;
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            match self.w.write(bytes) {
+                Ok(0) => return Err(PropelError::Internal(CHANNEL_CLOSED.into())),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if is_timeout(&e) || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Err(PropelError::Internal(CHANNEL_CLOSED.into()));
+                }
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        Ok(true)
     }
 
     pub fn logs(&mut self, from: u64, max_bytes: u64, timeout: Duration) -> Result<LogsResult> {

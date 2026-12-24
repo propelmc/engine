@@ -370,8 +370,9 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `restore_failed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
-| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance; `PUT …/wake` on an instance without a volume; a volume for a Folia or Velocity snapshot) |
+| `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance, or plugins for one; `PUT …/wake` on an instance without a volume; a volume for a Folia or Velocity snapshot) |
 | `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate, a kill or a `replace`; the instance stays `ready`) |
+| `plugin_load_failed` | 422 | 9 | no | `{log_tail}` when there is one ([a plugin didn't load](#post-v1instancesidplugins) into a running server, or the server crashed or hung as it did; or a checkpoint of an instance that this happened to) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
 | `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
@@ -397,9 +398,9 @@ Notes on where codes come from:
 Requests that read or add to the daemon's store share it: a build (for its whole run, queued for
 room included), `POST /v1/blobs`, `HEAD` and `GET /v1/blobs/…` (until the blob is open, not while
 it streams), `POST /v1/plugins/resolve`, a spawn (until its restores have
-reported), a reset, a checkpoint, a hibernate, a volume's creation, a push and a pull. `DELETE
-/v1/snapshots/{id}`, `POST /v1/snapshots/prune` (local) and `POST /v1/snapshots/{id}/warm` take it
-alone, and so does `DELETE /v1/volumes/{id}` to remove the volume's hibernate snapshots (while the
+reported), a reset, a checkpoint, plugins for a running instance, a hibernate, a volume's creation, a
+push and a pull. `DELETE /v1/snapshots/{id}`, `POST /v1/snapshots/prune` (local) and
+`POST /v1/snapshots/{id}/warm` take it alone, and so does `DELETE /v1/volumes/{id}` to remove the volume's hibernate snapshots (while the
 store is shared, it leaves them to the next prune and still succeeds).
 
 - **A sharing request waits for it:** while a removal, prune or warm holds the store, it waits up
@@ -496,6 +497,7 @@ as an empty list).
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no | yes |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes | yes |
+| `instances.plugins` | [`POST /v1/instances/{id}/plugins`](#post-v1instancesidplugins): plugins for a server that runs already | yes | yes | no |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
 | `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |
@@ -581,8 +583,8 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "backend": "firecracker",
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
                "instances.clock_from", "instances.clock_offset", "instances.metadata",
-               "instances.owner", "networks", "plugins.resolve", "snapshots.cool",
-               "snapshots.fail_on_log", "snapshots.prune_grace",
+               "instances.owner", "instances.plugins", "networks", "plugins.resolve",
+               "snapshots.cool", "snapshots.fail_on_log", "snapshots.prune_grace",
                "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
@@ -709,8 +711,9 @@ elsewhere).
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock)), `503 capacity_exhausted`, `500 restore_failed` |
-| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; the [store](#the-store-lock)), `503 capacity_exhausted` / `server_busy`, `500 restore_failed` |
+| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy`, `500 restore_failed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
+| `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true`, `?force=true` | `200` `{"id","state":"gone"}` | `404`, `500 flush_failed` (a world it could not save; still running) |
@@ -1008,6 +1011,10 @@ restores from is never removed. Without `force`, that is `409 in_use` with
 `details.dependents` = the instance ids. The removal takes the [store](#the-store-lock)
 exclusively without waiting, so a running build or a spawn still holding the store makes it
 `409 in_use` (`kind: "store"`) at once too. See the captured examples under [Errors](#errors).
+
+A snapshot that can't be read, that a newer version of Propel made, or whose files are recorded in another
+place (a home that was moved) is removed too, by its id or the start of it that `snapshots ls` shows. A prune
+keeps those, and collects nothing meanwhile that they may need.
 
 #### `POST /v1/snapshots/prune`
 
@@ -1578,6 +1585,65 @@ At most 16 connections at a time (the 17th gets `503`; a long poll holds one unt
 a 4 KiB request head (`431` past it), 5 s to send it (`408` otherwise); `GET`/`HEAD` only (`405`
 otherwise). A restored clone answers with its own instance and metadata
 before it is reported ready: the push follows the clock step.
+
+#### `POST /v1/instances/{id}/plugins`
+
+Loads plugins into the server of a `ready` instance, Paper or Purpur, without a restart. Jars and
+files are uploaded first ([`POST /v1/blobs`](#blobs)). The answer comes when the plugins are
+enabled and the server has gone through a tick with them, so a
+[checkpoint](#post-v1instancesidcheckpoint) may follow at once: its snapshot has the plugins. A `reset`
+goes back to the instance's snapshot, without them.
+
+**Request (`LoadPluginsRequest`, strict):**
+
+```json
+{"plugins": [{"sha256": "8f43…", "file_name": "Foo.jar"}],
+ "files": [{"sha256": "1c0a…", "dest": "plugins/Foo/config.yml"}],
+ "timeout_ms": 60000}
+```
+
+| field | type | default | |
+|---|---|---|---|
+| `plugins[].sha256`, `files[].sha256` | string | | the blob: `sha256:<hex>` or the bare hex |
+| `plugins[].file_name` | string | | the jar's plain name in `plugins/`, ending in `.jar` |
+| `files[].dest` | string | | a path in `plugins/`, relative to the server directory. The files are there before the first plugin loads. One that the server has is replaced |
+| `timeout_ms` | integer | `60000` | how long the server may take, from when it has the files; at most `600000` |
+
+Plugins that need each other go into one request, in any order: they load in the order of their
+`depend` and `softdepend`. A request is at most 500 jars and files and 128 MiB, which stay in the
+guest's memory.
+
+**Response:** `200` and
+
+| field | type | |
+|---|---|---|
+| `loaded` | `[{"name", "version"}]` | the plugins, in the order they were enabled in. Paper's own `spark` passes over another one, which isn't in here |
+| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), and each earlier plugin that would have come after one of these at a start. At most 50, a line each |
+| `duration_ms` | integer | how long the server took, without the files' way into the guest. Its main thread stands still for most of it: nobody can play meanwhile |
+
+**Errors.** Whatever isn't `422` has left the server as it was.
+
+- `400 invalid_argument`: a running server can't load these, and would refuse them again. A plugin that
+  only has a `paper-plugin.yml`, or a `bootstrapper` or `loader` in it (only a starting server takes
+  these), or one whose `plugin.yml` beside it says something else; one whose dependency isn't there; one
+  that is loaded already, in any version (nothing is unloaded or replaced); one that defines a permission
+  the server has, or that `bukkit.yml` takes a world's generator from; a jar without a `plugin.yml`; a
+  file whose `dest` is a directory there. A plugin that says `load: STARTUP` loads, and gets the
+  worlds' events after them.
+- `501 env_unsupported`: this server can't load any: it isn't Paper or Purpur, is still starting, or has
+  too little room left for the files (`vm.run_mib`; a jar counts twice, as Paper may write a second copy).
+- `408 timeout`: the guest didn't take the files within 30 s. `500 internal`: they didn't arrive whole.
+- `422 plugin_load_failed`, with the end of the log in `details.log_tail`: the server has changed, and
+  doesn't have all of the plugins. One didn't load or enable, or the server crashed or wasn't done within
+  `timeout_ms`. If it still runs, that is for a look at it: it takes no more plugins and no checkpoint
+  (`422 plugin_load_failed`). `reset` it, or start another. The same plugins may load the next time: they
+  fail for passing causes too, such as an outage while they download something.
+
+One request at a time: during a load, another one and a checkpoint are `409 in_use`. A `reset` and a `DELETE`
+don't wait: they end the load, which is `404` then. The client leaving doesn't end it.
+
+What such a server does otherwise than one that started with the plugins is in
+[`guest/load/README.md`](../guest/load/README.md#what-differs-from-a-start-with-the-same-plugins).
 
 #### `POST /v1/instances/{id}/exec`
 

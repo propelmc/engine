@@ -125,7 +125,7 @@ pub(crate) fn sample() -> Manifest {
                 protocol: 777,
                 extra: Map::new(),
             },
-            java_args: crate::resolved::jvm_args(1024, &[]),
+            java_args: crate::resolved::jvm_args(Default::default(), 1024, &[]),
             egress: crate::recipe::Egress::None,
             debug_exec: true,
             extra: Map::new(),

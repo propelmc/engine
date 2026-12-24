@@ -274,6 +274,29 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
     named.into_iter().nth(pick).ok_or_else(|| not_found(arg))
 }
 
+/// [`find`] for a removal: a snapshot that can't be read, or whose files aren't this store's, is found too, by
+/// its id or as much of it as `ls` shows. Its manifest is `None`.
+pub fn find_any(
+    store: &Store,
+    arg: &str,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+) -> Result<(String, Option<Manifest>)> {
+    let broken: Vec<Entry> = list(store)?
+        .into_iter()
+        .filter(|e| matches!(e.manifest, Err((u, _)) if u != Unusable::Missing))
+        .collect();
+    let hits = store::by_id_prefix(&broken, |e| &e.id, store::SNAPSHOT_ID_PREFIX, arg).unwrap_or_default();
+    match (find(store, arg, host, now), hits.as_slice()) {
+        (Ok(m), []) => Ok((m.id.clone(), Some(m))),
+        (Err(e), []) | (Err(e @ PropelError::InvalidArgument(_)), _) => Err(e),
+        (Err(_), [one]) => Ok((one.id.clone(), None)),
+        _ => Err(PropelError::InvalidArgument(format!(
+            "{arg:?} matches several snapshots; give more of the id"
+        ))),
+    }
+}
+
 /// The state of a snapshot's hot tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1684,19 +1707,19 @@ pub fn remove(store: &Store, id: &str, m: Option<&Manifest>, env: &dyn HotEnv) -
 }
 
 /// `snapshots rm`: refused with `in_use` while a live instance restores from it (`--force`
-/// kills those first).
+/// kills those first). The one way to remove what [`prune`] keeps because it can't tell what it is.
 pub fn rm(store: &Store, arg: &str, host: Option<&HostFacts>, env: &dyn HotEnv) -> Result<(String, u64)> {
-    let m = find(store, arg, host, Timestamp::now())?;
-    let deps = crate::instance::dependents(&store.instances(), &m.id);
+    let (id, m) = find_any(store, arg, host, Timestamp::now())?;
+    let deps = crate::instance::dependents(&store.instances(), &id);
     if !deps.is_empty() {
         return Err(PropelError::InUse {
             kind: "snapshot".into(),
-            id: m.id,
+            id,
             dependents: deps,
         });
     }
-    let freed = remove(store, &m.id, Some(&m), env)?;
-    Ok((m.id, freed))
+    let freed = remove(store, &id, m.as_ref(), env)?;
+    Ok((id, freed))
 }
 
 /// Why `prune` removes something.
@@ -2090,7 +2113,7 @@ fn prune_as(
                 if unusable == Unusable::Unknown || (unasked && unusable == Unusable::Malformed) =>
             {
                 warnings.push(format!(
-                    "kept {}: {err}; nothing it may reference was collected",
+                    "kept {0}: {err}; nothing it may reference was collected (`propel-engine snapshots rm {0}` removes it)",
                     e.id
                 ));
                 gc = false;

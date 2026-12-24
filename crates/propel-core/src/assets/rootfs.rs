@@ -80,8 +80,9 @@ pub const AGENT_PATH: &str = relative(guest::AGENT_JAR);
 pub const AGENT_MODE: u32 = 0o644;
 pub const FLUSH_PATH: &str = relative(guest::FLUSH_JAR);
 pub const RENEW_PATH: &str = relative(guest::RENEW_JAR);
+pub const LOAD_PATH: &str = relative(guest::LOAD_JAR);
 /// What a recipe's own `-javaagent:` must not name (a second copy of one of Propel's agents).
-pub const AGENT_FILE_STEMS: [&str; 2] = ["propel-guard-agent", "propel-renew-agent"];
+pub const AGENT_FILE_STEMS: [&str; 3] = ["propel-guard-agent", "propel-renew-agent", "propel-load-agent"];
 pub const JAVA_SECURITY_PATH: &str = relative(guest::JAVA_SECURITY);
 pub const JDK_DIR: &str = relative(guest::JDK_DIR);
 /// `/etc/resolv.conf` → `/run/resolv.conf`, which the guest init writes per boot (§4.2).
@@ -125,6 +126,7 @@ pub fn layout() -> serde_json::Value {
         "guard_agent": { "path": AGENT_PATH, "mode": AGENT_MODE },
         "flush_plugin": { "path": FLUSH_PATH, "mode": AGENT_MODE },
         "renew_agent": { "path": RENEW_PATH, "mode": AGENT_MODE },
+        "load_agent": { "path": LOAD_PATH, "mode": AGENT_MODE },
         "files": files,
         "fonts": { "files": FONT_FILES, "mode": FONT_MODE },
         "jdk_dir": JDK_DIR,
@@ -367,6 +369,7 @@ pub fn overlay_payload(root: &Path, payload: &GuestPayload, as_root: bool) -> cr
     put_file(root, AGENT_PATH, &payload.agent_jar, AGENT_MODE, as_root)?;
     put_file(root, FLUSH_PATH, &payload.flush_jar, AGENT_MODE, as_root)?;
     put_file(root, RENEW_PATH, &payload.renew_jar, AGENT_MODE, as_root)?;
+    put_file(root, LOAD_PATH, &payload.load_jar, AGENT_MODE, as_root)?;
     for f in ROOTFS_FILES {
         put_file(root, f.path, f.bytes, f.mode, as_root)?;
     }

@@ -131,6 +131,9 @@ pub enum PropelError {
     /// ([`crate::vm::settle`]).
     #[error("instance {id} is busy: its server didn't {what} within {}; it runs on, try again later", human_ms(*.after_ms))]
     ServerBusy { id: String, what: String, after_ms: u64 },
+    /// A running server didn't take the plugins it was given ([`crate::late_plugins`]).
+    #[error("plugins failed to load: {message}")]
+    PluginLoadFailed { message: String, log_tail: Vec<String> },
 
     /// An error another Propel process reported over the wire (an instance holder; the daemon
     /// in M4), kept verbatim: its code, message, retryability and details.
@@ -244,6 +247,7 @@ impl PropelError {
             PropelError::RemoteFetchFailed { .. } => ErrorCode::RemoteFetchFailed,
             PropelError::RemoteStoreFailed { .. } => ErrorCode::RemoteStoreFailed,
             PropelError::ServerBusy { .. } => ErrorCode::ServerBusy,
+            PropelError::PluginLoadFailed { .. } => ErrorCode::PluginLoadFailed,
             PropelError::Reported(o) => o.code,
         }
     }
@@ -336,7 +340,8 @@ impl PropelError {
             } => Some(json!({ "feature": feature, "available_in": available_in })),
             PropelError::BootFailed { log_tail, .. }
             | PropelError::RestoreFailed { log_tail, .. }
-            | PropelError::GuestCrashed { log_tail, .. } => tail(log_tail),
+            | PropelError::GuestCrashed { log_tail, .. }
+            | PropelError::PluginLoadFailed { log_tail, .. } => tail(log_tail),
             PropelError::DownloadFailed { url, .. } => Some(json!({ "url": url })),
             PropelError::ServerBusy { id, what, after_ms } => Some(json!({
                 "instance": id, "what": what, "after_ms": after_ms, "retry_after_s": BUSY_RETRY_AFTER_S
@@ -589,6 +594,10 @@ mod tests {
                 id: s("ins_1"),
                 what: s("answer a status ping"),
                 after_ms: 10_000,
+            },
+            PropelError::PluginLoadFailed {
+                message: s("Foo did not enable"),
+                log_tail: vec![s("java.lang.NullPointerException")],
             },
         ]
     }

@@ -201,6 +201,7 @@ fn a_volume_is_attached_to_its_live_or_sleeping_instance() {
             durable: Some(Arc::new(Ctl::new("vol_a".into(), tx))),
             ckpt: None,
             mds_frozen: false,
+            server: super::super::plugins::ServerUse::default(),
         },
     );
     t.sleeping

@@ -24,6 +24,7 @@
 //! that file until it is killed, so it is written only after its thread reported the dump: by
 //! then the VM is reaped.
 
+use super::plugins::{ClaimedServer, ServerUse};
 use super::{EvictingHot, Inner, Knobs, Order, guard, not_running, send_transfers};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
@@ -405,6 +406,8 @@ impl Inner {
             .get(&l.id)
             .and_then(|x| x.ckpt.clone())
             .ok_or_else(|| not_running(&l))?;
+        // No server that is loading plugins, or that some failed in, becomes a snapshot.
+        let _server = ClaimedServer::new(&self.table, &l, ServerUse::Checkpoint)?;
         let carry_on = req.restore_successor;
         let store = &self.cfg.store;
         let env = self.hot_env();

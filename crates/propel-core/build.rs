@@ -56,6 +56,12 @@ fn main() {
         "guest/renew/SHA256",
         "renew-agent",
     );
+    let (load, load_sha) = committed_jar(
+        &root,
+        "guest/propel-load-agent.jar",
+        "guest/load/SHA256",
+        "load-agent",
+    );
 
     // ---- guest init: real binary from `cargo xtask dist`, else a zero-byte stub ----
     println!("cargo:rerun-if-env-changed=PROPEL_GUEST_INIT");
@@ -86,11 +92,14 @@ fn main() {
          pub const FLUSH_SHA256: &str = {flush_sha:?};\n\
          pub const RENEW_JAR: &[u8] = include_bytes!({renew});\n\
          pub const RENEW_SHA256: &str = {renew_sha:?};\n\
+         pub const LOAD_JAR: &[u8] = include_bytes!({load});\n\
+         pub const LOAD_SHA256: &str = {load_sha:?};\n\
          pub const GUEST_INIT: &[u8] = include_bytes!({init});\n\
          pub const GUEST_INIT_SHA256: Option<&str> = {init_sha_lit};\n",
         agent = lit(&agent),
         flush = lit(&flush),
         renew = lit(&renew),
+        load = lit(&load),
         init = lit(&init_path),
     );
     fs::write(out.join("embedded.rs"), generated).unwrap();

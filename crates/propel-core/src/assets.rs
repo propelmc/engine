@@ -300,6 +300,8 @@ pub struct GuestPayload {
     pub flush_jar: Vec<u8>,
     /// Gives each restored JVM random numbers of its own.
     pub renew_jar: Vec<u8>,
+    /// Loads plugins into a server that runs already.
+    pub load_jar: Vec<u8>,
 }
 
 impl GuestPayload {
@@ -310,6 +312,7 @@ impl GuestPayload {
             agent_jar: crate::embedded::AGENT_JAR.to_vec(),
             flush_jar: crate::embedded::FLUSH_JAR.to_vec(),
             renew_jar: crate::embedded::RENEW_JAR.to_vec(),
+            load_jar: crate::embedded::LOAD_JAR.to_vec(),
         })
     }
 }
@@ -456,6 +459,7 @@ impl AssetPlan {
             "guard_agent": Sha256Hex::of(&self.payload.agent_jar),
             "flush_plugin": Sha256Hex::of(&self.payload.flush_jar),
             "renew_agent": Sha256Hex::of(&self.payload.renew_jar),
+            "load_agent": Sha256Hex::of(&self.payload.load_jar),
         })
     }
 

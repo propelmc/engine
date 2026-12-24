@@ -367,7 +367,9 @@ fn serve_plans_its_listeners_and_host_summary() {
     assert_eq!(s.env, propel_proto::api::EnvClass::HypervNested);
     assert_eq!(s.arch, f.arch.to_string());
     assert_eq!((s.kernel.as_str(), s.kvm), (f.kernel_release.as_str(), true));
-    let (_, d, _) = crate::serve::decide(&ctx, &args(&["--memory-backing", "uffd"])).unwrap();
+    let d = crate::serve::decide(&ctx, &args(&["--memory-backing", "uffd"]))
+        .unwrap()
+        .backing;
     assert_eq!(d.mode, propel_proto::api::MemoryBacking::Uffd4k);
     assert_eq!(
         crate::serve::backing_request(crate::cli::MemoryBackingArg::File4k),
@@ -432,9 +434,10 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     propel_core::snapshots::write_manifest(&store, &m).unwrap();
 
     // The upgrade that failed: 1024 hot pages + 1111 free. Enough room: nothing evicted.
-    let (f, dec, _) = crate::serve::decide(&ctx(1111, 1024, true), &args()).unwrap();
-    assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
-    assert_eq!(crate::serve::headroom_short(&f), None);
+    let dec = crate::serve::decide(&ctx(1111, 1024, true), &args()).unwrap();
+    assert_eq!(dec.backing.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
+    assert_eq!(crate::serve::headroom_short(&dec.facts), None);
+    drop(dec);
     assert!(hot.exists());
 
     // Truly short: refused cleanly, the hot tier kept (evicting it would change nothing).
@@ -443,7 +446,7 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
         panic!()
     };
     assert_eq!(crate::serve::headroom_short(&sf), None);
-    let e = crate::serve::decide(&short, &args()).unwrap_err();
+    let e = crate::serve::decide(&short, &args()).err().unwrap();
     assert_eq!(e.exit_code(), 8);
     assert!(
         e.to_string().contains("plus 1024 held by Propel's hot snapshots"),
@@ -457,14 +460,32 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
         panic!()
     };
     assert_eq!(crate::serve::headroom_short(&tf), Some((500, 1088)));
-    // Not root (refused next anyway) or a daemon already running: nothing is touched.
-    crate::serve::decide(&ctx(500, 2048, false), &args()).unwrap();
+    // Not root: refused next anyway.
+    let unprivileged = crate::serve::decide(&ctx(500, 2048, false), &args()).unwrap();
+    assert!(unprivileged.lock.is_none() && hot.exists());
+    // A daemon already running here, or on the host with other directories: nothing is touched.
+    let in_use = || {
+        let e = crate::serve::decide(&tight, &args()).err().unwrap();
+        assert_eq!(e.code(), propel_proto::ErrorCode::InUse, "{e}");
+        assert!(hot.exists());
+        e.to_string()
+    };
     let running = store.try_claim().unwrap().unwrap();
-    crate::serve::decide(&tight, &args()).unwrap();
-    assert!(hot.exists());
+    in_use();
     drop(running);
-    let (_, dec, _) = crate::serve::decide(&tight, &args()).unwrap();
-    assert_eq!(dec.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
+    let other = Ctx {
+        propel_home: d.path().join("home2"),
+        run_dir: d.path().join("run2"),
+        ..ctx(5000, 0, true)
+    };
+    let elsewhere = crate::serve::decide(&other, &args()).unwrap();
+    let e = in_use();
+    // (Nobody can read a file that is locked on Windows, where no daemon runs.)
+    let named = e.contains(&format!("{} that listens on", other.propel_home.display()));
+    assert!(named || cfg!(windows), "{e}");
+    drop(elsewhere);
+    let dec = crate::serve::decide(&tight, &args()).unwrap();
+    assert_eq!(dec.backing.mode, propel_proto::api::MemoryBacking::Hugetlb2m);
     assert!(!hot.exists(), "evicted");
     let after = propel_core::snapshots::load(&store, &m.id).unwrap();
     assert_eq!(after.artifacts.mem.tiers.hot, None);
@@ -473,11 +494,12 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
         "re-warmed from its disk tier"
     );
     // Nothing left to evict: the decision stands on the probe.
-    assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
+    let lock = dec.lock.unwrap();
+    assert!(crate::serve::make_headroom(&tight, &lock, 500, 1088).is_empty());
     // A store a prune holds: a warning, nothing evicted, the daemon still starts.
     let held = store.lock_exclusive().expect("the store lock");
-    assert!(crate::serve::make_headroom(&tight, 500, 1088).is_empty());
-    drop(held);
+    assert!(crate::serve::make_headroom(&tight, &lock, 500, 1088).is_empty());
+    drop((held, lock));
     // `--memory-backing uffd` doesn't measure the pool: no eviction either.
     use clap::Parser;
     let Cmd::Serve(u) = Cli::try_parse_from(["propel-engine", "serve", "--memory-backing", "uffd"])

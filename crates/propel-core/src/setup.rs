@@ -718,9 +718,11 @@ pub struct RemoveReport {
 /// copy of the binary in it (before the units, so a failure leaves them to say there is more to
 /// remove), the units removed with their drop-ins and links, the udev rule (udev reloaded and
 /// `/dev/kvm` given its default mode back) and the modprobe option; then, with
-/// [`RemoveOptions::purge`], the daemon's own directories — checked ([`purgeable`]) before
-/// anything is stopped, so a refusal leaves everything in place. Absent pieces are skipped, so
-/// a second run removes nothing.
+/// [`RemoveOptions::purge`], the daemon's own directories — checked ([`purgeable`], and that no
+/// daemon with other directories runs, whose lock is in these) before anything is stopped, so a
+/// refusal leaves everything in place. One that was started by hand in the usual ones shows only
+/// once the units are stopped: nothing is removed then. Absent pieces are skipped, so a second
+/// run removes nothing.
 pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate::Result<RemoveReport> {
     let purge: Vec<&str> = [STATE_DIR, RUNTIME_DIR]
         .into_iter()
@@ -728,6 +730,22 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
         .collect();
     for rel in &purge {
         purgeable(paths, rel)?;
+    }
+    // Without the run directory no daemon runs. (A store of it alone: the claim makes no home.)
+    let run_dir = paths.path(RUNTIME_DIR);
+    let host = purge
+        .contains(&RUNTIME_DIR)
+        .then(|| crate::store::Store::new(&run_dir, &run_dir));
+    let first = |h: &crate::store::Holder| h.in_use(Some("is to be ended first"));
+    let elsewhere = |h: &crate::store::Holder| {
+        h.daemon
+            .as_ref()
+            .is_some_and(|d| crate::fsx::real_path(&d.run) != crate::fsx::real_path(&run_dir))
+    };
+    if let Some(h) = host.as_ref().map(|s| s.holder()).transpose()?.flatten()
+        && elsewhere(&h)
+    {
+        return Err(first(&h));
     }
     let mut r = RemoveReport::default();
     for (unit, rel) in [(SOCKET_UNIT, SOCKET_PATH), (SERVICE_UNIT, SERVICE_PATH)] {
@@ -740,6 +758,14 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
         argv.extend(r.units.iter().map(String::as_str));
         run.run(&argv)?;
     }
+    // Held until its file is gone with the directory: nothing starts in there meanwhile.
+    let _held = match host {
+        Some(s) => Some(
+            s.claim(crate::store::CLAIM_WAIT)
+                .map_err(|e| s.holder().ok().flatten().map_or(e, |h| first(&h)))?,
+        ),
+        None => None,
+    };
     r.removed = prune_lib_dir(paths, None)?;
     let mut gone = |rel: &str| -> crate::Result<bool> {
         let p = paths.path(rel);
@@ -1823,6 +1849,33 @@ mod tests {
             remove(&paths, &Rec::default(), &purge()).unwrap(),
             RemoveReport::default()
         );
+    }
+
+    /// One that was started by hand in the usual directories, and one with other directories, which is seen
+    /// before anything is stopped.
+    #[test]
+    fn purge_removes_nothing_under_a_daemon_that_runs() {
+        use crate::store::{Daemon, Store};
+        let (_d, paths) = installed();
+        let (data, run) = (paths.path(STATE_DIR), paths.path(RUNTIME_DIR));
+        mountinfo(&paths, "22 1 0:5 / /run rw - tmpfs tmpfs rw\n");
+        for (daemon, stops) in [
+            (Store::new(&data, &run), true),
+            (Store::new(&paths.path("home2"), &paths.path("run2")), false),
+        ] {
+            let mut held = daemon.claim_host(&run, std::time::Duration::ZERO).unwrap();
+            held.sign(&Daemon::new(1, &daemon, &daemon.run.join("propel.sock")));
+            let r = Rec::default();
+            let e = remove(&paths, &r, &purge()).unwrap_err();
+            assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+            for part in [daemon.home.to_str().unwrap(), "is to be ended first"] {
+                assert!(e.to_string().contains(part), "{e}");
+            }
+            assert_eq!(!r.lines().is_empty(), stops, "{:?}", r.lines());
+            assert!(run.exists() && paths.path(LIB_DIR).exists() && paths.path(SERVICE_PATH).exists());
+        }
+        let rep = remove(&paths, &Rec::default(), &purge()).unwrap();
+        assert!(!run.exists() && rep.purged.contains(&Path::new("/").join(RUNTIME_DIR)));
     }
 
     #[test]

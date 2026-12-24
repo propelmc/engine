@@ -336,7 +336,7 @@ fn on_a_mac_it_names_only_the_users_own_daemon() {
     let two = ctx("two", false);
     let mut held = two.store().claim(std::time::Duration::ZERO).unwrap();
     let sock = two.run_dir.join("propel.sock");
-    held.sign(&propel_core::store::Daemon::new(1, &two.propel_home, &sock));
+    held.sign(&propel_core::store::Daemon::new(1, &two.store(), &sock));
     let r = connect(|| Ok(ctx("one", false)), no_start);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.err.contains("another PROPEL_HOME"), "{}", r.err);

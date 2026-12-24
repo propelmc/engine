@@ -179,22 +179,28 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
     ui::table(s, header, &cells)
 }
 
-/// How the plugins got into `m`, if there is something to say of that.
-pub fn layers_line(m: &Manifest) -> Option<String> {
+/// How the plugins got into `m`, if there is something to say of that, and on further lines what may be
+/// otherwise than after a start.
+pub fn layers_lines(m: &Manifest) -> Vec<String> {
     if let Some(without) = layers::base_without(m) {
-        return Some(format!("a base for builds, without {}", without.join(", ")));
+        return vec![format!("a base for builds, without {}", without.join(", "))];
     }
-    let l = layers::layering(m)?;
-    Some(if l.used {
-        let base = crate::instances::short_id(l.base.as_deref()?);
-        if l.late.is_empty() {
-            format!("those of base {base}")
-        } else {
-            format!("{} loaded into base {base}", l.late.join(", "))
+    let Some(l) = layers::layering(m) else {
+        return Vec::new();
+    };
+    let how = match (&l.base, &l.detail) {
+        (Some(base), _) if l.used => {
+            let base = crate::instances::short_id(base);
+            if l.late.is_empty() {
+                format!("those of base {base}")
+            } else {
+                format!("{} loaded into base {base}", l.late.join(", "))
+            }
         }
-    } else {
-        format!("all started with the server: {}", l.detail?)
-    })
+        (_, Some(why)) => format!("all started with the server: {why}"),
+        _ => return Vec::new(),
+    };
+    std::iter::once(how).chain(l.problems).collect()
 }
 
 /// `inspect`'s text. Host paths (hot file, images) only with `verbose`.
@@ -272,7 +278,9 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         ));
     }
     v.push(format!("  recipe    {}", m.fingerprint.recipe_hash));
-    v.extend(layers_line(m).map(|l| format!("  plugins   {l}")));
+    for (i, l) in layers_lines(m).iter().enumerate() {
+        v.push(format!("  {:<9} {l}", if i == 0 { "plugins" } else { "" }));
+    }
     if verbose {
         for i in &m.artifacts.images {
             v.push(format!("  {:<9} {}", i.role.as_str(), i.path));

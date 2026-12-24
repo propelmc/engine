@@ -275,11 +275,14 @@ fn how_the_plugins_got_into_a_snapshot() {
         propel_core::daemon::fake::snapshot().manifest,
     ))
     .unwrap();
-    assert_eq!(layers_line(&m), None);
-    let mut line = |how: serde_json::Value| {
+    let mut lines = |how: serde_json::Value| {
         m.extra.insert(layers::LAYERING.into(), how);
-        layers_line(&m).unwrap()
+        layers_lines(&m)
     };
+    let nothing: [&str; 0] = [];
+    assert_eq!(lines(Value::Null), nothing);
+    assert_eq!(lines(serde_json::json!({"used": false})), nothing);
+    let mut line = |how| lines(how).concat();
     let base = "snp_01JD3X8QZJ4M5N6P7R8S9TVWXY";
     let short = crate::instances::short_id(base);
     let late = serde_json::json!({"used": true, "base": base, "late": ["A", "B"]});
@@ -288,6 +291,15 @@ fn how_the_plugins_got_into_a_snapshot() {
     assert_eq!(line(none), format!("those of base {short}"));
     let whole = serde_json::json!({"used": false, "reason": "no_base", "detail": "there is no base yet"});
     assert_eq!(line(whole), "all started with the server: there is no base yet");
+    let late =
+        serde_json::json!({"used": true, "base": base, "late": ["A"], "problems": ["[A] no", "A is late"]});
+    let said = [&format!("A loaded into base {short}"), "[A] no", "A is late"];
+    assert_eq!(lines(late.clone()), said);
+    let mut s = propel_core::daemon::fake::snapshot();
+    s.manifest.insert(layers::LAYERING.into(), late);
+    let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    let v = inspect_lines(&m, false);
+    assert!(v.contains(&"            A is late".into()), "{v:?}");
 
     let mut s = propel_core::daemon::fake::snapshot();
     s.manifest.insert("name".into(), Value::Null);

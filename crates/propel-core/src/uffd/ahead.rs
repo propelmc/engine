@@ -4,13 +4,14 @@
 //! guest that never woke before has no such list: there each fault brings the [`NEXT`] pages after it too,
 //! until the guest answers. That saves half of its waits, and three in four of those pages are asked for.
 //!
-//! **Faults come first.** A guest asks for several pages at once, and one thread that answers in turn
-//! has them wait for each other: 28 ms on a wake from an object store, where a page took 7. So whichever
-//! helper is free takes a fault before any page nobody asked for, and one helper takes nothing but faults:
-//! it is free for one while all others load. Those that no helper is free for are left to the thread that
-//! reads them. As it reads no others meanwhile, it is the last to be asked: only once two of the guest's
-//! faults are being answered can a third have to wait, and only ever for one of those, never for pages that
-//! are loaded ahead.
+//! **Faults come first,** from an object store. A guest asks for several pages at once, and one thread that
+//! answers in turn has them wait for each other: 28 ms on a wake, where a page took 7. So whichever helper is
+//! free takes a fault before any page nobody asked for, and one helper takes nothing but faults: it is free
+//! for one while all others load. Those that no helper is free for are left to the thread that reads them. As
+//! it reads no others meanwhile, it is the last to be asked: only once two of the guest's faults are being
+//! answered can a third have to wait, and only ever for one of those, never for pages that are loaded ahead.
+//! From the local disk that thread answers them all: a page is there within 2 ms, and where all CPUs are busy
+//! it takes longer than it saves until another thread runs.
 //!
 //! **Not more at once than the source can take.** Faults that are answered at once make each other wait just
 //! as pages loaded ahead do, where one is all there is room for. So the source's number of helpers holds for

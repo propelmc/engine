@@ -42,13 +42,14 @@
 //!
 //! **Ahead of the guest.** A waking server asks for hundreds of chunks before it answers, and one
 //! thread that serves them in turn is busy with nothing else for all of that time (650 of 660 ms). So
-//! helping threads load what it is known to ask for ([`ahead`]) before it does, and take a share of its
-//! faults. Each block is placed by the one thread that claimed it: a fault in a block another one is
+//! helping threads load what it is known to ask for ([`ahead`]) before it does. Each block is placed by the one thread that claimed it: a fault in a block another one is
 //! placing needs no answer, as that one wakes whoever waits for the block once it is there. How many
 //! help is the source's to say ([`PageSource::helpers`](crate::pagesource::PageSource::helpers)): from
 //! the local disk three are as fast as seven, as each collapse has Firecracker's address space to
-//! itself; from an object store they mostly wait for the network, so there are more. One more takes
-//! nothing but faults, for them not to wait until another is done.
+//! itself; from an object store they mostly wait for the network, so there are more. Those take a share of
+//! the faults too, and one more takes nothing else, for a fault not to wait until another is answered
+//! ([`PageSource::over_network`](crate::pagesource::PageSource::over_network)). From the disk the thread that
+//! reads a fault answers it.
 //!
 //! A block that is loaded ahead is only as good as the wish for it. While nobody waits for it, one that
 //! can't be read is left for when the guest asks, and one that isn't wanted any more, as fewer helpers are,

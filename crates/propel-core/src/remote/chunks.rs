@@ -557,6 +557,10 @@ impl PageSource for RemoteChunks {
         self.pace.helpers()
     }
 
+    fn over_network(&self) -> bool {
+        true
+    }
+
     fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
         Some((ChunkTier::Remote, self.telemetry.stats(login)))
     }

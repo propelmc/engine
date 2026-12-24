@@ -82,6 +82,14 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         CPUS.get_or_init(count).saturating_sub(1).min(3)
     }
 
+    /// Whether whoever loads a block mostly waits for a network. Then the guest's faults are shared among the
+    /// helpers. Where loading is work for a CPU instead, the thread that reads a fault is the quickest to
+    /// answer it: to wake another one for it takes longer the busier the CPUs are, and a wake keeps them all
+    /// busy (on 4 CPUs it took 50 of 600 ms).
+    fn over_network(&self) -> bool {
+        false
+    }
+
     /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first
     /// player joined); `None` for a mapped file.
     fn chunk_stats(&self, _login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {

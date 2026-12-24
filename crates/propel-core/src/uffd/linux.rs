@@ -718,9 +718,12 @@ impl<'a> Server<'a> {
         }
     }
 
-    /// Leaves the fault at `addr` to whichever thread is free first, if it is work: its block has to be
-    /// read, and nobody is at it.
+    /// Leaves the fault at `addr` to whichever thread is free first, if the source wants that
+    /// ([`PageSource::over_network`]) and it is work: its block has to be read, and nobody is at it.
     fn hand_over(&self, addr: u64, since: Instant) -> bool {
+        if !self.shared.source.over_network() {
+            return false;
+        }
         let (Some(ahead), Some((i, at))) = (&self.shared.ahead, self.block_of(addr)) else {
             return false;
         };
@@ -1021,8 +1024,9 @@ const GONE: &str = "Firecracker's memory is gone (its VM exited)";
 const FAULTS_ONLY: usize = usize::MAX;
 
 /// The thread: handshake, then the event loop, with helpers beside it if there is an [`Ahead`]: as many as
-/// the source wants ([`PageSource::helpers`]), and one for faults alone. `Ok` only for a requested stop:
-/// every other end (Firecracker's memory gone, the uffd closed, a fatal error) is an `Err` naming it.
+/// the source wants ([`PageSource::helpers`]), and one for faults alone if they share those
+/// ([`PageSource::over_network`]). `Ok` only for a requested stop: every other end (Firecracker's memory
+/// gone, the uffd closed, a fatal error) is an `Err` naming it.
 fn serve(
     listener: &UnixListener,
     bell: &OwnedFd,
@@ -1051,7 +1055,8 @@ fn serve(
         return answer(srv, bell);
     };
     std::thread::scope(|s| {
-        for k in (0..shared.source.helpers()).chain([FAULTS_ONLY]) {
+        let for_faults = shared.source.over_network().then_some(FAULTS_ONLY);
+        for k in (0..shared.source.helpers()).chain(for_faults) {
             let name = match k {
                 FAULTS_ONLY => "uffd-faults".to_owned(),
                 k => format!("uffd-ahead-{k}"),
@@ -1447,11 +1452,12 @@ mod tests {
         assert_eq!(srv.failed(), None);
     }
 
-    /// A chunked source that records every read (offset, length) the handler makes.
+    /// A chunked source that records every read (offset, length) the handler makes, and by which thread.
     #[derive(Debug)]
     struct Counting {
         inner: crate::pagesource::ChunkSource<Vec<u8>>,
         reads: Mutex<Vec<(u64, usize)>>,
+        by: Mutex<Vec<(u64, String)>>,
     }
 
     impl PageSource for Counting {
@@ -1460,6 +1466,8 @@ mod tests {
         }
         fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
             self.reads.lock().unwrap().push((off, dst.len()));
+            let thread = std::thread::current().name().unwrap_or_default().to_owned();
+            self.by.lock().unwrap().push((off, thread));
             self.inner.read_at(off, dst)
         }
         fn block_size(&self) -> u64 {
@@ -1495,7 +1503,8 @@ mod tests {
             img,
             Counting {
                 inner,
-                reads: Mutex::new(Vec::new()),
+                reads: Mutex::default(),
+                by: Mutex::default(),
             },
         )
     }
@@ -1589,7 +1598,8 @@ mod tests {
         let index = crate::chunks::write_chunks(&img[..], CHUNK as u64, &mut out).unwrap();
         let src = Arc::new(Counting {
             inner: crate::pagesource::ChunkSource::new(index, out).unwrap(),
-            reads: Mutex::new(Vec::new()),
+            reads: Mutex::default(),
+            by: Mutex::default(),
         });
         let vm = FakeVm::at(0, n * CHUNK)?;
         let sock = d.join("uffd.sock");
@@ -1632,6 +1642,11 @@ mod tests {
         given.sort_unstable();
         assert_eq!(given, [3, 4, 6]);
         assert_eq!(srv.failed(), None);
+        // From the disk, the thread that reads a fault answers it.
+        let by = src.by.lock().unwrap();
+        let answered = by.iter().filter(|(_, thread)| thread == "uffd");
+        let asked: Vec<u64> = answered.map(|(off, _)| off / CHUNK as u64).collect();
+        assert_eq!(asked, [1, 0, 7]);
     }
 
     /// The first wake of a server: each chunk it asks for brings the two after it, until it answers.
@@ -1793,6 +1808,9 @@ mod tests {
         }
         fn helpers(&self) -> usize {
             3
+        }
+        fn over_network(&self) -> bool {
+            true
         }
         fn block_size(&self) -> u64 {
             self.inner.block_size()
@@ -1972,6 +1990,9 @@ mod tests {
         }
         fn helpers(&self) -> usize {
             3
+        }
+        fn over_network(&self) -> bool {
+            true
         }
         fn block_size(&self) -> u64 {
             self.inner.block_size()

@@ -1369,13 +1369,7 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
         if except.contains(&c.id.as_str()) {
             continue;
         }
-        let dir = store.hot_dir(&HotKind::Disk);
-        let on_disk = store.hot_path(&HotKind::Disk, &c.id).exists();
-        let room = on_disk.then(|| hot::RoomBack::before(&dir));
         if let Some(pages) = evict_idle(store, &c.id, "to make room", env) {
-            if let Some(room) = room {
-                room.wait((pages * crate::backing::HUGEPAGE_MIB) << 20);
-            }
             return Some(Evictable { id: c.id, pages });
         }
     }
@@ -1393,7 +1387,14 @@ pub fn evict_one_for(
     if !eviction_could_help(store, except, short) {
         return None;
     }
-    evict_one(store, except, env)
+    // Hot tiers are on a disk on macOS alone, whose directory is only there.
+    let dir = store.hot_dir(&HotKind::Disk);
+    let room = dir.exists().then(|| hot::RoomBack::before(&dir));
+    let gone = evict_one(store, except, env)?;
+    if let Some(room) = room {
+        room.wait(shortfall_mib(short).unwrap_or(0) << 20);
+    }
+    Some(gone)
 }
 
 /// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity

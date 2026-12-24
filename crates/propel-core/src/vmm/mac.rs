@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// How long a program may take to hear that somebody waits for its guest.
+/// How long a program may be busy before it is told that somebody waits for its guest.
 const HURRY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A VM. Dropped, its program is killed and reaped, and nothing of it is left.
@@ -102,12 +102,12 @@ impl Running for Network {
     }
 
     fn hurry(&self) {
-        // One that is busy with a snapshot has nothing else to do any more.
         let p = Patience {
-            most: HURRY_TIMEOUT,
+            most: API_TIMEOUT,
             wanted: &|| true,
         };
-        match self.host.hurry(p) {
+        // One that is busy with a snapshot has nothing else to do any more.
+        match self.host.hurry(HURRY_TIMEOUT, p) {
             Ok(()) | Err(Error::Ended(_) | Error::GaveUp) => {}
             Err(e) => crate::logln!("propel-engine serve: a base goes on in the background: {e}"),
         }

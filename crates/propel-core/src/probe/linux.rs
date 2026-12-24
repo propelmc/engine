@@ -41,7 +41,7 @@ pub fn env() -> EnvClass {
     *KNOWN.get_or_init(|| {
         let class = match Arch::host() {
             Some(Arch::Aarch64) => classify_arm(detect_virt().as_deref(), &dmi()),
-            _ => classify_x86(cpuid().as_ref(), &dmi()),
+            _ => classify_x86(cpuid().as_ref(), detect_virt().as_deref(), &dmi()),
         };
         class.env
     })
@@ -84,6 +84,7 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         thp_size: crate::thp::size(),
         thp_aligned: crate::thp::aligns(),
         thp_collapse: crate::thp::collapses(),
+        thp_shmem: read_trim(THP_SHMEM_SYSFS),
         dmesg_remote_tlb_flush,
         kvm_report_ignored_msrs: kvm_report_ignored_msrs(),
     }

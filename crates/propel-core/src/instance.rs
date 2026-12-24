@@ -24,7 +24,9 @@
 //! instance hasn't consumed yet ([`outstanding`]). Consumption is read precisely — the anonymous
 //! (copy-on-write) hugepages of Firecracker's hugetlb mapping from `/proc/<pid>/numa_maps` — and
 //! counts as nothing when unreadable, which only ever over-reserves. `uffd-4k` and `file-4k`
-//! guests promise `mem_mib` of RAM the same way, checked against `MemAvailable`.
+//! guests promise `mem_mib` of RAM the same way, checked against `MemAvailable`. What a `file-4k` hot
+//! file itself may still take is promised beside them, once for all the servers on it
+//! ([`crate::snapshots::hot::unfilled`]).
 
 use crate::manifest::ImageRole;
 use crate::{PropelError, Result};
@@ -844,9 +846,11 @@ pub fn sandbox_bytes(memory_stat: &str) -> u64 {
         .sum()
 }
 
-/// `Anonymous` bytes from `/proc/<pid>/smaps_rollup`.
-pub fn anon_bytes(smaps_rollup: &str) -> u64 {
-    crate::probe::meminfo_value(smaps_rollup, "Anonymous").map_or(0, |kb| kb << 10)
+/// The memory a process has of its own, in bytes, from its `/proc/<pid>/status`: a counter there, which
+/// costs nothing to read. (`smaps_rollup` walks all of the process's page tables for the same: 3 to 9 ms a
+/// server on 4 KiB copies, and every start reads each server's.)
+pub fn anon_bytes(status: &str) -> u64 {
+    crate::probe::meminfo_value(status, "RssAnon").map_or(0, |kb| kb << 10)
 }
 
 /// What live instances were promised and haven't consumed, per resource: `(hugepages, ram
@@ -876,7 +880,7 @@ pub enum RamUse {
     HibernateStaging,
     /// A build: its bake VM, its snapshot VM and that VM's staging copy.
     Build,
-    /// A tmpfs hot tier (gVisor's restores read it).
+    /// A tmpfs hot tier.
     TmpfsHot,
 }
 

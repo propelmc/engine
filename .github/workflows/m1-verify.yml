@@ -128,7 +128,8 @@ jobs:
           echo "DMI vendor: $vendor -> expected $want, doctor says $env"
           test "$env" = "$want"
           jq -e '.assets.state == "installed"' doctor-root.json
-          # Auto never picks 4 KiB file backing; hugetlb-2m unless the pool trial came up short.
+          # A runner is a VM, where auto never lets servers share a file (file-4k): hugetlb-2m unless the
+          # pool trial came up short.
           jq -e '.memory_backing.mode == "hugetlb-2m" or .memory_backing.mode == "uffd-4k"' doctor-root.json
           if [ "$env" = hyperv-nested ]; then
             # The CPUID bit and the kernel's own log must agree.

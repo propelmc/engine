@@ -75,6 +75,10 @@ pub struct DmiFacts {
 /// The 2 MiB pool's sysfs directory.
 pub const HUGEPAGES_2M_SYSFS: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB";
 
+/// The kernel's setting for tmpfs files in 2 MiB pages. What a tmpfs is mounted with decides, unless
+/// this says `deny` (none at all) or `force`.
+pub const THP_SHMEM_SYSFS: &str = "/sys/kernel/mm/transparent_hugepage/shmem_enabled";
+
 /// One trial grow of the 2 MiB pool, restored afterwards. Pages someone else already holds
 /// (`baseline − free_before`) stay theirs: the pool is grown to `in use + need`, and what counts
 /// is how many pages are free at the peak.
@@ -179,6 +183,10 @@ pub struct HostFacts {
     /// It makes 2 MiB pages when asked to, whatever its setting (`MADV_COLLAPSE`, Linux 6.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thp_collapse: Option<bool>,
+    /// [`THP_SHMEM_SYSFS`], raw (`always within_size advise [never] deny force`): whether files on a
+    /// tmpfs can be in 2 MiB pages. `None`: the kernel has none for them (or an older probe's facts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thp_shmem: Option<String>,
     /// `dmesg` has "Using hypercall for remote TLB flush"; `None` when dmesg isn't readable.
     pub dmesg_remote_tlb_flush: Option<bool>,
     /// `kvm.report_ignored_msrs` (x86 KVM logs every ignored guest MSR access at KERN_ERR);
@@ -218,17 +226,38 @@ pub fn is_wsl(kernel_release: &str) -> bool {
 /// Classifies the host from its facts. Pure.
 pub fn classify(f: &HostFacts) -> Classification {
     match f.arch {
-        Arch::X86_64 => classify_x86(f.cpuid.as_ref(), &f.dmi),
+        Arch::X86_64 => classify_x86(f.cpuid.as_ref(), f.detect_virt.as_deref(), &f.dmi),
         Arch::Aarch64 => classify_arm(f.detect_virt.as_deref(), &f.dmi),
     }
 }
 
-fn classify_x86(cpuid: Option<&CpuidFacts>, dmi: &DmiFacts) -> Classification {
+/// Whether the machine is one that EC2 rents out without a hypervisor (`c5.metal`, `m8g.metal-24xl`).
+fn ec2_metal(dmi: &DmiFacts) -> bool {
+    dmi.product_name.as_deref().is_some_and(|p| p.contains(".metal"))
+}
+
+/// The VM that `systemd-detect-virt` sees where the CPU says nothing of a hypervisor: some hide it.
+fn hidden_vm<'a>(detect_virt: Option<&'a str>, dmi: &DmiFacts) -> Option<&'a str> {
+    detect_virt
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "none")
+        // By the vendor alone, before systemd 252.
+        .filter(|v| !(*v == "amazon" && ec2_metal(dmi)))
+}
+
+fn classify_x86(cpuid: Option<&CpuidFacts>, detect_virt: Option<&str>, dmi: &DmiFacts) -> Classification {
     let vendor = dmi.sys_vendor.as_deref().unwrap_or("unknown");
     let Some(c) = cpuid.filter(|c| c.hypervisor_bit) else {
+        let vm = hidden_vm(detect_virt, dmi);
+        let says = vm.map_or_else(String::new, |v| format!(", but systemd-detect-virt says {v:?}"));
         return Classification {
-            env: EnvClass::BareMetal,
-            evidence: format!("CPUID hypervisor bit clear, DMI {vendor:?}"),
+            env: match vm {
+                None => EnvClass::BareMetal,
+                Some("microsoft") => EnvClass::HypervNested,
+                Some("kvm" | "qemu" | "amazon" | "google") => EnvClass::KvmNested,
+                Some(_) => EnvClass::OtherNested,
+            },
+            evidence: format!("CPUID hypervisor bit clear, DMI {vendor:?}{says}"),
             corroborated: true,
             hyperv_remote_tlb_flush: None,
         };
@@ -285,9 +314,9 @@ fn classify_arm(detect_virt: Option<&str>, dmi: &DmiFacts) -> Classification {
         Some("none") => EnvClass::BareMetal,
         Some(_) => EnvClass::ArmNested,
         None if apple_dmi => EnvClass::AppleVzNested,
-        // No systemd-detect-virt: a `*.metal` product is bare metal; anything else is assumed
-        // nested, the conservative answer for every backing rule.
-        None if dmi.product_name.as_deref().is_some_and(|p| p.ends_with(".metal")) => EnvClass::BareMetal,
+        // No systemd-detect-virt: anything but EC2's bare metal is assumed nested, the conservative
+        // answer for every backing rule.
+        None if ec2_metal(dmi) => EnvClass::BareMetal,
         None => EnvClass::ArmNested,
     };
     Classification {

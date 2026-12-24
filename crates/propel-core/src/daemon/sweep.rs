@@ -92,14 +92,18 @@ fn kept_hot(store: &Store) -> HashSet<PathBuf> {
     keep
 }
 
+/// Sweeps what staged its memory in RAM: gigabytes, that a starting daemon needs before all else is swept.
+pub fn dumps(store: &Store) -> u32 {
+    count(
+        [store.shm_staging_dir(), store.dump_dir()]
+            .iter()
+            .flat_map(|d| children(d)),
+    )
+}
+
 /// Sweeps `store` (see the module docs).
 pub fn run(store: &Store) -> Swept {
-    let staging = count(
-        children(&store.shm_staging_dir())
-            .into_iter()
-            .chain(children(&store.dump_dir()))
-            .chain(children(&store.snapshots_dir().join(store::STAGING))),
-    );
+    let staging = dumps(store) + count(children(&store.snapshots_dir().join(store::STAGING)));
     let temp = |p: &PathBuf| crate::fsx::is_temp_sibling(&name(p));
     let mut scratch: Vec<PathBuf> = children(&store.images_dir())
         .into_iter()

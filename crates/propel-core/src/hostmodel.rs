@@ -748,7 +748,7 @@ impl Model {
 
     fn start_build(&mut self) -> Result<Building> {
         let a = self.admit_dump(DumpOf::Build {
-            disk: crate::staging::disk_for(&self.hot_kind()),
+            disk: crate::staging::disk_for(&self.hot_kind(), self.backing == MemoryBacking::File4k),
         })?;
         let vm = self.hold(a.vm.expect("a build's VM is admitted"));
         // The snapshot VM faults its memory in while the file for its copy is allocated, which
@@ -771,8 +771,8 @@ impl Model {
 
     /// The hot tier of build `b`, whose VM is gone and its room let go for it.
     fn make_hot(&mut self, b: &Building, durable: bool) -> Result<String> {
-        // A tmpfs copy becomes the hot tier; a hugetlbfs one is filled from it.
-        let renamed = self.hot_kind() == HotKind::Tmpfs;
+        // A copy on tmpfs becomes the hot tier there; any other is filled from the copy.
+        let renamed = self.hot_kind() == HotKind::Tmpfs && b.staged == DumpStaging::Ram;
         let admitted = if renamed { Ok(()) } else { self.admit_hot(&[]) };
         if b.staged == DumpStaging::Ram {
             self.host.staging.set(self.host.staging.get() - self.mem);

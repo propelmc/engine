@@ -130,9 +130,10 @@ pub const PLANS: [MemPlan; 4] = [
 ];
 
 /// The plans a hot tier of `kind` has: all of [`PLANS`] on hugetlbfs. A tmpfs one is the RAM
-/// dump renamed, so staging it on disk would save nothing, and it is never handed over.
+/// dump renamed, so staging it on disk would save nothing (the VM it is made of goes on), and it is
+/// never handed over.
 pub fn plans(kind: &HotKind) -> &'static [MemPlan] {
-    if crate::staging::disk_for(kind) {
+    if *kind == HotKind::Hugetlbfs {
         &PLANS
     } else {
         &PLANS[..1]

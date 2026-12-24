@@ -1,6 +1,6 @@
 //! A file's room, taken before it is written: as each system does it.
 
-pub use os::{SIZED, TAKES, keep_hole, room_wanted, take_room};
+pub use os::{SIZED, TAKES, keep_hole, room_wanted, take_range, take_room};
 
 #[cfg(target_os = "linux")]
 mod os {
@@ -20,16 +20,31 @@ mod os {
         if len == 0 {
             return Ok(false);
         }
-        let len = libc::off_t::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: fallocate on an open descriptor; it only allocates the file's blocks.
-        if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, len) } == 0 {
-            return Ok(true);
+        // A tmpfs with `huge=within_size` gives 2 MiB pages only to what is within the file already.
+        f.set_len(len)?;
+        match take_range(f, 0..len) {
+            Ok(()) => Ok(true),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => {
+                f.set_len(0)?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
         }
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
-            _ => Err(e),
+    }
+
+    fn fallocate(f: &File, mode: libc::c_int, range: std::ops::Range<u64>) -> io::Result<()> {
+        let off = |n| libc::off_t::try_from(n).map_err(|_| io::ErrorKind::InvalidInput);
+        let (from, len) = (off(range.start)?, off(range.end - range.start)?);
+        // SAFETY: fallocate on an open descriptor; it changes that file and no memory of this process.
+        match unsafe { libc::fallocate(f.as_raw_fd(), mode, from, len) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
         }
+    }
+
+    /// Takes what `range` of `f` still lacks.
+    pub fn take_range(f: &File, range: std::ops::Range<u64>) -> io::Result<()> {
+        fallocate(f, 0, range)
     }
 
     /// How much has to be free for a file to be given `len` bytes ahead.
@@ -37,9 +52,13 @@ mod os {
         len
     }
 
-    /// Nothing is written for a gap of a file unasked.
-    pub fn keep_hole(_: &File, _: std::ops::Range<u64>) -> io::Result<()> {
-        Ok(())
+    /// Gives back what `range` of `f` takes, which reads as zeros from then on. A file system that can't
+    /// keeps it.
+    pub fn keep_hole(f: &File, range: std::ops::Range<u64>) -> io::Result<()> {
+        match fallocate(f, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, range) {
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(()),
+            r => r,
+        }
     }
 }
 
@@ -52,6 +71,11 @@ mod os {
     /// The VM host sizes it, and writes into no other, so that it never overwrites a memory that
     /// clones run on.
     pub const SIZED: bool = false;
+
+    /// Nothing is in 2 MiB pages here, so there is no such range.
+    pub fn take_range(_: &std::fs::File, _: std::ops::Range<u64>) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Runs no VMs: files are made, and none ahead.
@@ -69,6 +93,10 @@ mod os {
 
     pub fn room_wanted(len: u64) -> u64 {
         len
+    }
+
+    pub fn take_range(_: &File, _: std::ops::Range<u64>) -> io::Result<()> {
+        Ok(())
     }
 
     pub fn keep_hole(_: &File, _: std::ops::Range<u64>) -> io::Result<()> {
@@ -95,7 +123,12 @@ mod tests {
         assert!(room_wanted(LEN) >= LEN);
         f.set_len(LEN).unwrap();
         keep_hole(&f, 0..LEN).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), LEN);
         if taken {
+            if cfg!(target_os = "linux") {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(f.metadata().unwrap().blocks(), 0, "it is given back");
+            }
             assert!(take_room(&File::open(&p).unwrap(), LEN).is_err());
         }
     }

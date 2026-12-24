@@ -45,6 +45,7 @@ pub(crate) fn facts(arch: Arch) -> HostFacts {
         thp_size: None,
         thp_aligned: None,
         thp_collapse: None,
+        thp_shmem: None,
         dmesg_remote_tlb_flush: None,
         kvm_report_ignored_msrs: None,
     }
@@ -114,6 +115,29 @@ pub(crate) fn arm(virt: Option<&str>, vendor: Option<&str>, product: Option<&str
             product_name: product.map(str::to_owned),
         },
         ..facts(Arch::Aarch64)
+    }
+}
+
+/// A machine of its own that can put tmpfs files into 2 MiB pages, as kernels are by default.
+pub(crate) fn bare_metal() -> HostFacts {
+    HostFacts {
+        kernel_release: "7.0.0-14-generic".into(),
+        cpuid: Some(CpuidFacts {
+            hypervisor_bit: false,
+            signature: None,
+            max_leaf: None,
+            hyperv_recommendations_eax: None,
+        }),
+        dmi: DmiFacts {
+            sys_vendor: Some("Supermicro".into()),
+            product_name: Some("Super Server".into()),
+        },
+        detect_virt: Some("none".into()),
+        thp_size: Some(2 << 20),
+        thp_aligned: Some(true),
+        thp_collapse: Some(true),
+        thp_shmem: Some("always within_size advise [never] deny force".into()),
+        ..facts(Arch::X86_64)
     }
 }
 
@@ -251,6 +275,38 @@ fn x86_classification_table() {
     assert_eq!(classify(&none).env, BareMetal);
 }
 
+/// A CPU that says nothing of a hypervisor is bare metal, unless systemd finds a VM.
+#[test]
+fn a_hidden_hypervisor_is_found() {
+    use EnvClass::*;
+    let at = |virt: Option<&str>, product: &str| {
+        let mut f = bare_metal();
+        f.detect_virt = virt.map(str::to_owned);
+        f.dmi.product_name = Some(product.into());
+        classify(&f)
+    };
+    for (virt, product, env) in [
+        // Without systemd nobody says so either way.
+        (None, "Super Server", BareMetal),
+        (Some(""), "Super Server", BareMetal),
+        (Some("none\n"), "Super Server", BareMetal),
+        (Some("qemu\n"), "Standard PC", KvmNested),
+        (Some("kvm"), "Standard PC", KvmNested),
+        (Some("microsoft"), "Virtual Machine", HypervNested),
+        (Some("vmware"), "VMware7,1", OtherNested),
+        (Some("amazon"), "m7i.large", KvmNested),
+        // EC2's own bare metal, which systemd before 252 takes for a VM.
+        (Some("amazon"), "c5.metal", BareMetal),
+        (Some("amazon"), "m7i.metal-24xl", BareMetal),
+    ] {
+        assert_eq!(at(virt, product).env, env, "{virt:?} {product}");
+    }
+    assert_eq!(
+        at(Some("qemu"), "Standard PC").evidence,
+        "CPUID hypervisor bit clear, DMI \"Supermicro\", but systemd-detect-virt says \"qemu\""
+    );
+}
+
 #[test]
 fn arm_classification_table() {
     use EnvClass::*;
@@ -283,6 +339,7 @@ fn arm_classification_table() {
             AppleVzNested,
         ),
         (None, Some("Amazon EC2"), Some("c7g.metal"), BareMetal),
+        (None, Some("Amazon EC2"), Some("m8g.metal-24xl"), BareMetal),
         (None, None, None, ArmNested),
     ];
     for (virt, vendor, product, env) in cases {
@@ -411,7 +468,12 @@ fn kvm_verdicts() {
 #[test]
 fn facts_round_trip_through_json() {
     // The fake-probe hook (`PROPEL_FAKE_PROBE`) feeds HostFacts back in as JSON.
-    for f in [azure_amd(), aws_intel(), arm(Some("apple"), None, None)] {
+    for f in [
+        azure_amd(),
+        aws_intel(),
+        arm(Some("apple"), None, None),
+        bare_metal(),
+    ] {
         let v = serde_json::to_value(&f).unwrap();
         assert_eq!(serde_json::from_value::<HostFacts>(v).unwrap(), f);
     }
@@ -446,6 +508,18 @@ fn facts_without_the_msr_report_parameter_parse_as_unknown() {
     );
 }
 
+/// So do those from before `thp_shmem`: a kernel nobody asked puts no tmpfs file into 2 MiB pages.
+#[test]
+fn facts_without_the_tmpfs_setting_parse_as_unknown() {
+    let f = bare_metal();
+    let mut v = serde_json::to_value(&f).unwrap();
+    assert_eq!(v["thp_shmem"], "always within_size advise [never] deny force");
+    v.as_object_mut().unwrap().remove("thp_shmem");
+    let back: HostFacts = serde_json::from_value(v).unwrap();
+    assert_eq!(back, HostFacts { thp_shmem: None, ..f });
+    assert!(!crate::backing::tmpfs_huge(&back));
+}
+
 #[test]
 fn kernel_bool_reads_sysfs_booleans() {
     for (raw, want) in [
@@ -475,6 +549,7 @@ fn fake_probe_files_match_the_fixtures() {
         ("azure-hyperv-nested.json", azure_amd()),
         ("aws-kvm-nested.json", aws_intel()),
         ("apple-vz-nested.json", vz),
+        ("bare-metal.json", bare_metal()),
     ];
     for (name, f) in cases {
         let want = format!(

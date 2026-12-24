@@ -1,0 +1,53 @@
+{
+  "linux": {
+    "arch": "x86_64",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "cpuid": {
+      "hyperv_recommendations_eax": null,
+      "hypervisor_bit": false,
+      "max_leaf": null,
+      "signature": null
+    },
+    "detect_virt": "none",
+    "dmesg_remote_tlb_flush": null,
+    "dmi": {
+      "product_name": "Super Server",
+      "sys_vendor": "Supermicro"
+    },
+    "hugetlb": {
+      "free_hugepages": 0,
+      "fs_listed": true,
+      "nr_hugepages": 0,
+      "sysfs_2m": true,
+      "trial": {
+        "baseline": 0,
+        "free_after": 2112,
+        "free_before": 0,
+        "granted": 2112,
+        "requested": 2112,
+        "restored": true
+      },
+      "trial_error": null
+    },
+    "is_root": true,
+    "kernel_release": "7.0.0-14-generic",
+    "kernel_version": "#20-Ubuntu SMP",
+    "kvm": {
+      "access": {
+        "status": "ok"
+      },
+      "api_version": 12,
+      "missing_extensions": []
+    },
+    "kvm_report_ignored_msrs": null,
+    "thp": "always [madvise] never",
+    "thp_aligned": true,
+    "thp_collapse": true,
+    "thp_shmem": "always within_size advise [never] deny force",
+    "thp_size": 2097152,
+    "uffd": {
+      "features": 511,
+      "status": "ok"
+    }
+  }
+}

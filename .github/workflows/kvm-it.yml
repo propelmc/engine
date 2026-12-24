@@ -80,6 +80,13 @@
 # `snapshots prune` removes an expired snapshot, a stale one and a staging leftover, and keeps
 # what a live and an asleep instance use.
 #
+# The `shared-memory` job is IT-24 (tests/it/shared.sh): servers that share their snapshot's memory
+# (`file-4k`), which `auto` takes on bare metal. The daemon is told that the runner is that
+# (`PROPEL_FAKE_PROBE`: the runner's own facts without the hypervisor). Two servers on one snapshot, a
+# reset, a checkpoint with a fork, a world's hibernate and wake, a build; and the hot files that a
+# daemon on another backing left go at the next one's start, there and back. In a VM on a VM a start
+# takes seconds, so nothing is timed.
+#
 # The `tight-ram` job is IT-tight (tests/it/tight.sh): the runner held to what a small VM has
 # (6 GiB: ~5.6 GiB MemAvailable through an mlock balloon, swap off, a 3 GiB
 # /run/propel/shm). Three 2 GiB snapshots (the builds evict older idle hot tiers instead of
@@ -159,7 +166,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1693,6 +1700,107 @@ jobs:
         if: always()
         with:
           name: kvm-it-upgrade
+          path: |
+            ${{ runner.temp }}/it/*.json
+            ${{ runner.temp }}/it/*.jsonl
+            ${{ runner.temp }}/it/*.err
+            ${{ runner.temp }}/it/*.log
+            ${{ runner.temp }}/it/*.txt
+
+  shared-memory:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it24 ') }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: propel-kvm-it
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvm-it-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: runner
+        timeout-minutes: 10
+        run: |
+          chmod +x propel-engine
+          ./propel-engine version
+          echo "nproc=$(nproc)"; grep -E '^(MemTotal|HugePages_Total)' /proc/meminfo
+          ls -l /dev/kvm
+          # A runner's apt mirror can be briefly inconsistent ("no installation candidate").
+          apt_install() {
+            for i in 1 2 3; do
+              sudo apt-get -qq update && sudo apt-get -qq install -y "$@" > /dev/null && return 0
+              echo "apt attempt $i failed; retrying"; sleep 20
+            done
+            return 1
+          }
+          apt_install e2fsprogs iproute2 iptables conntrack jq curl python3-cryptography
+          sudo ./propel-engine setup --ci --json | jq -c '{fresh, assets_hash, provider}'
+          {
+            echo "PROPEL=$PWD/propel-engine"
+            echo "IT=$RUNNER_TEMP/it"
+            echo "RUNNER_LABEL=shared/$(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+          } >> "$GITHUB_ENV"
+
+      - name: payload (recipe + PropelProbe)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          mkdir -p work/it
+          cp inputs/PropelProbe.jar work/it/  # built once, in the build job
+          cp tests/it/propel.toml work/it/
+
+      - name: build the IT snapshot (mock DNS + TLS up)
+        run: tests/it/run.sh build work/it
+
+      - name: IT-24 servers share their snapshot's memory (file-4k), as on bare metal
+        run: tests/it/run.sh it24
+
+      - name: nothing left
+        run: tests/it/run.sh leftovers
+
+      - name: diagnostics
+        timeout-minutes: 10
+        if: failure() || cancelled()
+        run: |
+          set +e
+          tests/it/run.sh strays
+          systemctl status propel.socket propel.service --no-pager
+          sudo journalctl -u propel.service -n 400 --no-pager
+          cat /run/systemd/system/propel.service.d/it.conf
+          tail -n 20 "$IT"/it24-*.err
+          sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
+          sudo ls -la /run/propel/hugetlbfs /run/propel/shm /run/propel/shm/hot
+          mount | grep /run/propel
+          grep . /sys/kernel/mm/transparent_hugepage/*enabled
+          grep -E '^(thp_file|thp_collapse|compact_)' /proc/vmstat
+          for d in /run/propel/instances/*; do
+            echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
+            sudo tail -n 40 "$d/fc.log"; sudo tail -n 60 "$d/serial.log"
+          done
+          grep -E 'HugePages|Hugetlb|MemAvailable|Shmem' /proc/meminfo
+          sudo ip netns list
+          sudo find /run/propel /var/lib/propel/snapshots -maxdepth 2 | head -80
+
+      - name: summary
+        timeout-minutes: 5
+        if: always()
+        run: |
+          {
+            echo "### shared memory IT (IT-24) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            tests/it/run.sh summary
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kvm-it-shared
           path: |
             ${{ runner.temp }}/it/*.json
             ${{ runner.temp }}/it/*.jsonl

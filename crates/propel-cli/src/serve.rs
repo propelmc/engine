@@ -111,12 +111,28 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
             lock: lock()?,
         });
     }
+    let input = |f: &HostFacts| {
+        BackingInput::from_facts(f, &probe::classify(f))
+            .set_aside(a.hugepages == crate::cli::HugepagesArg::Static)
+    };
     // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
     let depth = match req {
+        BackingRequest::Auto if input(&quick).auto_takes_file_4k() => ProbeDepth::Quick,
         BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
     let lock = lock()?;
+    // What a daemon that died left in RAM isn't the pool's to have.
+    let mut kept = 0;
+    if depth == ProbeDepth::Backing
+        && let Some(held) = &lock
+    {
+        propel_core::daemon::sweep::dumps(&ctx.store());
+        // Not for `auto`: short of the pool it takes a backing that goes on using them.
+        if req == BackingRequest::Hugetlb {
+            kept = drop_unmapped(ctx, held);
+        }
+    }
     let HostSnapshot::Linux(mut f) = ctx.probe(depth) else {
         return Err(not_linux());
     };
@@ -128,8 +144,9 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
     {
         f = again;
     }
-    let c = probe::classify(&f);
-    let d = backing::decide(req, &BackingInput::from_facts(&f, &c))?;
+    let mut input = input(&f);
+    input.hot_pages += kept;
+    let d = backing::decide(req, &input)?;
     Ok(Decided {
         facts: f,
         backing: d,
@@ -153,6 +170,36 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
     (hot > 0 && enough && t.free_after < want).then_some((t.free_after, want))
 }
 
+/// Drops the hot tiers that servers on the 2 MiB pool can't map, before it is tried how far that grows: a
+/// daemon that died on another backing left them, and Propel's own cache never keeps one from starting.
+/// Best effort, as the daemon does it again. How many of the pool's pages those take that have to stay, as
+/// they are all there is of a memory so far: they go to the pool, once it is written to disk or restored.
+fn drop_unmapped(ctx: &Ctx, _: &DaemonLock) -> u64 {
+    use propel_core::manifest::HotKind;
+    let store = ctx.store();
+    let env = evicting(&store);
+    if let Ok(_store) = store.try_lock_shared() {
+        propel_core::snapshots::evict_other_kinds(&store, &HotKind::Hugetlbfs, &env);
+    }
+    propel_core::hugepool::files_pages(&store.hot_dir(&HotKind::Tmpfs))
+}
+
+/// Removes hot files, and creates none.
+#[cfg(target_os = "linux")]
+fn evicting(store: &propel_core::store::Store) -> propel_core::snapshots::hot::SystemHot {
+    propel_core::snapshots::hot::SystemHot {
+        store: store.clone(),
+        admit_ram: false,
+        evict: true,
+        lingering: false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evicting(_: &propel_core::store::Store) -> propel_core::snapshots::hot::PlainDirs {
+    propel_core::snapshots::hot::PlainDirs
+}
+
 /// Evicts the oldest hot tiers that have a ready disk tier until `want` pages are free
 /// ([`propel_core::snapshots::make_hot_headroom`]), so Propel's own hot cache never keeps the
 /// daemon (or an instance) from starting; each is re-warmed from its disk tier on demand.
@@ -164,16 +211,7 @@ pub fn make_headroom(
     want: u64,
 ) -> Vec<propel_core::snapshots::Evictable> {
     let store = ctx.store();
-    #[cfg(target_os = "linux")]
-    // Eviction only removes: no hot file is created through it.
-    let env = propel_core::snapshots::hot::SystemHot {
-        store: store.clone(),
-        admit_ram: false,
-        evict: true,
-        lingering: false,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let env = propel_core::snapshots::hot::PlainDirs;
+    let env = evicting(&store);
     match propel_core::snapshots::make_hot_headroom(&store, free, want, &env) {
         Ok(evicted) => {
             for e in &evicted {
@@ -400,6 +438,13 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
         propel_core::logln!("propel-engine serve: warning: {w}");
+    }
+    if ctx.fake_probe.is_some() {
+        propel_core::logln!(
+            "propel-engine serve: warning: what this host can do is read from {} instead of the host: that is \
+             for tests only",
+            crate::ctx::FAKE_PROBE_ENV
+        );
     }
     run(ctx, a, p)
 }

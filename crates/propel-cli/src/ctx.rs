@@ -35,7 +35,8 @@ pub enum Platform {
 }
 
 /// `PROPEL_FAKE_PROBE=<file>`: a JSON [`HostSnapshot`] replacing the real probe — the "fake
-/// probe" of spec §7.2 IT-12, for exercising refusal paths on hosts that don't have them.
+/// probe" of spec §7.2 IT-12, for exercising refusal paths on hosts that don't have them, and IT-24's way
+/// to a backing that this host wouldn't get. For tests only: a daemon says so in its log.
 pub const FAKE_PROBE_ENV: &str = "PROPEL_FAKE_PROBE";
 
 pub struct Ctx {
@@ -250,7 +251,7 @@ impl Ctx {
 
     /// The run directory that says who has the host's huge pages: that of the daemon that runs, which may
     /// have been given another than this process.
-    fn pools_run(&self) -> PathBuf {
+    pub fn pools_run(&self) -> PathBuf {
         let host = self.host_run();
         propel_core::store::Store::new(&host, &host)
             .holder()

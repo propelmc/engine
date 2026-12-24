@@ -145,6 +145,38 @@ needs the room, when a removal or prune you ask for drops a hot tier, or on a ho
 memory (half the limits above). The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the
 snapshot's `hot_state` is `none`. With `--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
+### What memory is made of
+
+Under Firecracker the daemon chooses this once, as it starts (`propel-engine serve --memory-backing`;
+Health's [`memory_backing`](#health) says what and why). `auto` takes the first of these that the host does
+well:
+
+| `memory_backing` | the snapshot's memory | a server's own memory | where |
+|---|---|---|---|
+| `file-4k` | a file on a tmpfs in 2 MiB pages, which all its servers map | what it changes, in pages of 4 KiB | bare metal with Linux 6.1 or newer, where the kernel puts tmpfs files into 2 MiB pages (`/sys/kernel/mm/transparent_hugepage/shmem_enabled` is there and isn't `deny`) |
+| `hugetlb-2m` | a file in the pool of 2 MiB pages | what it changes, in pages of 2 MiB: after 20 idle minutes nearly half of a 2 GiB server | in VMs, on older kernels, and with `--hugepages static` |
+| `uffd-4k` | a file on a tmpfs, copied to a server as it touches it | what it touched | where the pool of 2 MiB pages can't hold a server and its snapshot |
+
+In a VM `file-4k` is refused, as servers stall there for seconds. The exception is one on KVM without Hyper-V's
+features: there it works when asked for, but a start takes seconds.
+
+On bare metal the default is right for many servers, or for ones that are idle most of the time: each takes far
+less memory (260 MB instead of 880 after 20 idle minutes), and checkpoints and several starts at once are faster.
+Small pages cost some speed though: measured on a Ryzen 5 7600, about 3 % per tick of a busy server, 16 ms per
+reset and 30 ms per first join. For a few servers that are busy all the time, on a machine with memory to spare,
+`propel-engine serve --memory-backing hugetlb` is the better choice.
+
+An instance is admitted for its whole memory in each of them. The daemon can start with another backing than
+the last one had, or an upgrade can choose another: the snapshots in RAM that its servers can't map are
+dropped, their pages handed back, and the next restore re-warms each from its disk tier. One that has no disk
+tier yet goes when that is written; a memory-only one is moved when it is next restored.
+
+With `file-4k`, `/run/propel/shm` is mounted `huge=within_size`, as large as the host's RAM: the admission is
+what limits it. A 2 MiB page takes 2 MiB of free memory in one piece. What a snapshot didn't get of them when it
+was written, the kernel is asked for once more, for half a second at most (longer beyond 2 GiB), though never
+while a checkpoint's players wait. Servers run on either. The log says for each snapshot how much of its memory
+is in them, `propel-engine doctor` (`Snapshots in RAM`) for all of them together.
+
 On the [`hvf` backend](#backends) a hot tier is a file on disk. It takes no RAM that macOS can't have
 back, so it goes only when no server has run from it for 3 days, while the disk is nearly full (less
 than a fiftieth of it free, at least 2 GiB, at most 10 GiB; the longest unused first), or with `cool`; a
@@ -488,7 +520,7 @@ as an empty list).
 | `blobs` | `HEAD` / `GET` / `POST /v1/blobs` | yes | yes | yes |
 | `guest.renew_entropy` | every restore renews the guest kernel's and the JVM's random state | yes | yes | yes |
 | `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`) | yes | no | yes |
-| `instances.checkpoint_lean` | on a host with 2 MiB pages, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no | no |
+| `instances.checkpoint_lean` | with `memory_backing: "hugetlb-2m"`, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no | no |
 | `instances.clock_from` | `clock_from` on `POST /v1/instances`: a guest that goes on from the snapshot's own time | yes | no | yes |
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no | yes |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
@@ -897,8 +929,8 @@ build is [single-boot](recipe.md#single-boot-builds), then the snapshot's (the g
 against RAM just before it boots, after the resolve, the downloads and the packing, which run
 beside other requests. Short of room, idle hot tiers are evicted first, as for a spawn. If that is
 not enough for the staging copy, it goes to the store's disk, as a checkpoint's
-[`disk`](#a-checkpoints-memory) staging does: with the same 512 MiB left free, and only on a host
-with 2 MiB pages (elsewhere the copy becomes the hot tier, which is RAM). The VM alone then needs
+[`disk`](#a-checkpoints-memory) staging does: with the same 512 MiB left free, and only where
+`memory_backing` is `hugetlb-2m` or `file-4k` (elsewhere the copy becomes the hot tier, which is RAM). The VM alone then needs
 RAM: 2576 MiB for a 2 GiB guest, with the 512 MiB kept free for the host, rather than 4624. The
 build is then slower by what the disk needs to write and read the memory, and one `progress` line
 says so. The snapshot's `stats.staging` says which it was, `"ram"` or `"disk"` (on macOS
@@ -1134,7 +1166,7 @@ had asked. A client asks once it no longer uses the snapshot itself. It waits fo
 The body is ignored. This verifies the snapshot (the vmstate and images in full, plus every
 disk-tier chunk's sha256). If the hot tier is missing, for example after a reboot, it is rebuilt
 from the disk tier: up to 4 threads decompress chunks straight into the hot file (a tmpfs one
-leaves its all-zero 4 KiB blocks unwritten). `warm` takes the [store](#the-store-lock)
+leaves its all-zero 4 KiB blocks unwritten, or 2 MiB ones with `file-4k`). `warm` takes the [store](#the-store-lock)
 exclusively (`409 in_use` at once while a build or spawn holds it) and always hashes every file in
 full.
 
@@ -1551,8 +1583,8 @@ idle hot tiers of other snapshots are evicted for it.
   to write and read back `mem`: seconds rather than tenths of one. It leaves at least 512 MiB of
   that disk free, and needs a filesystem that can allocate space ahead (ext4 and XFS can).
 
-On a host without 2 MiB pages the hot tier is RAM, which the staging copy becomes: it is always
-`fresh` + `ram`, for `mem` + 16 MiB of RAM in all. On macOS it is a file on the store's disk,
+All four are for `memory_backing: "hugetlb-2m"`. Elsewhere on Linux the staging copy becomes the hot tier:
+it is always `fresh` + `ram`, for `mem` + 16 MiB of RAM in all. On macOS it is a file on the store's disk,
 which the copy becomes: always `fresh` + `disk`, at the speed of the fast path and for no RAM of its
 own.
 
@@ -2022,7 +2054,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the daemon's [backend](#backends). Open vocabulary |
-| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | decided once, at daemon start (`memfd`: the [gVisor backend](#backends)) |
+| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | [decided once](#what-memory-is-made-of), at daemon start (`memfd`: the [gVisor backend](#backends)) |
 | `ports` | `[Port]` | empty until the restore's clock step |
 | `clock` | object, optional | present after the clock step |
 | `timings_ms` | object | each field optional |
@@ -2324,8 +2356,8 @@ matched.
 | `api` | integer | `1` |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the [backend](#backends) every VM runs on, decided at startup. Open vocabulary |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
-| `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
-| `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
+| `memory_backing` | `{mode, reason}` | the [backing](#what-memory-is-made-of) every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
+| `hugepages` | `{policy, total, free, reserved, baseline}` | the pool of 2 MiB pages, which only `hugetlb-2m` takes from. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |
 | `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |

@@ -22,7 +22,7 @@ use crate::net::forward::Forwarder;
 use crate::net::groups::Groups;
 use crate::net::slots::{Slot, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
-use crate::store::{hot_lock_path, instances_dir};
+use crate::store::{Store, hot_lock_path, instances_dir};
 use crate::vmm::{
     API_TIMEOUT, LOAD_TIMEOUT, Place, Started, Vm, consumed, guest_crashed, relabel, restore_failure,
 };
@@ -72,9 +72,17 @@ pub fn live_reservations(root: &Path, except: &[&str]) -> Vec<Reservation> {
 }
 
 /// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) were promised and
-/// haven't consumed.
+/// haven't consumed. With them what the hot files that servers map may still take, once for all of the
+/// servers on one ([`crate::snapshots::hot::unfilled`]).
 pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
-    outstanding(&live_reservations(root, except), &consumed)
+    let (pages, ram) = outstanding(&live_reservations(root, except), &consumed);
+    let files = match root.parent() {
+        Some(run) if crate::snapshots::hot::mapped() => {
+            crate::snapshots::hot::unfilled(&Store::new(Path::new(""), run).shm_hot_dir())
+        }
+        _ => 0,
+    };
+    (pages, ram + files)
 }
 
 /// An admitted instance's reservation (`reserved.json`). Dropping it removes the record: the

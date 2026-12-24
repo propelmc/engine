@@ -3,18 +3,21 @@
 //! - **hugetlbfs** (hugetlb backing): `/run/propel/hugetlbfs/<id>.mem`, filled through a shared
 //!   `mmap` — hugetlbfs has no `write(2)` — with the pool grown first and read back, never
 //!   overcommitted ([`crate::hugepool`]).
-//! - **tmpfs** (UFFD backing): `/run/propel/shm/hot/<id>.mem`; staged in RAM, the dump is renamed into it.
+//! - **tmpfs**: `/run/propel/shm/hot/<id>.mem`; staged in RAM, the dump is renamed into it. Under
+//!   `file-4k` servers map it, so it belongs in 2 MiB pages ([`SHM_MAPPED`], [`huge`]); the UFFD handler
+//!   and gVisor only read it.
 //! - **disk** (macOS): `hot/<id>.mem` in the home, a sparse file; staged beside it, the dump is
 //!   renamed into it. It takes disk space rather than RAM: what of it is in the file cache the
 //!   system can have back.
 //!
-//! All-zero 2 MiB pages are never written (a fresh hot file reads as zeros), which is also how
-//! `nonzero_bytes` is counted. [`scan_pages`] reads the staging file through a read-only mapping
-//! (no copy into a buffer first), reads only its data extents (`SEEK_DATA` / `SEEK_HOLE`: a hole
-//! read through a tmpfs mapping would allocate it), checks them a `u128` at a time and hands the
-//! non-zero ones to [`COPY_THREADS`] threads: the kernel zeroes every hugetlb page
-//! as it is first written, and that — not the copy — is most of an install, so it scales with
-//! CPUs (2 GiB on a bare-metal host: ~0.3 s on one thread, ~0.15 s on four).
+//! All-zero 2 MiB pages are never written (a fresh hot file reads as zeros), and those of a dump that
+//! is renamed are given back ([`count_pages`]), which is also how `nonzero_bytes` is counted.
+//! [`scan_pages`] reads the staging file through a read-only mapping (no copy into a buffer first),
+//! reads only its data extents (`SEEK_DATA` / `SEEK_HOLE`: a hole read through a tmpfs mapping would
+//! allocate it), checks them a `u128` at a time and hands the non-zero ones to [`COPY_THREADS`]
+//! threads: the kernel zeroes every hugetlb page as it is first written, and that — not the copy — is
+//! most of an install, so it scales with CPUs (2 GiB on a bare-metal host: ~0.3 s on one thread, ~0.15
+//! s on four).
 //!
 //! **Handed over.** A checkpoint short of room makes no second hot file: its parent's becomes its
 //! own ([`crate::snapshots::rehome_take`], a rename the VM's private mapping follows) and is
@@ -33,11 +36,13 @@
 //! stall every spawn for the whole build).
 
 mod ahead;
+mod huge;
 
 use crate::chunks::is_zero;
 use crate::manifest::HotKind;
 use crate::vm::StagingDir;
 use crate::{PropelError, Result};
+pub use huge::Share;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +64,55 @@ pub struct HotFile {
     hold: Option<Hold>,
     /// What was written to a new file on disk: the rest of it must stay holes ([`keep_holes`]).
     written: Option<Written>,
+    /// [`in_huge_pages`].
+    huge: bool,
+}
+
+/// Whether the pages that `f` takes from now on are of 2 MiB: a tmpfs says so itself, in the size it would
+/// have a file written with.
+#[cfg(unix)]
+fn in_huge_pages(f: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().is_ok_and(|m| m.blksize() == PAGE)
+}
+#[cfg(not(unix))]
+fn in_huge_pages(_: &std::fs::File) -> bool {
+    false
+}
+
+/// Servers map this daemon's tmpfs hot files themselves ([`set_mapped`]).
+static MAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Says whether servers map the tmpfs hot files of this process themselves (`file-4k`), or something else
+/// only reads them (the UFFD handler, gVisor). The daemon says so once, as it starts. Mapped files
+/// belong in 2 MiB pages ([`SHM_MAPPED`], [`HotEnv::settle`]), and all of each is promised to them for as
+/// long as it is there ([`unfilled`]).
+pub fn set_mapped(on: bool) {
+    MAPPED.store(on, Ordering::SeqCst);
+}
+
+/// [`set_mapped`].
+pub fn mapped() -> bool {
+    MAPPED.load(Ordering::SeqCst)
+}
+
+/// The RAM that the hot files in `dir` may still take: their holes, which a server that maps one fills as
+/// it reads or writes there. Every file counts from the moment it is made, one still being written too.
+pub fn unfilled(dir: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        files
+            .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()))
+            .map(|m| m.len().saturating_sub(m.blocks() * 512))
+            .sum()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        0
+    }
 }
 
 /// The ranges written so far, as `(start, end)`, in no order.
@@ -171,9 +225,11 @@ impl HotFile {
             .create_new(true)
             .open(path)
             .map_err(io)?;
+        let mut huge = false;
         let inner = match kind {
             HotKind::Tmpfs => {
                 f.set_len(len).map_err(io)?;
+                huge = in_huge_pages(&f);
                 Inner::File(f)
             }
             // Its room is taken now, all of it; what it doesn't need goes back once it is filled.
@@ -205,6 +261,7 @@ impl HotFile {
             inner,
             hold: None,
             written: (*kind == HotKind::Disk).then(Written::default),
+            huge,
         })
     }
 
@@ -245,6 +302,7 @@ impl HotFile {
             inner,
             hold: None,
             written: None,
+            huge: false,
         })
     }
 
@@ -326,6 +384,7 @@ impl HotFile {
             len: self.len,
             to,
             written: self.written.as_ref(),
+            huge: self.huge,
         }
     }
 
@@ -356,6 +415,9 @@ struct HotWriter<'a> {
     len: u64,
     to: Target<'a>,
     written: Option<&'a Written>,
+    /// [`in_huge_pages`]: each 2 MiB block with data is taken whole before it is written, since some kernels
+    /// (6.14 to 6.16) choose a page by the size of the write, and a guest's memory is written in pieces.
+    huge: bool,
 }
 
 #[derive(Debug)]
@@ -492,12 +554,18 @@ impl HotWriter<'_> {
 
     /// Writes `data` at `off` (within the file). Concurrent calls must write disjoint ranges. A
     /// hot file starts all zeros and each range is written once, so a tmpfs file is written only
-    /// its non-zero [`ZERO_RUN`] blocks: its all-zero ones stay holes, which take no RAM.
+    /// its non-zero [`ZERO_RUN`] blocks: its all-zero ones stay holes, which take no RAM (in 2 MiB pages:
+    /// only where all 2 MiB are zero).
     fn write_at(&self, off: u64, data: &[u8]) -> Result<()> {
         self.check_range(off, data.len())?;
         match &self.to {
             Target::File(f) => {
                 let runs = nonzero_runs(off, data);
+                if self.huge && !runs.is_empty() {
+                    let from = off / PAGE * PAGE;
+                    let to = (off + data.len() as u64).next_multiple_of(PAGE).min(self.len);
+                    ahead::take_range(f, from..to).map_err(|e| PropelError::io("allocate", self.path, e))?;
+                }
                 for &(a, b) in &runs {
                     crate::fsx::write_all_at(f, &data[a..b], off + a as u64)
                         .map_err(|e| PropelError::io("write", self.path, e))?;
@@ -539,8 +607,9 @@ fn gaps(len: u64, mut written: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     gaps
 }
 
-/// Gives back the room of what was not `written` of the new file `f`, and keeps it from taking any: APFS
-/// fills gaps with zeroes as it writes a file out, all but those it is told about.
+/// Gives back the room of what was not `written` of the new file `f`, and keeps it from taking any: a dump's
+/// file was allocated whole, and APFS fills gaps with zeroes as it writes a file out, all but those it is
+/// told about.
 fn keep_holes(f: &std::fs::File, len: u64, written: Vec<(u64, u64)>) -> std::io::Result<()> {
     gaps(len, written)
         .into_iter()
@@ -620,6 +689,21 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
         f.set_len(len).map_err(io)?;
     }
     Ok(taken)
+}
+
+/// [`HotEnv::prepare`] for the file at `path`, on the hot tier's tmpfs.
+fn prepare(path: &Path) {
+    #[cfg(target_os = "linux")]
+    if mapped()
+        && let Err(e) = std::fs::File::open(path).and_then(|f| huge::prepare(&f))
+    {
+        crate::logln!(
+            "propel-engine serve: {}: not asked into 2 MiB pages: {e}",
+            path.display()
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
 }
 
 /// What a dump is short of on a disk. Clients tell the disk from RAM by it (docs/api-v1.md).
@@ -967,20 +1051,63 @@ fn each_page<S>(
 
 /// Makes a snapshot's `dump` its hot tier at `dst`, the dump consumed: one that is a file like the
 /// tier's own is renamed (one filesystem, no copy); any other is copied into a file `env` makes room
-/// for first.
+/// for first. For a checkpoint or a hibernate, whose players wait ([`HotEnv::settle`]).
 pub fn install(env: &dyn HotEnv, kind: &HotKind, dump: Dump<'_>, dst: &Path) -> Result<HotInstall> {
-    install_with(env, kind, dump, dst, None, &mut |len, vm| {
+    install_as(env, kind, dump, dst, true, None, &mut |len, vm| {
         env.create(kind, dst, len, vm)
     })
 }
 
-/// [`install`], a copied dump's file made by `create(bytes, vm)` (a build's waits for room), taking
-/// over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
+/// The snapshot whose hot file is at `path` (`<id>.mem`).
+pub fn id_of(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// [`install`] for a build, which no player waits for: a copied dump's file is made by `create(bytes, vm)`
+/// (it waits for room), taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
 pub fn install_with(
     env: &dyn HotEnv,
     kind: &HotKind,
     dump: Dump<'_>,
     dst: &Path,
+    vm: Option<Hold>,
+    create: &mut dyn FnMut(u64, &mut Option<Hold>) -> Result<HotFile>,
+) -> Result<HotInstall> {
+    install_as(env, kind, dump, dst, false, vm, create)
+}
+
+/// [`scan_pages`] of the dump at `path` alone. On a tmpfs its [`PAGE`]s of zeros are given back too: it was
+/// allocated whole, and a hot file has none of them.
+fn count_pages(path: &Path, in_ram: bool) -> Result<(u64, u64)> {
+    let data = Written::default();
+    let counted = scan_pages(path, |at, _| {
+        let page = at / PAGE * PAGE;
+        data.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((page, page + PAGE));
+        Ok(())
+    })?;
+    if in_ram {
+        let data = data.into_inner().unwrap_or_else(|p| p.into_inner());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| keep_holes(&f, counted.0, data))
+            .map_err(|e| PropelError::io("give back the zeros of", path, e))?;
+    }
+    Ok(counted)
+}
+
+/// [`install`] and [`install_with`]; `waits`: somebody does ([`HotEnv::settle`]).
+fn install_as(
+    env: &dyn HotEnv,
+    kind: &HotKind,
+    dump: Dump<'_>,
+    dst: &Path,
+    waits: bool,
     mut vm: Option<Hold>,
     create: &mut dyn FnMut(u64, &mut Option<Hold>) -> Result<HotFile>,
 ) -> Result<HotInstall> {
@@ -993,13 +1120,14 @@ pub fn install_with(
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
             }
-            let counted = scan_pages(mem, |_, _| Ok(()))?;
+            let counted = count_pages(mem, *kind == HotKind::Tmpfs)?;
             if *kind == HotKind::Disk {
                 // It outlives a crash of the host, so it must be whole after one.
                 std::fs::File::open(mem)
                     .and_then(|f| crate::fsx::fsync(&f))
                     .map_err(|e| PropelError::io("sync", mem, e))?;
             }
+            env.settle(kind, mem, &id_of(dst), waits);
             std::fs::rename(mem, dst).map_err(|e| PropelError::io("rename", mem, e))?;
             counted
         }
@@ -1012,6 +1140,7 @@ pub fn install_with(
             let hot = create(len, &mut vm)?;
             alloc_ms = crate::boot::ms(ta.elapsed());
             let counted = fill(hot, dump)?;
+            env.settle(kind, dst, &id_of(dst), waits);
             guard.disarm();
             counted
         }
@@ -1400,6 +1529,57 @@ pub fn own_pages_of(_: u32, _: &Path) -> Option<Vec<bool>> {
 /// else plain tmpfs. Only memory dumps live there: a small file on it would take a whole 2 MiB.
 pub const DUMP_MOUNT: [&str; 2] = ["size=50%,mode=0755,huge=always", "size=50%,mode=0755"];
 
+/// How `/run/propel/shm` is mounted where its hot files are only read (`uffd-4k`, gVisor, and beside a
+/// hugetlbfs hot tier): small pages, so a file's zero pages take no RAM.
+pub const SHM_READ: [&str; 1] = ["size=50%"];
+/// What makes it so again once servers mapped its files. Half of the RAM may be too little for what is
+/// there now.
+const SHM_READ_AGAIN: [&str; 2] = ["size=50%,huge=never", "huge=never"];
+/// Where servers map its hot files themselves (`file-4k`); the first the kernel takes.
+///
+/// `within_size` puts a file into 2 MiB pages as far as it is long, and a hot file has its length before
+/// it is written. `always` would give 2 MiB to each of the small files that a build stages there too.
+///
+/// Its size is all of the RAM, because a server that reads a hole of the file fills it: on a full tmpfs
+/// that is a `SIGBUS`, the server's end. What may go there is admitted against the RAM instead
+/// ([`unfilled`]).
+pub const SHM_MAPPED: [&str; 2] = ["size=100%,huge=within_size", "size=100%"];
+
+/// The change a mounted `/run/propel/shm` needs, whose options are `options` ([`Mount::options`]), to be
+/// one whose files servers map (`mapped`) or don't: what to remount it with, the first the kernel takes. An
+/// older engine mounted it, or this one for another backing. The files on it stay, in the pages they have.
+/// Its `huge=` alone tells, since its size is always given with that.
+pub fn shm_change(options: &str, mapped: bool) -> Option<[&'static str; 2]> {
+    // The kernel leaves `never` out.
+    let huge = options.split(',').find_map(|o| o.strip_prefix("huge="));
+    match (mapped, huge.unwrap_or("never")) {
+        (true, "within_size") | (false, "never") => None,
+        (true, _) => Some(SHM_MAPPED),
+        (false, _) => Some(SHM_READ_AGAIN),
+    }
+}
+
+/// How much of the snapshots in `store`'s tmpfs hot tier is in 2 MiB pages, for `doctor`, which isn't
+/// the daemon.
+pub fn mapped_share(store: &crate::store::Store) -> std::io::Result<Share> {
+    let mut all = Share::default();
+    #[cfg(target_os = "linux")]
+    for path in super::children(&store.shm_hot_dir()) {
+        // Not one that is still being written, which may shrink again.
+        if !crate::store::data::is_hot(&super::file_name(&path)) {
+            continue;
+        }
+        match std::fs::File::open(&path) {
+            Ok(f) => all = all + huge::measure(&f)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (store, &mut all);
+    Ok(all)
+}
+
 /// Calls `try_one` with each of `attempts` in turn until one succeeds; returns its index, or the
 /// last error (an empty list: `InvalidInput`).
 pub fn first_accepted(
@@ -1465,6 +1645,8 @@ pub struct Mount {
     pub fstype: String,
     /// What was mounted: [`MOUNT_SOURCE`] for the daemon's own hugetlbfs and tmpfs mounts.
     pub source: String,
+    /// The filesystem's own options (`rw,size=8388608k,huge=within_size`).
+    pub options: String,
 }
 
 /// Every mount `/proc/self/mountinfo` lists, in its order (a mount after its parent); a line
@@ -1481,6 +1663,7 @@ pub fn mounts(mountinfo: &str) -> Vec<Mount> {
                 point: std::path::PathBuf::from(unescape_mountinfo(point)),
                 fstype: right.next()?.to_owned(),
                 source: unescape_mountinfo(right.next()?),
+                options: right.next().unwrap_or_default().to_owned(),
             })
         })
         .collect()
@@ -1506,11 +1689,14 @@ fn room_left(allocated: Result<bool>, room: Option<Hold>) -> Result<Option<Hold>
 }
 
 impl Staging {
-    /// [`preallocate`] on a thread of its own, `room` held for the file until it is allocated.
+    /// [`preallocate`]s the file and [`prepare`]s it, on a thread of its own, `room` held for it until it
+    /// is allocated.
     pub fn start(path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
         let path = path.to_path_buf();
         Staging(Some(StagingWork::Running(std::thread::spawn(move || {
-            room_left(preallocate(&path, bytes), room)
+            let left = room_left(preallocate(&path, bytes), room)?;
+            prepare(&path);
+            Ok(left)
         }))))
     }
 
@@ -1555,6 +1741,12 @@ pub trait HotEnv {
     /// that no request admitted between the two gets it, and left to the caller on a refusal, to
     /// ask again with.
     fn create(&self, kind: &HotKind, path: &Path, bytes: u64, over: &mut Option<Hold>) -> Result<HotFile>;
+    /// The new hot file of `kind` at `path`, snapshot `id`'s, is written, and nothing maps it yet: says how
+    /// much of it is in the pages its servers do best on ([`huge`]), once it has asked for the rest. Not
+    /// where somebody `waits`: that may take half a second and more. Never fails: servers run on any.
+    fn settle(&self, kind: &HotKind, path: &Path, id: &str, waits: bool) {
+        let _ = (kind, path, id, waits);
+    }
     /// A hot file of `kind` and `bytes` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind, bytes: u64);
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
@@ -1566,7 +1758,13 @@ pub trait HotEnv {
         let _ = (to, bytes);
         Ok(false)
     }
-    /// [`HotEnv::stage`] while the caller goes on: 2 GiB of 2 MiB pages take the kernel over a
+    /// Gets the file that [`HotEnv::stage`] allocated in `to`, for a dump that becomes a hot file, into the
+    /// pages servers do best on: before it is written, while nobody waits. What was held for its RAM is let
+    /// go first, or that counted twice for as long as this takes.
+    fn prepare(&self, to: &StagingDir) {
+        let _ = to;
+    }
+    /// Both while the caller goes on: 2 GiB of 2 MiB pages take the kernel over a
     /// second when it has to compact memory for them. `room` is what was held for the file.
     fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>) -> Staging {
         Staging::over(self.stage(to, bytes), room)
@@ -1740,8 +1938,9 @@ impl SystemHot {
             )?;
             let f = HotFile::create(kind, path, bytes)?;
             *over = None;
-            if *kind == HotKind::Hugetlbfs {
-                // Its shared mapping reserved its pages already.
+            if *kind == HotKind::Hugetlbfs || mapped() {
+                // Its shared mapping reserved its pages already; what a mapped one lacks is counted by
+                // every admission ([`unfilled`]).
                 return Ok(f);
             }
             // Sparse until filled: its RAM held, under the same lock, until then.
@@ -1766,7 +1965,27 @@ impl HotEnv for SystemHot {
     #[cfg(target_os = "linux")]
     fn mount(&self, kind: &HotKind) -> Result<()> {
         let _l = self.host_lock()?;
-        linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs)
+        linux::ensure_runtime_mounts(&self.store, *kind == HotKind::Hugetlbfs, mapped())
+    }
+    #[cfg(target_os = "linux")]
+    fn settle(&self, kind: &HotKind, path: &Path, id: &str, waits: bool) {
+        if !mapped() || *kind != HotKind::Tmpfs {
+            return;
+        }
+        match std::fs::File::open(path).and_then(|f| huge::settle(&f, !waits)) {
+            Ok(s) if s.before == s.after => {
+                crate::logln!("propel-engine serve: {id}: its memory has {}", s.after)
+            }
+            Ok(s) => crate::logln!(
+                "propel-engine serve: {id}: its memory has {} ({} before the kernel was asked again, {:.0} ms)",
+                s.after,
+                s.before,
+                crate::boot::ms(s.took)
+            ),
+            Err(e) => {
+                crate::logln!("propel-engine serve: {id}: which pages its memory is in isn't known: {e}");
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     fn check(&self, kind: &HotKind) -> Result<()> {
@@ -1806,6 +2025,11 @@ impl HotEnv for SystemHot {
             self.evict && crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
         })
     }
+    fn prepare(&self, to: &StagingDir) {
+        if !to.is_on_disk() {
+            prepare(&to.mem());
+        }
+    }
     fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>) -> Staging {
         Staging::start(&to.mem(), bytes, room)
     }
@@ -1815,9 +2039,10 @@ impl HotEnv for SystemHot {
 pub mod linux {
     //! The hugetlbfs mapping, the 2 MiB pool and the `/run/propel` mounts (root).
 
-    use super::mounted;
+    use super::{SHM_MAPPED, SHM_READ, first_accepted, mounted, mounts, shm_change};
     use crate::{PropelError, Result};
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A shared, writable mapping of a whole file.
     #[derive(Debug)]
@@ -1897,6 +2122,11 @@ pub mod linux {
 
     /// `mount(2)` of a `fstype` named `propel` at `path` with `data`.
     fn mount(path: &Path, fstype: &str, data: &str) -> std::io::Result<()> {
+        mount_as(path, fstype, data, 0)
+    }
+
+    /// The same with `flags` too (`MS_REMOUNT`: only what `data` names changes).
+    fn mount_as(path: &Path, fstype: &str, data: &str, flags: libc::c_ulong) -> std::io::Result<()> {
         let c = |s: &str| std::ffi::CString::new(s).expect("no NUL");
         let (src, target, ty, data) = (
             c(super::MOUNT_SOURCE),
@@ -1910,7 +2140,7 @@ pub mod linux {
                 src.as_ptr(),
                 target.as_ptr(),
                 ty.as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV,
+                flags | libc::MS_NOSUID | libc::MS_NODEV,
                 data.as_ptr().cast(),
             )
         };
@@ -1927,16 +2157,56 @@ pub mod linux {
         if mounted(&mountinfo(), path, fstype) {
             return Ok(None);
         }
-        super::first_accepted(attempts, |data| mount(path, fstype, data))
+        first_accepted(attempts, |data| mount(path, fstype, data))
             .map(Some)
             .map_err(|e| PropelError::io(&format!("mount {fstype} at"), path, e))
     }
 
-    /// `/run/propel/shm` (tmpfs, half of RAM: staging + UFFD hot tier), `/run/propel/hugetlbfs`
-    /// (pagesize 2M) and `/run/propel/dump` (a tmpfs with 2 MiB pages, [`super::DUMP_MOUNT`],
-    /// for the dumps copied into it: plain tmpfs where the kernel has no `huge=`).
-    pub fn ensure_runtime_mounts(store: &crate::store::Store, hugetlb: bool) -> Result<()> {
-        ensure_mount(&store.shm(), "tmpfs", "size=50%,mode=0755")?;
+    /// The mount at `path`, `/run/propel/shm`: the last one is on top.
+    pub(super) fn shm_mount(path: &Path) -> Option<super::Mount> {
+        let path = std::fs::canonicalize(path).ok()?;
+        mounts(&mountinfo())
+            .into_iter()
+            .rfind(|m| m.point == path && m.fstype == "tmpfs")
+    }
+
+    /// Changes the mount at `path` to the first of `options` that the kernel takes: its index.
+    pub(super) fn remount_shm(path: &Path, options: &[&str]) -> Result<usize> {
+        first_accepted(options, |data| mount_as(path, "tmpfs", data, libc::MS_REMOUNT))
+            .map_err(|e| PropelError::io("remount tmpfs at", path, e))
+    }
+
+    /// Mounts `/run/propel/shm` for hot files that servers map (`mapped`) or that are only read, or
+    /// changes the mount that is there ([`shm_change`]).
+    fn ensure_shm(path: &Path, mapped: bool) -> Result<()> {
+        /// This kernel took the second best for files that servers map. It has no better one, and was told.
+        static PLAIN: AtomicBool = AtomicBool::new(false);
+        let options: &[&str] = if mapped { &SHM_MAPPED } else { &SHM_READ };
+        let attempts: Vec<String> = options.iter().map(|o| format!("mode=0755,{o}")).collect();
+        let attempts: Vec<&str> = attempts.iter().map(String::as_str).collect();
+        let mut taken = ensure_mount_first(path, "tmpfs", &attempts)?;
+        if taken.is_none() {
+            let change = shm_mount(path).and_then(|m| shm_change(&m.options, mapped));
+            let Some(change) = change.filter(|_| !(mapped && PLAIN.load(Ordering::Relaxed))) else {
+                return Ok(());
+            };
+            taken = Some(remount_shm(path, &change)?);
+        }
+        if mapped && taken == Some(1) && !PLAIN.swap(true, Ordering::Relaxed) {
+            crate::logln!(
+                "propel: {} is plain tmpfs: this kernel has no huge=within_size, so servers map the \
+                 snapshots' memory 4 KiB at a time",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// `/run/propel/shm` (a tmpfs: staging and its hot tier, whose files servers map if `mapped`),
+    /// `/run/propel/hugetlbfs` (pagesize 2M) and `/run/propel/dump` (a tmpfs with 2 MiB pages,
+    /// [`super::DUMP_MOUNT`], for the dumps copied into it: plain tmpfs where the kernel has no `huge=`).
+    pub fn ensure_runtime_mounts(store: &crate::store::Store, hugetlb: bool, mapped: bool) -> Result<()> {
+        ensure_shm(&store.shm(), mapped)?;
         if hugetlb {
             ensure_mount(&store.hugetlbfs(), "hugetlbfs", "pagesize=2M,mode=0755")?;
             if ensure_mount_first(&store.dump_dir(), "tmpfs", &super::DUMP_MOUNT)? == Some(1) {
@@ -1996,6 +2266,12 @@ mod tests {
         assert_eq!(r.bytes, want.len() as u64);
         assert_eq!(r.nonzero_bytes, 2 * PAGE + 100);
         assert!(!src.exists(), "staging is consumed");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let taken = std::fs::metadata(&dst).unwrap().blocks() * 512;
+            assert!(taken < 3 * PAGE, "{taken}: its page of zeros is given back");
+        }
         assert_eq!(std::fs::read(&dst).unwrap(), want);
         assert!(present(&dst, want.len() as u64));
         assert!(!present(&dst, 1));
@@ -2607,6 +2883,166 @@ garbage
         }
     }
 
+    /// The real tmpfs through a daemon's lives with another backing each: servers map its files, or don't.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and a kernel with huge pages on tmpfs"]
+    fn a_tmpfs_hot_tier_that_servers_map_on_the_real_host() {
+        use std::os::unix::fs::MetadataExt;
+        struct Undo(PathBuf);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                set_mapped(false);
+                let c = std::ffi::CString::new(self.0.to_string_lossy().as_bytes()).unwrap();
+                // SAFETY: a NUL-terminated path this test mounted.
+                unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+        let _undo = Undo(store.shm());
+        let env = SystemHot {
+            store: store.clone(),
+            admit_ram: true,
+            evict: false,
+            lingering: false,
+        };
+        let options = || linux::shm_mount(&store.shm()).unwrap().options;
+        let taken = |p: &Path| std::fs::metadata(p).unwrap().blocks() * 512;
+        let id = |c: &str| format!("snp_{}", c.repeat(26));
+        // Data in the first and the fourth of five blocks, in pieces a guest's memory comes in.
+        let write = |id: &str| {
+            let p = store.shm_hot(id);
+            let mut h = env.create(&HotKind::Tmpfs, &p, 5 * PAGE, &mut None).unwrap();
+            h.write_at(0, &[1; 4096]).unwrap();
+            h.write_at(9 * 4096, &[2; 4096]).unwrap();
+            h.write_at(4 * PAGE - 4096, &[3; 4096]).unwrap();
+            h.finish().unwrap();
+            p
+        };
+
+        // Files that are only read: small pages, and of each no more than its data.
+        env.mount(&HotKind::Tmpfs).unwrap();
+        assert!(!options().contains("huge="), "{}", options());
+        let old = write(&id("A"));
+        assert_eq!(taken(&old), 3 * 4096);
+        let bytes = std::fs::read(&old).unwrap();
+
+        // The next daemon's servers map them: what is mounted already changes, and its files stay.
+        set_mapped(true);
+        env.mount(&HotKind::Tmpfs).unwrap();
+        assert!(options().contains("huge=within_size"), "{}", options());
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
+        let p = write(&id("B"));
+        assert_eq!(taken(&p), 2 * PAGE, "whole blocks, and holes between them");
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        // What is missing of both is promised, for as long as the files are there.
+        let missing = 10 * PAGE - 2 * PAGE - 3 * 4096;
+        assert_eq!(unfilled(&store.shm_hot_dir()), missing);
+        let promised = || crate::instance::host::outstanding_here(&store.instances(), &[]);
+        assert_eq!(promised(), (0, missing));
+        for (p, id) in [(&old, id("A")), (&p, id("B"))] {
+            env.settle(&HotKind::Tmpfs, p, &id, false);
+            assert_eq!(std::fs::read(p).unwrap(), bytes);
+        }
+        let share = mapped_share(&store).unwrap();
+        assert_eq!(share.blocks, 4);
+        assert!(share.is_whole(), "{share}");
+        // A dump's file is asked into 2 MiB pages before it is written, so what is written is in them. (By a
+        // mount that gives it none: here there may be plenty.)
+        linux::remount_shm(&store.shm(), &["huge=never"]).unwrap();
+        let to = StagingDir::beside(&HotKind::Tmpfs, store.mem_staging(&HotKind::Tmpfs, "op_T"));
+        std::fs::create_dir_all(to.path()).unwrap();
+        assert!(env.stage(&to, 4 * PAGE).unwrap());
+        env.prepare(&to);
+        assert_eq!(taken(&to.mem()), 4 * PAGE);
+        // Data in the second and the fourth of four blocks.
+        let dump = std::fs::OpenOptions::new().write(true).open(to.mem()).unwrap();
+        for at in [PAGE, 3 * PAGE + 4096] {
+            std::os::unix::fs::FileExt::write_all_at(&dump, &[5; 4096], at).unwrap();
+        }
+        // It becomes the hot file, without its zeros, and nobody asked for more in the pause.
+        let hot = store.shm_hot(&id("D"));
+        let r = install(&env, &HotKind::Tmpfs, Dump::in_ram(&to.mem()), &hot).unwrap();
+        assert_eq!((r.bytes, r.nonzero_bytes), (4 * PAGE, 2 * PAGE));
+        assert_eq!(taken(&hot), 2 * PAGE);
+        let share = huge::measure(&std::fs::File::open(&hot).unwrap()).unwrap();
+        assert!(share.blocks == 2 && share.is_whole(), "{share}");
+        std::fs::remove_dir_all(to.path()).unwrap();
+        std::fs::remove_file(&hot).unwrap();
+        env.mount(&HotKind::Tmpfs).unwrap();
+        // All of the RAM, not the half that a tmpfs has unasked: a server that fills a hole of its file dies
+        // on a full one.
+        let mib_of = |text: &str, key: &str| {
+            let at = text.find(key).unwrap() + key.len();
+            let kib = text[at..]
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next();
+            kib.unwrap().parse::<u64>().unwrap() >> 10
+        };
+        let ram = mib_of(&std::fs::read_to_string("/proc/meminfo").unwrap(), "MemTotal:");
+        let size = mib_of(&options(), "size=");
+        assert!(size * 10 >= ram * 9, "{size} of {ram} MiB: {}", options());
+        // What a build stages beside them takes no more than it did.
+        let small = store.shm().join("small");
+        std::fs::write(&small, b"x").unwrap();
+        assert_eq!(taken(&small), 4096);
+        // Mounted otherwise by hand, it is changed too; as it should be, it is left alone.
+        linux::remount_shm(&store.shm(), &["huge=always"]).unwrap();
+        env.mount(&HotKind::Tmpfs).unwrap();
+        env.mount(&HotKind::Tmpfs).unwrap();
+        assert!(options().contains("huge=within_size"), "{}", options());
+
+        // And back.
+        set_mapped(false);
+        env.mount(&HotKind::Tmpfs).unwrap();
+        assert!(!options().contains("huge="), "{}", options());
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        assert_eq!(taken(&write(&id("C"))), 3 * 4096);
+        assert_eq!(promised(), (0, 0));
+    }
+
+    #[test]
+    fn a_mount_changes_only_when_the_backing_did() {
+        let small = "rw,size=8167292k,mode=755,inode64";
+        let within = "rw,size=16334584k,mode=755,huge=within_size,inode64";
+        let always = "rw,size=8167292k,mode=755,huge=always,inode64";
+        assert_eq!(shm_change(small, false), None);
+        assert_eq!(shm_change(within, true), None);
+        for other in [small, always] {
+            let [first, plain] = shm_change(other, true).unwrap();
+            assert_eq!(first, "size=100%,huge=within_size");
+            assert!(
+                !plain.contains("huge="),
+                "a kernel without it takes the size alone"
+            );
+        }
+        for other in [within, always] {
+            let [first, kept] = shm_change(other, false).unwrap();
+            assert_eq!(first, "size=50%,huge=never");
+            assert_eq!(kept, "huge=never", "with more on it than half the RAM");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_hot_files_lack_is_counted_from_the_start() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(unfilled(&d.path().join("none")), 0);
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        std::fs::File::create(d.path().join("a.mem"))
+            .unwrap()
+            .set_len(4 * PAGE)
+            .unwrap();
+        assert_eq!(unfilled(d.path()), 4 * PAGE);
+        // One full, and more than its length on this filesystem: it lacks nothing.
+        std::fs::write(d.path().join("b.mem"), [1; 5]).unwrap();
+        assert!(std::fs::metadata(d.path().join("b.mem")).unwrap().blocks() * 512 >= 5);
+        assert_eq!(unfilled(d.path()), 4 * PAGE);
+    }
+
     #[cfg(unix)]
     /// A sparse file: data, a hole, data again (one byte at the end of its page), a hole.
     fn sparse(d: &Path, pages: u64) -> (PathBuf, Vec<u8>) {
@@ -2844,16 +3280,17 @@ garbage
                   40 22 0:40 / /run/propel/hot\\040x rw - hugetlbfs propel rw\n\
                   bogus\n\
                   41 22 0:41 / /short rw -\n";
-        let m = |point: &str, fstype: &str, source: &str| Mount {
+        let m = |point: &str, fstype: &str, source: &str, options: &str| Mount {
             point: point.into(),
             fstype: fstype.into(),
             source: source.into(),
+            options: options.into(),
         };
         assert_eq!(
             mounts(mi),
             [
-                m("/run", "tmpfs", "tmpfs"),
-                m("/run/propel/hot x", "hugetlbfs", "propel")
+                m("/run", "tmpfs", "tmpfs", "rw"),
+                m("/run/propel/hot x", "hugetlbfs", "propel", "rw")
             ]
         );
     }

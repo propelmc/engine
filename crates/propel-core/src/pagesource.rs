@@ -44,7 +44,8 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         self.read_at(off, dst).map(|()| true)
     }
 
-    /// The guest waits for the block at `off` from now on, which is being read ahead.
+    /// The guest waits for the block at `off` by now, which is being read ahead. The source may hear of it
+    /// more than once: whoever reads it says so again when asked whether it is `wanted`.
     fn awaited(&self, _off: u64) {}
 
     /// The bytes at `off..off + len` without a copy, when the source lives in memory.

@@ -765,7 +765,7 @@ impl<'a> Server<'a> {
                     continue;
                 }
                 Err(Trouble::Source(e)) if self.leave(i, at) => {
-                    crate::logln!("uffd: a helper less loads ahead of the guest: {e}");
+                    crate::logln!("uffd: a page wasn't loaded ahead of the guest: {e}");
                     return Ok(Served::Left);
                 }
                 _ => {}
@@ -800,11 +800,19 @@ impl<'a> Server<'a> {
             .huge
             .as_ref()
             .filter(|_| len == HUGE && dst.is_multiple_of(HUGE));
+        let source = &self.shared.source;
         let wanted = || {
-            let ahead = helper.is_none_or(|k| k < self.shared.source.helpers() || self.awaited(i, at));
-            ahead && self.shared.goes_on()
+            let of_use = helper.is_none_or(|k| {
+                let awaited = self.awaited(i, at);
+                if awaited {
+                    // Once more: the source may not have known of this read when the guest began to wait.
+                    source.awaited(off);
+                }
+                awaited || k < source.helpers()
+            });
+            of_use && self.shared.goes_on()
         };
-        let read = |dst: &mut [u8]| self.shared.source.read_while(off, dst, helper.is_some(), &wanted);
+        let read = |dst: &mut [u8]| source.read_while(off, dst, helper.is_some(), &wanted);
         let placed = self.fill(&r, dst, len, off, huge.is_some(), buf, read)?;
         if placed != Served::Yes {
             return Ok(placed);
@@ -1060,11 +1068,13 @@ fn serve(
 }
 
 /// Helper number `k`: does what is to be done ([`Next`]) until it is over. Once the source wants fewer
-/// helpers, or it failed to load a page ahead, it takes nothing but faults: the guest may never ask for that
-/// page, and if the source reads nothing any more, its next fault says so.
+/// helpers, or it couldn't load two pages ahead in a row, it takes nothing but faults: the guest may never
+/// ask for those pages, and if the source reads nothing any more, its next fault says so. One failure is
+/// what a moment without an answer costs every helper at once.
 fn help(srv: &Server<'_>, ahead: &Ahead, mut k: usize) -> std::result::Result<(), Trouble> {
     let counters = &srv.shared.counters;
     let mut kept = Kept::default();
+    let mut left_one = false;
     while let Some(next) = ahead.take(&mut kept.buf, k, || srv.shared.source.helpers()) {
         loop {
             let served = match next {
@@ -1079,8 +1089,10 @@ fn help(srv: &Server<'_>, ahead: &Ahead, mut k: usize) -> std::result::Result<()
                 }
                 (Served::Yes, Next::Load(_)) => {
                     counters.ahead.fetch_add(1, Ordering::Relaxed);
+                    left_one = false;
                 }
-                (Served::Left, _) => k = FAULTS_ONLY,
+                (Served::Left, _) if left_one => k = FAULTS_ONLY,
+                (Served::Left, _) => left_one = true,
                 _ => {}
             }
             break;
@@ -1713,9 +1725,10 @@ mod tests {
         assert_eq!(asks.join().unwrap(), 0);
     }
 
-    /// How a load ends that doesn't load anything.
+    /// How a load ends.
     #[derive(Debug, Clone, Copy)]
     enum Ends {
+        Read,
         Failed,
         /// As one that isn't wanted any more.
         GivenUp,
@@ -1729,9 +1742,22 @@ mod tests {
         ends: Vec<Ends>,
         begun: Mutex<usize>,
         more: std::sync::Condvar,
+        /// How often it was told that the guest waits for a load.
+        awaited: AtomicU64,
     }
 
     impl Together {
+        fn new(inner: Counting, (n, ends): (usize, &[Ends])) -> Arc<Together> {
+            Arc::new(Together {
+                inner,
+                n,
+                ends: ends.to_vec(),
+                begun: Mutex::new(0),
+                more: std::sync::Condvar::new(),
+                awaited: AtomicU64::new(0),
+            })
+        }
+
         /// Which one this is, once enough have begun.
         fn begin(&self) -> usize {
             let mut begun = self.begun.lock().unwrap();
@@ -1753,12 +1779,17 @@ mod tests {
         fn read_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
             unreachable!("the handler says whether the guest waits")
         }
-        fn read_while(&self, off: u64, dst: &mut [u8], _: bool, _: &dyn Fn() -> bool) -> Result<bool> {
-            match self.ends.get(self.begin() - 1) {
-                Some(Ends::Failed) => Err(PropelError::Internal("on purpose".into())),
-                Some(Ends::GivenUp) => Ok(false),
-                _ => self.inner.read_at(off, dst).map(|()| true),
+        fn read_while(&self, off: u64, dst: &mut [u8], _: bool, wanted: &dyn Fn() -> bool) -> Result<bool> {
+            let k = self.begin();
+            assert!(wanted());
+            match self.ends.get(k - 1).unwrap_or(&Ends::Read) {
+                Ends::Failed => Err(PropelError::Internal("on purpose".into())),
+                Ends::GivenUp => Ok(false),
+                Ends::Read => self.inner.read_at(off, dst).map(|()| true),
             }
+        }
+        fn awaited(&self, _: u64) {
+            self.awaited.fetch_add(1, Ordering::SeqCst);
         }
         fn helpers(&self) -> usize {
             3
@@ -1774,17 +1805,11 @@ mod tests {
     /// The server's memory, the handler for it once its helpers are free, and its source.
     fn together(
         d: &Path,
-        (n, ends): (usize, &[Ends]),
+        loads: (usize, &[Ends]),
         first: First,
     ) -> Option<(FakeVm, UffdServer, Arc<Together>, UnixStream)> {
         let (img, inner) = chunked_image();
-        let src = Arc::new(Together {
-            inner,
-            n,
-            ends: ends.to_vec(),
-            begun: Mutex::new(0),
-            more: std::sync::Condvar::new(),
-        });
+        let src = Together::new(inner, loads);
         let vm = FakeVm::at(0, img.len())?;
         let sock = d.join("uffd.sock");
         let srv = UffdServer::start(&sock, src.clone(), Some(first), Duration::from_secs(10)).unwrap();
@@ -1876,6 +1901,46 @@ mod tests {
         assert_eq!(*src.inner.reads.lock().unwrap(), [(2 * CHUNK as u64, CHUNK)]);
         assert_eq!((srv.served(), srv.failed()), ((1, 1), None));
         assert!(!srv.lost().load(Ordering::SeqCst));
+    }
+
+    /// The source may not know of a load yet when the server begins to wait for it, but does before it sends
+    /// its request.
+    #[test]
+    fn a_source_is_told_again_that_the_server_waits() {
+        let Some((srv, src, _)) = asked_for_meanwhile(Ends::Read) else {
+            return;
+        };
+        assert_eq!(src.awaited.load(Ordering::SeqCst), 2);
+        assert_eq!((srv.served(), srv.failed()), ((1, 1), None));
+    }
+
+    /// How many of four chunks one helper tries to load ahead, and how many it does, if the first ones end as
+    /// `ends` says.
+    fn one_helper(ends: &[Ends]) -> Option<(usize, u64)> {
+        let (img, inner) = chunked_image();
+        let src = Together::new(inner, (1, ends));
+        let vm = FakeVm::at(0, img.len())?;
+        let shared = shared(src.clone(), Some(UNKNOWN().next(vec![0, 2, 3, 4])));
+        let ahead = shared.ahead.as_ref().unwrap();
+        let srv = vm.server(&shared);
+        std::thread::scope(|s| {
+            let helper = s.spawn(|| help(&srv, ahead, 0));
+            wait_for(|| ahead.free() == 1);
+            ahead.stop();
+            assert_eq!(helper.join().unwrap(), Ok(()));
+        });
+        let tried = *src.begun.lock().unwrap();
+        Some((tried, shared.counters.ahead.load(Ordering::Relaxed)))
+    }
+
+    #[test]
+    fn a_helper_is_given_up_after_two_failures_in_a_row() {
+        use Ends::{Failed, Read};
+        let Some(apart) = one_helper(&[Failed, Read, Failed]) else {
+            return;
+        };
+        assert_eq!(apart, (4, 2));
+        assert_eq!(one_helper(&[Read, Failed, Failed]), Some((3, 1)));
     }
 
     /// A source with a chunk that can't be read, and whose others take as long as they are wanted.

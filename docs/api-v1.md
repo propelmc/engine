@@ -391,7 +391,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump, where `resource` begins with `space for a memory dump in ` and names the directory; on a Mac it is never RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump, where `resource` begins with `space for a memory dump in ` and names the directory; on a Mac it is never RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)`. A server that counts with [less than its memory](#how-servers-are-counted) says with what: `4 KiB guest RAM (512 MiB for it + 6656 MiB promised to other VMs and copies, not yet used, + 512 MiB kept free for the host; a server of 2048 MiB counts with 512 MiB to grow)` |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -481,7 +481,7 @@ On gVisor:
   in-memory overlay; `runsc checkpoint --compression=none` writes the snapshot,
   `runsc restore --background=false` restores it;
 - `memory_backing` is `"memfd"`: each sandbox's memory is its own, nothing is shared between
-  instances. Admission reserves the snapshot's `memory_mib` per instance against
+  instances. Admission reserves, whatever [`--room`](#how-servers-are-counted) says, the snapshot's `memory_mib` per instance against
   `MemAvailable` − 512 MiB, less what live sandboxes were promised and their own cgroup's
   `anon` + `shmem` doesn't hold yet (Health's `hugepages` stays at 0); a hot tier written on
   tmpfs (a rehydrate from the disk tier) is admitted the same way first;
@@ -2359,6 +2359,7 @@ matched.
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
 | `memory_backing` | `{mode, reason}` | the [backing](#what-memory-is-made-of) every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | the pool of 2 MiB pages, which only `hugetlb-2m` takes from. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
+| `memory` | `{room, available_mib?, promised_mib, short}`, optional | the host's memory and [how servers are counted](#how-servers-are-counted) against it. `room`: `expected` \| `full` (`--room`; always `full` on gVisor). `available_mib`: what the kernel says can still be used, absent on a Mac. `promised_mib`: of that, promised to what runs and not taken yet. `short`: it was below 256 MiB, and hasn't been at 512 since: stop a server, or the kernel may end one. Absent from a daemon that predates it |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |
 | `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |
@@ -2375,7 +2376,34 @@ matched.
 
 The optional fields are always sent by the v0.1 daemon (`features` only when non-empty). They
 are optional only so that older clients and daemons stay compatible. The captured example below
-predates `features` and `busy`.
+predates `features`, `busy` and `memory`.
+
+### How servers are counted
+
+A server starts if there is room for it: 512 MiB of the host's memory stay free, and whatever runs can
+still take what it was promised. How much that is for a server depends on what its memory is made of
+(`memory_backing`) and on `propel-engine serve --room`:
+
+| a server | `expected` (the default) | `full` |
+|---|---|---|
+| in ordinary memory (`file-4k`, `uffd-4k`, every wake) | what its start loads + its room to grow: a quarter of its `memory_mib`, at least 256 MiB, never more than what it lacks | all of its `memory_mib` |
+| in 2 MiB pages (`hugetlb-2m`), or a gVisor sandbox (`memfd`) | all of it | all of it |
+
+What a start loads: nothing where it maps its snapshot's memory, the data of its stored memory for a wake,
+all of its memory for the first boot of a volume. What a server has taken is no longer promised to it, as
+it isn't available any more either. Once it answers, only its room to grow is left (and what still has to
+come from an object store), until it ends.
+
+So with `expected` more servers run than could use all of their memory at once: on a machine with 8 GiB
+available, 10 idle ones of 2 GiB instead of 2. All of them can grow by a quarter at the same time. If they go
+on from there, nothing new starts below 512 MiB, and below 256 MiB `memory.short` is set, `ls` says so,
+and so does the daemon's log. Stopping, resetting and hibernating a server always work, however little is
+left. If nothing is, the Linux kernel ends a program: a build first, then the biggest server, never the
+daemon. Such a server ends as `guest_crashed` with the message `the machine ran out of memory (the kernel
+ended its VM)`. With `full` this can't happen for want of the servers' own memory.
+
+On a Mac nothing is refused for lack of memory (it compresses and swaps), whatever `room` says.
+`--max-instances` is a limit of its own, also when there is memory for more.
 
 **`reconcile`** (all integers):
 

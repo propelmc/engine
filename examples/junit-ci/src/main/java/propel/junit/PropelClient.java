@@ -45,7 +45,7 @@ public final class PropelClient implements AutoCloseable {
   /**
    * The daemon from the environment: {@code PROPEL_URL} (default {@link #DEFAULT_URL}) and the
    * token in {@code PROPEL_API_TOKEN}, else in {@link #TOKEN_FILE}, else {@code
-   * ~/.propel/api-token} (the macOS bridge's copy).
+   * ~/.propel/api-token} (macOS).
    */
   public static PropelClient fromEnvironment() {
     String url = System.getenv("PROPEL_URL");

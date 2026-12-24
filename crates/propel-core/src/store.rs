@@ -1,6 +1,5 @@
-//! The on-disk layout of `$PROPEL_HOME` and the run dir (spec §2.1: `/run/propel`, on a Mac that runs its
-//! VMs itself `$PROPEL_HOME/run`), the content-addressed blob
-//! store, operation ids and the store lock.
+//! The on-disk layout of `$PROPEL_HOME` and the run dir (spec §2.1: `/run/propel`, on a Mac
+//! `$PROPEL_HOME/run`), the content-addressed blob store, operation ids and the store lock.
 //!
 //! ```text
 //! $PROPEL_HOME/images/sha256-<bake key>.ext4    0444 baked server layers (+ .json: bytes, sha256)

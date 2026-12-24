@@ -1,17 +1,15 @@
 name: macos
 
-# The macOS client and its Lima bridge (spec §5.5, §7.1) on an Apple-silicon runner. Hosted Macs
-# are M1-class without nested virtualization, so there is no Lima end-to-end here: the bridge is
-# tested against an in-process fake daemon on a temp Unix socket behind a scripted `limactl`, and
-# the darwin binary is smoke-tested with a stub `limactl` on PATH. The real-Lima run on an M3 is
-# the release checklist's manual row (spec §7.3).
+# Propel on macOS (spec §5.5, §7.1) on an Apple-silicon runner. Hosted Macs are VMs themselves and
+# have no Hypervisor.framework, so nothing here runs a server: the units are tested, and the darwin
+# binary is smoke-tested up to where it would need one. The run on a real Mac, tests/it/mac.py, is a
+# manual row of the release checklist (spec §7.3).
 on:
   push:
     branches: [main]
   pull_request:
     paths:
       - "crates/**"
-      - "lima/**"
       - "wsl/**"
       - ".gitattributes"
       - "xtask/**"
@@ -44,10 +42,8 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # fmt, clippy and every unit test on darwin: the bridge tests cover dead-socket recovery, the
-  # build-id handshake (idle auto-upgrade, busy refusal, draining), setup, every `vm` command,
-  # doctor, blob uploads and `direct`-less instances. Run through scripts/pre-push.sh --fast, so a
-  # Mac developer's pre-push gate is the one CI runs.
+  # fmt, clippy and every unit test on darwin, through scripts/pre-push.sh --fast, so a Mac
+  # developer's pre-push gate is the one CI runs.
   test:
     runs-on: macos-latest
     timeout-minutes: 40
@@ -57,8 +53,7 @@ jobs:
       - run: uname -a && sysctl -n machdep.cpu.brand_string && sw_vers -productVersion
       - run: scripts/pre-push.sh --fast
 
-  # `cargo xtask dist --target aarch64-apple-darwin`: the client with the linux-aarch64 daemon
-  # embedded, then a smoke test of that binary.
+  # `cargo xtask dist --target aarch64-apple-darwin`, then a smoke test of that binary.
   dist:
     runs-on: macos-latest
     timeout-minutes: 45
@@ -67,85 +62,59 @@ jobs:
       - uses: ./.github/actions/dist
         with:
           target: aarch64-apple-darwin
-      - name: the darwin client embeds the linux-aarch64 daemon of the same build
+      - name: the darwin binary is signed to run VMs and has the guest's side in it
         run: |
           set -euo pipefail
           d=target/dist/aarch64-apple-darwin
-          linux=target/dist/aarch64-unknown-linux-musl/propel-engine
           file "$d/propel-engine" | tee /dev/stderr | grep 'Mach-O 64-bit executable arm64' > /dev/null
-          file "$linux" | tee /dev/stderr | grep -E 'ELF 64-bit.*aarch64.*(statically linked|static-pie linked)' > /dev/null
-          # Signed to run VMs (`propel-engine vm-host`), which `cargo build` alone doesn't do.
+          file "$d/propel-guest-init" | tee /dev/stderr | grep -E 'ELF 64-bit.*aarch64.*(statically linked|static-pie linked)' > /dev/null
+          # `cargo build` alone doesn't sign it.
           codesign --verify --strict "$d/propel-engine"
           codesign -d --entitlements - --xml "$d/propel-engine" > entitlements.xml
           grep -F com.apple.security.hypervisor entitlements.xml > /dev/null
           "$d/propel-engine" version --json | tee version.json
-          jq -e --arg s "$(shasum -a 256 "$linux" | awk '{print $1}')" \
-                --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
-                '.linux_aarch64_sha256 == $s and .agent_sha256 == $a and .api == 1' version.json
-          # Same build id in both: the client's handshake would otherwise upgrade forever.
-          id=$(jq -r .build_id version.json)
-          test "$id" = "$(git rev-parse --short=12 HEAD)"
-          strings "$linux" > linux.strings
-          grep -F "$id" linux.strings > /dev/null
-          "$d/propel-engine" version > version.txt
-          grep -E '^  lima-vm     [0-9a-f]{64} \(linux-aarch64 daemon\)$' version.txt
-      - name: smoke the darwin binary (help, doctor, M1/M2 on gVisor, setup refusal, a stubbed limactl)
+          jq -e --arg i "$(shasum -a 256 "$d/propel-guest-init" | awk '{print $1}')" \
+                --arg a "$(awk '{print $1}' guest/agent/SHA256)" --arg id "$(git rev-parse --short=12 HEAD)" \
+                '.guest_init_sha256 == $i and .agent_sha256 == $a and .build_id == $id and .api == 1' version.json
+      - name: smoke the darwin binary (help, doctor, what setup refuses, commands before it)
         run: |
           set -euo pipefail
           p=$PWD/target/dist/aarch64-apple-darwin/propel-engine
           export PROPEL_HOME=$RUNNER_TEMP/ph
           "$p" --help > help.txt
-          grep 'Manage propel-vm' help.txt
-          for c in start stop status shell destroy config upgrade; do "$p" vm "$c" --help > /dev/null; done
-          # The real probe: this runner is an M1 (a warning: its Lima VM would run gVisor) without
-          # Lima (exit 8).
+          for c in setup doctor uninstall serve; do "$p" "$c" --help > /dev/null; done
+          # `refused WANT_CODE JQ ARGS…`: propel-engine --json ARGS fails so, with that error, and leaves
+          # nothing behind.
+          refused() {
+            local want=$1 what=$2 code=0
+            shift 2
+            "$p" --json "$@" > /dev/null 2> refused.json || code=$?
+            cat refused.json
+            test "$code" = "$want"
+            jq -e ".error | $what" refused.json
+            test ! -e "$PROPEL_HOME"
+          }
+          # The real probe: this runner's chip and macOS will do, but it is a VM itself.
           code=0; "$p" doctor --json > doctor.json || code=$?
           jq . doctor.json
           test "$code" = 8
-          jq -e '.host.os == "macos" and (.checks[] | select(.id == "apple_silicon") | .status == "warn" and (.summary | contains("gVisor")))' doctor.json
-          jq -e '.checks[] | select(.id == "lima") | .status == "fail"' doctor.json
-          jq -e '.checks[] | select(.id == "linux_daemon") | .status == "pass"' doctor.json
-          # An M3 (fake probe) with a stub limactl that knows no VM: the bridge rows say "set up".
-          mkdir -p "$RUNNER_TEMP/bin"
-          printf '#!/bin/sh\necho "$*" >> "%s/limactl.log"\nexit 0\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/bin/limactl"
-          chmod +x "$RUNNER_TEMP/bin/limactl"
-          export PATH="$RUNNER_TEMP/bin:$PATH"
-          echo '{"macos":{"chip":"Apple M3 Pro","macos_version":"15.3","limactl":"limactl version 2.3.1","perf_cores":6,"memory_bytes":38654705664}}' > m3.json
-          echo '{"macos":{"chip":"Apple M2","macos_version":"15.3","limactl":"limactl version 2.3.1"}}' > m2.json
-          echo '{"macos":{"chip":"Apple M3","macos_version":"14.6","limactl":"limactl version 2.3.1"}}' > old.json
-          PROPEL_FAKE_PROBE=m3.json "$p" doctor --json | tee m3-doctor.json | jq .
-          jq -e '(.checks[] | select(.id == "propel-vm") | .status == "warn" and .fix == "propel-engine setup") and .ok' m3-doctor.json
-          # An M2 passes doctor with a warning: no nested virtualization, its VM runs gVisor.
-          PROPEL_FAKE_PROBE=m2.json "$p" doctor --json | tee m2-doctor.json | jq .
-          jq -e '(.checks[] | select(.id == "apple_silicon") | .status == "warn") and .ok' m2-doctor.json
-          # setup on a macOS too old is refused before any limactl call.
-          : > "$RUNNER_TEMP/limactl.log"
-          code=0; PROPEL_FAKE_PROBE=old.json "$p" --json setup 2> setup.err || code=$?
-          cat setup.err; test "$code" = 8
-          jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("update macOS"))' setup.err
-          test ! -s "$RUNNER_TEMP/limactl.log"
-          # Propel's own VMs (`--backend hvf`): any Apple silicon will do and Lima isn't asked for, and
-          # what can't run them is told so before anything is downloaded. (Hosted Macs are VMs
-          # themselves and run none: tests/it/mac.py is for a real one.)
-          code=0; "$p" doctor --backend hvf --json > hvf-doctor.json || code=$?
-          jq . hvf-doctor.json; test "$code" = 8
-          jq -e '.backend == "hvf" and (.checks[] | select(.id == "apple_silicon") | .status == "pass")
-                 and ([.checks[] | select(.id == "lima")] == [])' hvf-doctor.json
-          code=0; PROPEL_FAKE_PROBE=old.json "$p" --json setup --backend hvf 2> hvf.err || code=$?
-          cat hvf.err; test "$code" = 8
-          jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("update macOS"))' hvf.err
-          test ! -e "$PROPEL_HOME/runtime"
-          test ! -s "$RUNNER_TEMP/limactl.log"
-          # A daemon command with no VM: exit 3 and the one-line fix, no SSH (no shell/copy).
-          code=0; "$p" --json ls 2> ls.err || code=$?
-          cat ls.err "$RUNNER_TEMP/limactl.log"; test "$code" = 3
-          jq -e '.error.code == "daemon_unreachable" and (.error.message | contains("propel-engine setup"))' ls.err
-          if grep -E '^(shell|copy) ' "$RUNNER_TEMP/limactl.log"; then echo "SSH during a command" >&2; exit 1; fi
-          # An address ping never touches the bridge.
-          : > "$RUNNER_TEMP/limactl.log"
-          code=0; "$p" ping 127.0.0.1:1 --timeout 200ms || code=$?
-          test "$code" = 5
-          test ! -s "$RUNNER_TEMP/limactl.log"
+          jq -e '.host.os == "macos" and .backend == "hvf"
+                 and ([.checks[] | select(.id == "apple_silicon" or .id == "macos") | .status] == ["pass", "pass"])' doctor.json
+          refused 8 '.code == "env_unsupported" and (.message | contains("runs no virtual machines"))' setup
+          # A Mac that can't run Propel is told what it takes, before anything is made or downloaded.
+          echo '{"macos":{"chip":"Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz","macos_version":"15.3"}}' > intel.json
+          echo '{"macos":{"chip":"Apple M3","macos_version":"14.6"}}' > old.json
+          PROPEL_FAKE_PROBE=intel.json refused 8 '.code == "env_unsupported" and (.message | contains("needs Apple silicon"))' setup
+          PROPEL_FAKE_PROBE=old.json refused 8 '.code == "env_unsupported" and (.details.remedy | contains("update macOS"))' setup
+          refused 8 '.details.remedy | contains("leave --backend out")' setup --backend gvisor
+          # Before setup every daemon command says what is missing: exit 3.
+          for c in ls "ping lobby" connect; do
+            # shellcheck disable=SC2086  # the command and its argument
+            refused 3 '.code == "daemon_unreachable" and (.message | contains("propel-engine setup"))' $c
+          done
+          refused 8 '.code == "env_unsupported"' vm status
+          # An address ping needs no daemon.
+          refused 5 'true' ping 127.0.0.1:1 --timeout 200ms
       - uses: actions/upload-artifact@v7
         with:
           name: propel-engine-aarch64-apple-darwin

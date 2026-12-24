@@ -97,7 +97,7 @@ pub fn e2fsprogs(name: &str) -> crate::Result<PathBuf> {
         .ok_or_else(|| PropelError::EnvUnsupported {
             message: format!("{name} not found"),
             remedy: Some(if cfg!(target_os = "macos") {
-                format!("`{}` or `{E2FSPROGS_INSTALL}`", crate::doctor::NATIVE_SETUP)
+                format!("`propel-engine setup` or `{E2FSPROGS_INSTALL}`")
             } else {
                 format!("install e2fsprogs (`{E2FSPROGS_INSTALL}`)")
             }),

@@ -31,9 +31,6 @@ pub struct WinFacts {
     /// The first line of `wsl.exe --version`, e.g. `WSL version: 2.3.26.0`; `None` when it
     /// failed (no WSL installed, or the old inbox WSL, which has no `--version`).
     pub wsl: Option<String>,
-    /// Logical processors.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpus: Option<u32>,
 }
 
 /// `wsl.exe`'s output as text: UTF-16LE (with or without a BOM; what `wsl.exe` writes unless
@@ -254,9 +251,6 @@ pub fn collect() -> WinFacts {
         native_arch: native_arch(),
         wsl_exe,
         wsl,
-        cpus: std::thread::available_parallelism()
-            .ok()
-            .and_then(|n| u32::try_from(n.get()).ok()),
     }
 }
 

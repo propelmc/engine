@@ -108,10 +108,9 @@ or the token file can't be read or written, the daemon exits before serving any 
   returns the hugepage pool to its baseline: a stopped daemon holds no RAM but the hot tiers of
   memory-only snapshots and of those whose disk tier it was still writing. Open
   streams, such as a followed log, are cut. A spawn, reset or build still in flight gets `503`
-  `daemon_unreachable` ("it is shutting down"). With `--idle-poweroff`, an idle exit (never a
-  signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
-  15 minutes unused, so HTTP clients there see the API go away until a `propel-engine` command (or
-  `propel-engine vm start`) wakes it, or `propel-engine vm config --idle-timeout off` keeps it up.
+  `daemon_unreachable` ("it is shutting down"). The daemons on macOS and in the WSL2 distro on Windows end this way
+  after 10 and 15 minutes unused, so clients there see the API go away until a `propel-engine` command
+  (`connect`) starts it again.
   A daemon that ends unused removes the socket it bound before it stops answering: a client either gets
   its answer or finds no daemon.
 - At start, the daemon pre-warms one snapshot in the background: of those a re-warm can serve
@@ -157,8 +156,7 @@ more than the memory: APFS never gives all that is free.
 
 ### macOS
 
-A Mac runs the daemon in one of two ways. After `propel-engine setup --backend hvf` it runs on the Mac
-itself, as its user (`sudo` is refused with `env_unsupported`): the socket is
+A Mac runs the daemon itself, as its user (`sudo` is refused with `env_unsupported`): the socket is
 `~/.propel/run/propel.sock`, and a port's `direct` address is on `127.0.0.1` too. Nothing keeps that
 daemon running: `propel-engine connect` (or any command) starts it, and it ends after 10 minutes with no
 request and nothing running. It has no TCP listener, so no token either. A `propel-engine serve` you run
@@ -167,16 +165,13 @@ yourself has both, as on Linux: `127.0.0.1:7171`, or what `--http` says, with th
 `in_use`. The run directory's path may have 55 bytes, because of the sockets in it: with a deeper
 `PROPEL_HOME`, set `PROPEL_RUN_DIR` to a short one too, for every command.
 
-After a plain `propel-engine setup`, it runs inside the Lima VM `propel-vm`. The Lima template forwards both listeners:
+### Windows
 
-| in the VM | on the Mac |
-|---|---|
-| `/run/propel/propel.sock` | `~/.propel/lima/propel-vm/sock/propel.sock` (what the CLI uses) |
-| `127.0.0.1:7171` | `127.0.0.1:7171` |
-| `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel-engine setup`, each daemon upgrade and each `propel-engine connect` (not `--no-start`) |
-
-A port's `direct` address (`10.201.<slot>.2:<port>`) is inside the VM, so it can't be reached from
-the Mac. The CLI drops these addresses when it uses the bridge. Other HTTP clients should use `host`.
+The daemon runs in a WSL2 distro of Propel's own (`propel`), and WSL forwards its TCP listener:
+`127.0.0.1:7171` on Windows is the API. `propel-engine setup`, each daemon upgrade and each
+`propel-engine connect` (not `--no-start`) mirror its token to `%LOCALAPPDATA%\propel\api-token`, for its
+owner alone. A port's `direct` address (`10.201.<slot>.2:<port>`) is inside the distro, so it can't be
+reached from Windows: the CLI drops these addresses, other HTTP clients should use `host`.
 
 ### curl examples
 
@@ -185,7 +180,7 @@ the Mac. The CLI drops these addresses when it uses the bridge. Other HTTP clien
 curl --unix-socket /run/propel/propel.sock http://propel/v1/health
 
 # TCP listener with the bearer token (readable by the propel group).
-TOKEN=$(cat /var/lib/propel/api-token)          # macOS with Lima: ~/.propel/api-token
+TOKEN=$(cat /var/lib/propel/api-token)          # on Windows %LOCALAPPDATA%\propel\api-token
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7171/v1/health
 
 # Spawn one instance of the snapshot named lp-demo.
@@ -363,7 +358,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump, where `resource` begins with `space for a memory dump in ` and names the directory; on a Mac it is never RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -426,9 +421,9 @@ auto|firecracker|gvisor|hvf`, `PROPEL_BACKEND`) and reported as `backend` in [He
   `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~1.5 GiB per
   Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel-engine doctor --backend
   gvisor` checks gVisor on a host with KVM (plain `doctor` checks what `auto` picks there).
-- **`hvf`** — microVMs of Propel's own on macOS (Apple's Hypervisor.framework, Apple silicon): what a
-  daemon that runs on the Mac itself uses, set up with `propel-engine setup --backend hvf`. From then on
-  `auto` means it on that Mac, until `propel-engine uninstall`. On Linux it is `env_unsupported`.
+- **`hvf`** — microVMs of Propel's own on macOS (Apple's Hypervisor.framework): what `auto` means there, on
+  any Apple silicon with macOS 15 or later. The other two are `env_unsupported` on a Mac, as this one is on
+  Linux.
 
 On `hvf`:
 
@@ -534,10 +529,10 @@ stderr, and a failure is the [error body](#error-body) on stderr with its exit c
 |---|---|
 | `propel-engine connect --json [--no-start]` | where to reach the daemon (below) |
 | `propel-engine uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
-| `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), the VM with this build's daemon (macOS, Windows), or with `--backend hvf` the runtime of [Propel's own VMs](#backends) (macOS; no `system` in the answer, as nothing of the system is touched; run again, plain `setup` keeps to it). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
+| `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), the runtime alone (macOS; no `system` in the answer, as nothing of the system is touched, but [`old_vm`](#propel-engine-uninstall---force---purge---json) where there is one), or the WSL2 distro with this build's daemon (Windows). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
 | `propel-engine doctor --json` | the host's readiness report |
-| `propel-engine version --json` | this binary's version, build id and embedded digests; on a Mac set up with `--backend hvf` also `e2fsprogs`, the directory of the programs that servers' disks are made with (absent if there are none) |
-| `propel-engine vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS with Lima, Windows) |
+| `propel-engine version --json` | this binary's version, build id and embedded digests; on a Mac that is set up also `e2fsprogs`, the directory of the programs that servers' disks are made with (absent if there are none) |
+| `propel-engine vm config --json [--idle-timeout DUR\|off]` | the WSL2 distro, and how long it stays up unused (Windows, where one that isn't set up is `not_found`, exit 5; elsewhere `env_unsupported`, exit 8) |
 
 The binary is `propel-engine` (it was `propel` before the front door CLI took that name). It runs
 no plugins or modules: an unknown subcommand is a usage error (exit 2, `invalid_argument`).
@@ -609,22 +604,21 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   ActiveState --value propel.service`) and reports `inactive`, `failed` or `deactivating` as
   `running: false` without connecting (any other answer, `activating` included, or a `systemctl` that can't be
   asked, and it asks the daemon). A socket nothing listens on is `running: false` too.
-- **macOS without a VM** (`setup --backend hvf`). The endpoint is the daemon's socket
+- **macOS.** The endpoint is the daemon's socket
   (`$PROPEL_HOME/run/propel.sock`, as `unix:` and its absolute path) and `token_file` is `null`. `connect` starts the daemon, and
   replaces an idle one of another build; with `--no-start` neither, and none is `running: false`.
-- **macOS (Lima) and Windows.** The endpoint is the token-authenticated TCP API the VM forwards
-  (`http://127.0.0.1:7171`) and `token_file` its mirrored token (`~/.propel/api-token`,
-  `%LOCALAPPDATA%\propel\api-token`, owner-only). `connect` starts a sleeping VM (progress lines
+- **Windows.** The endpoint is the token-authenticated TCP API of the daemon in the WSL2 distro
+  (`http://127.0.0.1:7171`) and `token_file` its mirrored token
+  (`%LOCALAPPDATA%\propel\api-token`, owner-only). `connect` starts a sleeping distro (progress lines
   on stderr), upgrades an idle daemon of another build, and mirrors the token again, so a client
-  that got `401` (a VM set up again has a new token) runs `connect` and reads the file once more.
-  `--no-start` changes nothing: no VM started, no daemon upgraded (one of another build is
+  that got `401` (a distro set up again has a new token) runs `connect` and reads the file once more.
+  `--no-start` changes nothing: no distro started, no daemon upgraded (one of another build is
   reported as it is), and no token mirrored, so it never repairs a rotated token: after a `401`,
-  run `connect` without `--no-start`. A sleeping VM (or a daemon that doesn't answer yet) is
+  run `connect` without `--no-start`. A sleeping distro (or a daemon that doesn't answer yet) is
   `running: false` and left as it is; a stale mirrored token there is `unauthorized`.
 - **Errors.** `daemon_unreachable` (exit 3): nothing set up (`propel-engine setup` first), or a daemon
   that doesn't answer. `version_mismatch` (exit 3): a daemon of another API version (`--no-start`
-  too, on every platform), or (macOS,
-  Windows, without `--no-start`) a busy daemon of another build. `unauthorized` (exit 3): a wrong
+  too, on every platform), or (macOS, Windows, without `--no-start`) a busy daemon of another build. `unauthorized` (exit 3): a wrong
   token for `--host`, or a stale mirrored one under `--no-start`.
 
 ### `propel-engine uninstall [--force] [--purge] [--json]`
@@ -651,26 +645,23 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
   `/proc/self/mountinfo` can't be read (mounts are matched by the directory's path and its
   resolved one). Not root: `env_unsupported` (exit 8). Without `--purge`, the human output says
   the data was kept when `/var/lib/propel` exists.
-- **macOS without a VM** (`setup --backend hvf`): refused with `in_use` (exit 2, hint `propel-engine
+- **macOS**: refused with `in_use` (exit 2, hint `propel-engine
   uninstall --force`) while the daemon is busy; else the daemon is stopped, and once it has saved its
   worlds and is gone, the runtime and the run directory go (not one that `PROPEL_RUN_DIR` names), and
   with `--purge` the snapshots, images and volumes too. Without it they stay, and a later
-  `propel-engine uninstall --purge` still removes them. A Lima VM of an earlier setup stays without
-  `--purge`, and is what the next command uses; with it, that VM goes in the same run, as below.
-  Whatever refuses to let one of the two go does so before anything of either is removed.
-- **macOS (Lima) and Windows**: the VM (`propel-vm`, the `propel` distro) holds every snapshot, image
-  and volume, so an existing one is deleted only with `--purge`: without it, `invalid_argument`
-  (exit 2, hint `propel-engine uninstall --purge`). It is refused with `in_use` (exit 2) while its
-  daemon is busy (asked even when the VM isn't listed as running), and with `daemon_unreachable`
-  (exit 3) while it runs but its daemon can't be asked (both hint `--force`); a sleeping VM runs
-  nothing. Then the VM is deleted, as `propel-engine vm destroy --force` does, with the mirrored token
-  and the bridge's files, and the bridge's own state goes: Lima's state in its home
-  (`~/.propel/lima`: the entries Lima reserves, `_config`, `_disks`, `_networks`, and what is
-  left of `propel-vm`), or the rootfs download, and the distro's and cache directories when that
-  empties them (never a directory with anything else in it). With no VM (never set up, or
-  `limactl` / `wsl.exe` no longer installed) the leftovers go without `--purge`; the `propel`
-  distro is found even when the client's directory is gone (WSL registers it machine-wide). The
-  bridge's lock file stays.
+  `propel-engine uninstall --purge` still removes them. The Lima VM of version 0.3 and earlier stays
+  either way, with its worlds: while it is there, `old_vm` says so. A home that `setup` never ran in
+  stays as it is.
+- **Windows**: the `propel` distro holds every snapshot, image and volume, so an existing one is
+  deleted only with `--purge`: without it, `invalid_argument` (exit 2, hint `propel-engine uninstall
+  --purge`). It is refused with `in_use` (exit 2) while its daemon is busy (asked even when the distro
+  isn't listed as running), and with `daemon_unreachable` (exit 3) while it runs but its daemon can't
+  be asked (both hint `--force`); a sleeping distro runs nothing. Then the distro is deleted, as
+  `propel-engine vm destroy --force` does, with the mirrored token, and with `--purge` also the rootfs
+  download, and the distro's and cache directories when that empties them (never a directory with
+  anything else in it). With no distro (never set up, or WSL no longer installed) the leftovers go
+  without `--purge`; the distro is found even when the client's directory is gone (WSL registers it
+  machine-wide). The bridge's lock file stays.
 
 ```json
 {
@@ -682,11 +673,14 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
 }
 ```
 
-`vm` is `{name, deleted}` on macOS and Windows (`deleted: false` when there was no VM; `null` for a Mac
-set up without one, unless an earlier setup's VM went too), `units`
-the systemd units stopped and removed (Linux), `removed` every file and directory removed, and
-`purged` what `--purge` removed (the daemon's directories on Linux, the bridge's state
-elsewhere).
+`vm` is `{name, deleted}` on Windows (`deleted: false` when there was no distro) and `null` elsewhere,
+`units` the systemd units stopped and removed (Linux), `removed` every file and directory removed, and
+`purged` what `--purge` removed (the daemon's data on Linux and macOS, the bridge's state on Windows).
+
+`old_vm` is only there on a Mac that has the Lima VM of an earlier version, which nothing uses any more:
+`{path, stop, delete, docs}`. `stop` is the shell command that stops it (servers may still run in it),
+`docs` says how to save a world from it. `delete` is the shell command that deletes it **with every
+world and snapshot in it**: show it with those words, and never run it unasked.
 
 ## Routes
 
@@ -905,7 +899,7 @@ not enough for the staging copy, it goes to the store's disk, as a checkpoint's
 with 2 MiB pages (elsewhere the copy becomes the hot tier, which is RAM). The VM alone then needs
 RAM: 2576 MiB for a 2 GiB guest, with the 512 MiB kept free for the host, rather than 4624. The
 build is then slower by what the disk needs to write and read the memory, and one `progress` line
-says so. The snapshot's `stats.staging` says which it was, `"ram"` or `"disk"` (on macOS itself
+says so. The snapshot's `stats.staging` says which it was, `"ram"` or `"disk"` (on macOS
 always the latter, where the hot tiers are). If even that is not enough:
 
 - with `wait_capacity_ms: 0`, the build fails at once with `capacity_exhausted` (a `503`, or a
@@ -1235,7 +1229,7 @@ get 10 s in all. Then:
 | before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
 | after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
 | after the fork, an ephemeral instance | the VM is killed with `remote_fetch_failed` and `details.chunk`: a spawn still waiting for ready fails with it (the instance listed `failed`); a ready instance is `crashed` |
-| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel-engine vm stop` / an upgrade on macOS); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
+| the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel-engine vm stop` / an upgrade on Windows); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
 
 #### `POST /v1/snapshots/{id}/push`
 
@@ -1531,7 +1525,7 @@ idle hot tiers of other snapshots are evicted for it.
   that disk free, and needs a filesystem that can allocate space ahead (ext4 and XFS can).
 
 On a host without 2 MiB pages the hot tier is RAM, which the staging copy becomes: it is always
-`fresh` + `ram`, for `mem` + 16 MiB of RAM in all. On macOS itself it is a file on the store's disk,
+`fresh` + `ram`, for `mem` + 16 MiB of RAM in all. On macOS it is a file on the store's disk,
 which the copy becomes: always `fresh` + `disk`, at the speed of the fast path and for no RAM of its
 own.
 
@@ -1830,9 +1824,8 @@ A wake that fails gives the gateway back; the next login tries again. A daemon r
 gateway back on its slot (reconcile). At most `--max-asleep` (default 64, up to 256) gateways are
 up at once, on slots beyond `--max-instances`: a running instance never waits for an asleep one's
 slot, and an instance asleep past the cap has none (`wake.gateway` absent) until its next sleep.
-Asleep instances are not work: they don't keep `--idle-exit` from exiting (on macOS the Lima VM
-then stops, and with it the gateways; the next `propel-engine` command starts it again; a daemon
-on the Mac itself ends likewise).
+Asleep instances are not work: they don't keep `--idle-exit` from exiting (on macOS and
+Windows the daemon then ends, and with it the gateways, until the next `propel-engine` command).
 
 **`WakePolicy`** (strict in `CreateInstanceRequest.wake` and `PUT /v1/instances/{id}/wake`; an Instance's `wake.policy` is read leniently, so a later version's fields don't break a client):
 
@@ -2004,7 +1997,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `proto` | `"tcp"` (`"udp"` is reserved). Open vocabulary: clients must accept unknown values |
 | `role` | `"game"` on the first port (the Minecraft port), absent on the others. Open vocabulary |
 | `host` | `127.0.0.1:<port>`: the daemon's forwarder, on a block of `--port-base` + 20 × slot. Pre-bound per slot: connections made while the instance is `starting` wait until it is ready |
-| `direct` | `10.201.<slot>.2:<port>`: the guest itself, routable on the daemon's host only (inside the Lima VM on macOS). On [`hvf`](#backends) `127.0.0.1:<port>`, a free port of the Mac |
+| `direct` | `10.201.<slot>.2:<port>`: the guest itself, routable on the daemon's host only (on Windows inside the WSL2 distro: the CLI leaves it out). On [`hvf`](#backends) `127.0.0.1:<port>`, a free port of the Mac |
 
 #### Instance states
 

@@ -185,8 +185,8 @@ def serve(state):
             self.reply(200, {"id": profile, "name": name, "properties": []})
 
     class YggServer(http.server.ThreadingHTTPServer):
-        # HTTPServer's own bind looks its address up in the DNS, which takes longer to time out
-        # in propel-vm than `mocknet_up` waits. Nothing here needs the name.
+        # HTTPServer's own bind looks its address up in the DNS, which can take longer to
+        # time out than `mocknet_up` waits. Nothing here needs the name.
         def server_bind(self):
             socketserver.TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address[:2]

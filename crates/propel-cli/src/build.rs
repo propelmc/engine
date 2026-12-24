@@ -254,7 +254,7 @@ pub(crate) fn on_event(l: &str, sp: &mut Spinner<'_>, end: &mut Option<Result<Sn
 }
 
 /// `propel-engine build` of a recipe already [`load`]ed (checked before the daemon is reached: on
-/// macOS reaching it may start a VM).
+/// Windows reaching it may start the distro).
 pub fn build(
     c: &Client,
     a: &BuildArgs,

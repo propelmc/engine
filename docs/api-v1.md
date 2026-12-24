@@ -45,8 +45,9 @@ isn't from a Propel daemon").
 `snp_` / `ins_` / `vol_` / `net_` prefix plus at least 4 ULID characters, any case), or a name:
 
 - A prefix that matches more than one object is `invalid_argument` (400).
-- A snapshot name resolves to the newest `ready` snapshot with that name that is eligible on this
-  host. If none is eligible, it resolves to the newest one with that name.
+- A snapshot name resolves to the last built `ready` snapshot with that name that is eligible on this
+  host. If none is eligible, it resolves to the last built one with that name. A build that found its
+  snapshot there already (`cached: true`) counts: with a change undone, the name means the old one again.
 - An instance name resolves to a live instance before an exited one, and to the newest one first.
 
 ## Listeners
@@ -1050,7 +1051,7 @@ keeps those, and collects nothing meanwhile that they may need.
 | `keep_stale` | bool | `false` | keep stale snapshots: ineligible on this host for a reason other than expiry (removed otherwise) |
 | `expired` | bool | absent | how older clients, which always sent it, asked for expired snapshots' removal: `false` keeps them as it did then; absent or `true`, they are removed. `true` with `keep_expired` is `400` |
 | `stale` | bool | absent | the same for stale snapshots; `true` with `keep_stale` is `400` |
-| `keep_last` | integer | none | keep the newest N snapshots of each name (unnamed ones group by recipe). `0` is `400` |
+| `keep_last` | integer | none | keep the N snapshots of each name that were built last (unnamed ones group by recipe). `0` is `400` |
 | `dry_run` | bool | `false` | report what would be removed and change nothing |
 | `verify` | bool | `false` | verify every snapshot's files in full (sha256 of the vmstate, the images and each disk-tier chunk) and remove the corrupt ones |
 | `grace_s` | integer | `600` | keep unreferenced recipes, images, blobs and caches changed less than this many seconds ago ([below](#a-prune-beside-other-work)); `0` removes them all. Only a daemon with the [`snapshots.prune_grace`](#capabilities-features) feature knows the field: an older one refuses it as unknown, and has no grace |

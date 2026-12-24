@@ -747,6 +747,7 @@ impl Builder<'_> {
         };
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
+            snapshots::mark_built(self.store, &m.id);
             let want_disk = eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m);
             let disk = if want_disk && self.defer_disk_tier {
                 // Pending already (being written), or marked now for the caller to write.
@@ -794,7 +795,7 @@ impl Builder<'_> {
         crate::fsx::write_json(&dir.join(store::LOCK_JSON), lock, 0o644)
     }
 
-    /// Why a build finds no cached snapshot although one has its name (the newest, never a
+    /// Why a build finds no cached snapshot although one has its name (the last one built, never a
     /// checkpoint): what about it changed. `None` when nothing has that name, so the first build
     /// says nothing.
     fn why_again(&self, r: &ResolvedRecipe, eff: &Effective) -> Result<Option<String>> {
@@ -805,7 +806,7 @@ impl Builder<'_> {
             .into_iter()
             .filter_map(snapshots::Entry::ok)
             .filter(|m| m.name.as_ref() == Some(name) && !crate::checkpoint::is_checkpoint(m))
-            .min_by(snapshots::newest_first);
+            .max_by_key(|m| (snapshots::last_built(self.store, m), m.id.clone()));
         Ok(old.map(|m| {
             let reasons = crate::eligibility::check(&m, self.host, Timestamp::now(), &FsProbe).reasons;
             let about = |fields: &[&str]| {

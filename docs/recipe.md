@@ -840,7 +840,8 @@ meets all of these conditions:
   (`--max-age`, or the recipe's);
 - it is `ready` and still eligible for restore on this host, which means not expired.
 
-If one exists, the build returns it without booting anything. The result has `cached: true`, and
+If one exists, the build returns it without booting anything, and its name means that one from then on,
+also where another recipe was built under it since. The result has `cached: true`, and
 the human output reads `snp_… (name) is up to date (cached; --force rebuilds)`. If that snapshot
 was built with `--store memory` and this build asks for `--store disk`, its disk tier is written.
 

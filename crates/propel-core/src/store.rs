@@ -16,6 +16,7 @@
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json,mem.first.json}
 //!             snapshots/<id>/restored           empty: its mtime is when an instance restored
 //!                                               from it last came up
+//!             snapshots/<id>/built              empty: its mtime is when a build last answered with it
 //!             snapshots/.staging/<op>/          a snapshot being committed
 //!             snapshots/.staging/dump-<op>/{mem,vmstate}  snapshot/create target when RAM is short
 //!             hot/<id>.mem                      hot tier on macOS: mapped from the disk
@@ -91,6 +92,9 @@ pub const MEM_INDEX: &str = "mem.index.json";
 /// An empty file in a snapshot's dir whose mtime records its last restore
 /// ([`crate::snapshots::mark_restored`]).
 pub const RESTORED: &str = "restored";
+/// Another one, for the last build that found the snapshot up to date
+/// ([`crate::snapshots::mark_built`]).
+pub const BUILT: &str = "built";
 /// The staging memory file Firecracker writes.
 pub const STAGING_MEM: &str = "mem";
 pub const SNAPSHOT_ID_PREFIX: &str = "snp_";

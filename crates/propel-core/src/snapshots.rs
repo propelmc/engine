@@ -249,8 +249,8 @@ pub fn eligibility(store: &Store, m: &Manifest, host: Option<&HostFacts>, now: T
 }
 
 /// Resolves a snapshot argument (spec §5.1): an exact id, a unique id prefix (at least `snp_`
-/// plus 4), or a name — the newest ready snapshot with it that is eligible here, else the newest
-/// ready one (whose eligibility then explains why it can't be used).
+/// plus 4), or a name — the ready snapshot with it that was built last ([`last_built`]) and is eligible
+/// here, else the ready one built last (whose eligibility then explains why it can't be used).
 pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) -> Result<Manifest> {
     if store::is_snapshot_id(arg) {
         return load(store, arg);
@@ -269,11 +269,9 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
             }
         }
     }
-    let mut named: Vec<Manifest> = all
-        .into_iter()
-        .filter(|m| m.name.as_deref() == Some(arg) && m.state == SnapshotState::Ready)
-        .collect();
-    named.sort_by(newest_first);
+    let has_name = |m: &Manifest| m.name.as_deref() == Some(arg) && m.state == SnapshotState::Ready;
+    let mut named = by(|m| last_built(store, m), all.into_iter().filter(has_name));
+    named.reverse();
     let pick = named
         .iter()
         .position(|m| eligibility(store, m, host, now).is_eligible())
@@ -985,7 +983,17 @@ pub fn mark_restored(store: &Store, id: &str) {
 /// (`last_restored_at`), set in place — no temp file, no fsync — and never creating the dir of a
 /// snapshot removed meanwhile. Best effort: a failure is logged.
 pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
-    let p = store.snapshot_dir(id).join(store::RESTORED);
+    mark(store, id, store::RESTORED, at);
+}
+
+/// Records that a build found snapshot `id` up to date: its name means it again, also where one of
+/// another recipe was built since.
+pub fn mark_built(store: &Store, id: &str) {
+    mark(store, id, store::BUILT, std::time::SystemTime::now());
+}
+
+fn mark(store: &Store, id: &str, what: &str, at: std::time::SystemTime) {
+    let p = store.snapshot_dir(id).join(what);
     let r = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -993,7 +1001,7 @@ pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
         .open(&p)
         .and_then(|f| f.set_modified(at));
     if let Err(e) = r {
-        crate::logln!("propel-engine serve: {id}: its restore not recorded ({e})");
+        crate::logln!("propel-engine serve: {id}: not recorded as {what} now ({e})");
     }
 }
 
@@ -1019,7 +1027,17 @@ pub fn keep_first(store: &Store, id: &str, first: First) {
 /// When an instance restored from snapshot `id` last came up ([`mark_restored`]); `None` when
 /// none has (or the record can't be read).
 pub fn last_restored(store: &Store, id: &str) -> Option<Timestamp> {
-    let p = store.snapshot_dir(id).join(store::RESTORED);
+    marked(store, id, store::RESTORED)
+}
+
+/// When a build last answered with snapshot `m`: its creation, unless one found it up to date since
+/// ([`mark_built`]).
+pub fn last_built(store: &Store, m: &Manifest) -> Timestamp {
+    marked(store, &m.id, store::BUILT).map_or(m.created_at, |t| t.max(m.created_at))
+}
+
+fn marked(store: &Store, id: &str, what: &str) -> Option<Timestamp> {
+    let p = store.snapshot_dir(id).join(what);
     let t = std::fs::symlink_metadata(p).ok()?.modified().ok()?;
     Timestamp::try_from(t).ok()
 }
@@ -2267,7 +2285,8 @@ fn prune_as(
         }
         let mut drop_idx = BTreeSet::new();
         for (_, mut idx) in groups {
-            idx.sort_by(|&a, &b| newest_first(&survivors[a], &survivors[b]));
+            let built = |i: usize| (last_built(store, &survivors[i]), &survivors[i].id);
+            idx.sort_by(|&a, &b| built(b).cmp(&built(a)));
             drop_idx.extend(
                 idx.into_iter()
                     .skip(n as usize)

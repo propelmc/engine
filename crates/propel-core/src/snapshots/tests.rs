@@ -1257,6 +1257,29 @@ fn the_prune_report_serializes_as_the_api_response_plus_details() {
     }
 }
 
+/// After a change and its undoing: the name means the snapshot that the last build answered with, and that
+/// is the one `keep_last` keeps.
+#[test]
+fn a_name_means_the_snapshot_that_was_built_last() {
+    let fx = Fx::new();
+    let (first, other) = (fx.snapshot(Some("lp"), 1, 1), fx.snapshot(Some("lp"), 2, 2));
+    let host = host_for(&first);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, other.id);
+    mark_built(&fx.store, &first.id);
+    assert!(last_built(&fx.store, &first) > other.created_at);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, first.id);
+    let req = PruneRequest {
+        keep_last: Some(1),
+        ..PruneRequest::default()
+    };
+    let r = prune(&fx.store, &req, Some(&host), now(), &PlainDirs).unwrap();
+    assert!(r.removed.iter().any(|p| p.what.contains(&other.id)), "{r:?}");
+    assert!(load(&fx.store, &first.id).is_ok());
+    // One that is gone meanwhile stays gone.
+    mark_built(&fx.store, "snp_gone");
+    assert!(!fx.store.snapshot_dir("snp_gone").exists());
+}
+
 /// A name resolves to its newest *eligible* snapshot; with none eligible, to the newest ready one.
 #[test]
 fn a_name_prefers_the_newest_eligible_snapshot() {

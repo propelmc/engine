@@ -1387,7 +1387,14 @@ pub fn evict_one_for(
     if !eviction_could_help(store, except, short) {
         return None;
     }
-    evict_one(store, except, env)
+    // Hot tiers are on a disk on macOS alone, whose directory is only there.
+    let dir = store.hot_dir(&HotKind::Disk);
+    let room = dir.exists().then(|| hot::RoomBack::before(&dir));
+    let gone = evict_one(store, except, env)?;
+    if let Some(room) = room {
+        room.wait(shortfall_mib(short).unwrap_or(0) << 20);
+    }
+    Some(gone)
 }
 
 /// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity

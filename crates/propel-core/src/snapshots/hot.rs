@@ -41,7 +41,7 @@ use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The hot tier's page: one hugetlb page.
 pub const PAGE: u64 = crate::hugepool::PAGE_BYTES;
@@ -703,6 +703,47 @@ pub fn fs_space(dir: &Path) -> Option<FsSpace> {
         free: bytes(st.f_bavail),
         total: bytes(st.f_blocks),
     })
+}
+
+/// Waits for the room of a removed file. macOS gives a big one's back in pieces, the last of them up to tens
+/// of milliseconds after the file is gone, so whoever asks at once for what it was removed for is refused.
+pub(crate) struct RoomBack<'a> {
+    dir: &'a Path,
+    free: Option<u64>,
+}
+
+impl<'a> RoomBack<'a> {
+    /// No more of it is coming when none has for this long.
+    const QUIET: Duration = Duration::from_millis(100);
+    /// The most it waits: others give room back too.
+    const MOST: Duration = Duration::from_secs(1);
+
+    /// Before the removal of a file on the filesystem holding `dir`.
+    pub fn before(dir: &'a Path) -> RoomBack<'a> {
+        RoomBack {
+            dir,
+            free: fs_space(dir).map(|s| s.free),
+        }
+    }
+
+    /// Once it is gone: until the `bytes` that somebody was short of are free besides, or no more get free.
+    pub fn wait(self, bytes: u64) {
+        let Some(before) = self.free else { return };
+        let began = Instant::now();
+        let (mut most, mut since) = (before, began);
+        while let Some(now) = fs_space(self.dir).map(|s| s.free) {
+            if now >= before.saturating_add(bytes)
+                || since.elapsed() >= Self::QUIET
+                || began.elapsed() >= Self::MOST
+            {
+                return;
+            }
+            if now > most {
+                (most, since) = (now, Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// Windows (never a dump's host): unknown.
@@ -2205,6 +2246,21 @@ mod tests {
         assert!(docs.contains(&format!("`{DUMP_SPACE}`")), "what clients go by");
         // Where it can't tell, it is admitted: the allocation decides.
         dump_space(&d.path().join("missing"), u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn whoever_removes_a_file_for_its_room_waits_until_it_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let waits = |dir: &Path, bytes| {
+            let room = RoomBack::before(dir);
+            let t = Instant::now();
+            room.wait(bytes);
+            t.elapsed() >= RoomBack::QUIET
+        };
+        // For what never comes it stops waiting, where it can say how much is free.
+        assert_eq!(waits(d.path(), u64::MAX), fs_space(d.path()).is_some());
+        waits(d.path(), 0);
+        waits(&d.path().join("missing"), 1);
     }
 
     #[test]

@@ -2096,6 +2096,48 @@ fn a_restore_is_recorded_on_its_snapshot() {
     assert_eq!(last_restored(&fx.store, &m.id), None);
 }
 
+/// What the first server of a snapshot asked for first is kept beside it, once: the next one's list isn't
+/// written unless that can't be used. Never for a snapshot removed meanwhile.
+#[test]
+fn a_snapshot_keeps_what_its_first_server_asked_for() {
+    const PAGE: u64 = 2 << 20;
+    let fx = Fx::new();
+    let m = fx.snapshot(None, 1, 5);
+    let dir = fx.store.snapshot_dir(&m.id);
+    let file = dir.join(crate::first::FILE);
+    let list = |pages: &[u64]| First::unknown(PAGE).next(pages.to_vec());
+    keep_first(&fx.store, &m.id, list(&[]));
+    assert!(!file.exists(), "nothing was asked for");
+    keep_first(&fx.store, &m.id, list(&[3, 1]));
+    assert_eq!(First::read(&dir, PAGE), list(&[3, 1]).for_all());
+    keep_first(&fx.store, &m.id, list(&[9]));
+    assert_eq!(First::read(&dir, PAGE), list(&[3, 1]).for_all(), "it has one");
+    std::fs::write(&file, b"{").unwrap();
+    keep_first(&fx.store, &m.id, list(&[9]));
+    assert_eq!(
+        First::read(&dir, PAGE),
+        list(&[9]).for_all(),
+        "that one was damaged"
+    );
+    // Nothing but the list is left of it, and the snapshot is as it was.
+    let temps = || {
+        let names = std::fs::read_dir(&dir).unwrap().flatten();
+        names
+            .filter(|e| crate::fsx::is_temp_sibling(&e.file_name().to_string_lossy()))
+            .count()
+    };
+    assert_eq!(temps(), 0);
+    assert_eq!(load(&fx.store, &m.id).unwrap(), m);
+    // It can't be written: the server runs all the same.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    keep_first(&fx.store, &m.id, list(&[9]));
+    assert!(file.is_dir() && temps() == 0);
+    rm(&fx.store, &m.id, None, &PlainDirs).unwrap();
+    keep_first(&fx.store, &m.id, list(&[9]));
+    assert!(!dir.exists());
+}
+
 /// `serve`'s pre-warm: of the snapshots a re-warm can serve, the one last used (restored, else
 /// created) when its hot tier is missing; nothing while a restore holds its tier lock, nothing
 /// once it is hot.

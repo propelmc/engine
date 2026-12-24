@@ -3,6 +3,7 @@
 //! many at once as the source wants: [`PageSource::helpers`](crate::pagesource::PageSource::helpers)). A
 //! guest that never woke before has no such list: there each fault brings the [`NEXT`] pages after it too,
 //! until the guest answers. That saves half of its waits, and three in four of those pages are asked for.
+//! Not from a hot file ([`PageSource::brings`](crate::pagesource::PageSource::brings)).
 //!
 //! **Faults come first,** from an object store. A guest asks for several pages at once, and one thread that
 //! answers in turn has them wait for each other: 28 ms on a wake, where a page took 7. So whichever helper is
@@ -28,8 +29,9 @@ use std::time::{Duration, Instant};
 
 /// How long a thread with nothing to load keeps the memory it loaded into (2 MiB).
 pub const IDLE: Duration = Duration::from_secs(1);
-/// The pages after one asked for that come with it, for a guest nothing is known about.
-const NEXT: u64 = 2;
+/// The pages after one asked for that come with it, for a guest nothing is known about, where a wait costs
+/// more than a page nobody needs ([`PageSource::brings`](crate::pagesource::PageSource::brings)).
+pub const NEXT: u64 = 2;
 /// The helpers that stay for the faults of a guest that answered.
 const STAY: usize = 4;
 /// The number of a helper that loads nothing ahead, so that it is free for a fault while all others do.
@@ -47,6 +49,8 @@ pub enum Next {
 #[derive(Debug)]
 pub struct Ahead {
     known: First,
+    /// How many pages come with one asked for, if that is unknown.
+    next: u64,
     /// Whether helpers take faults, too.
     faults: bool,
     state: Mutex<State>,
@@ -84,8 +88,9 @@ impl State {
 }
 
 impl Ahead {
-    /// `faults`: helpers are given some of them ([`Ahead::fault`]).
-    pub fn new(known: First, faults: bool) -> Ahead {
+    /// `next`: how many pages come with one asked for, if that is unknown. `faults`: helpers are given some
+    /// of them ([`Ahead::fault`]).
+    pub fn new(known: First, next: u64, faults: bool) -> Ahead {
         Ahead {
             faults,
             state: Mutex::new(State {
@@ -99,6 +104,7 @@ impl Ahead {
             }),
             more: Condvar::new(),
             known,
+            next,
         }
     }
 
@@ -127,10 +133,10 @@ impl Ahead {
                 }
             }
             // Nothing for this one, and pages that are there are for others. More of them come only for a guest
-            // that nothing is known about, until it answers.
+            // that nothing is known about, until it answers, and only if a fault brings any.
             let over = match self.faults {
                 true => s.settled && s.free >= STAY,
-                false => s.settled || !s.pages.is_empty() || !self.known.is_unknown(),
+                false => s.settled || self.next == 0 || !s.pages.is_empty() || !self.known.is_unknown(),
             };
             if over {
                 return None;
@@ -179,7 +185,7 @@ impl Ahead {
     pub fn asked(&self, page: u64) {
         let mut s = self.state();
         if self.known.is_unknown() && !s.settled && !s.stopped {
-            s.pages.extend(page + 1..=page + NEXT);
+            s.pages.extend(page + 1..=page + self.next);
             self.more.notify_all();
         }
     }
@@ -245,7 +251,7 @@ mod tests {
 
     #[test]
     fn a_known_guests_pages_come_in_its_order_whatever_it_asks_for() {
-        let a = Ahead::new(First::unknown(PAGE).next(vec![19, 1, 1006, 17, 4]), true);
+        let a = Ahead::new(First::unknown(PAGE).next(vec![19, 1, 1006, 17, 4]), NEXT, true);
         a.asked(300);
         assert_eq!(a.learned(), None, "it hasn't answered");
         assert_eq!(take(&a), Some(Next::Load(19)));
@@ -263,7 +269,7 @@ mod tests {
 
     #[test]
     fn an_unknown_guests_faults_bring_the_next_pages_until_it_answers() {
-        let a = Ahead::new(First::unknown(PAGE), true);
+        let a = Ahead::new(First::unknown(PAGE), NEXT, true);
         a.asked(15);
         assert_eq!(all(&a), [Next::Load(16), Next::Load(17)]);
         a.given(15);
@@ -283,7 +289,7 @@ mod tests {
 
     #[test]
     fn faults_go_to_free_helpers_before_any_page_and_the_others_are_left_over() {
-        let a = Ahead::new(First::unknown(PAGE), true);
+        let a = Ahead::new(First::unknown(PAGE), NEXT, true);
         let t = Instant::now();
         a.fault(6, t);
         assert_eq!(
@@ -305,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_helper_that_is_to_load_nothing_ahead_still_takes_faults() {
-        let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]), true);
+        let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]), NEXT, true);
         let t = Instant::now();
         std::thread::scope(|s| {
             let faults_only = s.spawn(|| a.take(&mut Vec::new(), FAULTS_ONLY, || 3));
@@ -326,7 +332,7 @@ mod tests {
 
     #[test]
     fn as_many_faults_as_helpers_and_one_more_are_answered_at_once() {
-        let a = Ahead::new(First::unknown(PAGE).next(vec![2]), true);
+        let a = Ahead::new(First::unknown(PAGE).next(vec![2]), NEXT, true);
         let t = Instant::now();
         (1..=4).for_each(|n| a.fault(n, t));
         let left_over = |helpers| a.left_over(helpers).map(|(addr, _)| addr);
@@ -350,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_helper_gives_its_buffer_back_once_it_has_waited_a_while() {
-        let a = Ahead::new(First::unknown(PAGE), true);
+        let a = Ahead::new(First::unknown(PAGE), NEXT, true);
         let t = Instant::now();
         std::thread::scope(|s| {
             let helper = s.spawn(|| {
@@ -374,17 +380,20 @@ mod tests {
     #[test]
     fn helpers_end_once_there_is_nothing_to_load_ahead_and_never_will_be() {
         let known = First::unknown(PAGE).next(vec![2, 3]);
-        let a = Ahead::new(known.clone(), false);
+        let a = Ahead::new(known.clone(), NEXT, false);
         assert_eq!(
             [take(&a), take(&a), take(&a)],
             [Some(Next::Load(2)), Some(Next::Load(3)), None]
         );
         // One that is to load no more, whoever does the rest.
-        let a = Ahead::new(known, false);
+        let a = Ahead::new(known, NEXT, false);
         assert_eq!(a.take(&mut Vec::new(), FAULTS_ONLY, || 3), None);
 
+        // Nothing yet, nor will the guest bring any.
+        assert_eq!(take(&Ahead::new(First::unknown(PAGE), 0, false)), None);
+
         // Nothing yet, but whatever the guest asks for next brings more, until it answers.
-        let a = Ahead::new(First::unknown(PAGE), false);
+        let a = Ahead::new(First::unknown(PAGE), NEXT, false);
         std::thread::scope(|s| {
             let helper = s.spawn(|| [take(&a), take(&a), take(&a)]);
             wait_until(|| a.free() == 1);
@@ -399,7 +408,7 @@ mod tests {
 
     #[test]
     fn a_few_helpers_stay_for_the_faults_of_a_guest_that_answered() {
-        let a = Ahead::new(First::unknown(PAGE).next(vec![2]), true);
+        let a = Ahead::new(First::unknown(PAGE).next(vec![2]), NEXT, true);
         let help = || {
             let mut did = Vec::new();
             while let Some(next) = take(&a) {
@@ -430,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_stop_ends_it_at_once() {
-        let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]), true);
+        let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]), NEXT, true);
         assert!(!a.stopped());
         a.stop();
         assert!(a.stopped());

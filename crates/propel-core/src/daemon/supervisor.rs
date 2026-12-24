@@ -1715,8 +1715,9 @@ impl Inner {
     }
 
     /// An instance's thread: admit, restore (one retry of a KVM entry failure), record the
-    /// restore on its snapshot once it is up ([`snapshots::mark_restored`]: rm refuses the
-    /// snapshot while the instance lives), report, hold.
+    /// restore on its snapshot once it is up ([`snapshots::mark_restored`], and for the first one what it
+    /// asked for first, [`snapshots::keep_first`]: rm refuses the snapshot while the instance lives),
+    /// report, hold.
     fn instance_main(self: Arc<Self>, s: Start) {
         let Start {
             mut spec,
@@ -1775,6 +1776,9 @@ impl Inner {
             }
             // Recorded before anyone hears it is up: an inspect right after sees it.
             snapshots::mark_restored(&self.cfg.store, &spec.snapshot);
+            if let Some(first) = live.first() {
+                snapshots::keep_first(&self.cfg.store, &spec.snapshot, first);
+            }
             report.send(Ok(live.record().instance.clone()));
             // Its slot is its own now: a reset's reservation has done its job.
             drop(reserved);

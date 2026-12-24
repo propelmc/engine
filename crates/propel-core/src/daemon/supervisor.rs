@@ -424,8 +424,9 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
         to: &StagingDir,
         bytes: u64,
         room: Option<snapshots::hot::Hold>,
+        becomes_hot: bool,
     ) -> snapshots::hot::Staging {
-        self.0.hot_env().stage_ahead(to, bytes, room)
+        self.0.hot_env().stage_ahead(to, bytes, room, becomes_hot)
     }
     fn room(&self, parts: &[u64], what: instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
         self.0

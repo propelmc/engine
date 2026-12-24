@@ -1690,13 +1690,15 @@ fn room_left(allocated: Result<bool>, room: Option<Hold>) -> Result<Option<Hold>
 }
 
 impl Staging {
-    /// [`preallocate`]s the file and [`prepare`]s it, on a thread of its own, `room` held for it until it
-    /// is allocated.
-    pub fn start(path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
+    /// [`preallocate`]s the file on a thread of its own, `room` held for it until it is allocated, and
+    /// [`prepare`]s it if it `becomes_hot`.
+    pub fn start(path: &Path, bytes: u64, room: Option<Hold>, becomes_hot: bool) -> Staging {
         let path = path.to_path_buf();
         Staging(Some(StagingWork::Running(std::thread::spawn(move || {
             let left = room_left(preallocate(&path, bytes), room)?;
-            prepare(&path);
+            if becomes_hot {
+                prepare(&path);
+            }
             Ok(left)
         }))))
     }
@@ -1766,8 +1768,10 @@ pub trait HotEnv {
         let _ = to;
     }
     /// Both while the caller goes on: 2 GiB of 2 MiB pages take the kernel over a
-    /// second when it has to compact memory for them. `room` is what was held for the file.
-    fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>) -> Staging {
+    /// second when it has to compact memory for them. `room` is what was held for the file. One that
+    /// doesn't become a hot file (`becomes_hot`) isn't [`HotEnv::prepare`]d: no server ever maps it.
+    fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>, becomes_hot: bool) -> Staging {
+        let _ = becomes_hot;
         Staging::over(self.stage(to, bytes), room)
     }
     /// Holds RAM for `what` (a build's 4 KiB boot and its tmpfs staging copy) against every other
@@ -2032,8 +2036,8 @@ impl HotEnv for SystemHot {
             prepare(&to.mem());
         }
     }
-    fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>) -> Staging {
-        Staging::start(&to.mem(), bytes, room)
+    fn stage_ahead(&self, to: &StagingDir, bytes: u64, room: Option<Hold>, becomes_hot: bool) -> Staging {
+        Staging::start(&to.mem(), bytes, room, becomes_hot)
     }
 }
 
@@ -2328,7 +2332,7 @@ mod tests {
         // Its room is held until the file holds its memory itself (always so on Linux).
         let held = std::sync::Arc::new(());
         let room = || Some(Hold::new(0, held.clone()));
-        let left = Staging::start(&p, PAGE, room()).finish().unwrap();
+        let left = Staging::start(&p, PAGE, room(), true).finish().unwrap();
         assert!(left.is_none() || !ahead::TAKES);
         assert_eq!(
             std::sync::Arc::strong_count(&held),
@@ -2338,17 +2342,17 @@ mod tests {
         drop(left);
         // A failure is reported where it is waited for.
         let missing = d.path().join("none/mem");
-        assert!(Staging::start(&missing, PAGE, room()).finish().is_err());
+        assert!(Staging::start(&missing, PAGE, room(), true).finish().is_err());
         assert_eq!(std::sync::Arc::strong_count(&held), 1);
         // A build that fails meanwhile: nothing is written once the drop is over.
         let dir = d.path().join("op");
         std::fs::create_dir(&dir).unwrap();
-        drop(Staging::start(&dir.join("mem"), PAGE, None));
+        drop(Staging::start(&dir.join("mem"), PAGE, None, true));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!dir.exists());
         // Where nothing is allocated ahead, the dump needs its room still.
         let left = PlainDirs
-            .stage_ahead(&StagingDir::new(d.path()), PAGE, room())
+            .stage_ahead(&StagingDir::new(d.path()), PAGE, room(), true)
             .finish()
             .unwrap();
         assert!(left.is_some());

@@ -124,6 +124,9 @@ fn a_changed_plugin_is_loaded_into_a_base() {
         let tiers = &base.artifacts.mem.tiers;
         let is_hot = clones == CloneFrom::Hot;
         assert_eq!((tiers.hot.is_some(), tiers.disk.is_some()), (is_hot, !is_hot));
+        // Of the dumps in RAM a base's is the one that no server maps. With the hot tier on a disk none is there.
+        let dumps: &[bool] = if is_hot { &[] } else { &[true, true, false] };
+        assert_eq!(*fx.pool.becomes_hot.borrow(), dumps);
         // Its warmup line may be A's.
         let log = std::fs::read_to_string(fx.store.snapshot_dir(&base.id).join("boot.log")).unwrap();
         assert!(!log.contains("successfully created") && base.stats.contains_key("warmup_join_ms"));

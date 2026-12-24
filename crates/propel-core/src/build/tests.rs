@@ -575,6 +575,8 @@ struct Pool {
     frees: RefCell<Option<Arc<crate::daemon::gate::Gate>>>,
     /// Each staging file's size, and the holds alive once it was there ([`HotEnv::stage_ahead`]).
     staged: RefCell<Vec<(u64, u32)>>,
+    /// Whether each of them was to become a hot file.
+    becomes_hot: RefCell<Vec<bool>>,
     /// What [`HotEnv::stage`] says: allocated or not, or no room on its tmpfs (`None`).
     allocates: Cell<Option<bool>>,
 }
@@ -604,6 +606,7 @@ impl Pool {
             refuse_calls: RefCell::default(),
             frees: RefCell::default(),
             staged: RefCell::default(),
+            becomes_hot: RefCell::default(),
             allocates: Cell::new(Some(true)),
         }
     }
@@ -658,10 +661,12 @@ impl HotEnv for Pool {
         to: &crate::vm::StagingDir,
         bytes: u64,
         room: Option<snapshots::hot::Hold>,
+        becomes_hot: bool,
     ) -> snapshots::hot::Staging {
         let s = snapshots::hot::Staging::over(self.stage(to, bytes), room);
         let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
         self.staged.borrow_mut().push((bytes >> 20, held));
+        self.becomes_hot.borrow_mut().push(becomes_hot);
         s
     }
     fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {

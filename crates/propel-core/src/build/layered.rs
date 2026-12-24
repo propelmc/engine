@@ -826,7 +826,7 @@ impl Builder<'_> {
             loaded: None,
             _base: Some(held),
         };
-        Ok(self.stage_ahead(subject, mem_bytes))
+        Ok(self.stage_ahead(subject, mem_bytes, eff.keep))
     }
 
     /// Loads the plugins called `late` into the server at `vsock`, and says in `loaded` how it went.

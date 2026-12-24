@@ -1493,18 +1493,18 @@ impl Builder<'_> {
             loaded: None,
             _base: None,
         };
-        Ok(self.stage_ahead(subject, mem_bytes))
+        Ok(self.stage_ahead(subject, mem_bytes, eff.keep))
     }
 
     /// Allocates the dump's file in RAM while the server warms up and settles (the VM's RAM and this
     /// copy are held already), on the 2 MiB-page tmpfs when it is copied into hugetlbfs; one on disk is
     /// allocated since it was admitted.
-    fn stage_ahead(&self, mut s: Subject, mem_bytes: u64) -> Subject {
+    fn stage_ahead(&self, mut s: Subject, mem_bytes: u64, keep: Keep) -> Subject {
         let is_ahead =
             self.hv.backend() != propel_proto::api::BackendId::Gvisor && !s.staged.dir().is_on_disk();
         s.allocating = is_ahead.then(|| {
             self.hot_env
-                .stage_ahead(s.staged.dir(), mem_bytes, s.copy_room.take())
+                .stage_ahead(s.staged.dir(), mem_bytes, s.copy_room.take(), keep != Keep::Disk)
         });
         s
     }

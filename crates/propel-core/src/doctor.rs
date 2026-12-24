@@ -637,6 +637,8 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
 
 /// What installs the runtime assets `auto` picks.
 const SETUP: &str = "sudo propel-engine setup";
+/// What installs those of Propel's own VMs on a Mac.
+pub const NATIVE_SETUP: &str = "propel-engine setup --backend hvf";
 
 /// The runtime assets' check; `setup` is the command that installs them.
 fn assets_check(assets: &AssetsStatus, setup: &str) -> Check {
@@ -762,6 +764,127 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
         root: false,
     };
     DoctorReport {
+        macos: Some(m.clone()),
+        ..DoctorReport::new(host, checks)
+    }
+}
+
+/// What Propel's own VMs need of a Mac itself: `serve` refuses one without ([`require_native`]).
+/// `vms`: [`crate::macos::hypervisor`].
+fn native_requirements(m: &MacFacts, vms: bool) -> [Check; 3] {
+    let chip = m.chip.as_deref().unwrap_or("unknown CPU");
+    let apple = m.chip.as_deref().and_then(macos::apple_chip_generation);
+    let chip = match apple {
+        Some(_) => check("apple_silicon", "Apple silicon", Status::Pass, chip.to_owned()),
+        None => check(
+            "apple_silicon",
+            "Apple silicon",
+            Status::Fail,
+            format!("{chip}: Propel on macOS needs Apple silicon"),
+        )
+        .fix("use a Linux host with KVM"),
+    };
+    let version = m.macos_version.as_deref();
+    let system = match version.and_then(macos::parse_version) {
+        Some(v) if v >= macos::MIN_MACOS => check(
+            "macos",
+            "macOS",
+            Status::Pass,
+            version.unwrap_or_default().to_owned(),
+        ),
+        _ => check(
+            "macos",
+            "macOS",
+            Status::Fail,
+            format!(
+                "macOS {}: Propel needs macOS {} or later",
+                version.unwrap_or("of an unknown version"),
+                macos::MIN_MACOS.0
+            ),
+        )
+        .fix("update macOS (System Settings → General → Software Update)"),
+    };
+    let hypervisor = if vms {
+        check(
+            "hypervisor",
+            "Virtual machines",
+            Status::Pass,
+            "Propel's own microVMs (Hypervisor.framework)",
+        )
+    } else {
+        check(
+            "hypervisor",
+            "Virtual machines",
+            Status::Fail,
+            "this Mac runs no virtual machines (is it one itself?)",
+        )
+        .fix("run Propel on the Mac that hosts it")
+    };
+    [chip, system, hypervisor]
+}
+
+/// Refuses a Mac on which Propel's own VMs can't run ([`crate::macos::hypervisor`]: `vms`).
+pub fn require_native(m: &MacFacts, vms: bool) -> crate::Result<()> {
+    let missing = native_requirements(m, vms)
+        .into_iter()
+        .find(|c| c.status == Status::Fail);
+    match missing {
+        None => Ok(()),
+        Some(c) => Err(crate::PropelError::EnvUnsupported {
+            message: c.summary,
+            remedy: c.fix,
+        }),
+    }
+}
+
+/// What a server or two take of the disk.
+const SERVERS_DISK: u64 = 4 << 30;
+
+/// What Propel's own VMs need of a Mac ([`native_requirements`]), and what they have here: where
+/// `mke2fs` is, the disk of the daemon's home, its runtime assets. The CLI adds the daemon's own row.
+pub fn macos_native_report(
+    m: &MacFacts,
+    vms: bool,
+    mke2fs: Option<&std::path::Path>,
+    disk: Option<crate::snapshots::hot::FsSpace>,
+    assets: AssetsStatus,
+) -> DoctorReport {
+    let mut checks = Vec::from(native_requirements(m, vms));
+    checks.push(match mke2fs {
+        Some(p) => check("e2fsprogs", "e2fsprogs", Status::Pass, "installed").detail(p.display().to_string()),
+        None => check(
+            "e2fsprogs",
+            "e2fsprogs",
+            Status::Fail,
+            "not installed: servers' disks are made with it",
+        )
+        .fix(crate::tool::E2FSPROGS_FIX),
+    });
+    if let Some(s) = disk {
+        // With less, a server's saved memory is dropped to make room before long.
+        let kept_free = crate::daemon::keeper::Limits::of_disk(s.total).reserve;
+        let (status, what) = if s.free < kept_free + SERVERS_DISK {
+            (Status::Warn, ": little for servers, whose memory is kept on disk")
+        } else {
+            (Status::Pass, "")
+        };
+        let gib = s.free >> 30;
+        checks.push(check("disk", "Disk", status, format!("{gib} GiB free{what}")));
+    }
+    checks.push(assets_check(&assets, NATIVE_SETUP));
+    let host = DoctorHost {
+        os: Os::Macos,
+        arch: std::env::consts::ARCH.into(),
+        kernel: None,
+        cpu: m.chip.clone(),
+        env: None,
+        evidence: None,
+        hyperv_remote_tlb_flush: None,
+        root: false,
+    };
+    DoctorReport {
+        backend: Some(propel_proto::api::BackendId::Hvf),
+        assets: Some(assets),
         macos: Some(m.clone()),
         ..DoctorReport::new(host, checks)
     }

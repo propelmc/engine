@@ -1,9 +1,8 @@
 //! `propel-engine serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a
 //! [`Backend`]; [`listen`] opens its listeners (the Unix socket, the token-authenticated localhost
 //! TCP port, systemd socket activation) and runs it until SIGTERM/SIGINT or idle exit; [`gate`]
-//! orders admissions FIFO; [`keeper`] keeps the daemon's cache out of the host's way. The Linux
-//! backend — the supervisor that owns every instance — lives in `supervisor` (Linux only);
-//! [`fake`] is an in-memory backend for client tests.
+//! orders admissions FIFO; [`keeper`] keeps the daemon's cache out of the host's way. The backend —
+//! the supervisor that owns every instance — lives in `supervisor` (Linux and macOS); [`fake`] is an in-memory backend for client tests.
 
 pub mod convert;
 pub mod disk;
@@ -20,7 +19,7 @@ pub mod sweep;
 #[cfg(any(test, feature = "testkit"))]
 pub mod fake;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod supervisor;
 
 use crate::Result;
@@ -248,7 +247,7 @@ mod tests {
         fake.state().backend = BackendId::Gvisor;
         let gv = fake.health().features;
         assert!(
-            gv.is_sorted() && gv.len() == propel_proto::api::features::ALL_BACKENDS.len(),
+            gv.is_sorted() && gv.len() > propel_proto::api::features::ALL_BACKENDS.len(),
             "{gv:?}"
         );
         for f in [

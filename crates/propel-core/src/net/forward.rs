@@ -385,6 +385,18 @@ impl std::fmt::Debug for Forwarder {
     }
 }
 
+/// Whether connections to `at` reach a server that listens on every address. On Linux a second listener
+/// there is refused; macOS lets it take that server's local connections, without a word to either.
+fn served_by_another(at: SocketAddrV4) -> bool {
+    cfg!(target_os = "macos")
+        && at.port() != 0
+        && match TcpStream::connect_timeout(&at.into(), Duration::from_millis(250)) {
+            Ok(_) => true,
+            // Its backlog is full.
+            Err(e) => e.kind() == io::ErrorKind::TimedOut,
+        }
+}
+
 impl std::ops::Deref for Forwarder {
     type Target = GateHandle;
 
@@ -408,8 +420,13 @@ impl Forwarder {
     pub fn bind_with(ip: Ipv4Addr, ports: &[u16], opts: Options) -> io::Result<Forwarder> {
         let mut listeners = Vec::new();
         for &p in ports {
-            let l = TcpListener::bind(SocketAddrV4::new(ip, p))
-                .map_err(|e| io::Error::new(e.kind(), format!("bind {ip}:{p}: {e}")))?;
+            let at = SocketAddrV4::new(ip, p);
+            let l = if served_by_another(at) {
+                Err(io::ErrorKind::AddrInUse.into())
+            } else {
+                TcpListener::bind(at)
+            };
+            let l = l.map_err(|e| io::Error::new(e.kind(), format!("bind {at}: {e}")))?;
             l.set_nonblocking(true)?;
             listeners.push(l);
         }

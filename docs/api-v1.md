@@ -112,6 +112,8 @@ or the token file can't be read or written, the daemon exits before serving any 
   signal) then runs `systemctl poweroff --no-block`: the macOS Lima VM sleeps this way after
   15 minutes unused, so HTTP clients there see the API go away until a `propel-engine` command (or
   `propel-engine vm start`) wakes it, or `propel-engine vm config --idle-timeout off` keeps it up.
+  A daemon that ends unused removes the socket it bound before it stops answering: a client either gets
+  its answer or finds no daemon.
 - At start, the daemon pre-warms one snapshot in the background: of those a re-warm can serve
   (not a hibernate snapshot, its disk tier ready), the one last used (its `last_restored_at`, else
   its `created_at`), if its hot tier is missing (after a reboot or a restart), and only if that hot
@@ -143,9 +145,29 @@ needs the room, when a removal or prune you ask for drops a hot tier, or on a ho
 memory (half the limits above). The log says `evicted the idle hot tier of ID (N MiB): WHY`, and the
 snapshot's `hot_state` is `none`. With `--hugepages static` the pool is set aside for Propel, so hot tiers in it stay.
 
-### macOS (Lima)
+On the [`hvf` backend](#backends) a hot tier is a file on disk. It takes no RAM that macOS can't have
+back, so it goes only when no server has run from it for 3 days, while the disk is nearly full (less
+than a fiftieth of it free, at least 2 GiB, at most 10 GiB; the longest unused first), or with `cool`; a
+daemon that stops leaves it for the next one.
 
-On macOS, the daemon runs inside the Lima VM `propel-vm`. The Lima template forwards both listeners:
+There a build, a checkpoint and a hibernate take the disk space of the whole memory before anyone is
+touched, and hand back what the memory doesn't fill. On a disk short of it, idle hot tiers go as above;
+if that isn't enough, the request is `503 capacity_exhausted` and the server runs on. `need` is a quarter
+more than the memory: APFS never gives all that is free.
+
+### macOS
+
+A Mac runs the daemon in one of two ways. After `propel-engine setup --backend hvf` it runs on the Mac
+itself, as its user (`sudo` is refused with `env_unsupported`): the socket is
+`~/.propel/run/propel.sock`, and a port's `direct` address is on `127.0.0.1` too. Nothing keeps that
+daemon running: `propel-engine connect` (or any command) starts it, and it ends after 10 minutes with no
+request and nothing running. It has no TCP listener, so no token either. A `propel-engine serve` you run
+yourself has both, as on Linux: `127.0.0.1:7171`, or what `--http` says, with the token in
+`~/.propel/api-token`. There is one daemon for each home, whatever it listens on: a second one is
+`in_use`. The run directory's path may have 55 bytes, because of the sockets in it: with a deeper
+`PROPEL_HOME`, set `PROPEL_RUN_DIR` to a short one too, for every command.
+
+After a plain `propel-engine setup`, it runs inside the Lima VM `propel-vm`. The Lima template forwards both listeners:
 
 | in the VM | on the Mac |
 |---|---|
@@ -154,7 +176,7 @@ On macOS, the daemon runs inside the Lima VM `propel-vm`. The Lima template forw
 | `/var/lib/propel/api-token` | mirrored to `~/.propel/api-token` (`0600`) by `propel-engine setup`, each daemon upgrade and each `propel-engine connect` (not `--no-start`) |
 
 A port's `direct` address (`10.201.<slot>.2:<port>`) is inside the VM, so it can't be reached from
-macOS. The CLI drops these addresses when it uses the bridge. Other HTTP clients should use `host`.
+the Mac. The CLI drops these addresses when it uses the bridge. Other HTTP clients should use `host`.
 
 ### curl examples
 
@@ -163,7 +185,7 @@ macOS. The CLI drops these addresses when it uses the bridge. Other HTTP clients
 curl --unix-socket /run/propel/propel.sock http://propel/v1/health
 
 # TCP listener with the bearer token (readable by the propel group).
-TOKEN=$(cat /var/lib/propel/api-token)          # macOS: ~/.propel/api-token
+TOKEN=$(cat /var/lib/propel/api-token)          # macOS with Lima: ~/.propel/api-token
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7171/v1/health
 
 # Spawn one instance of the snapshot named lp-demo.
@@ -341,7 +363,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -363,7 +385,7 @@ Notes on where codes come from:
 
 - `daemon_unreachable` is mostly produced by the client, when it can't connect. The daemon itself
   returns it while it shuts down.
-- `version_mismatch` is produced by the client: the macOS bridge's build-id handshake. The daemon
+- `version_mismatch` is produced by the client: the build-id handshake of the macOS and Windows clients. The daemon
   returns it only when a guest speaks another control protocol.
 - `unauthorized` comes only from the TCP listener.
 - `snapshot_stale` is returned for every ineligible snapshot (an expired one included), unless one of
@@ -392,7 +414,7 @@ store is shared, it leaves them to the next prune and still succeeds).
 ## Backends
 
 The daemon runs every VM on one backend, chosen once at start (`propel-engine serve --backend
-auto|firecracker|gvisor`, `PROPEL_BACKEND`) and reported as `backend` in [Health](#health), in
+auto|firecracker|gvisor|hvf`, `PROPEL_BACKEND`) and reported as `backend` in [Health](#health), in
 `propel-engine doctor --json` and on every [Instance](#instance):
 
 - **`firecracker`** — Firecracker microVMs on KVM. `auto` picks it wherever `/dev/kvm` works;
@@ -403,6 +425,24 @@ auto|firecracker|gvisor`, `PROPEL_BACKEND`) and reported as `backend` in [Health
   `propel.service`). `doctor` and `serve` say `no KVM: gVisor (no page sharing, ~1.5 GiB per
   Paper instance)`. With neither, `serve` exits `env_unsupported`. `propel-engine doctor --backend
   gvisor` checks gVisor on a host with KVM (plain `doctor` checks what `auto` picks there).
+- **`hvf`** — microVMs of Propel's own on macOS (Apple's Hypervisor.framework, Apple silicon): what a
+  daemon that runs on the Mac itself uses, set up with `propel-engine setup --backend hvf`. From then on
+  `auto` means it on that Mac, until `propel-engine uninstall`. On Linux it is `env_unsupported`.
+
+On `hvf`:
+
+- the guest is the one Firecracker runs, with the same kernel; each VM is a process of its own, and its
+  network is that process: it has no address of its own on the Mac;
+- `memory_backing` is `"file-4k"`: every restore maps the snapshot's memory file copy-on-write, so clones
+  share what they only read. The hot tier is that file (its `kind` is `"disk"`), there is no
+  huge page pool (Health's `hugepages` stays at 0), and no request waits or is refused for lack of RAM:
+  `--max-instances` is the only limit;
+- a server costs the memory it uses, not what it may use, so its JVM starts with a small heap and gives
+  back what it no longer needs; a recipe's `java.args` come after those options and win;
+- a snapshot's `fingerprint.vmm.name` is `"propel-vm-host"`: snapshots of the other backends are
+  ineligible here, and the other way round;
+- not there yet, `env_unsupported` (exit 8): [network groups](#network-groups) and remote tiers. A
+  checkpoint always writes its own hot tier (no `instances.checkpoint_lean`).
 
 On gVisor:
 
@@ -445,26 +485,26 @@ On gVisor:
 of trying a route and parsing the refusal. A daemon that predates the field sends none (read it
 as an empty list).
 
-| feature | what it means | `firecracker` | `gvisor` |
-|---|---|---|---|
-| `blobs` | `HEAD` / `GET` / `POST /v1/blobs` | yes | yes |
-| `guest.renew_entropy` | every restore renews the guest kernel's and the JVM's random state | yes | yes |
-| `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`) | yes | no |
-| `instances.checkpoint_lean` | on a host with 2 MiB pages, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no |
-| `instances.clock_from` | `clock_from` on `POST /v1/instances`: a guest that goes on from the snapshot's own time | yes | no |
-| `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no |
-| `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes |
-| `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes |
-| `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes |
-| `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes |
-| `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes |
-| `snapshots.fail_on_log` | `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work | yes | yes |
-| `snapshots.prune_grace` | `grace_s` on `POST /v1/snapshots/prune`: unreferenced files changed (uploaded, asked for) within the grace are kept, so a [prune can run beside other work](#a-prune-beside-other-work) | yes | yes |
-| `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no |
-| `snapshots.wait_capacity` | `wait_capacity_ms` on `POST /v1/snapshots`: a build [waits for room](#waiting-for-room) | yes | yes |
-| `volumes` | volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and [wake on join](#wake-on-join); listing and deleting volumes works on every backend | yes | no |
+| feature | what it means | `firecracker` | `gvisor` | `hvf` |
+|---|---|---|---|---|
+| `blobs` | `HEAD` / `GET` / `POST /v1/blobs` | yes | yes | yes |
+| `guest.renew_entropy` | every restore renews the guest kernel's and the JVM's random state | yes | yes | yes |
+| `instances.checkpoint` | `POST /v1/instances/{id}/checkpoint` (`propel-engine snap`) | yes | no | yes |
+| `instances.checkpoint_lean` | on a host with 2 MiB pages, a checkpoint short of memory stages on disk, or takes over its parent snapshot's hot tier, before it is refused; every answer says what it took ([`memory`](#post-v1instancesidcheckpoint)) | yes | no | no |
+| `instances.clock_from` | `clock_from` on `POST /v1/instances`: a guest that goes on from the snapshot's own time | yes | no | yes |
+| `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no | yes |
+| `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
+| `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes | yes |
+| `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | no |
+| `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
+| `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |
+| `snapshots.fail_on_log` | `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work | yes | yes | yes |
+| `snapshots.prune_grace` | `grace_s` on `POST /v1/snapshots/prune`: unreferenced files changed (uploaded, asked for) within the grace are kept, so a [prune can run beside other work](#a-prune-beside-other-work) | yes | yes | yes |
+| `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no | no |
+| `snapshots.wait_capacity` | `wait_capacity_ms` on `POST /v1/snapshots`: a build [waits for room](#waiting-for-room) | yes | yes | yes |
+| `volumes` | volumes made and used (`POST /v1/volumes`, a spawn's volume), hibernate, wake and [wake on join](#wake-on-join); listing and deleting volumes works on every backend | yes | no | yes |
 
-What gVisor lacks is exactly what a gVisor daemon refuses with `env_unsupported`: the daemon
+What a backend lacks is exactly what its daemon refuses with `env_unsupported`: the daemon
 checks each request against this same list.
 
 A feature is what the backend can do, not whether it is configured: `snapshots.remote` says the
@@ -492,10 +532,10 @@ stderr, and a failure is the [error body](#error-body) on stderr with its exit c
 |---|---|
 | `propel-engine connect --json [--no-start]` | where to reach the daemon (below) |
 | `propel-engine uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
-| `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), or the VM with this build's daemon (macOS, Windows). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
+| `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), the VM with this build's daemon (macOS, Windows), or with `--backend hvf` the runtime of [Propel's own VMs](#backends) (macOS; no `system` in the answer, as nothing of the system is touched; run again, plain `setup` keeps to it). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
 | `propel-engine doctor --json` | the host's readiness report |
 | `propel-engine version --json` | this binary's version, build id and embedded digests |
-| `propel-engine vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS, Windows) |
+| `propel-engine vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS with Lima, Windows) |
 
 The binary is `propel-engine` (it was `propel` before the front door CLI took that name). It runs
 no plugins or modules: an unknown subcommand is a usage error (exit 2, `invalid_argument`).
@@ -567,7 +607,10 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   ActiveState --value propel.service`) and reports `inactive`, `failed` or `deactivating` as
   `running: false` without connecting (any other answer, `activating` included, or a `systemctl` that can't be
   asked, and it asks the daemon). A socket nothing listens on is `running: false` too.
-- **macOS and Windows.** The endpoint is the token-authenticated TCP API the VM forwards
+- **macOS without a VM** (`setup --backend hvf`). The endpoint is the daemon's socket
+  (`$PROPEL_HOME/run/propel.sock`, as `unix:` and its absolute path) and `token_file` is `null`. `connect` starts the daemon, and
+  replaces an idle one of another build; with `--no-start` neither, and none is `running: false`.
+- **macOS (Lima) and Windows.** The endpoint is the token-authenticated TCP API the VM forwards
   (`http://127.0.0.1:7171`) and `token_file` its mirrored token (`~/.propel/api-token`,
   `%LOCALAPPDATA%\propel\api-token`, owner-only). `connect` starts a sleeping VM (progress lines
   on stderr), upgrades an idle daemon of another build, and mirrors the token again, so a client
@@ -606,7 +649,14 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
   `/proc/self/mountinfo` can't be read (mounts are matched by the directory's path and its
   resolved one). Not root: `env_unsupported` (exit 8). Without `--purge`, the human output says
   the data was kept when `/var/lib/propel` exists.
-- **macOS and Windows**: the VM (`propel-vm`, the `propel` distro) holds every snapshot, image
+- **macOS without a VM** (`setup --backend hvf`): refused with `in_use` (exit 2, hint `propel-engine
+  uninstall --force`) while the daemon is busy; else the daemon is stopped, and once it has saved its
+  worlds and is gone, the runtime and the run directory go (not one that `PROPEL_RUN_DIR` names), and
+  with `--purge` the snapshots, images and volumes too. Without it they stay, and a later
+  `propel-engine uninstall --purge` still removes them. A Lima VM of an earlier setup stays without
+  `--purge`, and is what the next command uses; with it, that VM goes in the same run, as below.
+  Whatever refuses to let one of the two go does so before anything of either is removed.
+- **macOS (Lima) and Windows**: the VM (`propel-vm`, the `propel` distro) holds every snapshot, image
   and volume, so an existing one is deleted only with `--purge`: without it, `invalid_argument`
   (exit 2, hint `propel-engine uninstall --purge`). It is refused with `in_use` (exit 2) while its
   daemon is busy (asked even when the VM isn't listed as running), and with `daemon_unreachable`
@@ -630,7 +680,8 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
 }
 ```
 
-`vm` is `{name, deleted}` on macOS and Windows (`deleted: false` when there was no VM), `units`
+`vm` is `{name, deleted}` on macOS and Windows (`deleted: false` when there was no VM; `null` for a Mac
+set up without one, unless an earlier setup's VM went too), `units`
 the systemd units stopped and removed (Linux), `removed` every file and directory removed, and
 `purged` what `--purge` removed (the daemon's directories on Linux, the bridge's state
 elsewhere).
@@ -848,10 +899,11 @@ against RAM just before it boots, after the resolve, the downloads and the packi
 beside other requests. Short of room, idle hot tiers are evicted first, as for a spawn. If that is
 not enough for the staging copy, it goes to the store's disk, as a checkpoint's
 [`disk`](#a-checkpoints-memory) staging does: with the same 512 MiB left free, and only on a host
-with 2 MiB pages (elsewhere the copy becomes the hot tier, which is RAM). The VM alone then needs RAM: 2576 MiB for a 2 GiB guest, with the 512 MiB kept free for the host, rather
-than 4624. The build is then slower by what the disk needs to write and read the memory, and one
-`progress` line says so. The snapshot's `stats.staging` says which it was, `"ram"` or `"disk"`. If
-even that is not enough:
+with 2 MiB pages (elsewhere the copy becomes the hot tier, which is RAM). The VM alone then needs
+RAM: 2576 MiB for a 2 GiB guest, with the 512 MiB kept free for the host, rather than 4624. The
+build is then slower by what the disk needs to write and read the memory, and one `progress` line
+says so. The snapshot's `stats.staging` says which it was, `"ram"` or `"disk"` (on macOS itself
+always the latter, where the hot tiers are). If even that is not enough:
 
 - with `wait_capacity_ms: 0`, the build fails at once with `capacity_exhausted` (a `503`, or a
   stream's `error` line), its `details` the shortfall (`resource` starts with `build RAM`, `unit`
@@ -1099,7 +1151,7 @@ a use.
 |---|---|---|
 | `id` | string | |
 | `rehydrated` | bool | `false` when the hot tier was already present, so `warm` only verified |
-| `hot` | `{kind, path}` | `kind` is `hugetlbfs` or `tmpfs` |
+| `hot` | `{kind, path}` | `kind` is `hugetlbfs`, `tmpfs` or `disk` |
 | `verified_chunks` | integer | disk-tier chunks read and verified (0 without a disk tier) |
 | `timings_ms` | object | `verify`, plus `verify_chunks` (already hot) or `warm` (rehydrated) |
 
@@ -1472,7 +1524,9 @@ idle hot tiers of other snapshots are evicted for it.
   that disk free, and needs a filesystem that can allocate space ahead (ext4 and XFS can).
 
 On a host without 2 MiB pages the hot tier is RAM, which the staging copy becomes: it is always
-`fresh` + `ram`, for `mem` + 16 MiB of RAM in all.
+`fresh` + `ram`, for `mem` + 16 MiB of RAM in all. On macOS itself it is a file on the store's disk,
+which the copy becomes: always `fresh` + `disk`, at the speed of the fast path and for no RAM of its
+own.
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
 stop), the instance stays `ready`, its slot's held connections are let in and a hot tier it took
@@ -1711,7 +1765,8 @@ gateway back on its slot (reconcile). At most `--max-asleep` (default 64, up to 
 up at once, on slots beyond `--max-instances`: a running instance never waits for an asleep one's
 slot, and an instance asleep past the cap has none (`wake.gateway` absent) until its next sleep.
 Asleep instances are not work: they don't keep `--idle-exit` from exiting (on macOS the Lima VM
-then stops, and with it the gateways; the next `propel-engine` command starts it again).
+then stops, and with it the gateways; the next `propel-engine` command starts it again; a daemon
+on the Mac itself ends likewise).
 
 **`WakePolicy`** (strict in `CreateInstanceRequest.wake` and `PUT /v1/instances/{id}/wake`; an Instance's `wake.policy` is read leniently, so a later version's fields don't break a client):
 
@@ -1847,12 +1902,12 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `owner` | string, optional | the spawn's `owner` |
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
-| `backend` | `"firecracker"` \| `"gvisor"` | the daemon's [backend](#backends) |
+| `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the daemon's [backend](#backends). Open vocabulary |
 | `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | decided once, at daemon start (`memfd`: the [gVisor backend](#backends)) |
 | `ports` | `[Port]` | empty until the restore's clock step |
 | `clock` | object, optional | present after the clock step |
 | `timings_ms` | object | each field optional |
-| `pid` | integer \| null | the Firecracker process (`runsc` on gVisor) |
+| `pid` | integer \| null | the VM's process (Firecracker, `runsc` on gVisor, `propel-engine vm-host` on `hvf`) |
 | `created_at` | string | RFC 3339 UTC, nanoseconds. A [checkpoint](#post-v1instancesidcheckpoint)'s successor keeps its predecessor's (the same server carries on); a reset's is new |
 | `error` | error object, optional | present on `failed` and `crashed` |
 | `log_offset` | integer, optional | the Paper log offset at the snapshot point. Every line from here was logged after the restore |
@@ -1870,7 +1925,7 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `proto` | `"tcp"` (`"udp"` is reserved). Open vocabulary: clients must accept unknown values |
 | `role` | `"game"` on the first port (the Minecraft port), absent on the others. Open vocabulary |
 | `host` | `127.0.0.1:<port>`: the daemon's forwarder, on a block of `--port-base` + 20 × slot. Pre-bound per slot: connections made while the instance is `starting` wait until it is ready |
-| `direct` | `10.201.<slot>.2:<port>`: the guest itself, routable on the daemon's host only (inside the Lima VM on macOS) |
+| `direct` | `10.201.<slot>.2:<port>`: the guest itself, routable on the daemon's host only (inside the Lima VM on macOS). On [`hvf`](#backends) `127.0.0.1:<port>`, a free port of the Mac |
 
 #### Instance states
 
@@ -2145,14 +2200,14 @@ matched.
 | `version` | string | |
 | `build_id` | string | compare with `propel-engine version --json` |
 | `api` | integer | `1` |
-| `backend` | `"firecracker"` \| `"gvisor"` | the [backend](#backends) every VM runs on, decided at startup |
+| `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the [backend](#backends) every VM runs on, decided at startup. Open vocabulary |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
 | `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |
 | `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |
-| `assets` | `{provider, assets_hash, firecracker?, gvisor?}` | the installed runtime: the Firecracker version, or on gVisor the runsc release |
+| `assets` | `{provider, assets_hash, firecracker?, gvisor?}` | the installed runtime: the Firecracker version, on gVisor the runsc release, on `hvf` neither (the VMs are this binary's) |
 | `pid` | integer, optional | the daemon's pid |
 | `max_instances` | integer, optional | the concurrency cap |
 | `max_asleep` | integer, optional | the most wake-on-join gateways at once (`--max-asleep`) |

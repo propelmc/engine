@@ -36,8 +36,8 @@ use propel_proto::guest::{self, GUEST_GATEWAY, GUEST_IP, GUEST_MAC, GUEST_PREFIX
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-pub mod linux;
+#[cfg(unix)]
+pub mod host;
 
 /// What `doctor` and `serve` say about the backend.
 pub const SUMMARY: &str = "no KVM: gVisor (no page sharing, ~1.5 GiB per Paper instance)";
@@ -445,6 +445,38 @@ pub fn inner_netns_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<St
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// What a gVisor boot runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GvisorBoot {
+    pub runsc: PathBuf,
+    /// The read-only root: a server image's root (run mode), or the bare rootfs (a bake).
+    pub root: PathBuf,
+    /// A bake's unpacked server dir, mounted read-write at `/srv/server`.
+    pub server_bind: Option<PathBuf>,
+    pub run_mib: u32,
+    pub tmp_mib: u32,
+}
+
+impl GvisorBoot {
+    /// The sandbox that boots `cfg` at `p`.
+    #[cfg(unix)]
+    pub fn sandbox(&self, p: &crate::vmm::Place<'_>, cfg: &crate::fc::config::BootConfig) -> SandboxSpec {
+        SandboxSpec {
+            id: p.id.to_owned(),
+            dir: p.dir.to_path_buf(),
+            root: self.root.clone(),
+            server_bind: self.server_bind.clone(),
+            mode: cfg.mode,
+            vcpus: cfg.vcpus,
+            mem_mib: cfg.mem_mib,
+            run_mib: self.run_mib,
+            tmp_mib: self.tmp_mib,
+            slot: p.slot.n,
+            cgroup: None,
+        }
+    }
 }
 
 #[cfg(test)]

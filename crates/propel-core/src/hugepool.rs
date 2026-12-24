@@ -468,6 +468,12 @@ impl PoolSys for Pool {
         self.fixed
     }
     fn mem_available(&self) -> Option<u64> {
+        // macOS compresses and swaps what doesn't fit, and ends nothing for it: no request waits
+        // for RAM there, as no other program does.
+        const ALWAYS_ENOUGH: u64 = 1 << 60;
+        if cfg!(target_os = "macos") {
+            return Some(ALWAYS_ENOUGH);
+        }
         let text = std::fs::read_to_string(self.meminfo.as_ref()?).ok()?;
         crate::instance::mem_available(&text)
     }
@@ -1192,6 +1198,13 @@ mod tests {
     #[test]
     fn the_hosts_mem_available_comes_from_meminfo() {
         let (d, mut p) = fake(0, 0, 0);
+        if cfg!(target_os = "macos") {
+            assert!(
+                PoolSys::mem_available(&p) > Some(1 << 50),
+                "no request waits for RAM"
+            );
+            return;
+        }
         assert_eq!(PoolSys::mem_available(&p), None);
         let mi = d.path().join("meminfo");
         std::fs::write(&mi, "MemTotal: 8000000 kB\nMemAvailable: 4096 kB\n").unwrap();

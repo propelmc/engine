@@ -35,6 +35,9 @@ futures-util.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+propel-vmhost.workspace = true
+
 [build-dependencies]
 sha2.workspace = true
 hex.workspace = true

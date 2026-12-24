@@ -27,7 +27,7 @@ fn image_sizes_and_mke2fs_call() {
     assert_eq!(image_mib((1 << 20) + 1, GuestMode::Run), 66);
     assert_eq!(image_mib(100 << 20, GuestMode::Bake), 2148);
     assert_eq!(
-        mke2fs_args(Path::new("/s"), Path::new("/i.ext4"), 66).join(" "),
+        crate::tool::mke2fs_args(&mke2fs_options(), Path::new("/s"), Path::new("/i.ext4"), 66).join(" "),
         "-q -F -t ext4 -L propel-server -m 0 -E root_owner=0:0 -d /s /i.ext4 66M"
     );
 }
@@ -160,7 +160,12 @@ fn builds_a_real_image_and_fscks_it() {
     std::fs::create_dir_all(&empty).unwrap();
     let bare = d.path().join("bare.ext4");
     let mke2fs = crate::tool::e2fsprogs("mke2fs").unwrap();
-    crate::tool::run(&mke2fs, &mke2fs_args(&empty, &bare, 8), &[0]).unwrap();
+    crate::tool::run(
+        &mke2fs,
+        &crate::tool::mke2fs_args(&mke2fs_options(), &empty, &bare, 8),
+        &[0],
+    )
+    .unwrap();
     let e = read_launch(&bare).unwrap_err();
     assert!(e.to_string().contains("has no valid /.propel/launch.json"), "{e}");
     std::fs::write(&img, b"not ext4").unwrap();
@@ -256,6 +261,12 @@ fn retired_sockets_hide_a_kept_instance_dir() {
 fn ids_and_millisecond_rounding() {
     let id = debug_instance_id();
     assert!(id.starts_with(&format!("dbg-{}-", std::process::id())), "{id}");
+    assert!(is_debug_id(&id));
+    assert!(
+        !["dbg-", "dbg-1", "dbg-1-x", "dbg-x-1", "dbug-1-1"]
+            .into_iter()
+            .any(is_debug_id)
+    );
     assert_eq!(ms(Duration::from_micros(1234)), 1.234);
     assert_eq!(Timings::default().done_ms, None);
 }

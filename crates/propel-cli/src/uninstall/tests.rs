@@ -294,22 +294,21 @@ mod unix {
 
         /// A Mac with nothing of propel's on it but what `lima` made.
         fn bare(lima: impl FnOnce(&Path) -> Arc<FakeLima>) -> Mac {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::testkit::short_dir();
             let lima = lima(&lima_socket(dir.path()));
             let b = bridge(dir.path(), lima.clone(), "b1");
             Mac { dir, lima, b }
         }
 
+        fn ctx(&self) -> Ctx {
+            Ctx {
+                bridge: Some(Arc::new(self.b.clone())),
+                ..Ctx::for_tests(self.dir.path())
+            }
+        }
+
         fn run(&self, args: &[&str]) -> Run {
-            uninstall(
-                || {
-                    Ok(Ctx {
-                        bridge: Some(Arc::new(self.b.clone())),
-                        ..Ctx::for_tests(self.dir.path())
-                    })
-                },
-                args,
-            )
+            uninstall(|| Ok(self.ctx()), args)
         }
 
         fn token(&self) -> PathBuf {
@@ -543,6 +542,177 @@ mod unix {
         assert!(m.token().exists() && m.b.lima_home.exists());
     }
 
+    /// A Mac that runs Propel by itself beside what an earlier setup left it, both in one home.
+    #[cfg(target_os = "macos")]
+    mod beside_a_vm {
+        use super::*;
+        use propel_core::assets::AssetStore;
+        use propel_proto::api::BackendId;
+
+        const WORLD: &str = "volumes/vol_01JQ7Z0000000000000000000A";
+
+        struct Both(Mac);
+
+        impl Both {
+            fn new(lima: impl FnOnce(&Path) -> Arc<FakeLima>) -> Both {
+                let b = Both(Mac::new(lima));
+                b.set_up();
+                std::fs::create_dir_all(b.home().join(WORLD)).unwrap();
+                b
+            }
+
+            /// As `setup --backend hvf` does.
+            fn set_up(&self) {
+                let runtime = AssetStore::new(self.home()).runtime;
+                std::fs::create_dir_all(runtime.join("dl")).unwrap();
+                std::fs::write(self.record(), "{}").unwrap();
+            }
+
+            fn home(&self) -> &Path {
+                self.0.dir.path()
+            }
+
+            fn record(&self) -> PathBuf {
+                AssetStore::new(self.home()).installed_lock_for(BackendId::Hvf)
+            }
+
+            /// As [`Ctx::from_env`] makes it, but that `root` may be whoever runs it.
+            fn ctx(&self, root: bool) -> Ctx {
+                Ctx {
+                    propel_home: self.home().into(),
+                    run_dir: crate::ctx::default_run(self.home()),
+                    native: crate::native::installed(self.home()),
+                    is_root: root,
+                    ..self.0.ctx()
+                }
+            }
+
+            fn run(&self, args: &[&str]) -> Run {
+                uninstall(|| Ok(self.ctx(false)), args)
+            }
+
+            /// What there is of the two: the assets, a world, the VM.
+            fn left(&self) -> (bool, bool, bool) {
+                let world = self.home().join(WORLD).is_dir();
+                (self.record().is_file(), world, self.0.lima.st().exists)
+            }
+        }
+
+        #[test]
+        fn stays_with_every_world_until_a_purge() {
+            let b = Both::new(|s| FakeLima::running(s, "b1"));
+            let r = b.run(&[]);
+            assert_eq!((r.code, b.left()), (0, (false, true, true)), "{}", r.err);
+            assert!(
+                r.out.contains("Kept the daemon's data")
+                    && r.out.contains("The Lima VM an earlier setup made stays"),
+                "{}",
+                r.out
+            );
+            assert!(b.0.token().exists(), "it is the VM's");
+            assert!(!AssetStore::new(b.home()).runtime.exists());
+            // Again: what is left is only to go with --purge, and none of it goes before that is said.
+            let r = b.run(&["--json"]);
+            assert_eq!((r.code, b.left()), (2, (false, true, true)), "{}", r.err);
+            let e = r.error().error;
+            assert!(
+                e.message
+                    .contains(&format!("but for those in {}", b.home().display())),
+                "{}",
+                e.message
+            );
+            let r = b.run(&["--purge"]);
+            assert_eq!((r.code, b.left()), (0, (false, false, false)), "{}", r.err);
+        }
+
+        #[test]
+        fn goes_with_it_in_one_purge() {
+            let b = Both::new(|s| FakeLima::running(s, "b1"));
+            let r = b.run(&["--json", "--purge"]);
+            assert_eq!((r.code, b.left()), (0, (false, false, false)), "{}", r.err);
+            let v = r.json();
+            assert_eq!(v["vm"], json!({"name": "propel-vm", "deleted": true}));
+            let home = |p: &str| json!(b.home().join(p));
+            assert_eq!(v["removed"], json!([home("runtime"), home("api-token")]));
+            assert_eq!(
+                v["purged"],
+                json!([home("volumes"), home("lima/_config"), home("lima/propel-vm")])
+            );
+            // Nothing is left that a second run would find.
+            assert_eq!(
+                std::fs::read_dir(b.home()).unwrap().count(),
+                1,
+                "the VM's token's place"
+            );
+            let r = b.run(&["--json", "--purge"]);
+            assert_eq!(r.code, 0, "{}", r.err);
+            let v = r.json();
+            assert_eq!((&v["removed"], &v["purged"]), (&json!([]), &json!([])));
+            assert!(!b.home().join("daemon.lock").exists() && !b.ctx(false).run_dir.exists());
+        }
+
+        #[test]
+        fn what_refuses_one_refuses_both() {
+            let b = Both::new(|s| FakeLima::running(s, "b1"));
+            let all = (true, true, true);
+            // The VM is busy.
+            b.0.lima.fake.state().prepares_in_flight = 1;
+            let r = b.run(&["--json", "--purge"]);
+            assert_eq!((r.code, b.left()), (2, all), "{}", r.err);
+            assert!(r.err.contains("propel-vm runs"), "{}", r.err);
+            // Left as it is by a run that lets it be.
+            let r = b.run(&["--json"]);
+            assert_eq!((r.code, b.left()), (0, (false, true, true)), "{}", r.err);
+            b.set_up();
+            // The Mac's own daemon is.
+            b.0.lima.fake.state().prepares_in_flight = 0;
+            let own = propel_core::daemon::fake::FakeBackend::new();
+            own.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
+            let sock = b.ctx(false).run_dir.join("propel.sock");
+            let _own = Daemon::start_on(&sock, own);
+            let r = b.run(&["--json", "--purge"]);
+            assert_eq!((r.code, b.left()), (2, all), "{}", r.err);
+            assert!(
+                r.err.contains("the propel daemon runs 1 instance(s)"),
+                "{}",
+                r.err
+            );
+            // Root's files would be in the way of the user's.
+            for args in [&["--json"][..], &["--json", "--purge", "--force"]] {
+                let r = uninstall(|| Ok(b.ctx(true)), args);
+                assert_eq!((r.code, b.left()), (8, all), "{}", r.err);
+                assert!(r.err.contains("without sudo"), "{}", r.err);
+            }
+            assert_eq!(b.0.deletes(), 0);
+        }
+
+        /// Without a VM the token is this Mac's own. A setup that was cut short is removed as one that
+        /// wasn't.
+        #[test]
+        fn is_not_needed_for_what_a_mac_has_by_itself() {
+            let m = Mac::bare(FakeLima::new);
+            std::fs::write(m.token(), "t").unwrap();
+            let b = Both(m);
+            let runtime = AssetStore::new(b.home()).runtime;
+            std::fs::create_dir_all(runtime.join("dl")).unwrap();
+            let r = b.run(&["--json"]);
+            assert_eq!(r.code, 0, "{}", r.err);
+            let v = r.json();
+            assert_eq!((&v["vm"], &v["removed"]), (&Value::Null, &json!([runtime])));
+            assert!(b.0.token().exists() && !runtime.exists());
+            b.set_up();
+            let r = b.run(&["--purge"]);
+            assert_eq!(r.code, 0, "{}", r.err);
+            assert!(
+                !r.out.contains("Lima") && !r.out.contains("propel-vm"),
+                "{}",
+                r.out
+            );
+            assert!(!b.0.token().exists() && !b.0.b.lima_home.exists());
+            assert!(b.0.lima.calls().is_empty(), "{:?}", b.0.lima.calls());
+        }
+    }
+
     /// On a terminal the progress is the spinner's, cleared once done.
     #[test]
     fn bridged_progress_goes_to_a_live_spinner() {
@@ -573,9 +743,10 @@ mod unix {
             force: false,
             purge: true,
         };
+        let ctx = m.ctx();
         let mut err = Vec::new();
         let r = crate::vm::with_progress(&mut sp, crate::Out::plain(false, false, 0), &mut err, |say| {
-            crate::uninstall::bridged(&m.b, &a, say)
+            crate::uninstall::client(&ctx, crate::native::Left::default(), &a, say)
         })
         .unwrap();
         assert!(r.vm.unwrap().deleted);

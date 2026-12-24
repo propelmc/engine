@@ -993,6 +993,13 @@ fn doctor_and_setup_on_windows() {
     // Setup through the CLI.
     let mut p = Pc::absent();
     p.probe = Some(win_facts("26100", Some("WSL version: 2.3.26.0")));
+    let r = p.run(&["setup", "--backend", "hvf"]);
+    assert_eq!(r.code, 8, "{}", r.err);
+    assert!(
+        r.err.contains("needs macOS") && p.wsl.calls().is_empty(),
+        "{}",
+        r.err
+    );
     let r = p.run(&["setup", "--json"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["platform"], "windows");

@@ -450,8 +450,8 @@ pub fn uuid_for(assets_hash: &Digest) -> String {
     )
 }
 
-/// The `mke2fs` invocation for step 4.
-pub fn mke2fs_args(dir: &Path, img: &Path, assets_hash: &Digest, size_mib: u64) -> Vec<String> {
+/// How `mke2fs` makes the image in step 4.
+pub fn mke2fs_options(assets_hash: &Digest) -> Vec<String> {
     let uuid = uuid_for(assets_hash);
     let mut args: Vec<String> = MKE2FS_FLAGS.iter().map(|s| (*s).to_owned()).collect();
     args.extend([
@@ -459,19 +459,14 @@ pub fn mke2fs_args(dir: &Path, img: &Path, assets_hash: &Digest, size_mib: u64) 
         uuid.clone(),
         "-E".into(),
         format!("{MKE2FS_EXTENDED},hash_seed={uuid}"),
-        "-d".into(),
-        dir.display().to_string(),
-        img.display().to_string(),
-        format!("{size_mib}M"),
     ]);
     args
 }
 
 /// Step 4: packs `dir` into an ext4 image at `img`.
 pub fn mke2fs(dir: &Path, img: &Path, assets_hash: &Digest) -> crate::Result<u64> {
-    let bin = crate::tool::e2fsprogs("mke2fs")?;
     let size = image_mib(tree_bytes(dir)?);
-    crate::tool::run(&bin, &mke2fs_args(dir, img, assets_hash, size), &[0])?;
+    crate::tool::mke2fs(&mke2fs_options(assets_hash), dir, img, size)?;
     Ok(size)
 }
 

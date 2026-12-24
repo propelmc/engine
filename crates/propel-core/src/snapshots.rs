@@ -73,13 +73,18 @@ pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {
 /// vmstate, moved there, in `snapshots/.staging/<op>` — committed like any snapshot (renamed into
 /// place, the manifest written last). `m` brings its identity, fingerprint and guest; this fills in
 /// its artifacts. Before the commit nothing is visible, and a failure leaves nothing behind.
+///
+/// Where hot files are on disk (`hot`, [`HotKind::takes_ram`]) the dump becomes the
+/// snapshot's hot tier instead, its disk tier `pending` for a background job: the wake maps it
+/// at once, and the hibernate doesn't wait for the compression.
 pub fn commit_hibernate(
     store: &Store,
     m: &mut Manifest,
     vmstate: &Path,
     dump: hot::Dump<'_>,
     op: &str,
-) -> Result<DiskReport> {
+    hot: Option<(&HotKind, &dyn HotEnv)>,
+) -> Result<HibernateReport> {
     let t = Instant::now();
     let staging = store.snapshot_staging(op);
     std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
@@ -91,16 +96,42 @@ pub fn commit_hibernate(
         .map_err(|e| PropelError::io("read", mem, e))?
         .len();
     m.artifacts.mem.tiers.hot = None;
-    let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false), &compress_now)?;
-    dump.check_read()?;
     m.stats
         .insert(crate::staging::STAT.to_owned(), json!(dump.place()));
-    m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
-    let report = record_disk_tier(m, &index, &json, t);
+    let Some((kind, env)) = hot else {
+        let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false), &compress_now)?;
+        dump.check_read()?;
+        m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
+        let report = record_disk_tier(m, &index, &json, t);
+        m.seal()?;
+        commit(store, &staging, m)?;
+        guard.disarm();
+        return Ok(HibernateReport::Compressed(report));
+    };
+    let path = store.hot_path(kind, &m.id);
+    let kept = hot::Unfinished::new(&path);
+    let made = hot::install(env, kind, dump, &path)?;
+    m.artifacts.mem.nonzero_bytes = made.nonzero_bytes;
+    m.artifacts.mem.tiers.hot = Some(HotTier {
+        kind: kind.clone(),
+        path: path.to_string_lossy().into_owned(),
+        extra: Map::new(),
+    });
+    mark_disk_pending(m);
     m.seal()?;
     commit(store, &staging, m)?;
+    kept.disarm();
     guard.disarm();
-    Ok(report)
+    Ok(HibernateReport::Kept(made.nonzero_bytes))
+}
+
+/// What a hibernate's memory became ([`commit_hibernate`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HibernateReport {
+    /// A disk tier.
+    Compressed(DiskReport),
+    /// A hot tier on disk with this many non-zero bytes; its disk tier is still to be written.
+    Kept(u64),
 }
 
 /// Why a snapshot dir has no usable manifest.
@@ -881,7 +912,7 @@ fn ensure_hot(
         }
         room(m)?;
         let t = Instant::now();
-        let kind = want.cloned().unwrap_or(HotKind::Tmpfs);
+        let kind = want.cloned().unwrap_or_else(HotKind::file);
         match m.artifacts.mem.tiers.hot.clone() {
             Some(old) if hot_state(m) == HotState::Present => {
                 convert_hot(store, m, &old, &kind, env)?;
@@ -951,7 +982,11 @@ pub fn last_used(store: &Store, m: &Manifest) -> Timestamp {
 
 /// Orders `ms` by [`last_used`], least recent first (ties: the older first).
 fn by_last_used(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
-    let mut v: Vec<(Timestamp, Manifest)> = ms.into_iter().map(|m| (last_used(store, &m), m)).collect();
+    by(|m| last_used(store, m), ms)
+}
+
+fn by(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
+    let mut v: Vec<(Timestamp, Manifest)> = ms.into_iter().map(|m| (when(&m), m)).collect();
     v.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| newest_first(b, a)));
     v.into_iter().map(|(_, m)| m).collect()
 }
@@ -1044,12 +1079,30 @@ pub(crate) fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &
     let Ok(md) = std::fs::metadata(path) else {
         return 0;
     };
+    let held = held_by(&md, kind);
     if std::fs::remove_file(path).is_ok() {
         env.release(kind, md.len());
-        md.len()
+        held
     } else {
         0
     }
+}
+
+/// What a hot file of `kind` takes up: all of the memory it stands for in RAM, on a disk what isn't a
+/// hole.
+fn held_by(md: &std::fs::Metadata, kind: &HotKind) -> u64 {
+    #[cfg(unix)]
+    if !kind.takes_ram() {
+        use std::os::unix::fs::MetadataExt;
+        return md.blocks() * 512;
+    }
+    let _ = kind;
+    md.len()
+}
+
+/// [`held_by`] of the hot file `h` records; 0 without it.
+fn hot_bytes(h: &HotTier) -> u64 {
+    std::fs::metadata(&h.path).map_or(0, |md| held_by(&md, &h.kind))
 }
 
 /// A hugetlbfs hot tier the daemon may drop at start to make room for an instance
@@ -1163,7 +1216,7 @@ fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
 }
 
 /// The hot tiers (of `kind`; `None`: either) for which [`hot_can_leave`] says `verdict`, least
-/// recently used ([`last_used`]) first.
+/// recently used ([`hot_in_use`]) first.
 fn idle_hot(
     store: &Store,
     kind: Option<&HotKind>,
@@ -1175,10 +1228,13 @@ fn idle_hot(
         .into_iter()
         .filter_map(|e| e.manifest.ok())
         .filter(|m| hot_can_leave(store, m, kind, &instances, None) == *verdict);
-    by_last_used(store, idle)
+    by(|m| hot_in_use(store, m), idle)
         .into_iter()
         .map(|m| Evictable {
-            pages: crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes),
+            pages: crate::hugepool::pages_for_bytes(match &m.artifacts.mem.tiers.hot {
+                Some(h) if !h.kind.takes_ram() => hot_bytes(h),
+                _ => m.artifacts.mem.bytes,
+            }),
             id: m.id,
         })
         .collect()
@@ -1189,17 +1245,40 @@ fn idle_hot(
 pub struct HotTierNow {
     /// Its snapshot.
     pub id: String,
+    /// What its file takes up, in RAM or on the disk.
     pub bytes: u64,
     /// It can go ([`hot_can_leave`]): nothing uses it, and a restore re-warms it.
     pub idle: bool,
     /// Its snapshot's last use ([`last_used`]).
     pub used: Timestamp,
+    /// When it was last known to be in use ([`hot_in_use`]).
+    pub last_in_use: Timestamp,
+}
+
+/// When `m`'s hot tier was last known to be in use: when a server last started from it
+/// ([`last_used`]) and, for one on disk, as long as that ran ([`note_in_use`]).
+fn hot_in_use(store: &Store, m: &Manifest) -> Timestamp {
+    let used = last_used(store, m);
+    let hot = m.artifacts.mem.tiers.hot.as_ref();
+    hot.filter(|h| !h.kind.takes_ram())
+        .and_then(|h| std::fs::symlink_metadata(&h.path).ok()?.modified().ok())
+        .and_then(|t| Timestamp::try_from(t).ok())
+        .map_or(used, |t| t.max(used))
+}
+
+/// Records, in its file's time, that snapshot `id`'s hot tier on disk is in use now.
+pub fn note_in_use(store: &Store, id: &str) {
+    let p = store.hot_path(&HotKind::Disk, id);
+    let noted = std::fs::File::open(&p).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    if let Err(e) = noted {
+        crate::logln!("propel-engine serve: {}: {e}", p.display());
+    }
 }
 
 /// Every hot tier there is, of either kind. Reads only the snapshots that have a hot file, so it
 /// costs next to nothing without any.
 pub fn hot_tiers(store: &Store) -> Vec<HotTierNow> {
-    let hot: Vec<Manifest> = [HotKind::Hugetlbfs, HotKind::Tmpfs]
+    let hot: Vec<Manifest> = HotKind::ALL
         .iter()
         .flat_map(|k| children(&store.hot_dir(k)))
         .filter_map(|p| {
@@ -1216,9 +1295,10 @@ pub fn hot_tiers(store: &Store) -> Vec<HotTierNow> {
     let instances = crate::instance::list_here(&store.instances());
     hot.into_iter()
         .map(|m| HotTierNow {
-            bytes: m.artifacts.mem.bytes,
+            bytes: m.artifacts.mem.tiers.hot.as_ref().map_or(0, hot_bytes),
             idle: hot_can_leave(store, &m, None, &instances, None).is_ok(),
             used: last_used(store, &m),
+            last_in_use: hot_in_use(store, &m),
             id: m.id,
         })
         .collect()
@@ -1578,12 +1658,9 @@ pub fn disk_usage(p: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Every hot file that may belong to snapshot `id` (either tier's path, and the recorded one).
+/// Every hot file that may belong to snapshot `id` (each kind's path, and the recorded one).
 fn hot_files(store: &Store, id: &str, m: Option<&Manifest>) -> Vec<(PathBuf, HotKind)> {
-    let mut v = vec![
-        (store.hot_path(&HotKind::Hugetlbfs, id), HotKind::Hugetlbfs),
-        (store.hot_path(&HotKind::Tmpfs, id), HotKind::Tmpfs),
-    ];
+    let mut v: Vec<_> = HotKind::ALL.map(|k| (store.hot_path(&k, id), k)).into();
     if let Some(h) = m.and_then(|m| m.artifacts.mem.tiers.hot.as_ref()) {
         let p = PathBuf::from(&h.path);
         if !v.iter().any(|(q, _)| *q == p) {
@@ -2142,7 +2219,7 @@ fn prune_as(
         .collect();
     let doomed_hot = plan.doomed_hot();
     if gc {
-        for kind in [HotKind::Hugetlbfs, HotKind::Tmpfs] {
+        for kind in HotKind::ALL {
             for p in children(&store.hot_dir(&kind)) {
                 if !live_hot.contains(&p) && !doomed_hot.contains(&p) {
                     let pruned = Pruned {
@@ -2387,13 +2464,7 @@ fn cache_keys(
 
 /// A snapshot's own bytes: its dir plus its hot file.
 pub fn snapshot_bytes(store: &Store, m: &Manifest) -> u64 {
-    disk_usage(&store.snapshot_dir(&m.id))
-        + m.artifacts
-            .mem
-            .tiers
-            .hot
-            .as_ref()
-            .map_or(0, |h| disk_usage(Path::new(&h.path)))
+    disk_usage(&store.snapshot_dir(&m.id)) + m.artifacts.mem.tiers.hot.as_ref().map_or(0, hot_bytes)
 }
 
 /// One `snapshots ls` row.

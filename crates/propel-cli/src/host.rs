@@ -20,6 +20,7 @@ use propel_proto::api::BackendId;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::io::Write;
+use std::path::Path;
 use std::time::Instant;
 
 fn w(out: &mut dyn Write, s: impl AsRef<str>) -> Result<()> {
@@ -95,7 +96,15 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
     render_checks(out, &r.checks, s, verbose)?;
     w(out, "")?;
     let fails = r.checks.iter().filter(|c| c.status == Status::Fail).count();
-    if fails == 0 && h.os == Os::Macos {
+    if fails == 0 && r.backend == Some(BackendId::Hvf) {
+        w(
+            out,
+            format!(
+                "{} this Mac can run Propel (its daemon starts on demand and ends when unused).",
+                s.ok("Ready:")
+            ),
+        )
+    } else if fails == 0 && h.os == Os::Macos {
         w(
             out,
             format!(
@@ -134,11 +143,11 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
     }
 }
 
-fn assets_status(ctx: &Ctx, f: &HostFacts, backend: BackendId) -> AssetsStatus {
+pub fn assets_status(ctx: &Ctx, arch: Arch, backend: BackendId) -> AssetsStatus {
     AssetsStatus::evaluate_for(
         &AssetStore::new(&ctx.propel_home),
         &AssetLock::embedded(),
-        f.arch,
+        arch,
         (ctx.payload)(),
         backend,
     )
@@ -153,9 +162,11 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
                 BackendArg::Auto => doctor::auto_backend(&f),
                 BackendArg::Firecracker => BackendId::Firecracker,
                 BackendArg::Gvisor => BackendId::Gvisor,
+                BackendArg::Hvf => return Err(hvf_needs_a_mac()),
             };
-            doctor::linux_report_for(&f, assets_status(ctx, &f, backend), backend)
+            doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend)
         }
+        HostSnapshot::Macos(m) if native_wanted(ctx, a.backend)? => crate::native::doctor(ctx, &m),
         HostSnapshot::Macos(m) => {
             let mut r = doctor::macos_report(&m);
             if let Some(b) = &ctx.bridge {
@@ -212,7 +223,40 @@ pub struct SetupResult {
     pub downloads: DownloadStats,
     pub elapsed_ms: u64,
     pub runtime: RuntimeAssets,
-    pub system: SystemReport,
+    /// What of the system was set up for the daemon; absent on macOS, where nothing is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<SystemReport>,
+}
+
+/// Whether `--backend` means Propel's own VMs on this Mac: asked for (`hvf`), or `auto` where they are
+/// set up ([`crate::native`]); else the Lima VM, which they take the place of: naming what runs in it
+/// is refused then.
+fn native_wanted(ctx: &Ctx, arg: crate::cli::BackendArg) -> Result<bool> {
+    use crate::cli::BackendArg;
+    match arg {
+        BackendArg::Hvf => Ok(true),
+        BackendArg::Auto => Ok(ctx.native),
+        BackendArg::Firecracker | BackendArg::Gvisor if ctx.native => Err(PropelError::EnvUnsupported {
+            message: "this Mac runs Propel's own VMs; Firecracker and gVisor run in the Lima VM instead"
+                .into(),
+            remedy: Some("propel-engine uninstall, then propel-engine setup".into()),
+        }),
+        BackendArg::Firecracker | BackendArg::Gvisor => Ok(false),
+    }
+}
+
+/// The client's machine and its checks, as `doctor` shows them; fails if one of them did.
+fn show_host(out: &mut dyn Write, r: &DoctorReport, o: Out) -> Result<()> {
+    if !o.json && !o.quiet {
+        let s = o.style();
+        w(
+            out,
+            header(r.host.os, &r.host.arch, r.host.cpu.as_deref(), None, s),
+        )?;
+        w(out, "")?;
+        render_checks(out, &r.checks, s, o.verbose > 0)?;
+    }
+    r.failure().map_or(Ok(()), Err)
 }
 
 /// `propel-engine setup` on macOS and Windows: the host checked (`r`, doctor's report), then the
@@ -229,18 +273,9 @@ fn bridge_setup(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
+    show_host(out, r, o)?;
     if !o.json && !o.quiet {
-        let s = o.style();
-        w(
-            out,
-            header(r.host.os, &r.host.arch, r.host.cpu.as_deref(), None, s),
-        )?;
         w(out, "")?;
-        render_checks(out, &r.checks, s, o.verbose > 0)?;
-        w(out, "")?;
-    }
-    if let Some(e) = r.failure() {
-        return Err(e);
     }
     let b = ctx.bridge.as_ref().ok_or_else(|| PropelError::EnvUnsupported {
         message: missing.0.into(),
@@ -309,11 +344,19 @@ pub fn choose_backend(arg: crate::cli::BackendArg, f: &HostFacts) -> Result<Back
     use crate::cli::BackendArg;
     match arg {
         BackendArg::Gvisor => Ok(BackendId::Gvisor),
+        BackendArg::Hvf => Err(hvf_needs_a_mac()),
         BackendArg::Firecracker => require_kvm(f).map(|()| BackendId::Firecracker),
         BackendArg::Auto => Ok(match require_kvm(f) {
             Ok(()) => BackendId::Firecracker,
             Err(_) => BackendId::Gvisor,
         }),
+    }
+}
+
+fn hvf_needs_a_mac() -> PropelError {
+    PropelError::EnvUnsupported {
+        message: "--backend hvf (Hypervisor.framework) needs macOS".into(),
+        remedy: Some("leave --backend out, or use firecracker or gvisor".into()),
     }
 }
 
@@ -328,10 +371,185 @@ fn require_kvm(f: &HostFacts) -> Result<()> {
     }
 }
 
+/// The runtime assets `setup` is to install.
+pub struct Assets {
+    lock: AssetLock,
+    plan: AssetPlan,
+    store: AssetStore,
+}
+
+/// What [`Assets::ensure`] found or installed.
+pub struct Ensured {
+    runtime: RuntimeAssets,
+    downloads: DownloadStats,
+    fresh: bool,
+    provider: ProviderKind,
+}
+
+impl Assets {
+    /// `backend`'s, from the embedded lock or that in the file `lock` (`--assets-lock`). Fails before
+    /// anything is downloaded: a dev build can't produce a bootable rootfs.
+    pub fn plan(ctx: &Ctx, lock: Option<&Path>, arch: Arch, backend: BackendId) -> Result<Assets> {
+        let payload = (ctx.payload)()?;
+        let lock = match lock {
+            Some(p) => AssetLock::from_file(p)?,
+            None => AssetLock::embedded(),
+        };
+        Ok(Assets {
+            plan: AssetPlan::for_backend(&lock, arch, payload, backend)?,
+            store: AssetStore::new(&ctx.propel_home),
+            lock,
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        self.plan.summary()
+    }
+
+    /// Whether what is installed is of another build than this one, or damaged.
+    pub fn outdated(&self) -> bool {
+        InstalledAssets::read_for(&self.store, self.plan.backend).is_none_or(|i| i.outdated(&self.plan))
+    }
+
+    /// Installs them unless they are there (or `force`); `starts` is called before the first of
+    /// `progress`.
+    pub fn ensure(
+        &self,
+        ctx: &Ctx,
+        force: bool,
+        progress: &dyn Progress,
+        starts: impl FnOnce(),
+    ) -> Result<Ensured> {
+        let Assets { lock, plan, store } = self;
+        let installed = (!force)
+            .then(|| InstalledAssets::read_for(store, plan.backend))
+            .flatten()
+            .filter(|i| i.mismatch(plan).is_none());
+        if let Some(i) = installed {
+            return Ok(Ensured {
+                runtime: i.runtime(),
+                downloads: DownloadStats::default(),
+                fresh: false,
+                provider: i.provider,
+            });
+        }
+        starts();
+        let fallback;
+        let provider = match &ctx.provider {
+            Some(p) => p.as_ref(),
+            None => {
+                fallback = provider_for(lock.provider, ctx.transport.clone());
+                fallback.as_ref()
+            }
+        };
+        let (runtime, downloads) = provider.ensure(plan, store, progress)?;
+        InstalledAssets::new(plan, provider.kind(), &runtime).write(store)?;
+        Ok(Ensured {
+            runtime,
+            downloads,
+            fresh: true,
+            provider: provider.kind(),
+        })
+    }
+
+    /// [`Assets::ensure`] as `setup` does it, the progress on `err`. The result says nothing yet of the
+    /// system, nor how long all of the setup took.
+    fn install(&self, ctx: &Ctx, a: &SetupArgs, o: Out, err: &mut dyn Write) -> Result<SetupResult> {
+        let sp = RefCell::new(Spinner::new(o.ui, o.quiet || o.json, err));
+        let starts = || {
+            sp.borrow_mut()
+                .set_phase("Installing runtime assets", &self.summary())
+        };
+        let done = self.ensure(ctx, a.force, &SpinnerProgress { sp: &sp }, starts)?;
+        sp.borrow_mut().finish_phase(None);
+        Ok(SetupResult {
+            schema: "propel.setup/v1",
+            fresh: done.fresh,
+            provider: done.provider,
+            backend: self.plan.backend,
+            arch: self.plan.arch,
+            assets_hash: done.runtime.assets_hash,
+            summary: self.summary(),
+            downloads: done.downloads,
+            elapsed_ms: 0,
+            runtime: done.runtime,
+            system: None,
+        })
+    }
+}
+
+/// `propel-engine setup --backend hvf`: the assets of Propel's own VMs. Nothing of the system is
+/// touched: with them in place the next command starts the daemon by itself ([`crate::native`]). One
+/// that runs is replaced if it is idle.
+fn native_setup(
+    ctx: &Ctx,
+    m: &propel_core::macos::MacFacts,
+    a: &SetupArgs,
+    t0: Instant,
+    o: Out,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    crate::native::usable(ctx)?;
+    // Before anything else makes them: they are to be this user's alone.
+    ctx.store().make_dirs()?;
+    let mut r = crate::native::doctor(ctx, m);
+    // What this installs, and brings up to date.
+    r.checks
+        .retain(|c| c.status != Status::Skip && !matches!(c.id.as_str(), "assets" | "daemon"));
+    show_host(out, &r, o)?;
+    let mut result = Assets::plan(ctx, a.assets_lock.as_deref(), Arch::Aarch64, BackendId::Hvf)?
+        .install(ctx, a, o, err)?;
+    let assets_secs = t0.elapsed().as_secs_f64();
+    let daemon = crate::native::refresh(ctx)?;
+    let elapsed = t0.elapsed();
+    result.elapsed_ms = elapsed.as_millis() as u64;
+    if o.json {
+        return crate::emit_json(out, &result);
+    }
+    if o.quiet {
+        return Ok(());
+    }
+    let rows = vec![
+        ("Runtime assets", assets_row(&result, assets_secs)),
+        ("Daemon", daemon),
+    ];
+    render_rows(
+        out,
+        &rows,
+        &result,
+        elapsed.as_secs_f64(),
+        o.style(),
+        o.verbose > 0,
+    )?;
+    if ctx.bridge_home().is_some_and(|d| d.is_dir()) {
+        w(
+            out,
+            "The Lima VM an earlier setup made is no longer used. It still holds its own snapshots and worlds: `propel-engine vm status` shows it, `propel-engine vm destroy --force` deletes it with them.",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let t0 = Instant::now();
-    let facts = match ctx.probe(ProbeDepth::Quick) {
-        HostSnapshot::Macos(m) => return macos_setup(ctx, &m, a, o, out, err),
+    let native = native_wanted(ctx, a.backend);
+    // A Mac's Lima, looked for only where its VM is to be set up.
+    let depth = match native {
+        Ok(false) if cfg!(target_os = "macos") => ProbeDepth::Full,
+        _ => ProbeDepth::Quick,
+    };
+    let facts = match ctx.probe(depth) {
+        HostSnapshot::Macos(m) => {
+            return if native? {
+                native_setup(ctx, &m, a, t0, o, out, err)
+            } else {
+                macos_setup(ctx, &m, a, o, out, err)
+            };
+        }
+        HostSnapshot::Windows(_) if a.backend == crate::cli::BackendArg::Hvf => {
+            return Err(hvf_needs_a_mac());
+        }
         HostSnapshot::Windows(wf) => return windows_setup(ctx, &wf, a, o, out, err),
         HostSnapshot::Linux(f) => f,
     };
@@ -347,15 +565,8 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
             )),
         });
     }
-    // Fail before downloading anything: a dev build can't produce a bootable rootfs.
-    let payload = (ctx.payload)()?;
     let backend = choose_backend(a.backend, &facts)?;
-    let lock = match &a.assets_lock {
-        Some(p) => AssetLock::from_file(p)?,
-        None => AssetLock::embedded(),
-    };
-    let plan = AssetPlan::for_backend(&lock, facts.arch, payload, backend)?;
-    let store = AssetStore::new(&ctx.propel_home);
+    let assets = Assets::plan(ctx, a.assets_lock.as_deref(), facts.arch, backend)?;
     if !o.json && !o.quiet {
         let env = probe::classify(&facts).env.to_string();
         w(
@@ -370,33 +581,7 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
         )?;
         w(out, "")?;
     }
-    let sp = RefCell::new(Spinner::new(o.ui, o.quiet || o.json, err));
-    let progress = SpinnerProgress { sp: &sp };
-
-    let installed = (!a.force)
-        .then(|| InstalledAssets::read_for(&store, backend))
-        .flatten()
-        .filter(|i| i.mismatch(&plan).is_none());
-    let (runtime, downloads, fresh, provider_id) = match installed {
-        Some(i) => (i.runtime(), DownloadStats::default(), false, i.provider),
-        None => {
-            sp.borrow_mut()
-                .set_phase("Installing runtime assets", &plan.summary());
-            let fallback;
-            let provider = match &ctx.provider {
-                Some(p) => p.as_ref(),
-                None => {
-                    fallback = provider_for(lock.provider, ctx.transport.clone());
-                    fallback.as_ref()
-                }
-            };
-            let (rt, stats) = provider.ensure(&plan, &store, &progress)?;
-            InstalledAssets::new(&plan, provider.kind(), &rt).write(&store)?;
-            (rt, stats, true, provider.kind())
-        }
-    };
-    sp.borrow_mut().finish_phase(None);
-    drop(sp);
+    let mut result = assets.install(ctx, a, o, err)?;
     let assets_secs = t0.elapsed().as_secs_f64();
 
     // Asked, never woken: one running another build is restarted onto this one, unless it has
@@ -409,7 +594,7 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
         },
         Err(_) => setup::RunningDaemon::Unknown,
     };
-    let system = setup::integrate(
+    result.system = Some(setup::integrate(
         &ctx.system,
         ctx.runner.as_ref(),
         &IntegrateOptions {
@@ -421,30 +606,19 @@ pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dy
             build_id: env!("PROPEL_BUILD_ID_RESOLVED"),
             daemon: &daemon,
         },
-    )?;
+    )?);
     let elapsed = t0.elapsed();
-    let result = SetupResult {
-        schema: "propel.setup/v1",
-        fresh,
-        provider: provider_id,
-        backend,
-        arch: plan.arch,
-        assets_hash: runtime.assets_hash,
-        summary: plan.summary(),
-        downloads,
-        elapsed_ms: elapsed.as_millis() as u64,
-        runtime,
-        system,
-    };
+    result.elapsed_ms = elapsed.as_millis() as u64;
     if o.json {
         return crate::emit_json(out, &result);
     }
-    if o.quiet {
+    let Some(system) = result.system.as_ref().filter(|_| !o.quiet) else {
         return Ok(());
-    }
+    };
     render_setup(
         out,
         &result,
+        system,
         assets_secs,
         elapsed.as_secs_f64(),
         o.style(),
@@ -460,24 +634,30 @@ fn change_word(c: setup::Change) -> &'static str {
     }
 }
 
+/// What became of the runtime assets.
+fn assets_row(r: &SetupResult, secs: f64) -> String {
+    if r.fresh {
+        let mib = r.downloads.bytes as f64 / (1 << 20) as f64;
+        format!(
+            "installed in {secs:.1} s ({} downloads, {mib:.0} MiB) — {}",
+            r.downloads.downloads, r.summary
+        )
+    } else {
+        format!("already installed — {}", r.summary)
+    }
+}
+
+/// What `setup` did on Linux.
 fn render_setup(
     out: &mut dyn Write,
     r: &SetupResult,
+    system: &SystemReport,
     assets_secs: f64,
     total_secs: f64,
     s: Style,
     verbose: bool,
 ) -> Result<()> {
-    let assets = if r.fresh {
-        let mib = r.downloads.bytes as f64 / (1 << 20) as f64;
-        format!(
-            "installed in {assets_secs:.1} s ({} downloads, {mib:.0} MiB) — {}",
-            r.downloads.downloads, r.summary
-        )
-    } else {
-        format!("already installed — {}", r.summary)
-    };
-    let group = match (&r.system.group, &r.system.member_added) {
+    let group = match (&system.group, &system.member_added) {
         (g, Some(u)) => format!(
             "{}; added {u} (log out and back in to use propel-engine without sudo)",
             if *g == setup::Change::Created {
@@ -492,19 +672,20 @@ fn render_setup(
     let backend = match r.backend {
         BackendId::Firecracker => "Firecracker microVMs".to_owned(),
         BackendId::Gvisor => propel_core::gvisor::SUMMARY.replace("no KVM: gVisor", "gVisor sandboxes"),
+        BackendId::Hvf => "Hypervisor.framework VMs".to_owned(),
     };
     let mut rows = vec![
         ("Backend", backend),
-        ("Runtime assets", assets),
+        ("Runtime assets", assets_row(r, assets_secs)),
         ("propel group", group),
     ];
-    if let Some(u) = r.system.udev_rule {
+    if let Some(u) = system.udev_rule {
         rows.push((
             "KVM access",
             format!("udev rule {} (every user can open /dev/kvm)", change_word(u)),
         ));
     }
-    if let Some(m) = r.system.kvm_msr_reports {
+    if let Some(m) = system.kvm_msr_reports {
         rows.push((
             "KVM MSR reports",
             format!(
@@ -521,25 +702,25 @@ fn render_setup(
         "Daemon",
         format!(
             "systemd units {}; {}",
-            change_word(r.system.units),
-            if r.system.socket_started {
+            change_word(system.units),
+            if system.socket_started {
                 "propel.socket enabled and listening"
             } else {
                 "propel.socket listening"
             }
         ),
     ));
-    if let Some(c) = r.system.daemon_copy {
+    if let Some(c) = system.daemon_copy {
         rows.push((
             "Daemon binary",
             format!(
                 "root-owned copy {} at {}",
                 change_word(c),
-                r.system.daemon_exe.display()
+                system.daemon_exe.display()
             ),
         ));
     }
-    if r.system.restart_pending {
+    if system.restart_pending {
         rows.push((
             "Restart",
             format!(
@@ -548,6 +729,19 @@ fn render_setup(
             ),
         ));
     }
+    render_rows(out, &rows, r, total_secs, s, verbose)
+}
+
+/// The end of `setup`: a line for each of `rows`, with `verbose` the runtime's files, and what comes
+/// next.
+fn render_rows(
+    out: &mut dyn Write,
+    rows: &[(&str, String)],
+    r: &SetupResult,
+    total_secs: f64,
+    s: Style,
+    verbose: bool,
+) -> Result<()> {
     let width = rows.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     for (t, text) in rows {
         w(out, format!("{} {t:<width$}  {text}", s.ok("✓")))?;

@@ -321,7 +321,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         // Never grown, even for a moment, into RAM live 4 KiB guests or sandboxes were promised
         // (a doctor run beside a running daemon): not measured instead.
         let promised = run_dir.map_or(0, |r| {
-            crate::instance::linux::outstanding_here(&crate::store::instances_dir(r), &[]).1
+            crate::instance::host::outstanding_here(&crate::store::instances_dir(r), &[]).1
         });
         let avail = std::fs::read_to_string("/proc/meminfo")
             .ok()

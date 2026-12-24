@@ -8,8 +8,8 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 |---|---|
 | `crates/propel-proto` | Wire types shared by host and guest: host↔guest contract, vsock STEP + control codecs, HTTP API v1 DTOs, error codes |
 | `crates/propel-core` | Recipe / lock / manifest schemas, host probe and memory-backing decision, runtime assets, boot/build/restore/volume stacks, `propel-engine serve` daemon |
-| `crates/propel-cli` | The `propel-engine` binary, including the macOS Lima and Windows WSL2 bridges |
-| `crates/propel-vmhost` | The VM host for macOS on Apple silicon (`propel-engine vm-host`): one VM per process on Hypervisor.framework, snapshots shared copy-on-write. No daemon uses it yet |
+| `crates/propel-cli` | The `propel-engine` binary, including the macOS Lima and Windows WSL2 bridges and the daemon a Mac runs itself |
+| `crates/propel-vmhost` | The VM host for macOS on Apple silicon (`propel-engine vm-host`): one VM per process on Hypervisor.framework, snapshots shared copy-on-write. The daemon of `setup --backend hvf` runs its VMs with it |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
 | `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, DejaVu fonts, Debian base layer by SHA-256) |
 | `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
@@ -17,7 +17,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `wsl/` | The Windows distro's daemon install script (`lima/install.sh` with WSL's idle drop-in) |
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-engine` | GitHub Action for KVM runners (engine CI, HTTP API integrators) |
-| `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`) |
+| `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`); `mac.py`, the same for macOS without a VM, is run by hand on a Mac |
 | `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `dist`, `lima-dev`, `it --lima`, `engine-manifest` |
 
 ## Building & testing from source
@@ -40,9 +40,10 @@ On macOS (with `cargo-zigbuild` and `zig` for Linux cross-compilation):
 cargo xtask dist --target aarch64-apple-darwin   # macOS client with the linux-aarch64 daemon embedded
 cargo xtask lima-dev                             # build the daemon and install it into propel-vm
 cargo xtask it --lima -- build tests/it          # run the KVM integration suite inside propel-vm
+python3 tests/it/mac.py target/dist/aarch64-apple-darwin/propel-engine   # Propel's own VMs, on this Mac
 ```
 
-`dist` signs the macOS binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). Run `cargo test -p propel-cli --test vm_host` on your Mac before a change to `propel-vmhost` goes in: hosted CI Macs run no VMs, and the test only says so there.
+`dist` signs the binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` or `cargo test` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). `mac.py` needs e2fsprogs (`brew install e2fsprogs`) and keeps its own home in `/tmp/propel-it-mac` (one test copies it to a small disk image, to fill that); its last line is what it measured. Run it, and `vm_host.rs`, before a change to `propel-vmhost`, `vmm/mac.rs` or `native.rs` goes in: hosted CI Macs can't run VMs.
 
 On Windows the client is built from the Linux daemon it embeds: build the `x86_64-unknown-linux-musl` dist on Linux (the guest init only builds there), then hand it over with the same build id:
 
@@ -79,6 +80,17 @@ When you want to override defaults:
 - `propel-engine vm config --idle-timeout 2h` (or `off`) — change when the VM auto-powers off
 - `propel-engine vm stop` / `propel-engine vm start` / `propel-engine vm status` — inspect or control the VM directly
 - `propel-engine vm destroy --force` — delete the VM and all snapshots/volumes inside it
+
+## macOS without a Linux VM (`propel-engine setup --backend hvf`, preview)
+
+The daemon runs on the Mac as you, and each server is a VM of its own on Hypervisor.framework. Everything is under `~/.propel`, beside the Lima VM's directory and apart from what that VM holds: `runtime` (the guest's kernel and root filesystem), `images`, `snapshots`, `volumes`, `hot` and `run` (the API socket, logs in `propel-serve.log`). `propel-engine uninstall` removes the runtime, `--purge` the rest. Run nothing with `sudo`: it is refused, as you couldn't use or remove what root made there.
+
+- **The daemon** isn't a service: the first command starts it (~25 ms), it ends after 10 minutes with no request and nothing running, and one of another build is replaced once it is idle. It listens on its socket only. A server asleep with wake-on-join keeps no daemon up, as in the Lima VM.
+- **Memory:** servers map their snapshot's memory file copy-on-write, so what they only read is there once, in the file cache; a server that runs on its own adds what it writes. Nothing is set aside or refused for lack of RAM: like any other program's, a server's memory is macOS' to compress and swap. `footprint` and Activity Monitor don't count a VM's guest memory; `proc_pid_rusage` (`ri_phys_footprint`) does.
+- **Disk:** a snapshot has its memory twice, compressed (~190 MB for Paper) and as the file servers map (`hot`, ~900 MB). The second goes when no server has run from it for three days, when the disk is nearly full or something else needs the room, or when a client says it is done with it, and is made again from the first when needed (~0.6 s). Taking a snapshot reserves the whole memory's size first, 2 GiB for Paper, and gives back what stays empty.
+- **Time Machine** backs up `volumes` and leaves out the rest: snapshots, images, the runtime, `hot` and `run`. A build makes those again, but not a snapshot you took of a running server: what a world holds that you want to keep belongs in a volume.
+- **Sleep:** servers stop with the Mac; their clocks are set right when it wakes.
+- **Back to the Lima VM:** `propel-engine uninstall`, then `propel-engine setup`. The VM still has what it had; the Mac's own snapshots and worlds aren't copied to it and stay in `~/.propel`. `--purge` would delete both, so to be rid of the Mac's alone, remove them first (`propel-engine volumes rm`, `propel-engine snapshots rm`, then `propel-engine snapshots prune`).
 
 ## Windows distro tuning (`propel-engine vm`)
 

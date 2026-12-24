@@ -11,6 +11,7 @@ use super::{
     AssetPlan, AssetProvider, AssetStore, DownloadStats, Layer, Progress, ProviderKind, RuntimeAssets, oci,
 };
 use crate::{PropelError, fsx};
+use propel_proto::api::BackendId;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -366,9 +367,11 @@ impl AssetProvider for LocalBuildProvider {
             size: None,
             mode: 0o755,
         };
-        // A gVisor plan installs neither Firecracker nor its kernel.
-        let need_fc = gvisor.is_none() && !is_verified(&fc, &fc_bin.sha256)?;
-        let need_kernel = gvisor.is_none() && !is_verified(&kernel, &plan.kernel.sha256)?;
+        // A gVisor plan installs neither Firecracker nor its kernel, one for macOS only the kernel.
+        let has_fc = plan.backend == BackendId::Firecracker;
+        let has_kernel = plan.backend != BackendId::Gvisor;
+        let need_fc = has_fc && !is_verified(&fc, &fc_bin.sha256)?;
+        let need_kernel = has_kernel && !is_verified(&kernel, &plan.kernel.sha256)?;
         // Published as a whole directory (rename): a verified `runsc` means its sidecars are there.
         let need_runsc = match (&runsc, gvisor) {
             (Some(r), Some((_, g))) => !is_verified(r, &g.binary_sha256)?,
@@ -453,14 +456,12 @@ impl AssetProvider for LocalBuildProvider {
         Ok((
             RuntimeAssets {
                 assets_hash: hash,
-                firecracker: match gvisor {
-                    None => Some(InstalledFile::verified(&fc, fc_bin.sha256)?),
-                    Some(_) => None,
-                },
-                kernel: match gvisor {
-                    None => Some(InstalledFile::verified(&kernel, plan.kernel.sha256)?),
-                    Some(_) => None,
-                },
+                firecracker: has_fc
+                    .then(|| InstalledFile::verified(&fc, fc_bin.sha256))
+                    .transpose()?,
+                kernel: has_kernel
+                    .then(|| InstalledFile::verified(&kernel, plan.kernel.sha256))
+                    .transpose()?,
                 runsc: match (gvisor, &runsc) {
                     (Some((_, g)), Some(r)) => Some(InstalledFile::verified(r, g.binary_sha256)?),
                     _ => None,

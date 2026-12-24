@@ -4,15 +4,14 @@
 //! 1. give the previous daemon's VMs [`DYING_GRACE`] to finish dying, then kill every process
 //!    left in an instance cgroup, and every Firecracker whose cwd is under `run/instances` (each
 //!    one counts in `orphans_killed`: 0 when PDEATHSIG did its job);
-//! 2. remove `run/instances/*` (their slots torn down), staging, scratch and orphan hot files
+//! 2. remove the instances' and builds' directories in `run/instances` (their slots torn down), staging, scratch and orphan hot files
 //!    ([`crate::daemon::sweep`]);
 //! 3. tear down every slot netns nobody holds;
 //! 4. hand back the hugepages a previous daemon grew.
 
 use crate::daemon::sweep;
-use crate::fc::cgroup::{self, InstanceCgroup};
-use crate::instance::linux::{cleanup, release_pool, stray_firecrackers};
-use crate::net::slots::{NETNS_DIR, SLOT_LOCK_DIR, SlotManager, SlotNet};
+use crate::instance::host::{cleanup, release_pool};
+use crate::net::slots::{NETNS_DIR, SlotManager, SlotNet, lock_dir};
 use crate::store::{Store, instances_dir};
 use propel_proto::api::ReconcileReport;
 use std::path::Path;
@@ -44,28 +43,16 @@ fn n(v: usize) -> u32 {
 pub(super) fn run(store: &Store, net: SlotNet) -> ReconcileReport {
     let mut r = ReconcileReport::default();
     let root = instances_dir(&store.run);
-    let cg_root = Path::new(cgroup::CGROUP_ROOT);
-    settle(DYING_GRACE, || {
-        cgroup::leftovers(cg_root).iter().all(|c| c.procs().is_empty())
-            && stray_firecrackers(&root).is_empty()
-    });
-    // Instance cgroups first: whatever runs in them goes (a VM whose directory is already gone
-    // included).
-    for cg in cgroup::leftovers(cg_root) {
-        r.orphans_killed += n(cg.procs().len());
-        let _ = InstanceCgroup::destroy(&cg, Duration::from_secs(2));
-    }
+    settle(DYING_GRACE, || !crate::vmm::any_left(&root));
+    r.orphans_killed += crate::vmm::end_known();
     if let Ok(rd) = std::fs::read_dir(&root) {
-        for e in rd.flatten() {
-            r.orphans_killed += cleanup(&e.path());
+        let ours = |e: &std::fs::DirEntry| e.file_name().to_str().is_some_and(crate::instance::is_vm_id);
+        for e in rd.flatten().filter(ours) {
+            r.orphans_killed += cleanup(&e.path(), net);
             r.instances_removed += 1;
         }
     }
-    for pid in stray_firecrackers(&root) {
-        // SAFETY: SIGKILL to a Firecracker running in an instance directory.
-        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-        r.orphans_killed += 1;
-    }
+    r.orphans_killed += crate::vmm::end_strays(&root);
     let s = sweep::run(store);
     r.staging_removed = s.staging;
     r.scratch_removed = s.scratch;
@@ -75,7 +62,7 @@ pub(super) fn run(store: &Store, net: SlotNet) -> ReconcileReport {
         runner: &crate::setup::RealRunner,
     };
     r.slots_torn_down = mgr
-        .reconcile(Path::new(NETNS_DIR), Path::new(SLOT_LOCK_DIR))
+        .reconcile(Path::new(NETNS_DIR), &lock_dir())
         .map_or(0, |v| n(v.len()));
     release_pool(&store.run, 0);
     r

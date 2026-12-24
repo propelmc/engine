@@ -16,6 +16,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
+pub mod host;
+
+/// The backend that runs microVMs on this system.
+pub const MICROVMS: propel_proto::api::BackendId = if cfg!(target_os = "macos") {
+    propel_proto::api::BackendId::Hvf
+} else {
+    propel_proto::api::BackendId::Firecracker
+};
+
+/// What the guest does before `backend` writes its memory down. On macOS that also decides what its
+/// clones give back: they are backed by pages of 16 KiB there, not of 2 MiB.
+pub fn prep(backend: propel_proto::api::BackendId) -> propel_proto::control::Op {
+    propel_proto::control::Op::Prep {
+        gc: true,
+        drop_caches: true,
+        tidy: backend == propel_proto::api::BackendId::Hvf,
+    }
+}
+
 /// How a VM ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Exited {
@@ -143,6 +163,13 @@ impl StagingDir {
             on_disk: false,
         }
     }
+    /// Beside hot tiers of `kind`, wherever those are.
+    pub fn beside(kind: &crate::manifest::HotKind, dir: impl Into<PathBuf>) -> StagingDir {
+        StagingDir {
+            dir: dir.into(),
+            on_disk: !kind.takes_ram(),
+        }
+    }
     /// On the store's disk: writing a snapshot there takes as long as the disk does.
     pub fn on_disk(dir: impl Into<PathBuf>) -> StagingDir {
         StagingDir {
@@ -152,6 +179,14 @@ impl StagingDir {
     }
     pub fn is_on_disk(&self) -> bool {
         self.on_disk
+    }
+    /// Where it is, as a snapshot's stats say it ([`crate::staging::STAT`]).
+    pub fn place(&self) -> propel_proto::api::DumpStaging {
+        if self.on_disk {
+            propel_proto::api::DumpStaging::Disk
+        } else {
+            propel_proto::api::DumpStaging::Ram
+        }
     }
     pub fn vmstate(&self) -> PathBuf {
         self.dir.join(crate::store::VMSTATE)
@@ -217,7 +252,7 @@ pub trait Hypervisor {
     /// What it runs. A gVisor snapshot skips the guest's prep (its memory is copied out by
     /// page, with no balloon or page cache of its own to drop).
     fn backend(&self) -> propel_proto::api::BackendId {
-        propel_proto::api::BackendId::Firecracker
+        MICROVMS
     }
     /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;

@@ -50,7 +50,8 @@ fn targets_come_from_host_or_the_run_dir() {
     assert_eq!(c.target.to_string(), format!("unix:{}", sock.display()));
     assert!(c.autostart.is_none(), "tests never start a daemon");
     ctx.autostart = true;
-    assert_eq!(Client::new(&ctx, None).autostart, Some(ctx.exe.clone()));
+    let session = Client::new(&ctx, None).autostart.unwrap();
+    assert_eq!((session.exe, session.store), (ctx.exe.clone(), ctx.store()));
     let c = Client::new(&ctx, Some(&Host::Unix("/x.sock".into())));
     assert_eq!((c.target, c.autostart), (Target::Unix("/x.sock".into()), None));
     let c = Client::new(&ctx, Some(&Host::Http("127.0.0.1:7171".into())));
@@ -86,9 +87,23 @@ fn the_token_is_the_env_then_propel_home_then_the_users_mirror() {
 fn unreachable_daemons_name_the_fix() {
     let c = Client::with(Target::Unix("/run/propel/propel.sock".into()), None);
     let e = |k: std::io::ErrorKind| c.unreachable(&std::io::Error::from(k)).to_string();
-    assert!(e(std::io::ErrorKind::PermissionDenied).contains("sudo usermod -aG propel $USER"));
-    assert!(e(std::io::ErrorKind::NotFound).contains("sudo systemctl start propel.socket"));
-    assert!(e(std::io::ErrorKind::ConnectionRefused).contains("sudo propel-engine setup"));
+    let denied = e(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        denied.contains("sudo usermod -aG propel $USER"),
+        !cfg!(target_os = "macos"),
+        "{denied}"
+    );
+    for (kind, linux) in [
+        (std::io::ErrorKind::NotFound, "sudo systemctl start propel.socket"),
+        (std::io::ErrorKind::ConnectionRefused, "sudo propel-engine setup"),
+    ] {
+        let fix = if cfg!(target_os = "macos") {
+            "(`propel-engine setup` sets one up on this Mac)"
+        } else {
+            linux
+        };
+        assert!(e(kind).contains(fix), "{}", e(kind));
+    }
     assert!(!e(std::io::ErrorKind::Other).contains("systemctl"));
     let t = Client::with(
         Target::Tcp {
@@ -164,34 +179,78 @@ fn error_bodies_and_odd_statuses_become_errors() {
     assert_eq!(c.get::<Value>("/").unwrap(), serde_json::json!({"a": 1}));
 }
 
+/// The client that starts `exe` as the session daemon of a store all of whose files are in `dir`, the
+/// socket `sock` too.
+#[cfg(unix)]
+fn starting(exe: PathBuf, dir: &Path, sock: PathBuf) -> Client {
+    crate::testkit::set_up(dir);
+    let store = propel_core::store::Store::new(dir, propel_core::fsx::parent_dir(&sock));
+    Client::with(Target::Unix(sock), Some(Session { exe, store }))
+}
+
 #[cfg(unix)]
 #[test]
-fn a_session_daemon_that_dies_at_once_points_at_its_log() {
+fn a_session_daemon_that_dies_at_once_says_why() {
     let d = tempfile::tempdir().unwrap();
     let exe = d.path().join("propel");
-    crate::testkit::write_exe(&exe, "#!/bin/sh\necho \"started with $*\" >&2\nexit 3\n");
+    crate::testkit::write_exe(
+        &exe,
+        "#!/bin/sh\necho \"$PROPEL_HOME $PROPEL_RUN_DIR $(pwd) $*\" >&2\necho 'error: no luck' >&2\nexit 3\n",
+    );
     let sock = d.path().join("run/propel.sock");
-    let c = Client::with(Target::Unix(sock.clone()), Some(exe));
+    let c = starting(exe, d.path(), sock.clone());
     let e = c.get::<Value>("/v1/health").unwrap_err();
     assert_eq!(e.code(), ErrorCode::DaemonUnreachable);
     let log = d.path().join("run/propel-serve.log");
-    assert!(e.to_string().contains(&log.display().to_string()), "{e}");
+    let why = format!("before it listened: error: no luck (its log: {})", log.display());
+    assert!(e.to_string().ends_with(&why), "{e}");
     let text = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         text,
         format!(
-            "started with serve --session --idle-exit {SESSION_IDLE_EXIT} --listen unix:{}\n",
-            sock.display()
-        )
+            "{home} {home}/run / serve --session --idle-exit {SESSION_IDLE_EXIT}{} --listen unix:{}\n\
+             error: no luck\n",
+            SESSION_ARGS.iter().map(|a| format!(" {a}")).collect::<String>(),
+            sock.display(),
+            home = d.path().display(),
+        ),
+        "of the same places, and holding on to no directory of the command's"
+    );
+    // The next one's log doesn't take what this one said last with it.
+    c.get::<Value>("/v1/health").unwrap_err();
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("run/propel-serve.log.1")).unwrap(),
+        text
     );
     // A binary that can't run at all.
-    let c = Client::with(Target::Unix(sock), Some(d.path().join("missing")));
+    let c = starting(d.path().join("missing"), d.path(), sock);
     assert!(
         c.get::<Value>("/")
             .unwrap_err()
             .to_string()
             .contains("starting `")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemons_last_words_are_its_error_else_its_last_line() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("log");
+    let at = format!("(its log: {})", log.display());
+    for (text, want) in [
+        (
+            "one\nerror: a\nerror: b\n  hint: c\n\n",
+            format!("error: b; hint: c {at}"),
+        ),
+        ("one\ntwo\n", format!("two {at}")),
+        ("", format!("see {}", log.display())),
+    ] {
+        std::fs::write(&log, text).unwrap();
+        assert_eq!(last_error(&log), want);
+    }
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(last_error(&log), format!("see {}", log.display()));
 }
 
 #[cfg(unix)]
@@ -216,10 +275,69 @@ fn a_session_daemon_is_used_once_it_listens() {
          \x20   c.sendall(b'HTTP/1.1 200 OK\\r\\nPropel-Api: 1\\r\\nContent-Length: 11\\r\\n\\r\\n{\"up\":true}')\n\
          \x20   c.close(); break\n",
     );
-    let c = Client::with(Target::Unix(d.path().join("propel.sock")), Some(exe));
+    let c = starting(exe, d.path(), d.path().join("propel.sock"));
     assert_eq!(
         c.get::<Value>("/v1/health").unwrap(),
         serde_json::json!({"up": true})
+    );
+}
+
+/// Several commands that find no daemon start one between them, once the daemon before it has let go
+/// of the run directory.
+#[cfg(unix)]
+#[test]
+fn commands_that_start_a_session_daemon_at_once_share_it() {
+    let d = tempfile::tempdir().unwrap();
+    let exe = d.path().join("propel");
+    crate::testkit::write_exe(
+        &exe,
+        "#!/usr/bin/env python3\n\
+         import os, signal, socket, sys\n\
+         signal.alarm(20)\n\
+         path = sys.argv[-1][len('unix:'):]\n\
+         open(os.path.dirname(path) + '/started', 'a').write('x')\n\
+         s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(64)\n\
+         while True:\n\
+         \x20   c, _ = s.accept()\n\
+         \x20   if c.recv(65536):\n\
+         \x20       c.sendall(b'HTTP/1.1 200 OK\\r\\nPropel-Api: 1\\r\\nContent-Length: 11\\r\\n\\r\\n{\"up\":true}')\n\
+         \x20   c.close()\n",
+    );
+    let c = starting(exe, d.path(), d.path().join("propel.sock"));
+    let store = c.autostart.as_ref().unwrap().store.clone();
+    let ending = store.claim(Duration::ZERO).unwrap();
+    std::thread::scope(|s| {
+        let asked: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| c.get::<Value>("/v1/health").unwrap()))
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!d.path().join("started").exists(), "not while the last one ends");
+        drop(ending);
+        for a in asked {
+            assert_eq!(a.join().unwrap(), serde_json::json!({"up": true}));
+        }
+    });
+    assert_eq!(std::fs::read_to_string(d.path().join("started")).unwrap(), "x");
+}
+
+/// A daemon that has the same directories but listens elsewhere isn't ending: there is no use in waiting.
+#[cfg(unix)]
+#[test]
+fn a_command_starts_no_daemon_beside_one_that_listens_elsewhere() {
+    let d = tempfile::tempdir().unwrap();
+    let c = starting(d.path().join("never run"), d.path(), d.path().join("propel.sock"));
+    let store = &c.autostart.as_ref().unwrap().store;
+    let mut held = store.claim(Duration::ZERO).unwrap();
+    let other = d.path().join("other.sock");
+    held.sign(&propel_core::store::Daemon::new(1, d.path(), &other));
+    let _listens = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    let t = std::time::Instant::now();
+    let e = c.get::<Value>("/v1/health").unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InUse, "{e}");
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(
+        !d.path().join("propel-serve.log").exists(),
+        "nobody's log is moved"
     );
 }
 

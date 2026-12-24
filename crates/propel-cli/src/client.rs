@@ -7,6 +7,8 @@
 
 use crate::cli::Host;
 use crate::ctx::Ctx;
+#[cfg(unix)]
+use propel_core::store::{OLD_LOG, SESSION_LOG};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{API_HEADER, NDJSON, SHA256_HEADER};
 use propel_proto::error::ErrorBody;
@@ -19,6 +21,8 @@ use std::time::Duration;
 /// How long the CLI waits for an auto-started session daemon's socket.
 #[cfg(unix)]
 const AUTOSTART_WAIT: Duration = Duration::from_secs(15);
+/// How long a daemon that ends may take: it saves the worlds of running volumes first.
+pub const STOP_WAIT: Duration = Duration::from_secs(propel_core::setup::STOP_TIMEOUT_SECS);
 /// How long a TCP connect may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a plain request may wait on the daemon (each read and each write): longer than any
@@ -79,13 +83,83 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
-/// Where a daemon that doesn't answer logs: in the bridge's VM, which `propel-engine vm shell`
-/// reaches (macOS, Windows), or on the Linux host it runs on.
-pub const WHERE_TO_LOOK: &str = if cfg!(any(target_os = "macos", target_os = "windows")) {
-    "its log: `propel-engine vm shell -- journalctl -u propel.service`"
+/// What a session daemon is told besides. On a Mac it listens on nothing but its socket: the TCP port
+/// may be a VM's, whose daemon the bridge reaches there.
+#[cfg(unix)]
+const SESSION_ARGS: &[&str] = if cfg!(target_os = "macos") {
+    &["--backend", "hvf", "--http", "off"]
 } else {
-    "its log: `journalctl -u propel.service` on the host it runs on"
+    &[]
 };
+/// What of the starting command's environment it isn't to have: a Mac's daemon has no object store, and
+/// refuses one.
+#[cfg(unix)]
+const NOT_FOR_SESSIONS: &[&str] = if cfg!(target_os = "macos") {
+    &["PROPEL_REMOTE_URL"]
+} else {
+    &[]
+};
+
+/// Held while a session daemon of `store` is started, replaced or taken away, in its run directory. An
+/// uninstall may have had it until now: `there` refuses if there is nothing to start one with any more, and
+/// then nothing is left of the asking.
+pub fn start_lock(
+    store: &propel_core::store::Store,
+    there: impl Fn() -> Result<()>,
+) -> Result<propel_core::fsx::FileLock> {
+    let path = store.run.join(propel_core::store::START_LOCK);
+    loop {
+        there()?;
+        store.make_dirs()?;
+        let lock = propel_core::fsx::lock_file(&path)?;
+        // One that an uninstall has removed meanwhile excludes nobody.
+        if !lock.is_at(&path) {
+            continue;
+        }
+        return match there() {
+            Ok(()) => Ok(lock),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_dir(&store.run);
+                Err(e)
+            }
+        };
+    }
+}
+
+/// Where the daemon at `host` that doesn't answer logs: beside its socket (a session daemon), in the
+/// bridge's VM, which `propel-engine vm shell` reaches (macOS, Windows), or on the Linux host it runs
+/// on.
+fn where_to_look(host: &str) -> String {
+    #[cfg(unix)]
+    if let Some(log) = host
+        .strip_prefix("unix:")
+        .map(|p| propel_core::fsx::parent_dir(Path::new(p)).join(SESSION_LOG))
+        .filter(|p| p.is_file())
+    {
+        return format!("its log: {}", log.display());
+    }
+    let _ = host;
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        "its log: `propel-engine vm shell -- journalctl -u propel.service`".to_owned()
+    } else {
+        "its log: `journalctl -u propel.service` on the host it runs on".to_owned()
+    }
+}
+
+/// What the daemon whose log is at `log` ended with, and where that is: its error, else its last line.
+#[cfg(unix)]
+fn last_error(log: &Path) -> String {
+    let text = std::fs::read(log).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let from = lines.iter().rposition(|l| l.starts_with("error"));
+    let said = &lines[from.unwrap_or(lines.len().saturating_sub(1))..];
+    if said.is_empty() {
+        return format!("see {}", log.display());
+    }
+    format!("{} (its log: {})", said.join("; "), log.display())
+}
 
 /// The error for a read or write of `what` that failed with `e`: a timeout is the daemon not
 /// answering (`daemon_unreachable`, with where to look), anything else `other`.
@@ -100,8 +174,9 @@ fn io_error(
         PropelError::DaemonUnreachable {
             host: host.to_owned(),
             message: format!(
-                "{what}: no answer from the daemon in {}; is it wedged? (see {WHERE_TO_LOOK})",
-                propel_core::error::human_ms(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+                "{what}: no answer from the daemon in {}; is it wedged? (see {})",
+                propel_core::error::human_ms(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+                where_to_look(host)
             ),
         }
     } else {
@@ -223,6 +298,13 @@ impl<R: BufRead> Read for Chunked<R> {
     }
 }
 
+/// The session daemon a command starts: of `exe`, for `store`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub exe: PathBuf,
+    pub store: propel_core::store::Store,
+}
+
 /// The client: a target and how to start a session daemon when none answers.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -230,8 +312,9 @@ pub struct Client {
     /// Through a bridge (Lima, WSL2): the daemon's `direct` addresses are inside the VM, so they
     /// are dropped from what the CLI shows (spec §5.5, §5.6).
     pub bridged: bool,
-    /// Start `propel-engine serve --session` when the default socket has no daemon (root only).
-    autostart: Option<PathBuf>,
+    /// Start `propel-engine serve --session` when the default socket has no daemon (as root, or on a
+    /// Mac that runs its VMs itself).
+    autostart: Option<Session>,
     /// The read/write timeout of a plain request ([`CALL_TIMEOUT`]).
     timeout: Duration,
     /// The read timeout of an NDJSON stream ([`STREAM_IDLE`]).
@@ -273,7 +356,8 @@ pub fn token_file(ctx: &Ctx) -> Option<PathBuf> {
 /// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS and
 /// Windows, the bridge's endpoint (Lima's forwarded socket, WSL2's forwarded `127.0.0.1:7171`)
 /// once [`crate::bridge::VmBridge::ensure`] has the daemon up and of this build (its status
-/// lines on `err`, unless `quiet`); otherwise the local daemon socket.
+/// lines on `err`, unless `quiet`); on a Mac that runs the daemon itself, its socket, once
+/// [`crate::native::connect`] has seen to its build; otherwise the local daemon socket.
 pub fn connect(
     ctx: &Ctx,
     host: Option<&Host>,
@@ -281,7 +365,7 @@ pub fn connect(
     o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Client> {
-    match (host, &ctx.bridge) {
+    match (host, ctx.daemon_bridge()) {
         (None, Some(b)) => {
             // Starting or upgrading the VM takes seconds: each step is a spinner phase.
             let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
@@ -289,13 +373,19 @@ pub fn connect(
             sp.finish_phase(None);
             Ok(b.client())
         }
+        (None, None) if ctx.native => {
+            let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
+            let c = crate::native::connect(ctx, policy, &mut |m| sp.step(m))?;
+            sp.finish_phase(None);
+            Ok(c)
+        }
         _ => Ok(Client::new(ctx, host)),
     }
 }
 
 /// [`connect`] for what only reads or ends instances (`ls`, `kill`, `ping`): `None` when the
 /// bridge's VM sleeps ([`crate::bridge::VmBridge::ensure_awake`]), which is left asleep, as
-/// no instance can run in it. `--host` and Linux always connect.
+/// no instance can run in it. Everything else always connects, as [`connect`] does.
 pub fn connect_awake(
     ctx: &Ctx,
     host: Option<&Host>,
@@ -303,14 +393,14 @@ pub fn connect_awake(
     o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Option<Client>> {
-    match (host, &ctx.bridge) {
+    match (host, ctx.daemon_bridge()) {
         (None, Some(b)) => {
             let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
             let awake = b.ensure_awake(policy, &mut |m| sp.step(m))?;
             sp.finish_phase(None);
             Ok(awake.map(|_| b.client()))
         }
-        _ => Ok(Some(Client::new(ctx, host))),
+        _ => connect(ctx, host, policy, o, err).map(Some),
     }
 }
 
@@ -339,14 +429,17 @@ impl Client {
                 None,
             ),
             None => Client::with(
-                Target::Unix(ctx.run_dir.join("propel.sock")),
-                ctx.autostart.then(|| ctx.exe.clone()),
+                Target::Unix(ctx.run_dir.join(propel_core::daemon::listen::SOCKET_FILE)),
+                ctx.autostart.then(|| Session {
+                    exe: ctx.exe.clone(),
+                    store: ctx.store(),
+                }),
             ),
         }
     }
 
     /// The client for `target` with the default timeouts.
-    pub fn with(target: Target, autostart: Option<PathBuf>) -> Client {
+    pub fn with(target: Target, autostart: Option<Session>) -> Client {
         Client {
             target,
             bridged: false,
@@ -406,6 +499,15 @@ impl Client {
             _ if self.bridged => format!(
                 "{e}: the daemon in the VM doesn't answer; see `propel-engine vm status`, its log with `propel-engine vm shell -- journalctl -u propel.service`, or reinstall it with `propel-engine vm upgrade --force`"
             ),
+            (Target::Unix(_), NotFound | ConnectionRefused) if cfg!(target_os = "macos") => {
+                format!("{e}: no daemon is running there (`propel-engine setup` sets one up on this Mac)")
+            }
+            (Target::Unix(p), PermissionDenied) if cfg!(target_os = "macos") => {
+                format!(
+                    "{e}: {} is another user's: was Propel run with sudo?",
+                    p.display()
+                )
+            }
             (Target::Unix(p), PermissionDenied) => format!(
                 "{e}: {} belongs to root:propel; join the group (`sudo usermod -aG propel $USER`, then log in again) or use sudo",
                 p.display()
@@ -474,10 +576,10 @@ impl Client {
             Ok(s) => Ok(s),
             Err(e) => {
                 use std::io::ErrorKind::{ConnectionRefused, NotFound};
-                if let (Some(exe), Target::Unix(sock), NotFound | ConnectionRefused) =
+                if let (Some(session), Target::Unix(sock), NotFound | ConnectionRefused) =
                     (&self.autostart, &self.target, e.kind())
                 {
-                    self.start_session(exe, sock)?;
+                    self.start_session(session, sock)?;
                     return self.connect_once(timeout).map_err(|e| self.unreachable(&e));
                 }
                 Err(self.unreachable(&e))
@@ -487,31 +589,56 @@ impl Client {
 
     /// No session daemons on Windows (the daemon runs in WSL2).
     #[cfg(not(unix))]
-    fn start_session(&self, exe: &Path, _sock: &Path) -> Result<()> {
+    fn start_session(&self, session: &Session, _sock: &Path) -> Result<()> {
         Err(PropelError::EnvUnsupported {
-            message: format!("{} can't run a daemon on Windows", exe.display()),
+            message: format!("{} can't run a daemon on Windows", session.exe.display()),
             remedy: Some("propel-engine setup (the daemon runs in WSL2)".into()),
         })
     }
 
     /// No systemd socket: `propel-engine serve --session --idle-exit 10m` in the background (its
-    /// log in the run dir), then wait for its socket.
+    /// log in the run dir), then wait for its socket. One command at a time: of several that find
+    /// no daemon, the first starts it and the others use that one. It outlives the command: nothing of
+    /// that one's place stays with it, neither its session nor its directory.
     #[cfg(unix)]
-    fn start_session(&self, exe: &Path, sock: &Path) -> Result<()> {
+    fn start_session(&self, Session { exe, store }: &Session, sock: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let dir = propel_core::fsx::parent_dir(sock);
-        std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
-        let log_path = dir.join("propel-serve.log");
+        let _starting = start_lock(store, || crate::native::set_up(&store.home))?;
+        let listens = || std::os::unix::net::UnixStream::connect(sock).is_ok();
+        // One that is ending listens no more but still saves its worlds, for as long as systemd too would
+        // give it; one that has only just been started doesn't listen yet.
+        let t = std::time::Instant::now();
+        loop {
+            if listens() {
+                return Ok(());
+            }
+            match store.try_claim()? {
+                Ok(_free) => break,
+                Err(h) if h.serves_elsewhere(sock) || t.elapsed() >= STOP_WAIT => return Err(h.in_use(None)),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let log_path = dir.join(SESSION_LOG);
+        // What the one before it said last, should it have crashed.
+        let _ = std::fs::rename(&log_path, dir.join(OLD_LOG));
         let log = std::fs::File::create(&log_path).map_err(|e| PropelError::io("create", &log_path, e))?;
         let err = log
             .try_clone()
             .map_err(|e| PropelError::io("open", &log_path, e))?;
         let mut cmd = std::process::Command::new(exe);
-        cmd.args(["serve", "--session", "--idle-exit", SESSION_IDLE_EXIT, "--listen"])
-            .arg(format!("unix:{}", sock.display()))
+        cmd.args(["serve", "--session", "--idle-exit", SESSION_IDLE_EXIT])
+            .args(SESSION_ARGS)
+            .args(["--listen".to_owned(), format!("unix:{}", sock.display())])
+            .env("PROPEL_HOME", &store.home)
+            .env("PROPEL_RUN_DIR", &store.run)
+            .current_dir("/")
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(err);
+        for k in NOT_FOR_SESSIONS {
+            cmd.env_remove(k);
+        }
         // SAFETY: setsid in the child before exec: the daemon outlives this command's session.
         unsafe {
             cmd.pre_exec(|| {
@@ -524,19 +651,19 @@ impl Client {
         })?;
         let t = std::time::Instant::now();
         while t.elapsed() < AUTOSTART_WAIT {
-            if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+            if listens() {
                 return Ok(());
             }
             if let Ok(Some(st)) = child.try_wait() {
                 return Err(PropelError::DaemonUnreachable {
                     host: self.target.to_string(),
                     message: format!(
-                        "the session daemon exited ({st}) before it listened; see {}",
-                        log_path.display()
+                        "the session daemon exited ({st}) before it listened: {}",
+                        last_error(&log_path)
                     ),
                 });
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(5));
         }
         Err(PropelError::DaemonUnreachable {
             host: self.target.to_string(),

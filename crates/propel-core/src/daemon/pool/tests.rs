@@ -80,10 +80,17 @@ fn port_base_of(pid: u32, k: u16) -> u16 {
     20_000 + (pid % 2) as u16 * 6_000 + k * 200
 }
 
-/// The next fixture's port base.
+/// The next fixture's port base: one whose ports nothing holds, such as a server or a daemon that
+/// runs on this machine meanwhile (the pool would open without those slots).
 fn port_base() -> u16 {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    port_base_of(std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst) as u16)
+    let free = |port| std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
+    loop {
+        let base = port_base_of(std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst) as u16);
+        if (base..base + 200).all(free) {
+            return base;
+        }
+    }
 }
 
 #[test]

@@ -97,6 +97,9 @@ pub struct Paths {
     pub meminfo: PathBuf,
     pub ov_upper: PathBuf,
     pub drop_caches: PathBuf,
+    pub compact_memory: PathBuf,
+    /// The smallest free block the kernel reports to the host, as a power of two of its pages.
+    pub reporting_order: PathBuf,
     pub jcmd: PathBuf,
     /// Paper's working directory (`forget_player` acts inside it).
     pub server_dir: PathBuf,
@@ -110,6 +113,8 @@ impl Default for Paths {
             meminfo: "/proc/meminfo".into(),
             ov_upper: crate::mounts::OV_UPPER.into(),
             drop_caches: "/proc/sys/vm/drop_caches".into(),
+            compact_memory: "/proc/sys/vm/compact_memory".into(),
+            reporting_order: "/sys/module/page_reporting/parameters/page_reporting_order".into(),
             jcmd: propel_proto::guest::JCMD.into(),
             server_dir: propel_proto::guest::SERVER_DIR.into(),
             renew_socket: propel_proto::guest::RENEW_SOCKET.into(),
@@ -392,7 +397,31 @@ impl Guest {
         crate::renew::renew(&self.paths.renew_socket, RENEW_TIMEOUT).map_err(|e| (Code::Internal, e))
     }
 
-    fn prep(&self, gc: bool, drop_caches: bool) -> Result<PrepResult, Fail> {
+    /// Runs `commands` in the server's JVM, one after another in one `jcmd` (itself a JVM to
+    /// start), which takes one per line and stops at the first that fails.
+    fn jcmd(&self, pid: i32, commands: &[&str]) -> Result<(), Fail> {
+        let argv = [
+            self.paths.jcmd.display().to_string(),
+            pid.to_string(),
+            commands.join("\n"),
+        ];
+        let r = run_captured(self.reaper, &argv, GC_TIMEOUT)?;
+        if r.status != 0 {
+            return Err((
+                Code::Internal,
+                format!(
+                    "jcmd {} exited {}: {}{}",
+                    commands.join(", "),
+                    r.status,
+                    r.stdout,
+                    r.stderr
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn prep(&self, gc: bool, drop_caches: bool, tidy: bool) -> Result<PrepResult, Fail> {
         let mut res = PrepResult { gc_ms: 0, drop_ms: 0 };
         if gc {
             let pid = self.java_running()?;
@@ -401,18 +430,9 @@ impl Guest {
                 let _ = writeln!(io::stderr(), "propel-guest-init: prep: renew_random: {e}");
             }
             let t = Instant::now();
-            let argv = [
-                self.paths.jcmd.display().to_string(),
-                pid.to_string(),
-                "GC.run".into(),
-            ];
-            let r = run_captured(self.reaper, &argv, GC_TIMEOUT)?;
-            if r.status != 0 {
-                return Err((
-                    Code::Internal,
-                    format!("jcmd GC.run exited {}: {}{}", r.status, r.stdout, r.stderr),
-                ));
-            }
+            // What the collection gave back, then goes back from the C library to the kernel.
+            let trim = tidy.then_some("System.trim_native_heap");
+            self.jcmd(pid, &["GC.run"].into_iter().chain(trim).collect::<Vec<_>>())?;
             res.gc_ms = t.elapsed().as_millis() as u64;
         }
         if drop_caches {
@@ -421,9 +441,25 @@ impl Guest {
             unsafe { libc::sync() };
             std::fs::write(&self.paths.drop_caches, "3\n")
                 .map_err(|e| (Code::Internal, format!("drop_caches: {e}")))?;
+            if tidy {
+                self.tidy();
+            }
             res.drop_ms = t.elapsed().as_millis() as u64;
         }
         Ok(res)
+    }
+
+    /// Free memory in one place, and reported in blocks of 64 KiB (unasked, of 4 MiB: hardly any stays
+    /// that large once a server has run for a while). A kernel without either does without.
+    fn tidy(&self) {
+        for (path, value) in [
+            (&self.paths.reporting_order, "4\n"),
+            (&self.paths.compact_memory, "1\n"),
+        ] {
+            if let Err(e) = std::fs::write(path, value) {
+                let _ = writeln!(io::stderr(), "propel-guest-init: prep: {}: {e}", path.display());
+            }
+        }
     }
 
     fn shutdown(&self, timeout_ms: u64) -> Result<ShutdownResult, Fail> {
@@ -639,7 +675,11 @@ impl Guest {
             Op::Health => Reply::ok(id, &self.health()),
             Op::Console { line } => reply(id, self.console(line)),
             Op::Logs { from, max_bytes } => reply(id, self.logs(*from, *max_bytes)),
-            Op::Prep { gc, drop_caches } => reply(id, self.prep(*gc, *drop_caches)),
+            Op::Prep {
+                gc,
+                drop_caches,
+                tidy,
+            } => reply(id, self.prep(*gc, *drop_caches, *tidy)),
             Op::Shutdown { timeout_ms } => reply(id, self.shutdown(*timeout_ms)),
             Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
             Op::ForgetPlayer { level, uuid, name } => reply(id, self.forget_player(level, uuid, name)),
@@ -813,7 +853,8 @@ mod tests {
         let jcmd = dir.join("jcmd");
         write_exe(
             &jcmd,
-            "#!/bin/sh\n[ \"$2\" = GC.run ] && echo \"$1:\" && echo Command executed successfully\n",
+            "#!/bin/sh\necho \"$2\" >> \"$0.asked\"\ncase \"$2\" in GC.run | \"GC.run\nSystem.trim_native_heap\")\n  \
+             echo \"$1:\" && echo Command executed successfully ;;\n*) exit 1 ;; esac\n",
         );
         let guest = crate::testkit::guest(&dir, logs, java, debug_exec, jcmd);
         Fixture {
@@ -1297,6 +1338,7 @@ mod tests {
         let prep = || Op::Prep {
             gc: true,
             drop_caches: false,
+            tidy: false,
         };
         let _: PrepResult = h.ok(prep());
 
@@ -1318,21 +1360,45 @@ mod tests {
     #[test]
     fn prep_runs_jcmd_and_drops_caches() {
         let f = fixture(true, true);
+        let jcmds = |f: &Fixture| std::fs::read_to_string(f.dir.join("jcmd.asked")).unwrap();
         let mut h = Host::connect(&f.guest);
         let _: PrepResult = h.ok(Op::Prep {
             gc: true,
             drop_caches: true,
+            tidy: false,
         });
         assert_eq!(std::fs::read_to_string(f.dir.join("drop_caches")).unwrap(), "3\n");
         let _: PrepResult = h.ok(Op::Prep {
             gc: false,
             drop_caches: false,
+            tidy: false,
         });
+        assert!(!f.dir.join("compact_memory").exists() && !f.dir.join("reporting_order").exists());
+        assert!(!jcmds(&f).contains("trim"));
+        let _: PrepResult = h.ok(Op::Prep {
+            gc: true,
+            drop_caches: true,
+            tidy: true,
+        });
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join("compact_memory")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join("reporting_order")).unwrap(),
+            "4\n"
+        );
+        assert!(
+            jcmds(&f).ends_with("GC.run\nSystem.trim_native_heap\n"),
+            "{}",
+            jcmds(&f)
+        );
         // jcmd failing is an error with its output.
         write_exe(&f.dir.join("jcmd"), "#!/bin/sh\necho boom; exit 1\n");
         let e = h.fail(Op::Prep {
             gc: true,
             drop_caches: false,
+            tidy: false,
         });
         assert_eq!(e.code, Code::Internal);
         assert!(e.message.contains("exited 1: boom"), "{}", e.message);
@@ -1340,7 +1406,8 @@ mod tests {
         assert_eq!(
             h.fail(Op::Prep {
                 gc: true,
-                drop_caches: false
+                drop_caches: false,
+                tidy: false,
             })
             .code,
             Code::BadRequest
@@ -1353,7 +1420,8 @@ mod tests {
         assert!(
             h2.fail(Op::Prep {
                 gc: false,
-                drop_caches: true
+                drop_caches: true,
+                tidy: false,
             })
             .message
             .contains("drop_caches")
@@ -1361,7 +1429,8 @@ mod tests {
         assert_eq!(
             h2.fail(Op::Prep {
                 gc: true,
-                drop_caches: false
+                drop_caches: false,
+                tidy: false,
             })
             .code,
             Code::JavaNotRunning

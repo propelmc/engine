@@ -2,10 +2,10 @@
 //! (spec §5.4).
 //!
 //! The portable half — image sizing, the `mke2fs` call, server-dir and argument checks, `Done (`
-//! detection, log tails and failure classification — is here and unit-tested. [`linux`] runs a
-//! real boot: slot → forwarder (starting) → cgroup → `fc-spawner` → API calls → control hello →
-//! ready (`Done (` + a real SLP) → forwarder live. It needs KVM and root, so `kvm-it.yml`
-//! covers it.
+//! detection, log tails and failure classification — is here and unit-tested. [`host`] runs a
+//! real boot: slot → forwarder (starting) → the VM (on Linux cgroup → `fc-spawner` → API calls, on macOS a
+//! `vm-host` process) → control hello → ready (`Done (` + a real SLP) → forwarder live. It needs KVM and
+//! root, or a Mac, so `kvm-it.yml` and `tests/it/mac.py` cover it.
 
 use crate::PropelError;
 use crate::console::strip_ansi;
@@ -37,9 +37,9 @@ pub fn image_mib(tree_bytes: u64, mode: GuestMode) -> u64 {
     crate::tool::image_mib(tree_bytes, headroom)
 }
 
-/// `mke2fs` packing `dir` into `img` (root-owned, no reserved blocks).
-pub fn mke2fs_args(dir: &Path, img: &Path, size_mib: u64) -> Vec<String> {
-    let mut v: Vec<String> = [
+/// How `mke2fs` makes a server's image: no reserved blocks.
+pub fn mke2fs_options() -> Vec<String> {
+    [
         "-q",
         "-F",
         "-t",
@@ -50,16 +50,9 @@ pub fn mke2fs_args(dir: &Path, img: &Path, size_mib: u64) -> Vec<String> {
         "0",
         "-E",
         crate::assets::rootfs::MKE2FS_EXTENDED,
-        "-d",
     ]
     .map(str::to_owned)
-    .to_vec();
-    v.extend([
-        dir.display().to_string(),
-        img.display().to_string(),
-        format!("{size_mib}M"),
-    ]);
-    v
+    .to_vec()
 }
 
 /// Extra guest ports for an ad-hoc boot, by the recipe's rules.
@@ -153,13 +146,13 @@ pub fn build_server_image(
         .validate()
         .map_err(|e| PropelError::InvalidArgument(e.to_string()))?;
     check_server_dir(src, launch)?;
-    let mke2fs = crate::tool::e2fsprogs("mke2fs")?;
+    crate::tool::e2fsprogs("mke2fs")?;
     let staging = img.with_extension("staging");
     let _ = std::fs::remove_dir_all(&staging);
     let r = (|| {
         stage_server(src, &staging, launch)?;
         let size = image_mib(crate::assets::rootfs::tree_bytes(&staging)?, mode);
-        crate::tool::run(&mke2fs, &mke2fs_args(&staging, img, size), &[0])?;
+        crate::tool::mke2fs(&mke2fs_options(), &staging, img, size)?;
         Ok(size)
     })();
     let _ = std::fs::remove_dir_all(&staging);
@@ -261,12 +254,21 @@ pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> Prope
     PropelError::BootFailed { message, log_tail }
 }
 
+const DEBUG_VM: &str = "dbg-";
+
+/// Whether `id` is a debug boot's ([`debug_instance_id`]).
+pub fn is_debug_id(id: &str) -> bool {
+    id.strip_prefix(DEBUG_VM)
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(pid, ms)| pid.parse::<u32>().is_ok() && ms.parse::<u128>().is_ok())
+}
+
 /// A unique id for a debug boot: `dbg-<pid>-<unix ms>`.
 pub fn debug_instance_id() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    format!("dbg-{}-{ms}", std::process::id())
+    format!("{DEBUG_VM}{}-{ms}", std::process::id())
 }
 
 /// The instance directory to talk to: `explicit`, else the only one under `root`.
@@ -391,7 +393,7 @@ pub fn cancelled() -> bool {
 /// Asks every long operation in this process to stop, as SIGINT/SIGTERM does (the daemon's
 /// shutdown).
 pub fn request_stop() {
-    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::bell::raise(&STOP);
 }
 
 /// A SIGINT/SIGTERM (or [`request_stop`]) arrived, or this thread's operation was cancelled.
@@ -430,8 +432,8 @@ pub fn stop_checkpoint(what: &str) -> crate::Result<()> {
 /// Hands a pooled slot back, with its forwarder (idle).
 pub type SlotRelease = Box<dyn FnOnce(Option<crate::net::forward::Forwarder>) + Send>;
 
-#[cfg(target_os = "linux")]
-pub mod linux;
+#[cfg(unix)]
+pub mod host;
 
 #[cfg(test)]
 mod tests;

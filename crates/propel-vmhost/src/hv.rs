@@ -153,8 +153,8 @@ pub fn check(r: Return, what: &str) -> Result<(), String> {
     match r.cast_unsigned() {
         0 => Ok(()),
         DENIED => Err(format!(
-            "{what}: macOS denied it: this program isn't signed for Apple's hypervisor \
-             (com.apple.security.hypervisor)"
+            "{what}: macOS denied it: this program isn't signed for Apple's hypervisor ({})",
+            crate::ENTITLEMENT
         )),
         UNSUPPORTED => Err(format!("{what}: this Mac doesn't support it")),
         e => Err(format!("{what}: error {e:#x}")),

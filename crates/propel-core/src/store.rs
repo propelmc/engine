@@ -1,4 +1,5 @@
-//! The on-disk layout of `$PROPEL_HOME` and `/run/propel` (spec §2.1), the content-addressed blob
+//! The on-disk layout of `$PROPEL_HOME` and the run dir (spec §2.1: `/run/propel`, on a Mac that runs its
+//! VMs itself `$PROPEL_HOME/run`), the content-addressed blob
 //! store, operation ids and the store lock.
 //!
 //! ```text
@@ -18,10 +19,13 @@
 //!                                               from it last came up
 //!             snapshots/.staging/<op>/          a snapshot being committed
 //!             snapshots/.staging/dump-<op>/{mem,vmstate}  snapshot/create target when RAM is short
+//!             hot/<id>.mem                      hot tier on macOS: mapped from the disk
 //!             verified/<sha256 of path>.json    images whose sha256 Propel checked, by stamp
 //!             store.lock                        requests share it (waiting up to [`STORE_WAIT`]);
 //!                                               removals, prune and warm take it alone
 //!                                               ([`Store::lock_exclusive`])
+//!             daemon.lock                       held by the home's one daemon ([`Store::try_claim`]);
+//!                                               the run dir has one too
 //! /run/propel/shm/staging/<op>/{mem,vmstate}     snapshot/create target (tmpfs)
 //!             dump/<op>/{mem,vmstate}           the same for a dump copied into hugetlbfs: its
 //!                                               own tmpfs, `huge=always`, the mem preallocated
@@ -33,7 +37,14 @@
 //!                                               holder.lock, reserved.json, sockets, logs
 //!             locks/bake-<key>.lock             one bake per bake key at a time
 //!             locks/patch-<key>.lock            one patch of a Paperclip at a time
+//!             propel.sock                       the daemon's socket
+//!             start.lock                        held while a session daemon is started or replaced
+//!             propel-serve.log{,.1}             a session daemon's log, and the one's before it
+//!             vm-host                           macOS: the daemon's copy of the program its VMs run in
 //! ```
+
+mod claim;
+pub(crate) mod data;
 
 pub use crate::assets::download::Check;
 use crate::assets::download::{VerifyError, copy_verified, sha256_file};
@@ -46,6 +57,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use claim::{Daemon, DaemonLock, Holder};
+pub use data::{OLD_LOG, SESSION_LOG, START_LOCK};
+
 pub const RUN_DIR: &str = "/run/propel";
 
 /// How long a request waits for the store an `rm`, `prune` or `warm` holds alone
@@ -57,10 +71,12 @@ pub fn instances_dir(run: &Path) -> PathBuf {
     run.join("instances")
 }
 
+const HOT_LOCK: &str = "hot.lock";
+
 /// The hot tier's host lock under run dir `run`: mounts, hot files, the 2 MiB pool and instance
 /// admission all change under it.
 pub fn hot_lock_path(run: &Path) -> PathBuf {
-    run.join("hot.lock")
+    run.join(HOT_LOCK)
 }
 pub const STAGING: &str = ".staging";
 /// What a [`Store::disk_dump_staging`] directory's name starts with.
@@ -83,6 +99,37 @@ pub const LOCK_JSON: &str = "lock.json";
 pub const OP_ID_PREFIX: &str = "op_";
 const IMAGE_TMP_PREFIX: &str = ".tmp-";
 
+/// `$PROPEL_HOME/store.lock` ([`Store::lock_file`]).
+const STORE_LOCK: &str = "store.lock";
+
+/// The longest path of a socket under run directory `run`: the one a server's guest is reached at.
+#[cfg(unix)]
+fn longest_socket(run: &Path) -> PathBuf {
+    crate::instance::dir_of(run, &new_id("ins_")).join(propel_proto::guest::VSOCK_UDS)
+}
+
+/// Refuses a run directory so deep that the sockets in it couldn't be made: their paths have a limit
+/// (103 bytes on macOS), and a server's would be the first to say so, after all of the setup.
+#[cfg(unix)]
+pub fn run_dir_fits(run: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a sockaddr_un is plain bytes. One of them ends the path.
+    let most = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len() - 1;
+    let long = |p: &Path| p.as_os_str().as_bytes().len();
+    let over = long(&longest_socket(run)).saturating_sub(most);
+    if over == 0 {
+        return Ok(());
+    }
+    Err(PropelError::EnvUnsupported {
+        message: format!(
+            "{} is too long a path for the sockets in it: at most {} bytes",
+            run.display(),
+            long(run).saturating_sub(over)
+        ),
+        remedy: Some("set PROPEL_RUN_DIR to a shorter one, for every command".into()),
+    })
+}
+
 /// Where everything lives. `home` is `$PROPEL_HOME`; `run` is `/run/propel` (tmpfs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Store {
@@ -100,6 +147,19 @@ impl Store {
             run: run.to_path_buf(),
             remote: None,
         }
+    }
+
+    /// Creates the home and the run directory, if they aren't there: on macOS, where they are in a user's
+    /// own home directory, for that user alone.
+    pub fn make_dirs(&self) -> Result<()> {
+        for dir in [&self.home, &self.run] {
+            if cfg!(target_os = "macos") {
+                crate::fsx::create_private_dir(dir)?;
+            } else {
+                std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+            }
+        }
+        Ok(())
     }
 
     /// This store with the daemon's object store (its [`crate::remote::RemoteConfig::store_id`]).
@@ -319,11 +379,13 @@ impl Store {
         self.dump_dir().join(op)
     }
     /// Where a snapshot's memory is dumped before it becomes a hot tier of `kind`: one copied
-    /// into hugetlbfs goes through [`Store::dump_staging`]; a tmpfs one is renamed from
-    /// [`Store::shm_staging`] (the same filesystem as its hot dir).
+    /// into hugetlbfs goes through [`Store::dump_staging`]; any other is renamed from where it is
+    /// staged: a tmpfs one from [`Store::shm_staging`], one on disk from
+    /// [`Store::disk_dump_staging`] (the same filesystem as its hot dir).
     pub fn mem_staging(&self, kind: &HotKind, op: &str) -> PathBuf {
         match kind {
             HotKind::Hugetlbfs => self.dump_staging(op),
+            HotKind::Disk => self.disk_dump_staging(op),
             _ => self.shm_staging(op),
         }
     }
@@ -343,10 +405,15 @@ impl Store {
     pub fn hugetlb_hot(&self, id: &str) -> PathBuf {
         self.hugetlbfs().join(format!("{id}.mem"))
     }
+    /// Hot files on disk ([`HotKind::Disk`]).
+    pub fn disk_hot_dir(&self) -> PathBuf {
+        self.home.join("hot")
+    }
     /// The directory hot files of `kind` live in (an unknown kind: the tmpfs one).
     pub fn hot_dir(&self, kind: &HotKind) -> PathBuf {
         match kind {
             HotKind::Hugetlbfs => self.hugetlbfs(),
+            HotKind::Disk => self.disk_hot_dir(),
             _ => self.shm_hot_dir(),
         }
     }
@@ -358,7 +425,7 @@ impl Store {
     /// removes, whatever a manifest records.
     pub fn is_hot_path(&self, p: &Path) -> bool {
         p.parent()
-            .is_some_and(|d| d == self.hugetlbfs() || d == self.shm_hot_dir())
+            .is_some_and(|d| HotKind::ALL.iter().any(|k| d == self.hot_dir(k)))
     }
     pub fn instances(&self) -> PathBuf {
         instances_dir(&self.run)
@@ -366,12 +433,8 @@ impl Store {
     pub fn hot_lock(&self) -> PathBuf {
         hot_lock_path(&self.run)
     }
-    /// Held by the one running daemon (`propel-engine serve`) for its lifetime.
-    pub fn daemon_lock(&self) -> PathBuf {
-        self.run.join("daemon.lock")
-    }
     pub fn lock_file(&self) -> PathBuf {
-        self.home.join("store.lock")
+        self.home.join(STORE_LOCK)
     }
 
     /// Shared hold on the store (a build, an upload, a spawn): any number at once, never

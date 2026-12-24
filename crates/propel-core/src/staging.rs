@@ -42,29 +42,31 @@ impl Staged {
         })
     }
 
-    /// In RAM, at `dir` on a tmpfs; its room is the caller's to admit.
-    pub fn in_ram(dir: PathBuf) -> Result<Staged> {
-        Staged::new(StagingDir::new(dir))
+    /// Beside hot tiers of `kind`, at `dir` ([`Store::mem_staging`]): in RAM, but where those are
+    /// on disk. Its room is the caller's to admit.
+    pub fn beside_hot(kind: &HotKind, dir: PathBuf) -> Result<Staged> {
+        Staged::new(StagingDir::beside(kind, dir))
     }
 
-    /// [`Staged::in_ram`], the memory's file allocated by `stage` ([`HotEnv::stage`]): a full tmpfs
-    /// refuses here, never mid-dump. Returned with it, what of `room` (held for that file) must
-    /// stay held: nothing once it is allocated, since it holds its RAM itself then (shmem, gone
-    /// from `MemAvailable`) and counting both would refuse others what is free.
+    /// [`Staged::beside_hot`], the memory's file allocated by `stage` ([`HotEnv::stage`]): a full
+    /// filesystem refuses here, never mid-dump. Returned with it, what of `room` (held for that
+    /// file) must stay held: nothing once it is allocated, since it holds its RAM itself then
+    /// (shmem, gone from `MemAvailable`) and counting both would refuse others what is free.
     ///
     /// [`HotEnv::stage`]: crate::snapshots::hot::HotEnv::stage
-    pub fn allocated_in_ram<R>(
+    pub fn allocated_beside_hot<R>(
+        kind: &HotKind,
         dir: PathBuf,
         room: Option<R>,
-        stage: impl FnOnce(&Path) -> Result<bool>,
+        stage: impl FnOnce(&StagingDir) -> Result<bool>,
     ) -> Result<(Staged, Option<R>)> {
-        let staged = Staged::in_ram(dir)?;
-        let allocated = stage(&staged.dir.mem())?;
+        let staged = Staged::beside_hot(kind, dir)?;
+        let allocated = stage(&staged.dir)?;
         Ok((staged, room.filter(|_| !allocated)))
     }
 
-    /// On the store's disk, `mem` bytes allocated for the memory ([`DiskDump::allocate`]):
-    /// `capacity_exhausted` without the space.
+    /// On the store's disk for want of RAM, `mem` bytes allocated for the memory
+    /// ([`DiskDump::allocate`]): `capacity_exhausted` without the space.
     pub fn on_disk(store: &Store, op: &str, mem: u64) -> Result<Staged> {
         let mut s = Staged::new(StagingDir::on_disk(store.disk_dump_staging(op)))?;
         s.disk = Some(DiskDump::allocate(&s.dir.mem(), mem)?);
@@ -75,11 +77,19 @@ impl Staged {
         &self.dir
     }
 
+    /// Whether it is on disk for want of RAM ([`Staged::on_disk`]).
+    pub fn for_want_of_ram(&self) -> bool {
+        self.disk.is_some()
+    }
+
     /// The memory dumped here, as `files` reports it.
     pub fn dump<'a>(&'a self, files: &'a SnapshotFiles) -> Dump<'a> {
         match &self.disk {
             Some(d) => Dump::Disk(d),
-            None => Dump::Ram(&files.mem),
+            None => Dump::InPlace {
+                path: &files.mem,
+                on_disk: self.dir.is_on_disk(),
+            },
         }
     }
 }
@@ -104,8 +114,9 @@ pub fn disk_for(kind: &HotKind) -> bool {
 pub enum DumpOf {
     /// A build's snapshot VM, admitted with its dump. `disk`: its dump may go there ([`disk_for`]).
     Build { disk: bool },
-    /// A hibernating instance, whose VM runs already.
-    Hibernate,
+    /// A hibernating instance, whose VM runs already. `disk`: its dump may go there; not where the
+    /// other place is on that disk too (macOS).
+    Hibernate { disk: bool },
 }
 
 impl DumpOf {
@@ -118,7 +129,7 @@ impl DumpOf {
     fn copy(self, mem: u64) -> u64 {
         match self {
             DumpOf::Build { .. } => mem,
-            DumpOf::Hibernate => crate::instance::dump_bytes(mem),
+            DumpOf::Hibernate { .. } => crate::instance::dump_bytes(mem),
         }
     }
 
@@ -127,14 +138,14 @@ impl DumpOf {
     fn disk(self, mem: u64) -> Option<u64> {
         match self {
             DumpOf::Build { disk } => disk.then_some(mem),
-            DumpOf::Hibernate => Some(2 * mem),
+            DumpOf::Hibernate { disk } => disk.then_some(2 * mem),
         }
     }
 
     fn what(self) -> RamUse {
         match self {
             DumpOf::Build { .. } => RamUse::Build,
-            DumpOf::Hibernate => RamUse::HibernateStaging,
+            DumpOf::Hibernate { .. } => RamUse::HibernateStaging,
         }
     }
 }
@@ -287,14 +298,19 @@ mod tests {
         // A hibernate's VM runs already: on disk it asks for no RAM at all, but for the space of its
         // disk tier too.
         let mut h = host(2063, 4096);
-        let a = admit(&mut h, DumpOf::Hibernate, MEM).unwrap();
+        let a = admit(&mut h, DumpOf::Hibernate { disk: true }, MEM).unwrap();
         assert_eq!((a.vm, a.copy, a.staged), (None, None, "disk"));
         assert_eq!(h.asked, [2064]);
-        assert!(admit(&mut host(2063, 4095), DumpOf::Hibernate, MEM).is_err());
+        assert!(admit(&mut host(2063, 4095), DumpOf::Hibernate { disk: true }, MEM).is_err());
         // A tmpfs too full for the dump, whatever RAM there is.
         let mut h = host(8192, 4096);
         h.tmpfs = false;
-        assert_eq!(admit(&mut h, DumpOf::Hibernate, MEM).unwrap().staged, "disk");
+        assert_eq!(
+            admit(&mut h, DumpOf::Hibernate { disk: true }, MEM)
+                .unwrap()
+                .staged,
+            "disk"
+        );
     }
 
     #[test]
@@ -332,7 +348,10 @@ mod tests {
         let s = Staged::on_disk(&store, "op", 4 * MIB).unwrap();
         assert!(s.dir().is_on_disk());
         let mem = s.dir().mem();
-        assert_eq!(std::fs::metadata(&mem).unwrap().len(), 4 * MIB);
+        assert_eq!(
+            std::fs::metadata(&mem).unwrap().len(),
+            crate::snapshots::hot::ahead_len(4 * MIB)
+        );
         std::fs::write(s.dir().vmstate(), b"state").unwrap();
         let kept = d.path().join("vmstate");
         assert_eq!(keep(&s.dir().vmstate(), &kept).unwrap().bytes, 5);
@@ -351,13 +370,14 @@ mod tests {
         // In RAM: its room goes once its file holds it, stays when it doesn't, and a full tmpfs
         // leaves nothing.
         let dir = store.shm_staging("op");
-        let (_s, room) = Staged::allocated_in_ram(dir.clone(), Some(1), |_| Ok(true)).unwrap();
+        let (_s, room) =
+            Staged::allocated_beside_hot(&HotKind::Tmpfs, dir.clone(), Some(1), |_| Ok(true)).unwrap();
         assert_eq!(room, None);
-        let (_s, room) = Staged::allocated_in_ram(dir, Some(1), |_| Ok(false)).unwrap();
+        let (_s, room) = Staged::allocated_beside_hot(&HotKind::Tmpfs, dir, Some(1), |_| Ok(false)).unwrap();
         assert_eq!(room, Some(1));
         let full = store.shm_staging("full");
-        let no = |_: &Path| Err(short("the tmpfs", MEM, 0));
-        Staged::allocated_in_ram(full.clone(), Some(1), no).unwrap_err();
+        let no = |_: &StagingDir| Err(short("the tmpfs", MEM, 0));
+        Staged::allocated_beside_hot(&HotKind::Tmpfs, full.clone(), Some(1), no).unwrap_err();
         assert!(!full.exists());
     }
 }

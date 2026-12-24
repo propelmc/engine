@@ -1,10 +1,13 @@
-//! The daemon's listeners and lifetime (spec §5.2, §3.2): the Unix socket (`root:propel 0660`,
-//! each connection's peer credentials logged), the localhost TCP port behind a bearer token,
-//! systemd socket activation (`LISTEN_FDS`), and the run loop that ends on SIGTERM/SIGINT or
-//! idle exit and then shuts the backend down.
+//! The daemon's listeners and lifetime (spec §5.2, §3.2): the Unix socket (`root:propel 0660`, on a Mac
+//! its user's alone; each connection's peer credentials logged), the localhost TCP port behind a bearer
+//! token, systemd socket activation (`LISTEN_FDS`), and the run loop that ends on SIGTERM/SIGINT, on idle
+//! exit, or if it is asked to while unused ([`END_IF_UNUSED`]), and then shuts the backend down. A daemon
+//! takes its socket away before it stops listening: who comes later finds none, and who had connected is
+//! still answered. (On macOS, one that connects just as a listener closes can be left with neither an answer
+//! nor an end.)
 //!
-//! The daemon runs on Linux (and the Unix socket parts build on any Unix); on Windows only the
-//! TCP listener exists, which is what the CLI's tests serve their fake daemon on there.
+//! The daemon runs on Linux and macOS; on Windows only the TCP listener exists, which is what the CLI's
+//! tests serve their fake daemon on there.
 
 use super::Backend;
 use super::http::{Activity, ApiError, router};
@@ -20,19 +23,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// The first fd systemd passes (`SD_LISTEN_FDS_START`).
 #[cfg(unix)]
 pub const LISTEN_FDS_START: RawFd = 3;
 /// The API token's file name (in `$PROPEL_HOME`).
 pub const TOKEN_FILE: &str = "api-token";
+/// The API socket's file name (in the run directory), unless `--listen` says otherwise.
+pub const SOCKET_FILE: &str = "propel.sock";
+/// Where that one is while an unused daemon ends ([`put_away`]).
+pub(crate) const SOCKET_ENDING: &str = "propel.ending";
 /// How often idle exit checks.
 const IDLE_CHECK: Duration = Duration::from_secs(1);
+/// The signal that ends a daemon if it is unused, as it alone can tell: nothing runs and nobody asks. It
+/// takes its socket away then, within a [`END_IF_UNUSED_WITHIN`]; one that is in use goes on.
+#[cfg(unix)]
+pub const END_IF_UNUSED: libc::c_int = libc::SIGUSR1;
+/// How long it tries: whoever sends the signal has only just had an answer, which may count as a request
+/// for a moment yet.
+pub const END_IF_UNUSED_WITHIN: Duration = Duration::from_millis(300);
+/// How often meanwhile.
+const ASKED_CHECK: Duration = Duration::from_millis(5);
 
 /// Why [`run_until`] returned, once every listener served and the backend shut down cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
-    /// SIGTERM/SIGINT (or the stop future a test passes).
+    /// SIGTERM/SIGINT (or the stop future a test passes), or [`END_IF_UNUSED`] while it was.
     Signal,
     /// `--idle-exit` ran out with nothing running ([`Backend::busy`] false): the only exit
     /// after which `--idle-poweroff` powers the machine off.
@@ -73,10 +90,20 @@ fn chown(path: &Path, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
     crate::fsx::lchown(path, uid, gid).map_err(|e| PropelError::io("chown", path, e))
 }
 
-/// Makes the token file `0640`, owned `root:<gid>` (as root): an existing one too, so a token
-/// copied in by hand never stays world-readable.
+/// The modes of the socket and the token: `0660` and `0640` where a group shares the daemon (or root runs
+/// it), else for its user alone. (On a Mac every account is in one group.)
+fn modes(gid: Option<u32>) -> (u32, u32) {
+    if gid.is_some() || crate::is_root() {
+        (0o660, 0o640)
+    } else {
+        (0o600, 0o600)
+    }
+}
+
+/// Gives the token file its mode ([`modes`]), owned `root:<gid>` (as root): an existing one too, so a
+/// token copied in by hand never stays world-readable.
 fn protect_token(path: &Path, gid: Option<u32>) -> Result<()> {
-    crate::fsx::chmod(path, 0o640)?;
+    crate::fsx::chmod(path, modes(gid).1)?;
     if gid.is_some() && crate::is_root() {
         chown(path, Some(0), gid)?;
     }
@@ -84,7 +111,7 @@ fn protect_token(path: &Path, gid: Option<u32>) -> Result<()> {
 }
 
 /// The API token at `path`: read, or generated (32 random bytes, hex) on first use; either way
-/// the file is `0640` `root:<gid>`.
+/// the file is for who may use the daemon alone ([`modes`]).
 pub fn load_or_create_token(path: &Path, gid: Option<u32>) -> Result<String> {
     match std::fs::read_to_string(path) {
         Ok(t) if !t.trim().is_empty() => {
@@ -99,7 +126,7 @@ pub fn load_or_create_token(path: &Path, gid: Option<u32>) -> Result<String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
     }
-    crate::fsx::write_atomic(path, format!("{token}\n").as_bytes(), 0o640)?;
+    crate::fsx::write_atomic(path, format!("{token}\n").as_bytes(), modes(gid).1)?;
     protect_token(path, gid)?;
     Ok(token)
 }
@@ -181,8 +208,8 @@ fn adopt(
 }
 
 #[cfg(unix)]
-/// Binds the Unix socket at `path`: a stale file is replaced, a live daemon's is `in_use`. Mode
-/// `0660`, owned `root:<gid>` (as root).
+/// Binds the Unix socket at `path`: a stale file is replaced, a live daemon's is `in_use`. For who may use
+/// the daemon alone ([`modes`]), owned `root:<gid>` (as root).
 pub fn bind_unix(path: &Path, gid: Option<u32>) -> Result<std::os::unix::net::UnixListener> {
     if std::os::unix::net::UnixStream::connect(path).is_ok() {
         return Err(PropelError::InUse {
@@ -196,7 +223,7 @@ pub fn bind_unix(path: &Path, gid: Option<u32>) -> Result<std::os::unix::net::Un
         std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
     }
     let l = std::os::unix::net::UnixListener::bind(path).map_err(|e| PropelError::io("bind", path, e))?;
-    crate::fsx::chmod(path, 0o660)?;
+    crate::fsx::chmod(path, modes(gid).0)?;
     if gid.is_some() && crate::is_root() {
         chown(path, Some(0), gid)?;
     }
@@ -463,35 +490,100 @@ pub fn tcp_router(backend: Arc<dyn Backend>, activity: Arc<Activity>, token: &st
         .layer(axum::middleware::from_fn(track_serving))
 }
 
-/// Waits for Ctrl-C (Windows has no SIGTERM).
+/// What a daemon is told from outside: when `stop` resolves it ends, and each notice of `end_if_unused`
+/// ends it if it is.
+struct Told<S> {
+    stop: S,
+    end_if_unused: Arc<Notify>,
+}
+
+/// Ctrl-C (Windows has no SIGTERM).
 #[cfg(not(unix))]
-async fn stop_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+fn signals() -> Told<impl Future<Output = ()>> {
+    Told {
+        stop: async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+        end_if_unused: Arc::default(),
     }
 }
 
-/// Waits for SIGTERM or SIGINT.
+/// SIGTERM or SIGINT, and [`END_IF_UNUSED`], all of them caught from here on.
 #[cfg(unix)]
-async fn stop_signal() {
+fn signals() -> Told<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
-    else {
-        // Without signal handlers the daemon can only be killed; wait forever.
-        std::future::pending::<()>().await;
-        return;
-    };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+    let end_if_unused = Arc::new(Notify::new());
+    let (term, int) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()));
+    if let Ok(mut asked) = signal(SignalKind::from_raw(END_IF_UNUSED)) {
+        let told = end_if_unused.clone();
+        tokio::spawn(async move {
+            while asked.recv().await.is_some() {
+                told.notify_one();
+            }
+        });
     }
+    let stop = async move {
+        let (Ok(mut term), Ok(mut int)) = (term, int) else {
+            // Without signal handlers the daemon can only be killed; wait forever.
+            return std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    };
+    Told { stop, end_if_unused }
 }
 
-/// Runs the daemon until SIGTERM/SIGINT (or idle exit), then shuts `backend` down and returns
-/// why. In order (spec §3.2): stop accepting, [`Backend::shutdown`], remove the socket it bound.
+/// How long a daemon that ends still answers those that connected just before its socket went: they send
+/// their request at once.
+const LAST_CALL: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_millis(50)
+};
+
+/// Where an unused daemon's socket is meanwhile.
+#[cfg(unix)]
+fn put_away(sock: &Path) -> PathBuf {
+    sock.with_extension("ending")
+}
+
+/// Removes the socket a daemon bound at `sock`, wherever its end came.
+fn unbind(sock: &Path) {
+    let _ = std::fs::remove_file(sock);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(put_away(sock));
+}
+
+/// Takes the socket at `sock` away and waits for the requests of those that had connected to it: a
+/// command that comes later finds no daemon and starts one, instead of being cut off by this one's end.
+/// Whether the daemon is `unused` still; otherwise (a request came, or a player who wakes a server) the
+/// socket is back and it goes on.
+#[cfg(unix)]
+async fn nobody_came(sock: &Path, unused: impl Fn() -> bool) -> bool {
+    let away = put_away(sock);
+    if std::fs::rename(sock, &away).is_err() {
+        return true;
+    }
+    tokio::time::sleep(LAST_CALL).await;
+    if unused() {
+        return true;
+    }
+    if let Err(e) = std::fs::rename(&away, sock) {
+        crate::logln!("propel-engine serve: {}: {e}", sock.display());
+    }
+    false
+}
+
+/// Runs the daemon until SIGTERM/SIGINT (or idle exit, or [`END_IF_UNUSED`] while it is), then shuts
+/// `backend` down and returns why. In order (spec §3.2): remove the socket it bound, stop accepting,
+/// [`Backend::shutdown`].
 pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> {
     ignore_sigpipe();
-    run_until(backend, cfg, stop_signal(), |_| {})
+    run_told(backend, cfg, signals, |_| {})
 }
 
 /// The daemon ignores SIGPIPE: `propel-engine`'s `main` restores its default for the CLI
@@ -515,6 +607,20 @@ pub fn run_until(
     stop: impl Future<Output = ()>,
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<ExitReason> {
+    let told = || Told {
+        stop,
+        end_if_unused: Arc::default(),
+    };
+    run_told(backend, cfg, told, ready)
+}
+
+/// [`run_until`] it is told to end; `told` is called before it listens: who finds its socket may signal it.
+fn run_told<S: Future<Output = ()>>(
+    backend: Arc<dyn Backend>,
+    cfg: &ListenConfig,
+    told: impl FnOnce() -> Told<S>,
+    ready: impl FnOnce(Option<SocketAddr>),
+) -> Result<ExitReason> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("propel-api")
@@ -527,6 +633,7 @@ pub fn run_until(
     // Every listener served: from here on the backend is shut down in the run itself.
     let mut served = false;
     let result = rt.block_on(async {
+        let Told { stop, end_if_unused } = told();
         #[cfg(unix)]
         let (unix, sd_tcp, activated) = {
             let (sd_unix, sd_tcp) = if cfg.activation {
@@ -550,8 +657,8 @@ pub fn run_until(
             (unix, sd_tcp, activated)
         };
         #[cfg(not(unix))]
-        let (sd_tcp, activated) = match cfg.http {
-            Some(_) => (None::<std::net::TcpListener>, false),
+        let sd_tcp = match cfg.http {
+            Some(_) => None::<std::net::TcpListener>,
             None => {
                 return Err(PropelError::EnvUnsupported {
                     message: "on Windows the daemon listens on TCP only".into(),
@@ -613,34 +720,71 @@ pub fn run_until(
         );
         served = true;
         ready(tcp_addr);
-        let idle = async {
-            match cfg.idle_exit {
-                None => std::future::pending::<()>().await,
-                Some(d) => loop {
-                    tokio::time::sleep(IDLE_CHECK).await;
-                    if activity.idle_for(d) && !backend.busy() {
-                        crate::logln!("propel-engine serve: idle for {} s; exiting", d.as_secs());
-                        break;
+        let unused_end = async {
+            // Until when it ends as soon as it is unused, having been asked to.
+            let mut asked_until = None;
+            loop {
+                let asked = asked_until.is_some_and(|t| tokio::time::Instant::now() < t);
+                let (check, unused_for) = if asked {
+                    (ASKED_CHECK, Some(Duration::ZERO))
+                } else {
+                    (IDLE_CHECK, cfg.idle_exit)
+                };
+                let next = async {
+                    match unused_for {
+                        Some(d) => {
+                            tokio::time::sleep(check).await;
+                            d
+                        }
+                        None => std::future::pending().await,
                     }
-                },
+                };
+                let d = tokio::select! {
+                    d = next => d,
+                    () = end_if_unused.notified() => {
+                        asked_until = Some(tokio::time::Instant::now() + END_IF_UNUSED_WITHIN);
+                        continue;
+                    }
+                };
+                let unused = || activity.idle_for(d) && !backend.busy();
+                if !unused() {
+                    continue;
+                }
+                #[cfg(unix)]
+                let ends = !bound || nobody_came(&cfg.unix, unused).await;
+                #[cfg(not(unix))]
+                let ends = true;
+                if !ends {
+                    continue;
+                }
+                if asked {
+                    crate::logln!("propel-engine serve: unused; ending as asked");
+                    break ExitReason::Signal;
+                }
+                crate::logln!("propel-engine serve: idle for {} s; exiting", d.as_secs());
+                break ExitReason::Idle;
             }
         };
-        let reason = tokio::select! {
+        // Whoever connected to an unused one has been waited for already ([`nobody_came`]).
+        let (reason, last_call) = tokio::select! {
             () = stop => {
                 crate::logln!("propel-engine serve: stopping");
-                ExitReason::Signal
+                (ExitReason::Signal, true)
             }
-            () = idle => ExitReason::Idle,
+            reason = unused_end => (reason, false),
         };
+        if bound {
+            unbind(&cfg.unix);
+            if last_call {
+                tokio::time::sleep(LAST_CALL).await;
+            }
+        }
         // Stop accepting: the serve tasks own the listeners.
         for t in &tasks {
             t.abort();
         }
         let b = backend.clone();
         let shut = tokio::task::spawn_blocking(move || b.shutdown()).await;
-        if !activated {
-            let _ = std::fs::remove_file(&cfg.unix);
-        }
         shut.map_err(|e| PropelError::Internal(format!("shutting the daemon down: {e}")))?;
         Ok(reason)
     });
@@ -652,7 +796,7 @@ pub fn run_until(
     if result.is_err() && !served {
         backend.shutdown();
         if bound {
-            let _ = std::fs::remove_file(&cfg.unix);
+            unbind(&cfg.unix);
         }
     }
     result

@@ -96,8 +96,7 @@ pub fn fs_bytes(dumpe2fs: &str) -> Option<u64> {
 
 impl ImageOps for E2fs {
     fn pack(&self, dir: &Path, img: &Path, size_mib: u64) -> Result<()> {
-        let mke2fs = crate::tool::e2fsprogs("mke2fs")?;
-        crate::tool::run(&mke2fs, &boot::mke2fs_args(dir, img, size_mib), &[0]).map(drop)
+        crate::tool::mke2fs(&boot::mke2fs_options(), dir, img, size_mib)
     }
 
     fn fsck(&self, img: &Path) -> Result<i32> {
@@ -381,7 +380,7 @@ const SNAPSHOT_VM: &str = "bld-";
 
 /// Whether `id` is a build VM's (its instance dir's and cgroup's name).
 pub fn is_build_vm_id(id: &str) -> bool {
-    [BAKE_VM, SNAPSHOT_VM].iter().any(|p| id.starts_with(p))
+    [BAKE_VM, SNAPSHOT_VM].iter().any(|p| store::is_id(p, id))
 }
 
 /// Where a build's memory is staged ([`crate::staging::admit`]).
@@ -398,13 +397,18 @@ impl crate::staging::DumpHost for SnapshotVm<'_, '_> {
     fn room(&mut self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
         self.b.hot_env.room(parts, what)
     }
-    /// The memory's file isn't allocated yet: that is done while the server warms up.
+    /// Its file in RAM isn't allocated yet: that is done while the server warms up. One on disk is:
+    /// nothing else has admitted it.
     fn in_ram(
         &mut self,
         copy: Option<snapshots::hot::Hold>,
     ) -> Result<(Staged, Option<snapshots::hot::Hold>)> {
-        let dir = self.b.store.mem_staging(&self.b.hot_kind, self.op);
-        Ok((Staged::in_ram(dir)?, copy))
+        let kind = &self.b.hot_kind;
+        let dir = self.b.store.mem_staging(kind, self.op);
+        if !kind.takes_ram() {
+            return Staged::allocated_beside_hot(kind, dir, copy, |to| self.b.hot_env.stage(to, self.mem));
+        }
+        Ok((Staged::beside_hot(kind, dir)?, copy))
     }
     fn disk_space(&mut self, need: u64) -> Result<()> {
         snapshots::hot::DiskDump::space(&self.b.store.snapshots_dir(), need)
@@ -1116,7 +1120,7 @@ impl Builder<'_> {
             .admitted(&mut attempt, BuildPhase::Boot, progress)?
             .into_iter();
         let staged = staged.ok_or_else(|| PropelError::internal("admitted without a staging place"))?;
-        if staged.dir().is_on_disk() {
+        if staged.for_want_of_ram() {
             progress(BuildPhase::Boot, crate::staging::ON_DISK.into());
         }
         Ok((holds.next(), holds.next(), staged))
@@ -1394,9 +1398,10 @@ impl Builder<'_> {
         // Its file in RAM is allocated while the server warms up and settles (the VM's RAM and this
         // copy are held already), on the 2 MiB-page tmpfs when it is copied into hugetlbfs; one on
         // disk is allocated since it was admitted.
-        let allocating = (!gvisor && !staged.dir().is_on_disk()).then(|| {
+        let ahead = !gvisor && !staged.dir().is_on_disk();
+        let allocating = ahead.then(|| {
             self.hot_env
-                .stage_ahead(&staged.dir().mem(), mem_bytes, copy_room.take())
+                .stage_ahead(staged.dir(), mem_bytes, copy_room.take())
         });
 
         // 4–6 on the control channel; any failure kills the VM (the box drops).
@@ -1460,13 +1465,7 @@ impl Builder<'_> {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
-            let p: PrepResult = ctl.call(
-                Op::Prep {
-                    gc: true,
-                    drop_caches: true,
-                },
-                PREP_TIMEOUT,
-            )?;
+            let p: PrepResult = ctl.call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)?;
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);

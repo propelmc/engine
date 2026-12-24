@@ -491,7 +491,7 @@ impl SlotPool {
             newly_kept,
         };
         let mgr = self.mgr();
-        if built != Built::Yes || !self.cfg.netns_dir.join(slot.netns()).exists() {
+        if built != Built::Yes || !slot.is_ready_in(&self.cfg.netns_dir) {
             self.set(i, Built::No, None);
             mgr.ensure(&slot)?;
             egress = Some(LaunchEgress::None);
@@ -725,7 +725,7 @@ impl SlotPool {
         let mgr = self.mgr();
         for (slot, built, f) in free {
             drop(f);
-            if built != Built::No || self.cfg.netns_dir.join(slot.netns()).exists() {
+            if built != Built::No || slot.exists_in(&self.cfg.netns_dir) {
                 mgr.teardown(&slot);
             }
         }

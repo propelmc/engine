@@ -154,6 +154,17 @@ fn binding_a_taken_port_names_it_and_drop_stops_listening() {
     });
 }
 
+/// Somebody's own server listens on every address: its local players must not end up here.
+#[test]
+fn a_port_somebody_serves_on_every_address_is_taken() {
+    let (port, theirs) = (19_500..19_900)
+        .find_map(|p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p)).ok().map(|l| (p, l)))
+        .expect("a free port in 19500..19900");
+    let e = Forwarder::bind(Ipv4Addr::LOCALHOST, &[port]).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+    drop(theirs);
+}
+
 /// A gate change shuts the upstream too: a guest that never sends again must not pin the
 /// session's threads (the client side closing only half-closes the upstream).
 #[test]

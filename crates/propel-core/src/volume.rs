@@ -34,10 +34,10 @@ pub const DISK: &str = "disk.ext4";
 pub const LOCK: &str = "volume.lock";
 /// The largest volume `create` makes (1 TiB).
 pub const MAX_MIB: u64 = 1 << 20;
-const STAGING_PREFIX: &str = ".staging-";
+pub(crate) const STAGING_PREFIX: &str = ".staging-";
 /// `volumes/.names.lock`: held from a creation's last name check to its rename, so two creations
 /// never publish one name.
-const NAMES_LOCK: &str = ".names.lock";
+pub(crate) const NAMES_LOCK: &str = ".names.lock";
 
 pub fn is_volume_id(s: &str) -> bool {
     crate::store::is_id(ID_PREFIX, s)
@@ -309,12 +309,18 @@ pub trait VolumeOps {
     fn grow(&self, img: &Path, mib: u64) -> Result<()>;
 }
 
-/// [`VolumeOps`] through `cp`, `e2fsck` and `resize2fs`.
+/// [`VolumeOps`] through `cp` (an APFS clone on macOS), `e2fsck` and `resize2fs`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct E2fsVolumes;
 
 impl VolumeOps for E2fsVolumes {
     fn clone_image(&self, src: &Path, dst: &Path) -> Result<()> {
+        // macOS's `cp` knows neither flag; the standard library's copy is an APFS clone there.
+        if cfg!(target_os = "macos") {
+            std::fs::copy(src, dst).map_err(|e| PropelError::io("clone", src, e))?;
+            // The baked image is read-only for everyone, and nothing here runs as root.
+            return crate::fsx::chmod(dst, 0o600);
+        }
         let args = ["--reflink=auto", "--sparse=always", "--"]
             .map(String::from)
             .into_iter()

@@ -1166,7 +1166,7 @@ impl Model {
     /// `propel-engine hibernate` of a 4 KiB instance: where its memory is staged admitted before the
     /// pause.
     pub fn hibernate(&mut self, i: usize) -> Result<()> {
-        let a = self.admit_dump(DumpOf::Hibernate)?;
+        let a = self.admit_dump(DumpOf::Hibernate { disk: true })?;
         if a.staged == DumpStaging::Ram {
             let copy = self.hold(a.copy.expect("a copy in RAM is held"));
             self.host.staging.set(self.host.staging.get() + self.mem);

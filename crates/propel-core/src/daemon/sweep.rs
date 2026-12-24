@@ -1,6 +1,6 @@
 //! The filesystem half of the daemon's startup reconcile (spec §3.2 steps 3 and 5): what an
 //! interrupted build or a previous daemon left in the store. v0.1 instances never survive a
-//! restart, so nothing here is in use when it runs (the daemon holds `run/daemon.lock`).
+//! restart, so nothing here is in use when it runs (the daemon holds its lock).
 
 use crate::manifest::{HotKind, SnapshotState};
 use crate::snapshots::{self, Unusable};
@@ -84,8 +84,7 @@ fn kept_hot(store: &Store) -> HashSet<PathBuf> {
             }
             Ok(_) => {}
             Err((Unusable::Unknown, _)) => {
-                keep.insert(store.hot_path(&HotKind::Hugetlbfs, &e.id));
-                keep.insert(store.hot_path(&HotKind::Tmpfs, &e.id));
+                keep.extend(HotKind::ALL.map(|k| store.hot_path(&k, &e.id)));
             }
             Err(_) => {}
         }
@@ -117,11 +116,14 @@ pub fn run(store: &Store) -> Swept {
             scratch.extend(children(&dir).into_iter().filter(temp));
         }
     }
+    // A Mac's run directory outlives a restart.
+    scratch.extend(children(&store.run).into_iter().filter(temp));
     let scratch = count(scratch);
     let keep = kept_hot(store);
-    let hot = [HotKind::Hugetlbfs, HotKind::Tmpfs]
+    let hot = HotKind::ALL
         .iter()
         .flat_map(|k| children(&store.hot_dir(k)))
+        .filter(|p| store::data::is_hot(&name(p)) || temp(p))
         .filter(|p| !keep.contains(p) && p.is_file());
     Swept {
         staging,

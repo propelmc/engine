@@ -60,7 +60,7 @@ Every command accepts `--json`, and exit codes map stably to API errors ([`docs/
 
 ## How it works
 
-- **Hardware isolation & memory restore:** Each instance runs in a Firecracker KVM microVM (a gVisor sandbox on hosts without KVM) with its own network namespace. `spawn` restores guest memory from 2 MiB hugepages (`hugetlbfs`) or demand-pages compressed chunks via `userfaultfd`, steps the guest wall clock over `vsock`, and reseeds the kernel's and the JVM's random generators before admitting traffic. VMs are never resumed in place; rollback is kill-and-restore.
+- **Hardware isolation & memory restore:** Each instance runs in a Firecracker KVM microVM (a gVisor sandbox on hosts without KVM, a microVM of Propel's own on macOS with `--backend hvf`) with a network of its own. `spawn` restores guest memory from 2 MiB hugepages (`hugetlbfs`) or demand-pages compressed chunks via `userfaultfd` (on macOS it maps the snapshot's file, copy-on-write), steps the guest wall clock over `vsock`, and reseeds the kernel's and the JVM's random generators before admitting traffic. VMs are never resumed in place; rollback is kill-and-restore.
 - **Zero-kick rollbacks:** On `propel-engine reset`, the forwarder holds incoming reconnects, sends vanilla `minecraft:transfer` (1.20.5+), swaps the VM behind the same port, rewrites the reconnect's transfer intent so stock `accepts-transfers=false` servers admit it, and splices clients into the fresh instance.
 - **JVM clock-jump & volume safety:** A 130-line JDK 25 bytecode agent moves `java.util.Timer` onto a monotonic clock without modifying Paper or disabling its watchdog. Persistent volumes enforce single-writer `disk_generation` leases and main-thread world flushes (`World#save(true)`), falling back to a clean cold boot if a disk has moved past its snapshot.
 
@@ -85,6 +85,15 @@ propel-engine init my-server --accept-eula && cd my-server && propel-engine buil
 
 On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on demand, powers off after 15 minutes idle, and upgrades itself when idle. While it is awake it holds `127.0.0.1:7171` and `127.0.0.1:25600–25759` on the Mac (loopback only: the default 8 instance slots × 20 ports, bound up front so a restore is reachable at once; a connection to an empty slot is closed immediately), plus a further 20-port block, up to `127.0.0.1:27039`, for each instance asleep with wake-on-join. Nested virtualization adds latency (~400 ms warm restores). M1/M2 Macs lack nested KVM: their VM runs the gVisor backend instead (unmeasured there).
 
+**macOS without that VM — preview:**
+
+```bash
+brew install e2fsprogs
+propel-engine setup --backend hvf
+```
+
+Propel then runs on the Mac itself, without Lima and without root: each server is a small VM of its own on Apple's Hypervisor.framework (any Apple silicon, macOS 15 or later), and servers from the same snapshot share its memory. On an M3 Pro a warm restore takes ~35 ms, an idle Paper server ~360 MB of its own, and a command that finds no daemon starts one in ~25 ms; the daemon ends after 10 minutes unused. Network groups and remote tiers aren't there yet. It keeps its snapshots and volumes apart from the Lima VM's, which stays as it is until you remove it.
+
 **Windows 11 (`x86_64`, WSL 2) — preview:**
 
 ```powershell
@@ -105,8 +114,8 @@ On Windows, Propel imports its own WSL 2 distro (`propel`, a pinned Ubuntu 24.04
   - run: propel-engine build && propel-engine spawn --json
   ```
 - **JUnit 5:** [`examples/junit-ci`](examples/junit-ci) — `@PropelTest` adapter giving each test an isolated server in parallel.
-- **HTTP & Unix API:** `127.0.0.1:7171` (bearer token) and `/run/propel/propel.sock` — see [`examples/api-demo`](examples/api-demo) and [`docs/api-v1.md`](docs/api-v1.md). `propel-engine connect --json` tells a client where the daemon is (starting it unless `--no-start`), which file holds its token, and which [features](docs/api-v1.md#capabilities-features) it offers.
-- **Uninstall:** `sudo propel-engine uninstall` (Linux) or `propel-engine uninstall` (macOS, Windows) reverses `setup`; `--purge` also deletes the snapshots, images and volumes (on macOS and Windows, the VM that holds them, which plain `uninstall` keeps).
+- **HTTP & Unix API:** `127.0.0.1:7171` (bearer token) and `/run/propel/propel.sock` (with `--backend hvf`, `~/.propel/run/propel.sock` alone) — see [`examples/api-demo`](examples/api-demo) and [`docs/api-v1.md`](docs/api-v1.md). `propel-engine connect --json` tells a client where the daemon is (starting it unless `--no-start`), which file holds its token, and which [features](docs/api-v1.md#capabilities-features) it offers.
+- **Uninstall:** `sudo propel-engine uninstall` (Linux) or `propel-engine uninstall` (macOS, Windows) reverses `setup`; `--purge` also deletes the snapshots, images and volumes (on Windows and macOS the VM that holds them too, which plain `uninstall` keeps).
 
 ## Documentation
 

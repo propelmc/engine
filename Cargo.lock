@@ -911,6 +911,7 @@ dependencies = [
  "md-5",
  "propel-guest-init",
  "propel-proto",
+ "propel-vmhost",
  "regex",
  "rustls",
  "serde",

@@ -116,6 +116,8 @@ pub struct Resolver<'a> {
     pub http: &'a Http,
     pub store: &'a Store,
     pub endpoints: Endpoints,
+    /// What the server will run on ([`crate::resolved::jvm_args_on`]).
+    pub backend: propel_proto::api::BackendId,
 }
 
 /// One resolution request.
@@ -521,7 +523,7 @@ impl Resolver<'_> {
         };
         lock.canonicalize();
         let resolution = lock.resolution(r, req.origin)?;
-        let resolved = ResolvedRecipe::new(r, &resolution).map_err(|e| match e {
+        let resolved = ResolvedRecipe::new_on(self.backend, r, &resolution).map_err(|e| match e {
             PropelError::RecipeInvalid { problems, .. } => PropelError::RecipeInvalid {
                 path: req.origin.map(str::to_owned),
                 problems,

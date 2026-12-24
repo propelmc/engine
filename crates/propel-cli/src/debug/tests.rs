@@ -277,7 +277,14 @@ fn a_missing_instance_is_not_found() {
     if std::env::var_os("PROPEL_RUN_DIR").is_none() {
         assert_eq!(
             crate::ctx::Ctx::from_env().unwrap().instances_dir(),
-            std::path::Path::new("/run/propel/instances")
+            if cfg!(target_os = "macos") {
+                crate::ctx::Ctx::from_env()
+                    .unwrap()
+                    .propel_home
+                    .join("run/instances")
+            } else {
+                "/run/propel/instances".into()
+            }
         );
     }
     assert_eq!(

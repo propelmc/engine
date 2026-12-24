@@ -12,6 +12,7 @@ pub(crate) mod host;
 pub(crate) mod instances;
 pub mod lima;
 pub(crate) mod logfilter;
+pub mod native;
 pub(crate) mod networks;
 pub(crate) mod ping;
 pub(crate) mod serve;
@@ -313,7 +314,7 @@ pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
 }
 
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let bridged = ctx.bridge.as_ref().filter(|_| cli.global.host.is_none());
+    let bridged = ctx.daemon_bridge().filter(|_| cli.global.host.is_none());
     let r = dispatch_cmd(&cli, ctx, o, out, err);
     match bridged {
         Some(b) => r.map_err(|e| capacity_hint(e, b.memory_hint())),

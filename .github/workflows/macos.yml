@@ -123,6 +123,18 @@ jobs:
           cat setup.err; test "$code" = 8
           jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("update macOS"))' setup.err
           test ! -s "$RUNNER_TEMP/limactl.log"
+          # Propel's own VMs (`--backend hvf`): any Apple silicon will do and Lima isn't asked for, and
+          # what can't run them is told so before anything is downloaded. (Hosted Macs are VMs
+          # themselves and run none: tests/it/mac.py is for a real one.)
+          code=0; "$p" doctor --backend hvf --json > hvf-doctor.json || code=$?
+          jq . hvf-doctor.json; test "$code" = 8
+          jq -e '.backend == "hvf" and (.checks[] | select(.id == "apple_silicon") | .status == "pass")
+                 and ([.checks[] | select(.id == "lima")] == [])' hvf-doctor.json
+          code=0; PROPEL_FAKE_PROBE=old.json "$p" --json setup --backend hvf 2> hvf.err || code=$?
+          cat hvf.err; test "$code" = 8
+          jq -e '.error.code == "env_unsupported" and (.error.details.remedy | contains("update macOS"))' hvf.err
+          test ! -e "$PROPEL_HOME/runtime"
+          test ! -s "$RUNNER_TEMP/limactl.log"
           # A daemon command with no VM: exit 3 and the one-line fix, no SSH (no shell/copy).
           code=0; "$p" --json ls 2> ls.err || code=$?
           cat ls.err "$RUNNER_TEMP/limactl.log"; test "$code" = 3

@@ -27,11 +27,19 @@
 //!   and is asked for a VM only where one outlives the bridge's home
 //!   ([`VmBridge::vm_outlives_home`]: a WSL distro is registered machine-wide).
 //!
+//! - **macOS, the daemon on the Mac itself** ([`crate::native`]): refused while it is busy, as on
+//!   Linux. The daemon is ended, its worlds saved, and its runtime assets and what it keeps in its run
+//!   directory removed; its data in `~/.propel` stays unless `--purge`. Everything goes by name: what
+//!   somebody else has put in the same directories stays. A Lima VM of an earlier setup is a part of
+//!   Propel here as well: it goes with `--purge`, in the same run, and stays without. Whatever refuses
+//!   either does so before any of the two goes.
+//!
 //! Each run removes what is there, so a second one finds nothing and succeeds.
 
 use crate::bridge::VmBridge;
 use crate::cli::{Host, UninstallArgs};
 use crate::ctx::Ctx;
+use crate::native::Left;
 use crate::{Out, emit_json, line};
 use propel_core::setup::{DAEMON_SOCKET, RemoveOptions, RemoveReport, STATE_DIR};
 use propel_core::{PropelError, Result};
@@ -47,7 +55,7 @@ const SCHEMA: &str = "propel.uninstall/v1";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uninstalled {
     pub schema: &'static str,
-    /// The bridge's VM (macOS, Windows); `null` on Linux.
+    /// The bridge's VM (macOS, Windows); `null` where the daemon ran on the host itself.
     pub vm: Option<VmRemoved>,
     /// The systemd units stopped, disabled and removed (Linux).
     pub units: Vec<String>,
@@ -79,16 +87,34 @@ pub fn run(
             "propel-engine uninstall removes this host's own daemon, not the one --host / PROPEL_HOST names ({h}): unset PROPEL_HOST, or run it on that host"
         )));
     }
-    let r = match &ctx.bridge {
-        Some(b) => {
-            let mut sp = crate::ui::Spinner::transient(o.ui, o.quiet || o.json, std::time::Duration::ZERO);
-            crate::vm::with_progress(&mut sp, o, err, |say| bridged(b.as_ref(), a, say))?
-        }
-        None => linux(ctx, a)?,
+    let left = crate::native::left(ctx);
+    let r = if ctx.bridge.is_none() && left == Left::default() {
+        linux(ctx, a)?
+    } else {
+        let mut sp = crate::ui::Spinner::transient(o.ui, o.quiet || o.json, std::time::Duration::ZERO);
+        crate::vm::with_progress(&mut sp, o, err, |say| client(ctx, left, a, say))?
     };
-    // Linux's data stays without --purge: said only when there is some.
-    let kept = ctx.bridge.is_none() && !a.purge && ctx.system.path(STATE_DIR).exists();
-    show(&r, kept, o, out)
+    // The data stays without --purge: said only when there is some.
+    let kept = if a.purge {
+        None
+    } else if left.data {
+        Some((ctx.propel_home.clone(), again(false, a, false, true)))
+    } else {
+        (ctx.bridge.is_none() && ctx.system.path(STATE_DIR).exists())
+            .then(|| (Path::new("/").join(STATE_DIR), again(true, a, false, true)))
+    };
+    show(&r, kept.as_ref(), o, out)?;
+    let vm_stays = r.vm.is_none() && ctx.bridge_home().is_some_and(|d| d.is_dir());
+    if vm_stays && !a.purge && !o.json && !o.quiet {
+        line(
+            out,
+            format!(
+                "The Lima VM an earlier setup made stays, if it wasn't deleted since: `{}` deletes it too, with every snapshot and world in it.",
+                again(false, a, false, true)
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// `propel-engine uninstall` with `a`'s flags, and `--force` / `--purge` when `force` / `purge`
@@ -123,6 +149,65 @@ fn busy(name: &str, what: &str, hint: &str) -> PropelError {
     )
 }
 
+/// Refuses while the daemon of this host itself (`on_mac`, or on Linux) is busy, or can't be asked,
+/// unless `--force`.
+fn idle(ctx: &Ctx, a: &UninstallArgs, on_mac: bool) -> Result<()> {
+    let name = "the propel daemon";
+    let force = again(!on_mac, a, true, false);
+    if a.force {
+        return Ok(());
+    }
+    let awake = if on_mac {
+        crate::native::awake(ctx)
+    } else {
+        crate::connect::awake_local(ctx, None)
+    };
+    if let Some((h, c)) = awake.map_err(|e| unasked(name, &e, &force))?
+        && let Some(what) = crate::vm::busy_of(&h, &c.with_timeout(crate::connect::PROBE_TIMEOUT))
+    {
+        return Err(busy(name, &what, &force));
+    }
+    Ok(())
+}
+
+/// macOS and Windows: what a daemon on the Mac itself `left`, and the bridge's VM.
+fn client(ctx: &Ctx, left: Left, a: &UninstallArgs, say: &mut dyn FnMut(&str)) -> Result<Uninstalled> {
+    let mut r = Uninstalled {
+        schema: SCHEMA,
+        vm: None,
+        units: Vec::new(),
+        removed: Vec::new(),
+        purged: Vec::new(),
+    };
+    // Its data alone is something to remove only with --purge.
+    let native = left.set_up || (left.data && a.purge);
+    if native {
+        crate::native::for_us(ctx)?;
+        idle(ctx, a, true)?;
+    }
+    // An existing VM only goes with --purge: a run with something else to do leaves it.
+    let vm = match ctx.bridge.as_deref().filter(|_| a.purge || !native) {
+        Some(b) => Some((b, Doomed::find(b, a, &ctx.propel_home, left.data)?)),
+        None => None,
+    };
+    if native {
+        (r.removed, r.purged) = crate::native::remove(ctx, a.force, a.purge, &|| idle(ctx, a, true))?;
+    }
+    if let Some((b, vm)) = vm {
+        let removed = crate::vm::delete(b, vm.exists, say)?;
+        // Of a Mac that never had one there is nothing to say.
+        r.vm = (!native || vm.exists).then(|| VmRemoved {
+            name: b.name(),
+            deleted: vm.exists,
+        });
+        r.removed.extend(removed);
+        if a.purge {
+            r.purged.extend(b.purge_state()?);
+        }
+    }
+    Ok(r)
+}
+
 fn linux(ctx: &Ctx, a: &UninstallArgs) -> Result<Uninstalled> {
     if !ctx.is_root {
         return Err(PropelError::EnvUnsupported {
@@ -131,14 +216,7 @@ fn linux(ctx: &Ctx, a: &UninstallArgs) -> Result<Uninstalled> {
             remedy: Some(again(true, a, false, false)),
         });
     }
-    let name = "the propel daemon";
-    let force = again(true, a, true, false);
-    if !a.force
-        && let Some((h, c)) = crate::connect::awake_local(ctx, None).map_err(|e| unasked(name, &e, &force))?
-        && let Some(what) = crate::vm::busy_of(&h, &c.with_timeout(crate::connect::PROBE_TIMEOUT))
-    {
-        return Err(busy(name, &what, &force));
-    }
+    idle(ctx, a, false)?;
     let RemoveReport {
         units,
         removed,
@@ -157,48 +235,54 @@ fn linux(ctx: &Ctx, a: &UninstallArgs) -> Result<Uninstalled> {
     })
 }
 
-/// [`crate::vm`]'s delete of the VM and its files under the bridge's lock, then with `--purge`
-/// the bridge's own state.
-fn bridged(b: &dyn VmBridge, a: &UninstallArgs, say: &mut dyn FnMut(&str)) -> Result<Uninstalled> {
-    // Never set up here: no directory to lock in, none made for it, and no VM to ask about but
-    // one registered machine-wide.
-    let set_up = b.lock_path().parent().is_some_and(Path::is_dir);
-    let _lock = if set_up { Some(b.lock()?) } else { None };
-    let vm = if set_up || b.vm_outlives_home() {
-        b.machine_if_tool()?
-    } else {
-        None
-    };
-    if let Some(m) = &vm {
-        if !a.purge {
-            return Err(crate::hinted(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "{} holds every snapshot, image and volume (the worlds) of this host: uninstalling deletes it with them, with no undo",
-                    b.name()
-                ),
-                &again(false, a, false, true),
-                serde_json::json!({ "kind": "vm", "id": b.name() }),
-            ));
+/// The bridge's VM, which may go: nothing refuses it any more, and the bridge's lock is held until it
+/// has.
+struct Doomed {
+    exists: bool,
+    _lock: Option<propel_core::fsx::FileLock>,
+}
+
+impl Doomed {
+    /// Refuses the VM's removal without `--purge`, and while it is busy without `--force`. `beside`:
+    /// servers that ran without it left data in `home`, which goes with it.
+    fn find(b: &dyn VmBridge, a: &UninstallArgs, home: &Path, beside: bool) -> Result<Doomed> {
+        // Never set up here: no directory to lock in, none made for it, and no VM to ask about but
+        // one registered machine-wide.
+        let set_up = b.lock_path().parent().is_some_and(Path::is_dir);
+        let lock = if set_up { Some(b.lock()?) } else { None };
+        let vm = if set_up || b.vm_outlives_home() {
+            b.machine_if_tool()?
+        } else {
+            None
+        };
+        if let Some(m) = &vm {
+            if !a.purge {
+                let beside = if beside {
+                    format!(", but for those in {}", home.display())
+                } else {
+                    String::new()
+                };
+                return Err(crate::hinted(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "{} holds every snapshot, image and volume (the worlds) of this host{beside}: uninstalling deletes all of them, with no undo",
+                        b.name()
+                    ),
+                    &again(false, a, false, true),
+                    serde_json::json!({ "kind": "vm", "id": b.name() }),
+                ));
+            }
+            if !a.force
+                && let Some(what) = bridged_busy(b, m.running, a)?
+            {
+                return Err(busy(b.name(), &what, &again(false, a, true, false)));
+            }
         }
-        if !a.force
-            && let Some(what) = bridged_busy(b, m.running, a)?
-        {
-            return Err(busy(b.name(), &what, &again(false, a, true, false)));
-        }
+        Ok(Doomed {
+            exists: vm.is_some(),
+            _lock: lock,
+        })
     }
-    let removed = crate::vm::delete(b, vm.is_some(), say)?;
-    let purged = if a.purge { b.purge_state()? } else { Vec::new() };
-    Ok(Uninstalled {
-        schema: SCHEMA,
-        vm: Some(VmRemoved {
-            name: b.name(),
-            deleted: vm.is_some(),
-        }),
-        units: Vec::new(),
-        removed,
-        purged,
-    })
 }
 
 /// What the VM's daemon is busy with. It is asked whether or not the VM is listed as `running`
@@ -216,8 +300,8 @@ fn bridged_busy(b: &dyn VmBridge, running: bool, a: &UninstallArgs) -> Result<Op
     }
 }
 
-/// `kept`: the daemon's data stayed (Linux, without `--purge`), and there is some.
-fn show(r: &Uninstalled, kept: bool, o: Out, out: &mut dyn Write) -> Result<()> {
+/// `kept`: where the daemon's data stayed (without `--purge`), if there is some, and what removes it.
+fn show(r: &Uninstalled, kept: Option<&(PathBuf, String)>, o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return emit_json(out, r);
     }
@@ -246,11 +330,12 @@ fn show(r: &Uninstalled, kept: bool, o: Out, out: &mut dyn Write) -> Result<()> 
     if r.vm.is_none() && r.units.is_empty() && r.removed.is_empty() && r.purged.is_empty() {
         line(out, "Nothing to remove: propel isn't set up here.")?;
     }
-    if kept {
+    if let Some((dir, purge)) = kept {
         line(
             out,
             format!(
-                "Kept the daemon's data (snapshots, images, volumes) in /{STATE_DIR}: `sudo propel-engine uninstall --purge` removes it."
+                "Kept the daemon's data (snapshots, images, volumes) in {}: `{purge}` removes it.",
+                dir.display()
             ),
         )?;
     }

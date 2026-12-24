@@ -1,6 +1,6 @@
 //! Firecracker: the API client ([`api`]), the cold-boot configuration ([`config`]), and on
-//! Linux the `fc-spawner` thread ([`spawner`]), per-instance cgroups ([`cgroup`]) and the
-//! [`crate::vm::Hypervisor`] over all of it ([`vm`]).
+//! Linux the `fc-spawner` thread ([`spawner`]) and per-instance cgroups ([`cgroup`]).
+//! [`crate::vmm`] runs a VM with them.
 
 #[cfg(unix)]
 pub mod api;
@@ -9,5 +9,3 @@ pub mod cgroup;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod spawner;
-#[cfg(target_os = "linux")]
-pub mod vm;

@@ -3,6 +3,11 @@
 //! it on the default socket.
 
 use crate::Ctx;
+use propel_core::Result;
+use propel_core::assets::installed::InstalledFile;
+use propel_core::assets::{
+    AssetPlan, AssetProvider, AssetStore, DownloadStats, GuestPayload, Progress, ProviderKind, RuntimeAssets,
+};
 use propel_core::daemon::fake::FakeBackend;
 use propel_core::daemon::listen::{ListenConfig, TOKEN_FILE, run_until};
 use propel_proto::ErrorBody;
@@ -10,6 +15,7 @@ use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub struct Run {
@@ -28,6 +34,25 @@ impl Run {
         serde_json::from_str(self.err.trim().lines().last().unwrap_or_default())
             .unwrap_or_else(|e| panic!("stderr is not an error body ({e}): {}", self.err))
     }
+}
+
+/// A temp dir whose path is short enough for the sockets of a run directory in it
+/// ([`propel_core::store::run_dir_fits`]): a Mac's own place for them isn't.
+pub fn short_dir() -> tempfile::TempDir {
+    if cfg!(target_os = "macos") {
+        tempfile::tempdir_in("/tmp").unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    }
+}
+
+/// The record `setup --backend hvf` leaves in `home`, by which a Mac runs Propel itself.
+#[cfg(unix)]
+pub fn set_up(home: &Path) {
+    let record =
+        propel_core::assets::AssetStore::new(home).installed_lock_for(propel_proto::api::BackendId::Hvf);
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(record, "{}").unwrap();
 }
 
 /// Colour on both streams, nothing redrawn (what a test can capture).
@@ -86,7 +111,7 @@ impl Daemon {
     }
 
     fn serve(fake: Arc<FakeBackend>, unix: Option<&Path>, token: Option<&Path>) -> Daemon {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_dir();
         let ctx = Ctx::for_tests(dir.path());
         let cfg = ListenConfig {
             unix: unix.map_or_else(|| ctx.run_dir.join("propel.sock"), Path::to_path_buf),
@@ -946,4 +971,63 @@ impl propel_core::setup::Runner for Systemd {
             .map(|s| format!("{s}\n"))
             .ok_or_else(|| propel_core::PropelError::Internal("`systemctl` is not installed".into()))
     }
+}
+
+/// Installs three small files (runsc and the rootfs for gVisor) and reports four downloads.
+#[derive(Clone, Debug, Default)]
+pub struct FakeProvider(pub Arc<AtomicUsize>);
+impl AssetProvider for FakeProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::LocalBuild
+    }
+    fn ensure(
+        &self,
+        plan: &AssetPlan,
+        store: &AssetStore,
+        p: &dyn Progress,
+    ) -> Result<(RuntimeAssets, DownloadStats)> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        p.step("Downloading the fakes");
+        let put = |rel: &str, body: &[u8]| {
+            let path = store.runtime.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            InstalledFile::record(&path)
+        };
+        let hash = plan.assets_hash();
+        Ok((
+            RuntimeAssets {
+                assets_hash: hash,
+                // A gVisor plan: runsc instead of Firecracker and its kernel.
+                firecracker: match plan.backend {
+                    propel_proto::api::BackendId::Firecracker => Some(put("firecracker/fc", b"fc")?),
+                    _ => None,
+                },
+                kernel: match plan.gvisor {
+                    None => Some(put("kernel/vmlinux", b"kernel")?),
+                    Some(_) => None,
+                },
+                runsc: match plan.gvisor {
+                    Some(_) => Some(put("gvisor/runsc", b"runsc")?),
+                    None => None,
+                },
+                rootfs: put("rootfs/root.ext4", b"rootfs")?,
+            },
+            DownloadStats {
+                downloads: 4,
+                bytes: 3 << 20,
+                cached: 0,
+            },
+        ))
+    }
+}
+
+/// A guest side that isn't the stub a dev build embeds.
+pub fn payload() -> Result<GuestPayload> {
+    Ok(GuestPayload {
+        guest_init: b"\x7fELF init".to_vec(),
+        agent_jar: b"PK jar".to_vec(),
+        flush_jar: b"PK flush".to_vec(),
+        renew_jar: b"PK renew".to_vec(),
+    })
 }

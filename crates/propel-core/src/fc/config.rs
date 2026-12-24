@@ -7,6 +7,7 @@
 //! `vol.ext4` too: a symlink in the instance directory to the volume's `disk.ext4`, so a
 //! hibernate snapshot restored in another instance directory reopens the same volume.
 
+use crate::instance::Drive;
 use propel_proto::guest::{GUEST_CID, GUEST_MAC, GuestMode, VOLUME_DRIVE, boot_cmdline};
 /// The TAP inside every slot netns, and the vsock socket and the console's log relative to the
 /// instance directory (Firecracker's cwd) — shared with the guest side of the contract and with
@@ -46,16 +47,14 @@ impl BootConfig {
     /// Every configuration call, then `InstanceStart`. Boot memory is always anonymous 4 KiB
     /// (no `huge_pages`), so one snapshot restores under both memory backings (§6.2).
     pub fn calls(&self) -> Vec<Call> {
+        let [root, server] = self.drive_calls();
         vec![
             put(
                 "/boot-source",
                 json!({"kernel_image_path": self.kernel, "boot_args": boot_cmdline(self.mode, self.fast_boot)}),
             ),
-            put(
-                "/drives/rootfs",
-                json!({"drive_id": "rootfs", "path_on_host": self.rootfs, "is_root_device": true, "is_read_only": true}),
-            ),
-            put("/drives/server", self.server_drive()),
+            root,
+            server,
             put(
                 "/machine-config",
                 json!({"vcpu_count": self.vcpus, "mem_size_mib": self.mem_mib, "smt": false}),
@@ -72,16 +71,44 @@ impl BootConfig {
 }
 
 impl BootConfig {
-    /// `/dev/vdb`: the image read-only in a run boot, read-write in a bake; in a durable boot the
-    /// volume through the relative [`VOLUME_DRIVE`], with a write-back cache so the guest's
+    /// The guest's drives: `/dev/vda`, its root, and `/dev/vdb`, the server: the image read-only in a
+    /// run boot, read-write in a bake; in a durable boot the volume through the relative
+    /// [`VOLUME_DRIVE`].
+    pub fn drives(&self) -> [Drive; 2] {
+        let root = Drive {
+            path: self.rootfs.clone(),
+            read_only: true,
+        };
+        let server = match self.mode {
+            GuestMode::Durable => Drive {
+                path: VOLUME_DRIVE.into(),
+                read_only: false,
+            },
+            mode => Drive {
+                path: self.server.clone(),
+                read_only: mode == GuestMode::Run,
+            },
+        };
+        [root, server]
+    }
+
+    /// The calls for [`BootConfig::drives`]. A volume has a write-back cache, so that the guest's
     /// flush is a host `fsync`.
-    fn server_drive(&self) -> Value {
-        match self.mode {
-            GuestMode::Durable => json!({"drive_id": "server", "path_on_host": VOLUME_DRIVE,
-                "is_root_device": false, "is_read_only": false, "cache_type": "Writeback"}),
-            mode => json!({"drive_id": "server", "path_on_host": self.server, "is_root_device": false,
-                "is_read_only": mode == GuestMode::Run}),
+    fn drive_calls(&self) -> [Call; 2] {
+        let [root, server] = self.drives();
+        let mut volume = json!({"drive_id": "server", "path_on_host": server.path, "is_root_device": false,
+            "is_read_only": server.read_only});
+        if self.mode == GuestMode::Durable {
+            volume["cache_type"] = "Writeback".into();
         }
+        [
+            put(
+                "/drives/rootfs",
+                json!({"drive_id": "rootfs", "path_on_host": root.path, "is_root_device": true,
+                    "is_read_only": root.read_only}),
+            ),
+            put("/drives/server", volume),
+        ]
     }
 }
 
@@ -90,6 +117,19 @@ pub fn args() -> Vec<String> {
     ["--api-sock", API_SOCK, "--level", "Warning", "--log-path", FC_LOG]
         .map(str::to_owned)
         .to_vec()
+}
+
+/// A Full snapshot into `dst`, not synced to disk: `dst` is staging, read back on this boot and
+/// removed, and what a snapshot keeps of it is synced at its commit
+/// ([`crate::snapshots::commit`]). Firecracker's default, an `fsync` of both files before it
+/// answers, would hold a dump staged on disk until its last byte is written.
+pub fn snapshot_body(dst: &crate::vm::StagingDir) -> serde_json::Value {
+    json!({
+        "snapshot_type": "Full",
+        "snapshot_path": dst.vmstate(),
+        "mem_file_path": dst.mem(),
+        "sync_snapshot_files": false,
+    })
 }
 
 #[cfg(test)]
@@ -225,6 +265,20 @@ mod tests {
                 "--log-path",
                 "fc.log"
             ]
+        );
+    }
+
+    /// The host's paths, joined as where Firecracker runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_api_bodies_match_firecracker_1_18() {
+        let dst = crate::vm::StagingDir::new("/run/propel/shm/staging/op_1");
+        assert_eq!(
+            snapshot_body(&dst),
+            json!({"snapshot_type": "Full",
+                   "snapshot_path": "/run/propel/shm/staging/op_1/vmstate",
+                   "mem_file_path": "/run/propel/shm/staging/op_1/mem",
+                   "sync_snapshot_files": false})
         );
     }
 }

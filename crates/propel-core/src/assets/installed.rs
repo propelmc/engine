@@ -128,6 +128,17 @@ impl InstalledAssets {
         crate::fsx::write_atomic(&store.installed_lock_for(self.backend), &text, 0o644)
     }
 
+    /// Whether this build is to install `plan` in its place by itself: it is another build's, whose guest
+    /// side speaks another language, or files of it are gone. One this build made to another lock (`setup
+    /// --assets-lock`) stays as it was asked for.
+    pub fn outdated(&self, plan: &AssetPlan) -> bool {
+        let guest = |v: &Value| v.get("guest").cloned();
+        self.mismatch(plan).is_some()
+            && (self.assets_hash == plan.assets_hash()
+                || self.propel_version != crate::VERSION
+                || guest(&self.inputs) != guest(&plan.hash_inputs()))
+    }
+
     /// Why this record does not satisfy `plan` (`None` = it does: skip the install).
     pub fn mismatch(&self, plan: &AssetPlan) -> Option<String> {
         let want = plan.assets_hash();
@@ -138,17 +149,14 @@ impl InstalledAssets {
             ));
         }
         let want_backend = |b: BackendId| (plan.backend == b).then_some(());
+        let microvms = want_backend(BackendId::Firecracker).or(want_backend(BackendId::Hvf));
         for (role, f, wanted) in [
             (
                 "firecracker",
                 self.firecracker.as_ref(),
                 want_backend(BackendId::Firecracker),
             ),
-            (
-                "kernel",
-                self.kernel.as_ref(),
-                want_backend(BackendId::Firecracker),
-            ),
+            ("kernel", self.kernel.as_ref(), microvms),
             ("runsc", self.runsc.as_ref(), want_backend(BackendId::Gvisor)),
             ("rootfs", Some(&self.rootfs), Some(())),
         ] {

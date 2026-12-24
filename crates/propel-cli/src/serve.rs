@@ -116,11 +116,11 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
 /// Evicts the oldest hot tiers that have a ready disk tier until `want` pages are free
 /// ([`propel_core::snapshots::make_hot_headroom`]), so Propel's own hot cache never keeps the
 /// daemon (or an instance) from starting; each is re-warmed from its disk tier on demand.
-/// Only while no other daemon runs (`run/daemon.lock`, held meanwhile); best effort: a start
+/// Only while no other daemon runs (its lock, held meanwhile); best effort: a start
 /// still short after it is logged.
 pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapshots::Evictable> {
     let store = ctx.store();
-    let Ok(Some(_daemon)) = propel_core::fsx::try_lock_file(&store.daemon_lock()) else {
+    let Ok(Ok(_daemon)) = store.try_claim() else {
         return Vec::new();
     };
     #[cfg(target_os = "linux")]
@@ -170,11 +170,11 @@ pub fn summary(f: &HostFacts) -> HostSummary {
 
 /// The instance cap when `--max-instances` isn't given (spec §3.3: `min(slots, 8)`; ≤ 6 ×
 /// 2-vCPU Paper VMs were clean on both clouds).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const DEFAULT_MAX_INSTANCES: u32 = 8;
 
 /// The daemon's instance cap: `--max-instances`, else `min(--slots, 8)`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn max_instances(a: &ServeArgs) -> u32 {
     a.max_instances
         .unwrap_or_else(|| a.slots.min(DEFAULT_MAX_INSTANCES))
@@ -186,11 +186,13 @@ pub fn listen_config(
     a: &ServeArgs,
     group: Option<u32>,
 ) -> Result<propel_core::daemon::listen::ListenConfig> {
-    let crate::cli::Host::Unix(unix) = &a.listen else {
-        return Err(PropelError::InvalidArgument("--listen takes unix:PATH".into()));
+    let unix = match &a.listen {
+        None => ctx.run_dir.join(propel_core::daemon::listen::SOCKET_FILE),
+        Some(crate::cli::Host::Unix(p)) => p.clone(),
+        Some(_) => return Err(PropelError::InvalidArgument("--listen takes unix:PATH".into())),
     };
     Ok(propel_core::daemon::listen::ListenConfig {
-        unix: unix.clone(),
+        unix,
         http: match a.http {
             HttpListen::Off => None,
             HttpListen::On(addr) => Some(addr),
@@ -205,7 +207,7 @@ pub fn listen_config(
 }
 
 /// What a daemon starts with, decided before anything is touched.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Plan {
     pub backend: BackendId,
     pub decision: BackingDecision,
@@ -222,6 +224,9 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     a.validate().map_err(PropelError::InvalidArgument)?;
     // A store URL or credentials that can't work are refused before anything starts.
     let remote = remote_config(a, &|k| std::env::var(k).ok())?;
+    if let HostSnapshot::Macos(m) = ctx.probe(ProbeDepth::Quick) {
+        return plan_mac(ctx, a, &m, remote.is_some());
+    }
     let (facts, decision, backend) = decide(ctx, a)?;
     if backend == BackendId::Gvisor && remote.is_some() {
         return Err(PropelError::EnvUnsupported {
@@ -252,8 +257,58 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     })
 }
 
+/// [`plan`] on macOS: Propel's own VMs, as the user who starts it. A clone maps its snapshot's memory
+/// file: that is the only backing, and a volume's wake maps the one its hibernate kept.
+fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: bool) -> Result<Plan> {
+    let refused = |message: &str, remedy: &str| {
+        Err(PropelError::EnvUnsupported {
+            message: message.into(),
+            remedy: Some(remedy.into()),
+        })
+    };
+    if !matches!(a.backend, BackendArg::Auto | BackendArg::Hvf) {
+        return refused(
+            "Firecracker and gVisor need Linux; on macOS Propel runs its own microVMs",
+            "leave --backend out, or use hvf",
+        );
+    }
+    propel_core::doctor::require_native(m, propel_core::macos::hypervisor())?;
+    crate::native::usable(ctx)?;
+    if backing_request(a.memory_backing) != BackingRequest::Auto {
+        return Err(PropelError::InvalidArgument(
+            "--memory-backing chooses Firecracker's backing; on macOS a clone always maps its snapshot's file"
+                .into(),
+        ));
+    }
+    if remote {
+        return refused(
+            "remote tiers (--remote-url) are not supported on macOS",
+            "run the daemon on a Linux host with KVM, or drop --remote-url",
+        );
+    }
+    let backend = BackendId::Hvf;
+    Ok(Plan {
+        backend,
+        decision: BackingDecision {
+            mode: propel_proto::api::MemoryBacking::File4k,
+            reason: "clones map their snapshot's memory file, copy on write".into(),
+            warnings: Vec::new(),
+        },
+        uffd: false,
+        summary: HostSummary {
+            arch: std::env::consts::ARCH.to_owned(),
+            env: propel_proto::api::EnvClass::BareMetal,
+            kernel: format!("macOS {}", m.macos_version.as_deref().unwrap_or_default()),
+            cpu: m.chip.clone().unwrap_or_default(),
+            kvm: false,
+        },
+        assets: crate::snapshots::installed_assets_for(ctx, backend)?,
+        listen: listen_config(ctx, a, None)?,
+    })
+}
+
 /// What `--idle-poweroff` runs: asynchronous, so the daemon exits before systemd stops it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const POWEROFF: &[&str] = &["systemctl", "poweroff", "--no-block"];
 
 /// What follows the daemon's run: its error as is; after an idle exit with `--idle-poweroff`,
@@ -261,7 +316,7 @@ pub const POWEROFF: &[&str] = &["systemctl", "poweroff", "--no-block"];
 /// backend's shutdown finished (instances reaped, hugepages handed back, slots and the socket
 /// gone), and an idle exit happens only while nothing runs — so nothing is cut short. A signal
 /// (`systemctl stop`, Ctrl-C) or an error never powers off.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn after_exit(ended: Result<ExitReason>, a: &ServeArgs, runner: &dyn Runner) -> Result<()> {
     match ended? {
         ExitReason::Idle if a.idle_poweroff => {
@@ -287,7 +342,7 @@ pub fn remote_config(
 
 /// The daemon's [`propel_core::daemon::remote::Remote`]: the store over HTTP, this host's lease
 /// name from `$PROPEL_HOME`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn remote(
     ctx: &Ctx,
     a: &ServeArgs,
@@ -322,7 +377,7 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     run(ctx, a, p)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn run(_: &Ctx, _: &ServeArgs, _: Plan) -> Result<()> {
     Err(PropelError::EnvUnsupported {
         message: "`propel-engine serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux"
@@ -331,10 +386,12 @@ fn run(_: &Ctx, _: &ServeArgs, _: Plan) -> Result<()> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
     use propel_core::daemon::supervisor::{DaemonConfig, Supervisor};
     use std::sync::Arc;
+    #[cfg(target_os = "macos")]
+    propel_vmhost::more_files();
     let host = propel_core::hostfp::current(&p.assets)?;
     propel_core::logln!(
         "propel-engine serve: {} backend, {} memory backing ({})",
@@ -351,7 +408,12 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
     let store = store.with_remote(remote.as_ref().map(|r| r.cfg.store_id()));
     let sup = Supervisor::start(DaemonConfig {
         store,
+        socket: p.listen.unix.clone(),
         backend: p.backend,
+        vmm: match p.backend {
+            BackendId::Hvf => ctx.exe.clone(),
+            _ => p.assets.firecracker_path(),
+        },
         assets: p.assets,
         gvisor,
         host,
@@ -362,16 +424,13 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         max_asleep: a.max_asleep,
         net: propel_core::net::slots::SlotNet {
             port_base: a.port_base,
-            link: match p.backend {
-                BackendId::Firecracker => propel_core::net::slots::GuestLink::Tap,
-                BackendId::Gvisor => propel_core::net::slots::GuestLink::Veth,
-            },
+            link: propel_core::net::slots::GuestLink::of(p.backend),
             ..propel_core::net::slots::SlotNet::default()
         },
         transport: ctx.transport.clone(),
         version: propel_core::VERSION.to_owned(),
         build_id: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
-        cgroup: true,
+        cgroup: cfg!(target_os = "linux"),
         uffd: p.uffd,
         remote,
         prewarm: !a.no_prewarm,

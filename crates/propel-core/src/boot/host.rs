@@ -1,30 +1,26 @@
-//! A real cold boot on Linux (root + KVM). See the parent module for the sequence.
+//! A real cold boot, on a machine that runs VMs. See the parent module for the sequence.
 
 use super::{
     STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs, ms,
     retire_sockets,
 };
 use crate::PropelError;
-use crate::fc::api::FcApi;
-use crate::fc::cgroup::{self, InstanceCgroup};
 use crate::fc::config::{self, BootConfig};
-use crate::fc::spawner::{SpawnSpec, Spawner};
+use crate::gvisor::GvisorBoot;
 use crate::mc::slp::{self, SlpResult};
 use crate::net::forward::Forwarder;
-use crate::net::slots::{SLOT_LOCK_DIR, Slot, SlotLock, SlotManager, SlotNet};
+use crate::net::slots::{Slot, SlotLock, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
+use crate::vmm::{API_TIMEOUT, Place, Vm};
 use crate::vsock::{self, Control};
 use propel_proto::control::{HealthResult, HelloResult, JavaState, LogLine, Op, ShutdownResult};
 use propel_proto::guest::{GAME_PORT, GuestMode, LaunchEgress};
 use propel_proto::vsock::CONTROL_PORT;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::time::{Duration, Instant};
 
-pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 const HEALTH_EVERY: Duration = Duration::from_secs(1);
 const SLP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -34,11 +30,10 @@ const CONTROL_RETRY: Duration = Duration::from_millis(20);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// From `shutdown`'s reply to Firecracker's exit (the guest syncs, unmounts and reboots).
 const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const CGROUP_DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct BootSpec {
-    pub firecracker: PathBuf,
+    pub program: PathBuf,
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
     pub server_image: PathBuf,
@@ -70,40 +65,9 @@ pub struct BootSpec {
     /// [`crate::vm::VmSpec::fail_on_log`].
     pub fail_on_log: regex::RegexSet,
     pub started: crate::vm::Started,
-    /// A gVisor sandbox instead of a Firecracker VM (`firecracker`, `kernel`, `rootfs` and
+    /// A gVisor sandbox instead of a VM (`program`, `kernel`, `rootfs` and
     /// `server_image` unused).
     pub gvisor: Option<GvisorBoot>,
-}
-
-/// What a gVisor boot runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GvisorBoot {
-    pub runsc: PathBuf,
-    /// The read-only root: a server image's root (run mode), or the bare rootfs (a bake).
-    pub root: PathBuf,
-    /// A bake's unpacked server dir, mounted read-write at `/srv/server`.
-    pub server_bind: Option<PathBuf>,
-    pub run_mib: u32,
-    pub tmp_mib: u32,
-}
-
-impl GvisorBoot {
-    /// The sandbox `spec` boots.
-    pub fn sandbox(&self, spec: &BootSpec) -> crate::gvisor::SandboxSpec {
-        crate::gvisor::SandboxSpec {
-            id: spec.id.clone(),
-            dir: spec.dir.clone(),
-            root: self.root.clone(),
-            server_bind: self.server_bind.clone(),
-            mode: spec.mode,
-            vcpus: spec.vcpus,
-            mem_mib: spec.mem_mib,
-            run_mib: self.run_mib,
-            tmp_mib: self.tmp_mib,
-            slot: spec.slot,
-            cgroup: None,
-        }
-    }
 }
 
 /// What a ready boot reports.
@@ -112,7 +76,7 @@ pub struct Booted {
     pub id: String,
     pub dir: PathBuf,
     pub mode: GuestMode,
-    pub firecracker_pid: u32,
+    pub vm_pid: u32,
     pub slot: u16,
     pub netns: String,
     /// `10.201.<n>.2:25565` (Linux only).
@@ -137,34 +101,17 @@ pub struct PortMap {
     pub host: Option<SocketAddr>,
 }
 
-/// Whether `pid` is running (not gone, not a zombie).
-pub fn running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            s.rsplit_once(')')
-                .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
-        })
-        .unwrap_or(false)
-}
-
 /// Everything a boot or a restore holds, from the slot lock on. One guard for a VM in progress
 /// and a ready instance alike: dropping it releases everything in order — the forwarder first
-/// (no client reaches a dying VM), Firecracker killed and reaped, then its UFFD handler (nothing
-/// faults any more) and its capacity reservation (its memory is free now), its cgroup, the
-/// slot's netns (or, for a pooled slot, handing it back), the instance's sockets, the spawner
-/// thread, and the slot lock last.
+/// (no client reaches a dying VM), the VM with all of its own ([`Vm`]), its capacity reservation
+/// (its memory is free now), the slot's netns (or, for a pooled slot, handing it back), the
+/// instance's sockets, and the slot lock last.
 pub(crate) struct Held {
     pub(crate) forwarder: Option<Forwarder>,
-    pub(crate) child: Option<Child>,
-    pub(crate) uffd: Option<crate::uffd::linux::UffdServer>,
-    /// A gVisor sandbox's host side (its netns, state, image dir), torn down once `runsc` is.
-    pub(crate) sandbox: Option<crate::gvisor::linux::Sandbox>,
-    pub(crate) admission: Option<crate::instance::linux::Admission>,
-    pub(crate) cgroup: Option<InstanceCgroup>,
+    pub(crate) vm: Option<Vm>,
+    pub(crate) admission: Option<crate::instance::host::Admission>,
     pub(crate) slot: Slot,
     pub(crate) dir: PathBuf,
-    pub(crate) spawner: Option<Spawner>,
     pub(crate) lock: Option<SlotLock>,
     /// A slot leased from the daemon's pool: handed back (with its forwarder) instead of torn
     /// down, once everything that used it is gone.
@@ -176,7 +123,7 @@ impl std::fmt::Debug for Held {
         f.debug_struct("Held")
             .field("slot", &self.slot)
             .field("dir", &self.dir)
-            .field("child", &self.child.as_ref().map(Child::id))
+            .field("vm", &self.vm.as_ref().map(Vm::pid))
             .field("pooled", &self.release.is_some())
             .finish_non_exhaustive()
     }
@@ -187,14 +134,10 @@ impl Held {
     pub(crate) fn new(slot: Slot, dir: PathBuf, lock: SlotLock) -> Held {
         Held {
             forwarder: None,
-            child: None,
-            uffd: None,
-            sandbox: None,
+            vm: None,
             admission: None,
-            cgroup: None,
             slot,
             dir,
-            spawner: None,
             lock: Some(lock),
             release: None,
         }
@@ -204,17 +147,22 @@ impl Held {
     pub(crate) fn leased(slot: Slot, dir: PathBuf, release: SlotRelease) -> Held {
         Held {
             forwarder: None,
-            child: None,
-            uffd: None,
-            sandbox: None,
+            vm: None,
             admission: None,
-            cgroup: None,
             slot,
             dir,
-            spawner: None,
             lock: None,
             release: Some(release),
         }
+    }
+
+    /// Its VM, once that started.
+    pub(crate) fn vm(&self) -> &Vm {
+        self.vm.as_ref().expect("a started VM")
+    }
+
+    pub(crate) fn vm_mut(&mut self) -> &mut Vm {
+        self.vm.as_mut().expect("a started VM")
     }
 }
 
@@ -226,16 +174,8 @@ impl Drop for Held {
         if let Some(f) = &forwarder {
             f.release();
         }
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        self.uffd.take();
-        self.sandbox.take();
+        self.vm.take();
         self.admission.take();
-        if let Some(cg) = self.cgroup.take() {
-            let _ = cg.destroy(CGROUP_DESTROY_TIMEOUT);
-        }
         match self.release.take() {
             Some(release) => release(forwarder),
             None => {
@@ -248,7 +188,6 @@ impl Drop for Held {
             }
         }
         retire_sockets(&self.dir);
-        self.spawner.take();
         self.lock.take();
     }
 }
@@ -260,15 +199,6 @@ pub struct Instance {
     pub booted: Booted,
     control: Control,
     held: Held,
-}
-
-/// What runs in instance dir `dir`, for messages: `runsc` when it holds a gVisor state dir.
-pub(crate) fn vmm_name(dir: &Path) -> &'static str {
-    if dir.join(crate::gvisor::STATE_DIR).is_dir() {
-        "runsc"
-    } else {
-        "firecracker"
-    }
 }
 
 /// The `in use` error for a slot whose host ports something else holds.
@@ -285,21 +215,6 @@ pub(crate) fn ports_in_use(slot: &Slot, e: &std::io::Error) -> PropelError {
     }
 }
 
-/// Fails the boot when its VM (Firecracker, or `runsc`) died or a stop was requested.
-pub(crate) fn check_alive(pid: u32, dir: &Path, what: &str, tail: &[String]) -> crate::Result<()> {
-    if !running(pid) {
-        return Err(boot_failure(
-            format!("{} exited {what}", vmm_name(dir)),
-            dir,
-            tail,
-        ));
-    }
-    if super::stop_requested() {
-        return Err(boot_failure(super::stop_message(what), dir, tail));
-    }
-    Ok(())
-}
-
 impl Instance {
     /// Boots `spec` and waits until it is ready: in run mode the `Done (` line **and** a real
     /// SLP on the direct address; in bake mode the `Done (` line.
@@ -307,15 +222,9 @@ impl Instance {
         let t0 = Instant::now();
         check_extra_ports(&spec.extra_ports)?;
         let slot = spec.net.slot(spec.slot).map_err(PropelError::InvalidArgument)?;
-        let lock = slot.lock(Path::new(SLOT_LOCK_DIR))?;
+        let lock = slot.lock(&lock_dir())?;
         let dir = spec.dir.clone();
         std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
-        // Firecracker appends to an existing log file.
-        let fc_log = dir.join(config::FC_LOG);
-        File::create(&fc_log).map_err(|e| PropelError::io("create", &fc_log, e))?;
-        let serial_path = dir.join(config::SERIAL_LOG);
-        let serial = File::create(&serial_path).map_err(|e| PropelError::io("create", &serial_path, e))?;
-
         let mut held = Held::new(slot, dir.clone(), lock);
         let mgr = SlotManager {
             net: spec.net,
@@ -335,97 +244,51 @@ impl Instance {
             f.starting(Instant::now() + API_TIMEOUT + spec.ready_timeout);
             held.forwarder = Some(f);
         }
-        // Optional (§3.2): without a writable cgroup2 hierarchy the VM runs without one, which
-        // `Booted::cgroup` reports.
-        if spec.cgroup {
-            held.cgroup = InstanceCgroup::create(Path::new(cgroup::CGROUP_ROOT), &spec.id).ok();
-        }
         let prepare = t0.elapsed();
 
-        let spawner = Spawner::start().map_err(|e| PropelError::Internal(format!("fc-spawner: {e}")))?;
-        let t_fork = Instant::now();
-        let (spawn, configure, instance_start, t_start, pid) = match &spec.gvisor {
-            None => {
-                let child = spawner
-                    .spawn(SpawnSpec {
-                        exe: spec.firecracker.clone(),
-                        args: config::args(),
-                        cwd: dir.clone(),
-                        netns: Some(slot.netns_path()),
-                        cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
-                        output: Some(serial),
-                    })
-                    .map_err(|e| PropelError::Internal(format!("spawn firecracker: {e}")))?;
-                held.spawner = Some(spawner);
-                let pid = child.id();
-                held.child = Some(child);
-                spec.started.tell(pid);
-                let api = FcApi::new(&dir.join(config::API_SOCK), API_TIMEOUT);
-                let spawn = api
-                    .wait_listening(API_TIMEOUT, || running(pid))
-                    .map_err(|m| boot_failure(m, &dir, &[]))?;
-                let cfg = BootConfig {
-                    kernel: spec.kernel.clone(),
-                    rootfs: spec.rootfs.clone(),
-                    server: spec.server_image.clone(),
-                    mode: spec.mode,
-                    vcpus: spec.vcpus,
-                    mem_mib: spec.mem_mib,
-                    fast_boot: spec.fast_boot,
-                };
-                let calls = cfg.calls();
-                let t_cfg = Instant::now();
-                let (start_call, config_calls) = calls.split_last().expect("calls end with InstanceStart");
-                for c in config_calls {
-                    api.put(c.path, &c.body)
-                        .map_err(|e| boot_failure(e.to_string(), &dir, &[]))?;
-                }
-                let configure = t_cfg.elapsed();
-                let t_start = Instant::now();
-                api.put(start_call.path, &start_call.body)
-                    .map_err(|e| boot_failure(e.to_string(), &dir, &[]))?;
-                (spawn, configure, t_start.elapsed(), t_start, pid)
-            }
-            Some(g) => {
-                // `runsc run` in the foreground: the sandbox is up once its guest answers.
-                let sb = crate::gvisor::SandboxSpec {
-                    cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
-                    ..g.sandbox(spec)
-                };
-                held.sandbox = Some(crate::gvisor::linux::Sandbox::prepare(&g.runsc, &sb, &slot)?);
-                let child = spawner
-                    .spawn(SpawnSpec {
-                        exe: g.runsc.clone(),
-                        args: sb.run_args(),
-                        cwd: dir.clone(),
-                        netns: None,
-                        cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
-                        output: Some(serial),
-                    })
-                    .map_err(|e| PropelError::Internal(format!("spawn runsc: {e}")))?;
-                held.spawner = Some(spawner);
-                let pid = child.id();
-                held.child = Some(child);
-                spec.started.tell(pid);
-                (Duration::ZERO, Duration::ZERO, Duration::ZERO, t_fork, pid)
-            }
+        let guest_ports: Vec<u16> = std::iter::once(GAME_PORT)
+            .chain(spec.extra_ports.iter().copied())
+            .collect();
+        let place = Place {
+            id: &spec.id,
+            dir: &dir,
+            slot: &slot,
+            program: &spec.program,
+            cgroup: spec.cgroup,
+            egress: spec.egress,
+            ports: &guest_ports,
         };
+        let cfg = BootConfig {
+            kernel: spec.kernel.clone(),
+            rootfs: spec.rootfs.clone(),
+            server: spec.server_image.clone(),
+            mode: spec.mode,
+            vcpus: spec.vcpus,
+            mem_mib: spec.mem_mib,
+            fast_boot: spec.fast_boot,
+        };
+        let t_fork = Instant::now();
+        let (vm, started) = Vm::boot(&place, &cfg, spec.gvisor.as_ref(), &mut |pid| {
+            spec.started.tell(pid);
+        })?;
+        let vm = held.vm.insert(vm);
+        let t_start = started.at;
 
         let deadline = t_start + spec.ready_timeout;
         if let Some(f) = &held.forwarder {
             f.starting(deadline);
         }
-        let (mut control, hello) = connect_control(&dir, pid, deadline)?;
+        let (mut control, hello) = connect_control(vm, deadline)?;
         let guest_hello = t_start.elapsed();
 
-        let (direct, host) = slot.game();
-        let mut wait = ReadyWait::new(spec.mode, direct.into());
+        let direct = vm.direct(GAME_PORT);
+        let mut wait = ReadyWait::new(spec.mode, direct);
         wait.log = spec.ready_log.clone();
         wait.fail_on = spec.fail_on_log.clone();
-        wait.run(&mut control, &dir, pid, t_start, deadline)?;
+        wait.run(&mut control, vm, t_start, deadline)?;
         if wait.slp.is_none() && spec.mode == GuestMode::Run {
             // Ready by log line: one best-effort ping for the protocol number.
-            wait.slp = slp::ping(direct.into(), SLP_TIMEOUT).ok();
+            wait.slp = slp::ping(direct, SLP_TIMEOUT).ok();
         }
         let ready = t_fork.elapsed();
 
@@ -434,12 +297,13 @@ impl Instance {
                 .as_ref()
                 .map(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, slot.host_port(i))))
         };
-        let ports: Vec<PortMap> = std::iter::once(GAME_PORT)
-            .chain(spec.extra_ports.iter().copied())
+        let ports: Vec<PortMap> = guest_ports
+            .iter()
+            .copied()
             .zip(0u16..)
             .map(|(g, i)| PortMap {
                 guest: g,
-                direct: slot.direct(g).into(),
+                direct: vm.direct(g),
                 host: forwarded(i),
             })
             .collect();
@@ -451,22 +315,22 @@ impl Instance {
             id: spec.id.clone(),
             dir: dir.clone(),
             mode: spec.mode,
-            firecracker_pid: pid,
+            vm_pid: vm.pid(),
             slot: spec.slot,
             netns: slot.netns(),
-            direct: direct.into(),
-            host: held.forwarder.as_ref().map(|_| host.into()),
+            direct,
+            host: forwarded(0),
             ports,
             egress: spec.egress,
-            cgroup: held.cgroup.as_ref().map(|c| c.path.clone()),
+            cgroup: vm.cgroup(),
             guest: hello,
             paper_done_secs: wait.done_secs,
             slp: wait.slp.take(),
             timings_ms: Timings {
                 prepare_ms: ms(prepare),
-                spawn_ms: ms(spawn),
-                configure_ms: ms(configure),
-                instance_start_ms: ms(instance_start),
+                spawn_ms: ms(started.spawn),
+                configure_ms: ms(started.configure),
+                instance_start_ms: ms(started.run),
                 guest_hello_ms: ms(guest_hello),
                 done_ms: wait.done_at.map(ms),
                 slp_ms: wait.slp_at.map(ms),
@@ -475,10 +339,7 @@ impl Instance {
             },
             log_offset: wait.offset,
         };
-        let state = dir.join(STATE_FILE);
-        let mut json = serde_json::to_vec_pretty(&booted).map_err(PropelError::internal)?;
-        json.push(b'\n');
-        crate::fsx::write_atomic(&state, &json, 0o644)?;
+        crate::fsx::write_json_volatile(&dir.join(STATE_FILE), &booted, 0o644)?;
         Ok(Instance {
             booted,
             control,
@@ -486,56 +347,29 @@ impl Instance {
         })
     }
 
-    /// `None` while Firecracker runs, else its exit status.
+    /// `None` while the VM runs, else its program's exit status.
     pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
-        self.held.child.as_mut()?.try_wait().ok().flatten()
+        self.held.vm_mut().exited()
     }
 
     pub fn control(&mut self) -> &mut Control {
         &mut self.control
     }
 
-    /// The Firecracker API of this VM.
-    pub fn api(&self) -> FcApi {
-        self.api_with(API_TIMEOUT)
-    }
-
-    /// The Firecracker API with a longer reply timeout (a Full snapshot answers only once the
-    /// whole guest memory is written).
-    pub fn api_with(&self, timeout: Duration) -> FcApi {
-        FcApi::new(&self.booted.dir.join(config::API_SOCK), timeout)
-    }
-
-    /// Pauses the VM (Firecracker's API, or `runsc pause`). Nothing resumes it.
-    pub fn pause_vm(&self) -> crate::Result<()> {
-        match &self.held.sandbox {
-            Some(sb) => sb.pause(),
-            None => self
-                .api()
-                .pause()
-                .map_err(|e| PropelError::Internal(e.to_string())),
+    /// The VM with all it holds, as [`crate::vm::RunningVm`].
+    pub(crate) fn into_vm(self, handle: crate::vm::VmHandle, mem_mib: u32) -> crate::vm::host::HeldVm {
+        crate::vm::host::HeldVm {
+            handle,
+            _control: Some(self.control),
+            held: self.held,
+            mem_mib,
         }
     }
 
-    /// Writes the paused VM's full snapshot into `dst`: Firecracker's `snapshot/create`, or
-    /// `runsc checkpoint` (`checkpoint.img` as the vmstate, `pages.img` as the memory).
-    pub fn snapshot_into(
-        &self,
-        dst: &crate::vm::StagingDir,
-        mem_mib: u32,
-    ) -> crate::Result<crate::vm::SnapshotFiles> {
-        snapshot_held(&self.held, dst, mem_mib)
-    }
-
-    /// SIGKILL Firecracker and reap it, then release everything else; how it ended (`None` if
-    /// it was already reaped).
+    /// SIGKILL and reap the VM, then release everything else; how it ended (`None` if it was
+    /// already reaped).
     pub fn kill(mut self) -> Option<std::process::ExitStatus> {
-        let st = self.held.child.take().and_then(|mut c| {
-            let _ = c.kill();
-            c.wait().ok()
-        });
-        drop(self);
-        st
+        self.held.vm_mut().stop()
     }
 
     /// Bake mode: `shutdown` (init stops Paper, syncs, unmounts and reboots), then wait for
@@ -576,7 +410,7 @@ impl Instance {
         // have left the drive mid-write.
         if !status.success() {
             return Err(boot_failure(
-                format!("{} exited ({status}) after shutdown", vmm_name(&dir)),
+                format!("{} exited ({status}) after shutdown", self.held.vm().name()),
                 &dir,
                 &[],
             ));
@@ -586,50 +420,18 @@ impl Instance {
 
     /// A failure report for an instance that died after it was ready.
     pub fn crashed(&self, status: std::process::ExitStatus) -> PropelError {
-        let what = format!("{} exited ({status})", vmm_name(&self.booted.dir));
-        match boot_failure(what, &self.booted.dir, &[]) {
-            PropelError::BootFailed { message, log_tail } => PropelError::GuestCrashed { message, log_tail },
-            other => other,
-        }
+        let what = format!("{} exited ({status})", self.held.vm().name());
+        crate::vmm::relabel(boot_failure(what, &self.booted.dir, &[]), |message, log_tail| {
+            PropelError::GuestCrashed { message, log_tail }
+        })
     }
-}
-
-/// [`Instance::snapshot_into`] for whatever `held` holds; the time it took is `create_ms`.
-pub(crate) fn snapshot_held(
-    held: &Held,
-    dst: &crate::vm::StagingDir,
-    mem_mib: u32,
-) -> crate::Result<crate::vm::SnapshotFiles> {
-    let t = Instant::now();
-    let timeout = crate::fc::vm::snapshot_timeout(mem_mib, dst.is_on_disk());
-    if let Some(sb) = &held.sandbox {
-        // Like Firecracker's snapshot/create: the whole memory is written.
-        sb.checkpoint(dst.path(), timeout)?;
-        let (vmstate, mem, meta) = crate::gvisor::linux::checkpoint_files(dst.path());
-        return Ok(crate::vm::SnapshotFiles {
-            vmstate,
-            mem,
-            pages_meta: Some(meta),
-            create_ms: ms(t.elapsed()),
-        });
-    }
-    // A dump to disk takes long enough that a kill or the daemon's shutdown must not wait for it.
-    let stop = || dst.is_on_disk() && super::stop_requested();
-    FcApi::new(&held.dir.join(config::API_SOCK), timeout)
-        .put_unless("/snapshot/create", &crate::fc::vm::snapshot_body(dst), &stop)
-        .map_err(|e| PropelError::Internal(format!("snapshot/create: {e}")))?;
-    Ok(crate::vm::SnapshotFiles {
-        vmstate: dst.vmstate(),
-        mem: dst.mem(),
-        pages_meta: None,
-        create_ms: ms(t.elapsed()),
-    })
 }
 
 /// The guest's control channel, retried every [`CONTROL_RETRY`] until its listener exists (it
 /// comes up a second or so after `InstanceStart`), Firecracker dies, a stop is requested, or
 /// `deadline`. Once connected, `hello` is definitive: a protocol mismatch is not retried.
-fn connect_control(dir: &Path, pid: u32, deadline: Instant) -> crate::Result<(Control, HelloResult)> {
+fn connect_control(vm: &Vm, deadline: Instant) -> crate::Result<(Control, HelloResult)> {
+    let dir = vm.dir();
     let uds = dir.join(config::VSOCK_UDS);
     let what = "before the guest answered";
     let stream = vsock::connect_with(
@@ -637,7 +439,7 @@ fn connect_control(dir: &Path, pid: u32, deadline: Instant) -> crate::Result<(Co
         CONTROL_PORT,
         deadline.saturating_duration_since(Instant::now()),
         CONTROL_RETRY,
-        || check_alive(pid, dir, what, &[]),
+        || vm.check(what, &[]),
     )
     .map_err(|e| match e {
         PropelError::Timeout { .. } => boot_failure(
@@ -774,16 +576,9 @@ impl ReadyWait {
         }
     }
 
-    fn run(
-        &mut self,
-        c: &mut Control,
-        dir: &Path,
-        pid: u32,
-        t_start: Instant,
-        deadline: Instant,
-    ) -> crate::Result<()> {
-        let end = self.until_ready(c, dir, pid, t_start, deadline);
-        self.verdict(end, dir)
+    fn run(&mut self, c: &mut Control, vm: &Vm, t_start: Instant, deadline: Instant) -> crate::Result<()> {
+        let end = self.until_ready(c, vm, t_start, deadline);
+        self.verdict(end, vm.dir())
     }
 
     /// Reads what was logged since; whether that was all (`false`: the guest took too long).
@@ -801,14 +596,14 @@ impl ReadyWait {
     fn until_ready(
         &mut self,
         c: &mut Control,
-        dir: &Path,
-        pid: u32,
+        vm: &Vm,
         t_start: Instant,
         deadline: Instant,
     ) -> crate::Result<()> {
+        let dir = vm.dir();
         let mut last_health: Option<Instant> = None;
         loop {
-            check_alive(pid, dir, "during boot", &self.tail_vec())?;
+            vm.check("during boot", &self.tail_vec())?;
             self.drain(c, dir, t_start)?;
             if self.failed(t_start.elapsed()) {
                 return Ok(());
@@ -883,36 +678,17 @@ mod tests {
         };
         mgr.ensure(&slot).unwrap();
         std::fs::write(d.path().join(config::VSOCK_UDS), "").unwrap();
-        let mut held = Held::new(slot, d.path().to_path_buf(), slot.lock(&locks).unwrap());
-        held.child = Some(std::process::Command::new("sleep").arg("30").spawn().unwrap());
-        let pid = held.child.as_ref().unwrap().id();
+        let held = Held::new(slot, d.path().to_path_buf(), slot.lock(&locks).unwrap());
         assert!(slot.exists());
         assert!(slot.lock(&locks).is_err(), "held");
         drop(held);
         assert!(!slot.exists(), "the slot is torn down");
-        assert!(!running(pid), "firecracker is killed and reaped");
         assert!(
             !d.path().join(config::VSOCK_UDS).exists(),
             "the sockets are retired"
         );
         assert!(d.path().exists(), "the instance dir stays");
         slot.lock(&locks).unwrap();
-    }
-
-    #[test]
-    fn running_tells_live_from_gone_and_zombie() {
-        assert!(running(std::process::id()));
-        assert!(!running(u32::MAX));
-        let mut c = std::process::Command::new("true").spawn().unwrap();
-        let pid = c.id();
-        // Unreaped: a zombie once it exits.
-        let t = Instant::now();
-        while running(pid) {
-            assert!(t.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        c.wait().unwrap();
-        assert!(!running(pid));
     }
 
     #[test]
@@ -1039,13 +815,5 @@ mod tests {
         let e = w.transient(e, d.path()).unwrap_err();
         assert!(matches!(e, PropelError::BootFailed { .. }), "{e:?}");
         assert!(e.to_string().contains(vsock::CHANNEL_CLOSED), "{e}");
-    }
-
-    #[test]
-    fn a_dead_boot_fails_with_the_reason() {
-        let d = tempfile::tempdir().unwrap();
-        check_alive(std::process::id(), d.path(), "during boot", &[]).unwrap();
-        let e = check_alive(u32::MAX, d.path(), "during boot", &[]).unwrap_err();
-        assert!(e.to_string().contains("firecracker exited during boot"), "{e}");
     }
 }

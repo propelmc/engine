@@ -262,6 +262,47 @@ fn derives_the_exact_jvm_args_and_defaults() {
 }
 
 #[test]
+fn a_server_on_macos_starts_small_and_gives_back() {
+    let on = |backend, heap| jvm_args_on(backend, 2, heap, &["-Da=b".into()]);
+    assert_eq!(on(BackendId::Gvisor, 1024), jvm_args(1024, &["-Da=b".into()]));
+    for (heap, start, new) in [
+        (128, "-Xms128M", "-XX:MaxNewSize=128M"),
+        (1024, "-Xms192M", "-XX:MaxNewSize=128M"),
+        (8192, "-Xms192M", "-XX:MaxNewSize=1G"),
+    ] {
+        let a = on(BackendId::Hvf, heap);
+        assert_eq!(a[0], start);
+        assert_eq!(a[1], format!("-Xmx{}", crate::recipe::MemSize { mib: heap }));
+        assert!(a.iter().any(|a| a == new), "{a:?}");
+        // The recipe's come last: they win.
+        assert_eq!(a.last().unwrap(), "-Da=b");
+    }
+    for (vcpus, workers) in [(1, 3), (4, 3), (6, 5)] {
+        let want = format!("-DPaper.WorkerThreadCount={workers}");
+        assert!(jvm_args_on(BackendId::Hvf, vcpus, 1024, &[]).contains(&want));
+    }
+    let text = spec_example();
+    let recipe = Recipe::from_toml(&text, None).unwrap();
+    let mac = ResolvedRecipe::new_on(BackendId::Hvf, &recipe, &resolution()).unwrap();
+    let linux = resolved(&text);
+    assert_eq!(mac.java.heap_mib, linux.java.heap_mib);
+    assert_ne!(mac.recipe_hash(), linux.recipe_hash(), "another snapshot");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_server_larger_than_a_vm_on_macos_can_be_is_refused_before_its_build() {
+    let mut recipe = Recipe::from_toml(&spec_example(), None).unwrap();
+    let on = |backend, recipe: &Recipe| ResolvedRecipe::new_on(backend, recipe, &resolution());
+    recipe.vm.memory_mib = 62 << 10;
+    on(BackendId::Hvf, &recipe).unwrap();
+    recipe.vm.memory_mib += 2;
+    on(BackendId::Firecracker, &recipe).unwrap();
+    let e = on(BackendId::Hvf, &recipe).unwrap_err().to_string();
+    assert!(e.contains("up to 63488 MiB, not 63490"), "{e}");
+}
+
+#[test]
 fn world_dest_follows_level_name_and_log_ready_is_kept() {
     let text = spec_example()
         .replace(

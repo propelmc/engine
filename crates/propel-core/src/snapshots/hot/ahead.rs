@@ -1,0 +1,102 @@
+//! A file's room, taken before it is written: as each system does it.
+
+pub use os::{SIZED, TAKES, keep_hole, room_wanted, take_room};
+
+#[cfg(target_os = "linux")]
+mod os {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    /// Whether [`take_room`] can take any here (a file system may still not).
+    pub const TAKES: bool = true;
+    /// Whether a memory dump's file has its length before the VM writes it: Firecracker overwrites
+    /// a file of the right size in place, and makes another anew.
+    pub const SIZED: bool = true;
+
+    /// Takes `len` bytes of the file system for the new file `f`, which has that length then.
+    /// `false`: it can't ahead.
+    pub fn take_room(f: &File, len: u64) -> io::Result<bool> {
+        if len == 0 {
+            return Ok(false);
+        }
+        let len = libc::off_t::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: fallocate on an open descriptor; it only allocates the file's blocks.
+        if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, len) } == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
+            _ => Err(e),
+        }
+    }
+
+    /// How much has to be free for a file to be given `len` bytes ahead.
+    pub fn room_wanted(len: u64) -> u64 {
+        len
+    }
+
+    /// Nothing is written for a gap of a file unasked.
+    pub fn keep_hole(_: &File, _: std::ops::Range<u64>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The VM host's own ([`propel_vmhost`]), which writes the dumps.
+#[cfg(target_os = "macos")]
+mod os {
+    pub use propel_vmhost::{keep_hole, room_wanted, take_room};
+
+    pub const TAKES: bool = true;
+    /// The VM host sizes it, and writes into no other, so that it never overwrites a memory that
+    /// clones run on.
+    pub const SIZED: bool = false;
+}
+
+/// Runs no VMs: files are made, and none ahead.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod os {
+    use std::fs::File;
+    use std::io;
+
+    pub const TAKES: bool = false;
+    pub const SIZED: bool = true;
+
+    pub fn take_room(_: &File, _: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn room_wanted(len: u64) -> u64 {
+        len
+    }
+
+    pub fn keep_hole(_: &File, _: std::ops::Range<u64>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs::File;
+
+    #[test]
+    fn a_new_file_gets_its_room_and_one_that_cant_be_written_none() {
+        const LEN: u64 = 1 << 20;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mem");
+        let f = File::create_new(&p).unwrap();
+        assert!(!take_room(&f, 0).unwrap());
+        // `false` on a file system that takes none ahead.
+        let taken = take_room(&f, LEN).unwrap();
+        let sized = taken && cfg!(target_os = "linux");
+        assert_eq!(f.metadata().unwrap().len(), if sized { LEN } else { 0 });
+        assert!(room_wanted(LEN) >= LEN);
+        f.set_len(LEN).unwrap();
+        keep_hole(&f, 0..LEN).unwrap();
+        if taken {
+            assert!(take_room(&File::open(&p).unwrap(), LEN).is_err());
+        }
+    }
+}

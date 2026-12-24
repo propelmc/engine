@@ -99,7 +99,7 @@ The daemon runs on the Mac as you, and each server is a VM of its own on Hypervi
 - **Disk:** a snapshot has its memory twice, compressed (~190 MB for Paper) and as the file servers map (`hot`, ~900 MB). The second goes when no server has run from it for three days, when the disk is nearly full or something else needs the room, or when a client says it is done with it, and is made again from the first when needed (~0.6 s). Taking a snapshot reserves the whole memory's size first, 2 GiB for Paper, and gives back what stays empty.
 - **Time Machine** backs up `volumes` and leaves out the rest: snapshots, images, the runtime, `hot` and `run`. A build makes those again, but not a snapshot you took of a running server: what a world holds that you want to keep belongs in a volume.
 - **Sleep:** servers stop with the Mac; their clocks are set right when it wakes.
-- **Ports:** while the daemon runs it holds `127.0.0.1:25600–25759` (8 slots × 20 ports), and a further block of 20 above them for each server asleep with wake-on-join. A connection to a slot without a server is closed at once.
+- **Ports:** a running server has its ports on `127.0.0.1`, the first one's from 25600 on, the next one's from 25620 on, and so on. They are open only while it runs, or sleeps with wake-on-join. A place whose ports another program holds is passed over.
 
 ### The Lima VM of earlier versions
 

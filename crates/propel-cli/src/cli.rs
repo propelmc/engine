@@ -994,7 +994,7 @@ impl ServeArgs {
                 "--http {addr} is not loopback; pass --http-allow-remote to expose the API"
             ));
         }
-        // Each slot pre-binds a block of host ports (§4.3), and the pool grows by one slot per
+        // Each slot has a block of host ports (§4.3), and the pool grows by one slot per
         // asleep instance's gateway (up to --max-asleep).
         let blocks = (self.slots + self.max_asleep).min(u32::from(MAX_SLOTS));
         if u32::from(self.port_base) + blocks * u32::from(PORTS_PER_SLOT) > 65_536 {

@@ -55,7 +55,52 @@ fn idle_closes_live_proxies_and_unused_ports_close() {
     assert!(closed(a1), "a port without a target closes");
     wait_until(|| f.stats().refused == 2 && f.stats().proxied == 1);
     assert_eq!(f.stats().accepted, 3);
-    assert!(matches!(f.gate(), Gate::Live { targets } if targets.len() == 2));
+}
+
+#[test]
+fn a_gate_outlives_what_listens_for_it() {
+    let gate = GateHandle::new(Options::RAW);
+    let f = Forwarder::listen(&gate, Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    let a = f.addrs()[0];
+    gate.live(vec![Some(echo("E:"))]);
+    assert_eq!(roundtrip(a, "1").unwrap(), "E:1");
+    drop(f);
+    assert_eq!(gate.gate(), Gate::Idle);
+    assert!(TcpStream::connect(a).is_err());
+    let f = Forwarder::listen(&gate, Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    gate.live(vec![Some(echo("F:"))]);
+    assert_eq!(roundtrip(f.addrs()[0], "2").unwrap(), "F:2");
+}
+
+#[test]
+fn what_an_idled_gate_held_never_reaches_the_next_instance() {
+    let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    let a = f.addrs()[0];
+    f.starting(Instant::now() + Duration::from_secs(10));
+    let held = std::thread::spawn(move || closed(a));
+    wait_until(|| f.sessions() == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    // Sooner than the held connection's thread can look.
+    f.idle();
+    f.live(vec![Some(echo("G:"))]);
+    assert!(held.join().unwrap());
+}
+
+#[test]
+fn who_came_for_one_instance_and_says_so_only_later_never_reaches_the_next() {
+    let f = game(1);
+    f.live(vec![Some(echo("G:"))]);
+    let a = f.addrs()[0];
+    let mut c = TcpStream::connect(a).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    wait_until(|| f.stats().accepted == 1);
+    f.idle();
+    f.live(vec![Some(echo("H:"))]);
+    c.write_all(&login(777, "localhost", a.port(), 2, "Late"))
+        .unwrap();
+    assert!(eof(&mut c));
+    wait_until(|| f.stats().refused == 1);
+    assert_eq!(f.stats().proxied, 0);
 }
 
 #[test]

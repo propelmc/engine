@@ -487,3 +487,10 @@ fn fake_probe_files_match_the_fixtures() {
         assert_eq!(got, want, "{name} is stale: rerun with PROPEL_UPDATE_GOLDEN=1");
     }
 }
+
+#[test]
+fn wsl_is_told_by_its_kernel() {
+    assert!(is_wsl("5.15.167.4-microsoft-standard-WSL2"));
+    assert!(is_wsl("4.4.0-19041-Microsoft"));
+    assert!(!is_wsl("7.0.0-1020-azure"));
+}

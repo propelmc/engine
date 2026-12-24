@@ -1,5 +1,6 @@
 //! The daemon's slot pool: the network slots its instances restore in, locked for the daemon's
-//! whole life, each with its host ports bound (the forwarder) and its netns built ahead of time.
+//! whole life, each with its gate and with its netns built ahead of time. A slot's host ports are
+//! open only while an instance has it, and only those it uses.
 //!
 //! A spawn's admission [`SlotPool::lease`]s a slot: the first free one, built already (a cold
 //! one is built on the spot), with its egress route switched only when it differs from the last
@@ -19,11 +20,11 @@
 //! long as it lives, VM or not: between its VMs the slot is nobody else's, and once it sleeps
 //! its forwarder is the wake-on-join gateway ([`SlotPool::sleep`]); its wakes lease that slot
 //! again, so its address never changes. Kept slots don't count against the running cap (the
-//! pool's `size`, `--max-instances`): when they leave too few free slots the pool binds more,
+//! pool's `size`, `--max-instances`): when they leave too few free slots the pool takes more,
 //! up to `size + max_asleep` (`--max-asleep` caps the sleeping ones).
 
-use crate::net::forward::{Forwarder, Gate, GateHandle, Sleep};
-use crate::net::slots::{MAX_SLOTS, Slot, SlotLock, SlotManager, SlotNet};
+use crate::net::forward::{self, Forwarder, Gate, GateHandle, Sleep};
+use crate::net::slots::{MAX_SLOTS, PORTS_PER_SLOT, Slot, SlotLock, SlotManager, SlotNet};
 use crate::setup::Runner;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
@@ -46,6 +47,9 @@ pub struct PoolConfig {
     pub netns_dir: PathBuf,
     /// The forwarders' address (`127.0.0.1`).
     pub bind: Ipv4Addr,
+    /// All of a slot's host ports are open as long as the pool has it, for a host that hears of a new
+    /// listener only later (Windows, of one in WSL): a server's address works as soon as it is ready.
+    pub ports_ahead: bool,
     pub runner: Arc<dyn Runner + Send + Sync>,
 }
 
@@ -70,10 +74,11 @@ enum Built {
 struct Entry {
     slot: Slot,
     _lock: SlotLock,
-    /// `None` while leased (the instance holds it).
-    forwarder: Option<Forwarder>,
-    /// The forwarder's gate, leased or not (a reset drains it).
+    /// The slot's own, whoever has it (a reset drains it).
     gate: GateHandle,
+    /// Its open ports between two VMs of whoever has it. The instance holds them while it is
+    /// leased, and an [open](Entry::open) slot has none, but for [`PoolConfig::ports_ahead`].
+    forwarder: Option<Forwarder>,
     leased: bool,
     /// The instance holding the lease.
     leased_by: Option<String>,
@@ -95,6 +100,29 @@ impl Entry {
     /// Kept by an instance that has no VM in it.
     fn asleep(&self) -> bool {
         !self.leased && self.kept_by.is_some()
+    }
+
+    /// Opens the slot's first `ports` host ports, unless they are.
+    fn listen(&mut self, cfg: &PoolConfig, ports: usize) -> Result<()> {
+        let ports = if cfg.ports_ahead {
+            usize::from(PORTS_PER_SLOT)
+        } else {
+            ports
+        };
+        if self.forwarder.as_ref().is_none_or(|f| f.addrs().len() < ports) {
+            self.forwarder = None;
+            let f = Forwarder::listen(&self.gate, cfg.bind, &self.slot.host_ports(ports))
+                .map_err(|e| self.slot.cannot_listen(&e))?;
+            self.forwarder = Some(f);
+        }
+        Ok(())
+    }
+
+    /// After a change that may have left it to nobody: then its ports close, and what they held ends.
+    fn settle(&mut self, cfg: &PoolConfig) {
+        if self.open() && !cfg.ports_ahead {
+            self.forwarder = None;
+        }
     }
 }
 
@@ -136,9 +164,11 @@ pub struct LeaseRequest<'a> {
     pub egress: LaunchEgress,
     /// The instance keeps the slot after this VM (a volume-backed one with wake-on-join).
     pub keep: bool,
+    /// How many host ports it needs, the game port first.
+    pub ports: usize,
 }
 
-/// A leased slot: netns built, egress set, forwarder bound and idle. Dropped unused, it goes
+/// A leased slot: netns built, egress set, ports open and the gate idle. Dropped unused, it goes
 /// back to the pool.
 pub struct Lease {
     pub slot: Slot,
@@ -207,6 +237,7 @@ impl Drop for Reserved {
         {
             e.gate.cancel_hand_off();
             e.reserved_for = None;
+            e.settle(&self.pool.cfg);
             drop(g);
             self.pool.cv.notify_all();
             (self.pool.on_release)();
@@ -216,13 +247,14 @@ impl Drop for Reserved {
 
 enum Pick {
     Take(usize),
-    /// Bind one more slot (kept slots leave too few free).
+    /// Take one more slot (kept ones, or ones whose ports are taken, leave too few free).
     Grow,
     Wait,
     Fail(PropelError),
 }
 
-fn exhausted(g: &Inner, size: usize) -> PropelError {
+/// No slot left: `busy` ones are free, but something else holds their host ports.
+fn exhausted(g: &Inner, size: usize, busy: &[u16]) -> PropelError {
     let asleep = g.entries.iter().filter(|e| e.asleep()).count();
     let kept = if asleep == 0 {
         String::new()
@@ -231,9 +263,15 @@ fn exhausted(g: &Inner, size: usize) -> PropelError {
     };
     PropelError::CapacityExhausted {
         unit: "slots".into(),
-        resource: format!(
-            "instances: all {size} of this daemon's slots are in use (propel-engine serve --max-instances){kept}"
-        ),
+        resource: if busy.is_empty() {
+            format!(
+                "instances: all {size} of this daemon's slots are in use (propel-engine serve --max-instances){kept}"
+            )
+        } else {
+            format!(
+                "network slots: something else holds the host ports of the free ones, {busy:?} (propel-engine serve --port-base){kept}"
+            )
+        },
         need: 1,
         available: 0,
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
@@ -248,16 +286,16 @@ fn shutting_down() -> PropelError {
 }
 
 impl SlotPool {
-    /// Locks the first `cfg.size` slots that are free — not locked by a build, their host ports
-    /// not held by anything else — and binds their forwarders. Fewer than `size` when the slot
-    /// range runs out; [`SlotPool::size`] says how many.
+    /// Locks the first `cfg.size` slots that are free: not locked by a build, their game port not
+    /// held by anything else. Fewer than `size` when the slot range runs out;
+    /// [`SlotPool::size`] says how many.
     pub fn open(cfg: PoolConfig, on_release: Box<dyn Fn() + Send + Sync>) -> Result<Arc<SlotPool>> {
         let mut entries = Vec::new();
         for n in 0..MAX_SLOTS {
             if entries.len() >= cfg.size {
                 break;
             }
-            if let Some(e) = Self::bind_entry(&cfg, n)? {
+            if let Some(e) = Self::free_entry(&cfg, n)? {
                 entries.push(e);
             }
         }
@@ -273,8 +311,24 @@ impl SlotPool {
         }))
     }
 
-    /// Slot `n`, locked and its ports bound; `None` when a build or something else holds it.
-    fn bind_entry(cfg: &PoolConfig, n: u16) -> Result<Option<Entry>> {
+    /// Slot `n`, locked; `None` when a build has it, or something else its game port. Whether the others
+    /// are free turns out when they are opened.
+    fn free_entry(cfg: &PoolConfig, n: u16) -> Result<Option<Entry>> {
+        let Some(mut e) = Self::entry(cfg, n)? else {
+            return Ok(None);
+        };
+        if !cfg.ports_ahead {
+            return Ok(forward::is_free(cfg.bind, e.slot.host_port(0)).then_some(e));
+        }
+        match e.listen(cfg, 0) {
+            Ok(()) => Ok(Some(e)),
+            Err(PropelError::InUse { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Slot `n`, locked; `None` when a build has it.
+    fn entry(cfg: &PoolConfig, n: u16) -> Result<Option<Entry>> {
         let Ok(slot) = cfg.net.slot(n) else {
             return Ok(None);
         };
@@ -283,16 +337,11 @@ impl SlotPool {
             Err(PropelError::InUse { .. }) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let forwarder = match Forwarder::bind_game(cfg.bind, &slot.host_ports()) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(None),
-            Err(e) => return Err(PropelError::Internal(format!("forwarder: {e}"))),
-        };
         Ok(Some(Entry {
             slot,
             _lock: lock,
-            gate: forwarder.handle(),
-            forwarder: Some(forwarder),
+            gate: GateHandle::new(forward::Options::GAME),
+            forwarder: None,
             leased: false,
             leased_by: None,
             built: Built::No,
@@ -302,16 +351,17 @@ impl SlotPool {
         }))
     }
 
-    /// Binds the lowest slot the pool doesn't hold yet (up to `size + max_asleep`); its index.
-    fn grow(&self, g: &mut Inner) -> Result<Option<usize>> {
-        if g.entries.len() >= self.cfg.size + self.cfg.max_asleep {
+    /// Takes the lowest slot the pool doesn't hold yet (up to `size + max_asleep`, without the `busy`
+    /// ones); its index.
+    fn grow(&self, g: &mut Inner, busy: usize) -> Result<Option<usize>> {
+        if g.entries.len() - busy >= self.cfg.size + self.cfg.max_asleep {
             return Ok(None);
         }
         for n in 0..MAX_SLOTS {
             if g.entries.iter().any(|e| e.slot.n == n) {
                 continue;
             }
-            if let Some(e) = Self::bind_entry(&self.cfg, n)? {
+            if let Some(e) = Self::free_entry(&self.cfg, n)? {
                 g.entries.push(e);
                 return Ok(Some(g.entries.len() - 1));
             }
@@ -391,7 +441,7 @@ impl SlotPool {
         });
     }
 
-    fn pick(g: &Inner, r: &LeaseRequest<'_>, size: usize) -> Pick {
+    fn pick(g: &Inner, r: &LeaseRequest<'_>, size: usize, busy: &[u16]) -> Pick {
         let running = g.entries.iter().filter(|e| e.leased).count();
         if let Some(n) = r.want {
             let Some(i) = g.entries.iter().position(|e| e.slot.n == n) else {
@@ -417,23 +467,24 @@ impl SlotPool {
             return if e.leased || e.built == Built::Warming {
                 Pick::Wait
             } else if running >= size {
-                Pick::Fail(exhausted(g, size))
+                Pick::Fail(exhausted(g, size, &[]))
             } else {
                 Pick::Take(i)
             };
         }
         if running >= size {
-            return Pick::Fail(exhausted(g, size));
+            return Pick::Fail(exhausted(g, size, &[]));
         }
+        let free = |e: &Entry| e.open() && !busy.contains(&e.slot.n);
         let best = g
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.open() && e.built != Built::Warming)
+            .filter(|(_, e)| free(e) && e.built != Built::Warming)
             .min_by_key(|(_, e)| (e.built != Built::Yes, e.slot.n));
         match best {
             Some((i, _)) => Pick::Take(i),
-            None if g.entries.iter().any(|e| e.open() && e.built == Built::Warming) => Pick::Wait,
+            None if g.entries.iter().any(free) => Pick::Wait,
             None => Pick::Grow,
         }
     }
@@ -444,19 +495,24 @@ impl SlotPool {
         g.entries[i].egress = egress;
     }
 
-    /// Leases a slot (see the module docs): built, `req.egress` set, its forwarder idle (or
-    /// holding a reset's hand-off).
+    /// Leases a slot (see the module docs): built, `req.egress` set, its ports open and its gate
+    /// idle (or holding a reset's hand-off).
     pub fn lease(self: &Arc<Self>, req: &LeaseRequest<'_>) -> Result<Lease> {
+        // Slots whose ports something else opened since the pool took them.
+        let mut busy = Vec::new();
         let mut g = self.lock();
         let i = loop {
             if g.closed {
                 return Err(shutting_down());
             }
-            match Self::pick(&g, req, self.cfg.size) {
-                Pick::Take(i) => break i,
-                Pick::Grow => match self.grow(&mut g)? {
-                    Some(i) => break i,
-                    None => return Err(exhausted(&g, self.cfg.size)),
+            let i = match Self::pick(&g, req, self.cfg.size, &busy) {
+                Pick::Take(i) => i,
+                Pick::Grow => match self.grow(&mut g, busy.len())? {
+                    Some(i) => i,
+                    None => {
+                        busy.sort_unstable();
+                        return Err(exhausted(&g, self.cfg.size, &busy));
+                    }
                 },
                 Pick::Wait if crate::boot::stop_requested() => {
                     return Err(crate::boot::stopped("while waiting for a network slot"));
@@ -467,8 +523,15 @@ impl SlotPool {
                         .wait_timeout(g, std::time::Duration::from_millis(50))
                         .unwrap_or_else(|p| p.into_inner())
                         .0;
+                    continue;
                 }
                 Pick::Fail(e) => return Err(e),
+            };
+            let e = &mut g.entries[i];
+            match e.listen(&self.cfg, req.ports) {
+                Ok(()) => break i,
+                Err(PropelError::InUse { .. }) if req.want.is_none() => busy.push(e.slot.n),
+                Err(e) => return Err(e),
             }
         };
         let e = &mut g.entries[i];
@@ -505,12 +568,6 @@ impl SlotPool {
             mgr.route_egress(&slot, req.egress)?;
             self.set(i, Built::Yes, Some(req.egress));
         }
-        if lease.forwarder.is_none() {
-            return Err(PropelError::Internal(format!(
-                "slot {}'s forwarder is gone (its host ports could not be bound again)",
-                slot.n
-            )));
-        }
         Ok(lease)
     }
 
@@ -524,8 +581,8 @@ impl SlotPool {
         Ok(())
     }
 
-    /// A lease ended: the slot forgets its guest's connections and is free again (or kept for
-    /// the instance it is reserved for).
+    /// A lease ended: the slot forgets its guest's connections and is free again, its ports closed
+    /// (or as they are, for whoever it is reserved for or kept by).
     fn give_back(&self, i: usize, f: Option<Forwarder>, notify: bool) {
         let (slot, built) = {
             let g = self.lock();
@@ -537,29 +594,23 @@ impl SlotPool {
         } else if built == Built::Yes {
             self.mgr().release(&slot);
         }
-        let f = f.or_else(|| Forwarder::bind_game(self.cfg.bind, &slot.host_ports()).ok());
         let mut g = self.lock();
         let e = &mut g.entries[i];
         if !clean {
             e.built = Built::No;
             e.egress = None;
         }
-        if let Some(f) = f {
-            if e.kept_by.is_some() {
-                // Its instance decides what comes next ([`SlotPool::sleep`], [`SlotPool::unkeep`]).
-                f.release_kept();
-            } else {
-                // Idle, unless a reset handed its held connections to the slot's next instance.
-                f.release();
-            }
-            e.gate = f.handle();
-            e.forwarder = Some(f);
+        if e.kept_by.is_some() {
+            // Its instance decides what comes next ([`SlotPool::sleep`], [`SlotPool::unkeep`]).
+            e.gate.release_kept();
+        } else {
+            // Idle, unless a reset handed its held connections to the slot's next instance.
+            e.gate.release();
         }
-        // A slot whose host ports could not be bound again stays leased: lost until restart.
-        e.leased = e.forwarder.is_none();
-        if !e.leased {
-            e.leased_by = None;
-        }
+        e.forwarder = f;
+        e.leased = false;
+        e.leased_by = None;
+        e.settle(&self.cfg);
         drop(g);
         self.cv.notify_all();
         if notify {
@@ -618,6 +669,7 @@ impl SlotPool {
             e.kept_by = None;
             e.gate.reset_wake_stats();
             e.gate.idle();
+            e.settle(&self.cfg);
             drop(g);
             self.cv.notify_all();
             (self.on_release)();
@@ -633,14 +685,14 @@ impl SlotPool {
         Ok(format!("{}:{}", self.cfg.bind, e.slot.host_port(0)))
     }
 
-    /// Instance `id` (reconciled asleep) keeps slot `n` again: bound now when the pool doesn't
-    /// hold it yet. `in_use` when another instance has it.
-    pub fn adopt(&self, n: u16, id: &str) -> Result<()> {
+    /// Instance `id`, which has no VM, keeps slot `n` (again) with its first `ports` host ports
+    /// open, whether the pool holds the slot yet or not. `in_use` when another instance has it.
+    pub fn adopt(&self, n: u16, id: &str, ports: usize) -> Result<()> {
         let mut g = self.lock();
         let i = match g.entries.iter().position(|e| e.slot.n == n) {
             Some(i) => i,
             None => {
-                let e = Self::bind_entry(&self.cfg, n)?.ok_or_else(|| PropelError::InUse {
+                let e = Self::entry(&self.cfg, n)?.ok_or_else(|| PropelError::InUse {
                     kind: crate::net::slots::SLOT_KIND.into(),
                     id: n.to_string(),
                     dependents: vec!["a build or another process".into()],
@@ -657,6 +709,7 @@ impl SlotPool {
                 dependents: vec![e.leased_by.clone().unwrap_or_else(|| "another instance".into())],
             });
         }
+        e.listen(&self.cfg, ports)?;
         e.kept_by = Some(id.to_owned());
         Ok(())
     }
@@ -677,6 +730,7 @@ impl SlotPool {
         if !e.leased {
             e.gate.idle();
         }
+        e.settle(&self.cfg);
         drop(g);
         self.cv.notify_all();
         (self.on_release)();
@@ -706,7 +760,7 @@ impl SlotPool {
         self.cv.notify_all();
     }
 
-    /// Tears down every slot not leased and unbinds its ports (the last step of a shutdown,
+    /// Tears down every slot not leased and closes its ports (the last step of a shutdown,
     /// once every instance is gone). The slot locks go with the pool.
     pub fn teardown(&self) {
         let free: Vec<(Slot, Built, Option<Forwarder>)> = {

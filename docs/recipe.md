@@ -373,7 +373,7 @@ yourself, bring a `fontconfig.properties` with [`[[files]]`](#files) and name it
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `ports` | array of integers | `[]` | Extra guest ports to expose, in addition to the game port 25565, which is always exposed. At most 19 (each network slot pre-binds 20 host ports). Port 0 and 25565 are not allowed, and duplicates are refused. The daemon forwards them on `127.0.0.1` (TCP only in v0.1). |
+| `ports` | array of integers | `[]` | Extra guest ports to expose, in addition to the game port 25565, which is always exposed. At most 19 (a network slot has 20 host ports). Port 0 and 25565 are not allowed, and duplicates are refused. The daemon forwards them on `127.0.0.1` (TCP only in v0.1). |
 | `egress` | `"none"` or `"nat"` | `"none"` | `none` gives an offline guest, whose resolver is a dead local nameserver that fails on the first try. `nat` routes outbound connections through the host to the public internet only: link-local addresses (cloud metadata services such as `169.254.169.254`), Azure's WireServer (`168.63.129.16`), the RFC 1918 private ranges (the LAN, Docker bridges, a VPC), carrier-grade NAT (`100.64.0.0/10`), loopback, `0.0.0.0/8`, `192.0.0.0/24`, multicast and `240.0.0.0/4` are dropped. In either mode the guest can never open a connection to the host or to another slot. Any other value parses but fails validation. |
 | `dns` | array of strings | `[]` | IPv4 addresses only (the guest network is IPv4-only); names, IPv6 addresses and private, link-local or loopback addresses (which `nat` egress never reaches, below) are refused. Used only when `egress = "nat"`, where an empty list means `["1.1.1.1"]`. With `egress = "none"` it is ignored and does not affect any hash. |
 

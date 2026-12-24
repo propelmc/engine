@@ -21,7 +21,7 @@ jbin=${JAVA_HOME:?set JAVA_HOME to a JDK 21+}/bin
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-curl -fsSL --retry 5 --retry-all-errors -o "$work/sqlite-jdbc.jar" "$SQLITE_URL"
+curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o "$work/sqlite-jdbc.jar" "$SQLITE_URL"
 echo "$SQLITE_SHA256  $work/sqlite-jdbc.jar" | sha256sum -c --quiet - 2>/dev/null \
   || echo "$SQLITE_SHA256  $work/sqlite-jdbc.jar" | shasum -a 256 -c --quiet -
 

@@ -2000,7 +2000,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `guest` | the guest port |
 | `proto` | `"tcp"` (`"udp"` is reserved). Open vocabulary: clients must accept unknown values |
 | `role` | `"game"` on the first port (the Minecraft port), absent on the others. Open vocabulary |
-| `host` | `127.0.0.1:<port>`: the daemon's forwarder, on a block of `--port-base` + 20 × slot. Pre-bound per slot: connections made while the instance is `starting` wait until it is ready |
+| `host` | `127.0.0.1:<port>`: the daemon's forwarder, on a block of `--port-base` + 20 × slot. Open from the moment the instance is admitted until it is gone (asleep with wake-on-join: open still). Connections made while it is `starting` wait until it is ready |
 | `direct` | `10.201.<slot>.2:<port>`: the guest itself, routable on the daemon's host only (on Windows inside the WSL2 distro: the CLI leaves it out). On [`hvf`](#backends) `127.0.0.1:<port>`, a free port of the Mac |
 
 #### Instance states

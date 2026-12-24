@@ -165,7 +165,9 @@ class Engine:
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "propel.toml"), "w") as f:
                 f.write(self.recipe)
-            _, took = self.call("build", os.path.join(d, "propel.toml"), "--name", name, "--force")
+            got, took = self.call("build", os.path.join(d, "propel.toml"), "--name", name, "--force")
+        phases = [(what[:-3], ms) for what, ms in got["stats"].items() if what.endswith("_ms") and ms >= 100]
+        log(self.side, f"build {took:.1f} s:", *(f"{what} {ms / 1000:.1f}" for what, ms in sorted(phases)))
         end = time.monotonic() + 120
         while self.call("snapshots", "inspect", name)[0]["artifacts"]["mem"]["tiers"]["disk"]["state"] != "ready":
             if time.monotonic() > end:

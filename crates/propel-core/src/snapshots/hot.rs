@@ -791,6 +791,7 @@ pub fn fs_space(dir: &Path) -> Option<FsSpace> {
 
 /// Waits for the room of a removed file. macOS gives a big one's back in pieces, the last of them up to tens
 /// of milliseconds after the file is gone, so whoever asks at once for what it was removed for is refused.
+/// (It may refuse it for some more once it counts as free: `take_room` of the VM host waits for that.)
 pub(crate) struct RoomBack<'a> {
     dir: &'a Path,
     free: Option<u64>,

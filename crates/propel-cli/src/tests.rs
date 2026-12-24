@@ -9,16 +9,10 @@ struct Run {
     err: String,
 }
 
+/// `propel-engine ARGS` against a test machine of its own, never the one this runs on: `serve` would be a
+/// daemon there, on its user's own Propel.
 fn propel(args: &[&str]) -> Run {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let argv = std::iter::once("propel-engine").chain(args.iter().copied());
-    let code = run(argv, &mut out, &mut err);
-    Run {
-        code,
-        out: String::from_utf8(out).unwrap(),
-        err: String::from_utf8(err).unwrap(),
-    }
+    run_in(tempfile::tempdir().unwrap().path(), args)
 }
 
 /// `propel-engine ARGS` against a test machine under `d` ([`Ctx::for_tests`]).
@@ -629,11 +623,9 @@ fn serve_defaults_enable_loopback_http_and_validate_flags() {
         assert_eq!(r.code, 2, "{args:?}");
         assert!(r.err.contains(needle), "{args:?}: {}", r.err);
     }
-    assert_eq!(
-        propel(&["serve", "--http", "[::1]:7171"]).code,
-        8,
-        "IPv6 loopback is fine"
-    );
+    let cli = Cli::try_parse_from(["propel-engine", "serve", "--http", "[::1]:7171"]).unwrap();
+    let Cmd::Serve(a) = cli.cmd else { panic!() };
+    a.validate().expect("IPv6 loopback is fine");
 }
 
 #[test]

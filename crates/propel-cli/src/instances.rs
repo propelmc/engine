@@ -208,6 +208,13 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
                 c.guest_wall_delta_ms
             )));
         }
+        if let Some(why) = &i.cold_boot_reason {
+            out.push(format!(
+                "  {} {}",
+                s.warn("started from its saved world, not from its memory:"),
+                s.dim(why)
+            ));
+        }
         if verbose {
             out.push(s.dim(format!(
                 "  {} · {} · slot {} · load→SLP {} · load {} · step {} · api→ready {}{}",

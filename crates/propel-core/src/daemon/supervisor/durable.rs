@@ -1,16 +1,18 @@
 //! Volume-backed instances on the daemon (spec §2.2–§2.6): spawn with a volume, `hibernate`,
 //! `wake`, and the volumes API.
 //!
-//! A volume's instance has one thread for each VM it runs, like any instance, plus a [`Ctl`]
-//! the API reaches it through: the requests waiting for it to be ready (concurrent wakes share
-//! one restore) and a pending hibernate, which the thread picks up between two monitor ticks.
-//! Before it forks a VM that writes the volume, the thread holds the volume's lease and has
-//! advanced its generation ([`volume::Lease::advance`]). A hibernate flushes the world, pauses,
-//! snapshots and kills the VM (its memory dumped into RAM, or short of it onto the store's disk:
-//! [`crate::staging`]), compresses its memory into a disk-tier-only snapshot and commits it, then
-//! the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in `instances.d`). A
-//! wake restores that snapshot (on Linux through userfaultfd straight from its chunks, on macOS from its hot
-//! file, written from them if it's gone) when it is still eligible (the generation rule) and cold-boots the volume otherwise.
+//! A volume's instance has one thread for each VM it runs, like any instance, plus a [`Ctl`] the API
+//! reaches it through: the requests waiting for it to be ready (concurrent wakes share one restore) and
+//! a pending hibernate, which the thread picks up between two monitor ticks. Before it forks a VM that
+//! writes the volume, the thread holds the volume's lease and has advanced its generation
+//! ([`volume::Lease::advance`]). A hibernate flushes the world, has the server settle (a busy one runs
+//! on instead: `vm::settle`), pauses, snapshots and kills the VM (its memory dumped into RAM, or short
+//! of it onto the store's disk: [`crate::staging`]), compresses its memory into a disk-tier-only
+//! snapshot and commits it, then the volume (`committed_snapshot`, no lease), then the instance
+//! (`asleep`, in `instances.d`). A wake restores that snapshot (on Linux through userfaultfd straight
+//! from its chunks, on macOS from its hot file, written from them if it's gone) when it is still
+//! eligible (the generation rule) and cold-boots the volume otherwise, and says why
+//! (`cold_boot_reason`).
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
@@ -234,10 +236,20 @@ fn stopped(mut r: Record, error: Option<&PropelError>) -> Record {
     r.instance.ports.clear();
     r.instance.pid = None;
     r.instance.uffd = None;
+    r.instance.cold_boot_reason = None;
     if let Some(e) = error {
         r.instance.error = Some(e.to_object());
     }
     r
+}
+
+/// What a VM that comes up by `path` says of it ([`Instance::cold_boot_reason`]), its volume so far at
+/// `generation`: at 0 no VM wrote it yet, so there was never a memory to restore.
+fn cold_boot_reason(path: &WakePath, generation: u64) -> Option<String> {
+    match path {
+        WakePath::ColdBoot(why) if generation > 0 => Some(why.clone()),
+        _ => None,
+    }
 }
 
 /// A kill refused because instance `id`'s world could not be saved first (`e`): it still runs.
@@ -590,9 +602,13 @@ impl Inner {
                 spec.pages = Some(self.remote_pages(m)?);
             }
             let mut r = recorder.get();
+            // Again its first state, without the error of a restore that failed.
+            r.instance.state = b.record.instance.state;
+            r.instance.error = None;
             r.instance.snapshot.clone_from(&spec.snapshot);
             r.instance.memory_backing = spec.memory_backing;
             r.cold_boot = matches!(path, WakePath::ColdBoot(_));
+            r.instance.cold_boot_reason = cold_boot_reason(&path, b.vol.generation);
             r.instance.log_offset = spec.log_offset.or(Some(0));
             recorder.put(&r);
             // Its previous slot (and so its address) when free, else any. A hot file its
@@ -1003,6 +1019,7 @@ impl Inner {
         r.instance.ports.clear();
         r.instance.pid = None;
         r.instance.uffd = None;
+        r.instance.cold_boot_reason = None;
         r.instance.error = None;
         r.instance.log_offset = log_offset;
         // A wake that can't restore boots.

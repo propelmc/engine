@@ -1410,6 +1410,10 @@ pub struct Instance {
     /// The volume's name, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_name: Option<String>,
+    /// Volume-backed: why its VM booted the world on the volume rather than restore the server's saved
+    /// memory. Absent when that was restored, on the volume's first start, and without a VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_boot_reason: Option<String>,
     /// Volume-backed: the wake-on-join gateway (its policy, its counters, and the address it
     /// answers on while the instance has no VM).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -142,6 +142,17 @@ fn a_stopped_record_drops_its_vm_and_keeps_the_error() {
 }
 
 #[test]
+fn a_cold_boot_says_why_unless_nothing_ran_on_the_volume_yet() {
+    let cold = WakePath::ColdBoot("the restore failed".into());
+    assert_eq!(cold_boot_reason(&cold, 3).as_deref(), Some("the restore failed"));
+    assert_eq!(cold_boot_reason(&cold, 0), None);
+    let template = record(1, InstanceState::Ready, Some("vol_x"));
+    let mut r = template.clone();
+    r.instance.cold_boot_reason = cold_boot_reason(&cold, 3);
+    assert_eq!(stopped(r, None).instance.cold_boot_reason, None, "no VM, no boot");
+}
+
+#[test]
 fn a_kill_that_cannot_save_says_so_and_how_to_force_it() {
     let e = unsaved("ins_a", &PropelError::Internal("no answer".into()));
     assert_eq!(e.code(), propel_proto::ErrorCode::FlushFailed);

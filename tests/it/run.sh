@@ -1377,7 +1377,7 @@ wake_into() {
 
 # `restored FILE`: the instance in FILE came from its hibernate snapshot (paged from its chunks
 # through userfaultfd, clock stepped), not a cold boot.
-restored() { jq -e '.memory_backing == "uffd-4k" and .timings_ms.step != null' "$1" > /dev/null; }
+restored() { jq -e '.memory_backing == "uffd-4k" and .timings_ms.step != null and .cold_boot_reason == null' "$1" > /dev/null; }
 # `restored_since TAG SNAPSHOT EPOCH`: SNAPSHOT's `last_restored_at` is EPOCH (seconds) or later;
 # `restored_since TAG SNAPSHOT never`: it has none.
 restored_since() {
@@ -1391,6 +1391,8 @@ restored_since() {
   fi
 }
 cold_booted() { jq -e '.memory_backing == "file-4k" and .timings_ms.step == null' "$1" > /dev/null; }
+# `woke_cold FILE`: cold-booted for want of its saved memory, and the answer says why.
+woke_cold() { cold_booted "$1" && jq -e '.cold_boot_reason | length > 0' "$1" > /dev/null; }
 
 # `asleep_ok TAG ID VOLUME SNAPSHOT GEN`: no VM, no instance dir, no hot file, the volume free
 # at GEN with SNAPSHOT committed; the snapshot disk-tier only. Prints the guest RAM held (MiB).
@@ -1608,7 +1610,7 @@ cmd_it15() {
   inst_json "$id" | jq -e '.state == "stopped"' > /dev/null || die "IT-15: the instance isn't stopped without its snapshot"
   w=$IT/it15-w4.json
   wake_into "$w" "$id"
-  cold_booted "$w" || { jq . "$w" >&2; die "IT-15: no cold boot without the snapshot"; }
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-15: no cold boot without the snapshot"; }
   probe "$w" /state | jq -e '.mem == 0 and .dbBump == 2' > /dev/null || die "IT-15: after the cold boot: $(probe "$w" /state)"
   [ "$(markers "$id")" = "a d" ] || die "IT-15: markers after the cold boot: $(markers "$id")"
   log "IT-15: a deleted hibernate snapshot → cold boot in $(jq .timings_ms.api_to_ready "$w") ms, the flushed world intact"
@@ -1629,7 +1631,7 @@ cmd_it15() {
   vol_json "$vol" | jq -e '.lease == null' > /dev/null || die "IT-15: the lease survived reconcile"
   w=$IT/it15-w6.json
   wake_into "$w" "$id"
-  cold_booted "$w" || { jq . "$w" >&2; die "IT-15: the wake after the SIGKILL restored (stale RAM)"; }
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-15: the wake after the SIGKILL restored (stale RAM)"; }
   probe "$w" /state | jq -e '.mem == 0 and .dbBump == 3' > /dev/null || die "IT-15: after the SIGKILL: $(probe "$w" /state)"
   # (f) Removal: after the kill, and with --force while attached.
   sp kill "$id" > /dev/null
@@ -1745,7 +1747,7 @@ cmd_it15w() {
   state_within "$id" stopped 30 > /dev/null
   f=$IT/it15w-4.json
   wake_into "$f" "$id"
-  cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: a stopped volume instance didn't cold-boot"; }
+  woke_cold "$f" || { jq . "$f" >&2; die "IT-15w: a stopped volume instance didn't cold-boot"; }
   sp kill "$id" > /dev/null
   spawn_it "IT-15w (d)" "$IT/it15w-e.json" --name it15w-e
   id=$(id_of "$IT/it15w-e.json")
@@ -1788,7 +1790,7 @@ cmd_it15w() {
   [ "$(fc_n)" = 0 ] || die "IT-15w: a VM runs after the restart"
   f=$IT/it15w-7.json
   wake_into "$f" "$id"
-  cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: the wake after the restart didn't cold-boot"; }
+  woke_cold "$f" || { jq . "$f" >&2; die "IT-15w: the wake after the restart didn't cold-boot"; }
   grep -qw f <<< "$(markers "$id")" || die "IT-15w: the restart lost the marker: $(markers "$id")"
   sp exec "$id" "execute if block 16 300 0 minecraft:diamond_block" --expect "Test passed" --timeout 20s > /dev/null \
     || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"

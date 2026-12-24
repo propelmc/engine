@@ -1743,7 +1743,8 @@ is **restored** from it, its memory paged in on demand from the disk tier throug
 (`memory_backing: "uffd-4k"`, `timings_ms.step` present). Otherwise (`stopped`, the snapshot
 removed, stale or ineligible here) it **cold-boots** from the volume (`memory_backing: "file-4k"`,
 no `step`): the world is the one the last flush saved. A restore that fails falls back to a cold
-boot. A wake refused before its VM was forked (no capacity, a daemon shutting down) changes
+boot. Every cold boot says so in the answer: `cold_boot_reason` is why the saved memory wasn't used, and is
+absent after a restore. A wake refused before its VM was forked (no capacity, a daemon shutting down) changes
 nothing: an `asleep` instance stays `asleep`, its snapshot still committed. A hibernate snapshot is
 never restored onto a volume that moved on: spawning it directly is `409 snapshot_stale` on
 `fingerprint.disk_generation`.
@@ -1921,6 +1922,7 @@ group's rules down (its members keep running) and returns the Network as it was.
 | `uffd` | object, optional | present with the `uffd-4k` backing |
 | `volume` | string, optional | the attached volume's id |
 | `volume_name` | string, optional | that volume's name |
+| `cold_boot_reason` | string, optional | volume-backed: why its VM booted the world on the volume rather than restore the server's saved memory (`hibernate snapshot snp_… is not eligible (fingerprint.host_kernel.release)`, `the restore failed: …`, `the instance stopped without a hibernate snapshot`): the world is the one last saved, whatever else the server had in memory is gone. For people. Absent when the memory was restored, on the volume's first start and while there is no VM |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; a Velocity proxy transfers nobody); a player who didn't follow it was cut at the drain timeout |
 | `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once, since the daemon started or the instance last took its slot (letting it go — `on_join: false`, past `--max-asleep` — zeroes them); `gateway` is the address the gateway answers on while the instance has no VM |
 

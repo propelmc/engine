@@ -1806,6 +1806,28 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
     assert_eq!(r.json()["state"], "asleep");
     assert_eq!(d.run(&["-q", "wake", "smp"]).out, format!("{I1}\n"));
     assert_eq!(d.run(&["-q", "hibernate", "smp"]).out, format!("{I1}\n"));
+    // A wake that had to boot the world says so and why; one that restored has no such field.
+    let asleep = |s| d.fake.state().exited[0].state = s;
+    asleep(InstanceState::Stopped);
+    let r = d.run(&["wake", "smp"]);
+    assert_eq!(
+        r.out.lines().nth(1).unwrap(),
+        "  started from its saved world, not from its memory: the instance stopped without a hibernate snapshot",
+        "{}",
+        r.out
+    );
+    d.run(&["hibernate", "smp"]);
+    asleep(InstanceState::Stopped);
+    let why = &d.run(&["--json", "wake", "smp"]).json()["cold_boot_reason"];
+    assert_eq!(why, "the instance stopped without a hibernate snapshot");
+    d.run(&["hibernate", "smp"]);
+    assert!(
+        d.run(&["--json", "wake", "smp"])
+            .json()
+            .get("cold_boot_reason")
+            .is_none()
+    );
+    d.run(&["hibernate", "smp"]);
     // Two asleep: wake needs a name.
     d.run(&["spawn", "lp-demo", "--volume", "w2", "--name", "b"]);
     d.run(&["hibernate", "b"]);

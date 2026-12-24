@@ -219,6 +219,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         transferred: None,
         volume: None,
         volume_name: None,
+        cold_boot_reason: None,
         wake: None,
     }
 }
@@ -1315,6 +1316,7 @@ impl Backend for FakeBackend {
             x
         });
         if !restore {
+            w.cold_boot_reason = Some("the instance stopped without a hibernate snapshot".into());
             w.timings_ms = Timings {
                 api_to_ready: Some(20_000.0),
                 ..Timings::default()

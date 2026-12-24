@@ -289,7 +289,7 @@ def layers(e, scratch, jars):
     p.put("Mine", "10")
     p.whole("no_base")
     p.runs()
-    p.await_base("Mine")  # the others stayed as they are for five builds
+    p.await_base("Mine", "Second")  # Second changed lately too
 
     p.put("Mine", "11")
     p.whole("disabled", "--no-layers")

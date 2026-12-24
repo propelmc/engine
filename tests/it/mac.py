@@ -17,7 +17,6 @@ slow.
 import argparse
 import concurrent.futures
 import contextlib
-import ctypes
 import fcntl
 import glob
 import http.server
@@ -35,6 +34,8 @@ import tempfile
 import threading
 import time
 import traceback
+
+import macusage
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLAIN, ONLINE = "mac-it", "mac-it-nat"
@@ -59,14 +60,6 @@ def until(cond, what, secs=10):
             return got
         ok(time.monotonic() < end, f"not within {secs} s: {what}")
         time.sleep(0.01)
-
-
-def footprint_mib(pid):
-    """What macOS bills the process: with the guest's own memory, which the `footprint` tool misses."""
-    buf = ctypes.create_string_buffer(512)
-    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 4, buf):
-        return 0
-    return struct.unpack_from("<16x 10Q", buf)[7] / 2**20
 
 
 class Engine:
@@ -215,7 +208,7 @@ def start(e):
     ids = {e.shell(n, "cat /proc/sys/kernel/random/uuid") for n in names}
     ok(len(ids) == 4, "clones draw the same random numbers", ids)
     time.sleep(20)
-    own = [footprint_mib(i["pid"]) for i in many]
+    own = [macusage.of(i["pid"])[0] for i in many]
     measured["idle_server_mib"] = round(statistics.mean(own))
     ok(max(own) < 900, "an idle server takes too much memory", own)
     e.run("kill", "--all")

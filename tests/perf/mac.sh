@@ -24,6 +24,7 @@ cargo xtask dist --target "$target" >&2
 install -m 755 "target/dist/$target/propel-engine" "$perf/head"
 
 if [ "$(cat "$perf/base.commit" 2> /dev/null || true)" != "$base" ]; then
+  git worktree prune # target may have been cleaned
   if [ -d "$perf/src" ]; then
     git -C "$perf/src" checkout --quiet --detach "$base"
   else

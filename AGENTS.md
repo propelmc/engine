@@ -41,7 +41,8 @@ sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r '
 - **Nothing gets slower or bigger unnoticed.** `perf.yml` compares each pull request with `main` on one
   Linux runner: build, start, reset, first join, sleep, wake, and an idle server's own memory and CPU after
   1 and 20 minutes. Hosted Macs run no VMs, so one that touches what a Mac runs has `tests/perf/mac.sh`'s
-  table in its description. A price worth paying is said there too, and gets the label `accept-slowdown`.
+  table in its description. A price worth paying is said there too, and gets the label `accept-slowdown`
+  (then run the job `verdict` again).
 - `gh run watch <id>` once per literal id, never in a `for id in $ids` loop (zsh doesn't split it).
 
 ## Architecture

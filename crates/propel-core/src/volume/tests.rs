@@ -559,17 +559,19 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
         e.to_string(),
         "instance ins_a: is asleep; only a ready instance hibernates"
     );
-    let e = players_connected("ins_a", 2);
+    nobody_online("ins_a", Some(0)).unwrap();
+    let e = nobody_online("ins_a", Some(2)).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InUse);
     assert!(
         e.to_string().contains("2 connected player(s); pass --kick"),
         "{}",
         e
     );
-    let e = players_unknown("ins_a");
+    let e = nobody_online("ins_a", None).unwrap_err();
     assert_eq!(e.code(), ErrorCode::InUse);
     assert!(
-        e.to_string().contains("status didn't answer); pass --kick"),
+        e.to_string()
+            .contains("status doesn't say how many); pass --kick"),
         "{e}"
     );
 }

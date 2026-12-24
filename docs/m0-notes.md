@@ -16,8 +16,10 @@ The spec maps most codes. The rows it leaves open are completed in `propel-proto
 | `daemon_unreachable` | 3 | 503 | client-side only; never sent by a daemon |
 | `download_failed` | 10 | 503 | retryable infra, like `infra_*` |
 | `boot_failed`, `restore_failed`, `guest_crashed`, `step_failed` | 9 | 500 | server-side failure, not the client's fault |
+| `server_busy` | 4 | 503 | the server didn't get to something in time; the same request can succeed later |
 
-Retryable: `capacity_exhausted`, `infra_kvm_entry_failed`, `download_failed`, `daemon_unreachable`.
+Retryable: `capacity_exhausted`, `infra_kvm_entry_failed`, `download_failed`, `daemon_unreachable`,
+`server_busy`.
 Every 503 carries `Retry-After`.
 
 Stale/unsupported `details` carry `mismatch: [field…]` (the spec's key) plus `reasons:

@@ -147,20 +147,20 @@ fn the_hibernate_manifest_binds_the_snapshot_to_the_volume_generation() {
 }
 
 /// With nobody through the forwarder, the server's own count decides (players behind a network
-/// group's proxy); no status answer is unknown, never 0. The server isn't asked while the
-/// forwarder has players.
+/// group's proxy); a status without one is unknown, never 0, and no status an error of its own. The
+/// server isn't asked while the forwarder has players.
 #[test]
 fn a_hibernate_counts_the_players_the_server_lists_too() {
-    let status = |n: serde_json::Value| {
-        Some(json!({"version": {"protocol": 774}, "players": {"online": n, "max": 20}}))
-    };
-    assert_eq!(players_online(0, || status(json!(2))), Some(2));
-    assert_eq!(players_online(3, || panic!("asked")), Some(3));
+    let status =
+        |n: serde_json::Value| Ok(json!({"version": {"protocol": 774}, "players": {"online": n, "max": 20}}));
+    assert_eq!(players_online(0, || status(json!(2))), Ok(Some(2)));
+    assert_eq!(players_online(3, || panic!("asked")), Ok(Some(3)));
     // A status without a usable count says nothing: a plain hibernate refuses on it.
-    assert_eq!(players_online(0, || status(json!("x"))), None);
-    assert_eq!(players_online(0, || Some(json!({"version": {}}))), None);
-    assert_eq!(players_online(0, || status(json!(0))), Some(0));
-    assert_eq!(players_online(0, || None), None);
+    assert_eq!(players_online(0, || status(json!("x"))), Ok(None));
+    assert_eq!(players_online(0, || Ok(json!({"version": {}}))), Ok(None));
+    assert_eq!(players_online(0, || status(json!(0))), Ok(Some(0)));
+    let busy = || crate::vm::silent("ins_1", std::time::Duration::from_secs(10));
+    assert_eq!(players_online(0, || Err(busy())), Err(busy()));
 }
 
 /// A player only the server lists is asked about again until the deadline (one who just left
@@ -177,35 +177,35 @@ fn a_hibernate_waits_briefly_for_players_only_the_server_lists() {
         (
             move || {
                 n.set(n.get() + 1);
-                it.next().expect("asked too often")
+                Ok(it.next().expect("asked too often"))
             },
             asked,
         )
     };
     // Left: the server's list empties.
     let (ask, asked) = script(vec![(0, Some(1)), (0, Some(1)), (0, Some(0))]);
-    assert_eq!(players_settled(ask, later, poll), Some(0));
+    assert_eq!(players_settled(ask, later, poll), Ok(Some(0)));
     assert_eq!(asked.get(), 3);
     // Forwarded, or nobody can say: at once.
     let (ask, asked) = script(vec![(2, Some(2))]);
-    assert_eq!(players_settled(ask, later, poll), Some(2));
+    assert_eq!(players_settled(ask, later, poll), Ok(Some(2)));
     assert_eq!(asked.get(), 1);
     let (ask, _) = script(vec![(0, None)]);
-    assert_eq!(players_settled(ask, later, poll), None);
+    assert_eq!(players_settled(ask, later, poll), Ok(None));
     // One who joined through the forwarder meanwhile ends the wait.
     let (ask, _) = script(vec![(0, Some(1)), (1, Some(1))]);
-    assert_eq!(players_settled(ask, later, poll), Some(1));
+    assert_eq!(players_settled(ask, later, poll), Ok(Some(1)));
     // Still listed at the deadline (behind a proxy): counted.
     let mut asked = 0;
     let n = players_settled(
         || {
             asked += 1;
-            (0, Some(1))
+            Ok((0, Some(1)))
         },
         Instant::now() + Duration::from_millis(20),
         poll,
     );
-    assert_eq!(n, Some(1));
+    assert_eq!(n, Ok(Some(1)));
     assert!(asked > 1);
 }
 

@@ -2,11 +2,11 @@
 //! module for the protocol.
 
 use super::{
-    BLOCK, Event, HUGE, MADV_COLLAPSE, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY,
-    UFFDIO_COPY_MODE_DONTWAKE, UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE, block_size, decode,
-    parse_regions, percentiles, runs,
+    BLOCK, Event, HUGE, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY, UFFDIO_COPY_MODE_DONTWAKE,
+    UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE, block_size, decode, parse_regions, percentiles, runs,
 };
 use crate::pagesource::PageSource;
+use crate::thp::Handover;
 use crate::{PropelError, Result};
 use propel_proto::api::UffdStats;
 use std::io;
@@ -32,16 +32,26 @@ struct Counters {
     eexist: AtomicU64,
     eagain: AtomicU64,
     removes: AtomicU64,
-    /// 2 MiB blocks served as one huge page, and those that were to be one and stayed on small ones.
+    /// 2 MiB blocks that are one huge page, and those that were to be one and are on small ones so far.
     huge: AtomicU64,
     small: AtomicU64,
     samples: Mutex<Vec<u32>>,
+}
+
+impl Counters {
+    /// One of `small` is a huge page now.
+    fn became_huge(&self) {
+        self.huge.fetch_add(1, Ordering::Relaxed);
+        self.small.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What the serving thread shares with its owner.
 #[derive(Debug, Default)]
 struct Shared {
     counters: Counters,
+    /// Set once the guest's memory is about to be written down: no more huge pages.
+    saving: Arc<AtomicBool>,
     /// Set once Firecracker's handshake arrived and checked out.
     connected: AtomicBool,
     /// Firecracker's pid from `SO_PEERCRED`.
@@ -164,6 +174,11 @@ impl UffdServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// No more blocks become huge pages: the guest's memory is about to be written down.
+    pub fn end_huge_pages(&self) {
+        self.shared.saving.store(true, Ordering::Relaxed);
     }
 
     /// Demand faults so far (cheap: no percentiles).
@@ -435,92 +450,6 @@ impl Uffd<'_> {
     }
 }
 
-/// Blocks in a row that couldn't become huge pages, after which no further one is tried.
-const MAX_MISSES: u32 = 8;
-/// The time all such attempts of one wake may take: the guest waits meanwhile, and gains nothing.
-const MISSES_MAX: Duration = Duration::from_millis(250);
-/// What a huge page is here, in bytes: not everywhere the 2 MiB of [`HUGE`] (aarch64 with pages of
-/// 16 KiB: 32 MiB). A kernel without them has no such file.
-const PMD_SIZE: &str = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size";
-
-/// Makes 2 MiB blocks of Firecracker's memory huge pages, through its pidfd, as long as that works.
-#[derive(Debug)]
-struct Huge {
-    pidfd: OwnedFd,
-    /// Misses since the last block that became one.
-    missed: u32,
-    /// What all misses so far took.
-    lost: Duration,
-}
-
-impl Huge {
-    /// For the process `pid`, or why there can be none: the kernel (Linux 6.1 is the first that can),
-    /// its huge pages' size, the rights this process has over that one.
-    fn of(pid: u32) -> std::result::Result<Huge, String> {
-        let size = std::fs::read_to_string(PMD_SIZE).map_err(|e| format!("{PMD_SIZE}: {e}"))?;
-        if size.trim() != HUGE.to_string() {
-            return Err(format!("a huge page is {} bytes here", size.trim()));
-        }
-        // SAFETY: pidfd_open takes a pid and flags, and returns an fd we then own.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as RawFd;
-        if fd < 0 {
-            return Err(format!("pidfd_open: {}", io::Error::last_os_error()));
-        }
-        let huge = Huge {
-            // SAFETY: a fresh fd from pidfd_open.
-            pidfd: unsafe { OwnedFd::from_raw_fd(fd) },
-            missed: 0,
-            lost: Duration::ZERO,
-        };
-        // Advice about nothing: refused as it would be for a block.
-        match huge.advise(&[]) {
-            Ok(_) => Ok(huge),
-            Err(e) => Err(format!("process_madvise(MADV_COLLAPSE): {e}")),
-        }
-    }
-
-    /// `MADV_COLLAPSE` of `ranges`; how many bytes of them it was done for.
-    fn advise(&self, ranges: &[libc::iovec]) -> io::Result<u64> {
-        // SAFETY: the advice moves pages of the other process, whose contents stay the same.
-        let n = unsafe {
-            libc::syscall(
-                libc::SYS_process_madvise,
-                self.pidfd.as_raw_fd(),
-                ranges.as_ptr(),
-                ranges.len(),
-                MADV_COLLAPSE,
-                0u32,
-            )
-        };
-        u64::try_from(n).map_err(|_| io::Error::last_os_error())
-    }
-
-    /// Makes the [`HUGE`] bytes at `at` one huge page. Every page of them must be there: in memory
-    /// registered with userfaultfd the kernel takes no hole, nor its shared zero page, for zeros.
-    /// `false`: they stay on small pages, for want of a free huge one or because one of theirs is in
-    /// use elsewhere just now.
-    fn collapse(&mut self, at: u64) -> bool {
-        let t = Instant::now();
-        let range = libc::iovec {
-            iov_base: at as *mut _,
-            iov_len: HUGE as usize,
-        };
-        let done = self.advise(&[range]).is_ok_and(|n| n == HUGE);
-        if done {
-            self.missed = 0;
-        } else {
-            self.missed += 1;
-            self.lost += t.elapsed();
-        }
-        done
-    }
-
-    /// Whether to leave it: where no huge page is free, each miss first has the kernel look for one.
-    fn hopeless(&self) -> bool {
-        self.missed >= MAX_MISSES || self.lost >= MISSES_MAX
-    }
-}
-
 /// Outcome of serving one fault.
 #[derive(Debug, PartialEq, Eq)]
 enum Served {
@@ -541,7 +470,7 @@ struct Server<'a> {
     cause: &'a Mutex<Option<PropelError>>,
     buf: Vec<u8>,
     /// Serves whole 2 MiB blocks as huge pages; `None` where it can't.
-    huge: Option<Huge>,
+    huge: Option<Handover>,
 }
 
 impl<'a> Server<'a> {
@@ -603,7 +532,8 @@ impl<'a> Server<'a> {
         };
         let mut existed = false;
         // A whole 2 MiB block becomes one huge page before the guest sees it: all of it placed as
-        // data (zeros too), nobody woken, collapsed, then everyone woken.
+        // data (zeros too), nobody woken, collapsed, then everyone woken. One that can't be is tried again
+        // while the guest runs.
         let huge = whole && len == HUGE && dst.is_multiple_of(HUGE) && self.huge.is_some();
         let parts = match huge {
             true => vec![(0, n, false)],
@@ -629,19 +559,13 @@ impl<'a> Server<'a> {
             }
         }
         if huge && let Some(h) = &mut self.huge {
+            let done = h.collapse(dst);
             let c = self.counters;
-            let count = if h.collapse(dst) { &c.huge } else { &c.small };
+            let count = if done { &c.huge } else { &c.small };
             count.fetch_add(1, Ordering::Relaxed);
             let _ = self.uffd.range_op(UFFDIO_WAKE, dst, len);
-            if h.hopeless() {
-                crate::logln!(
-                    "uffd: too few free huge pages: {} chunks became one, {} didn't ({:.0} ms lost); the rest stay \
-                     on 4 KiB pages",
-                    c.huge.load(Ordering::Relaxed),
-                    c.small.load(Ordering::Relaxed),
-                    crate::boot::ms(h.lost)
-                );
-                self.huge = None;
+            if !done {
+                h.later(dst);
             }
         }
         if existed {
@@ -763,7 +687,7 @@ fn serve(
     listener: &UnixListener,
     stop: &OwnedFd,
     source: &dyn PageSource,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     handshake_timeout: Duration,
 ) -> std::result::Result<(), String> {
     let Some((stream, uffd_fd, regions)) = handshake(listener, stop, source.len(), handshake_timeout)? else {
@@ -780,7 +704,10 @@ fn serve(
         &shared.cause,
     );
     if srv.blocks.contains(&HUGE) {
-        match Huge::of(pid) {
+        let s = shared.clone();
+        match Handover::of("uffd", pid, shared.saving.clone(), move || {
+            s.counters.became_huge();
+        }) {
             Ok(h) => srv.huge = Some(h),
             Err(why) => crate::logln!("uffd: the guest stays on 4 KiB pages: {why}"),
         }
@@ -1177,7 +1104,7 @@ mod tests {
     /// and the threads that wait for one, all asleep until it is a huge page, run on.
     #[test]
     fn serves_whole_chunks_as_huge_pages() {
-        match Huge::of(std::process::id()) {
+        match crate::thp::Huge::of(std::process::id()) {
             Ok(_) => whole_chunks(0, true),
             Err(why) => crate::logln!("skipped: {why}"),
         }
@@ -1247,37 +1174,33 @@ mod tests {
         assert_eq!(srv.failed(), None);
     }
 
-    /// `AnonHugePages` of the mapping that holds `at`, in bytes.
-    fn huge_bytes(at: u64) -> u64 {
-        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-        let mut inside = false;
-        for l in smaps.lines() {
-            let range = l.split(' ').next().and_then(|r| r.split_once('-'));
-            if let Some((a, b)) = range
-                && let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16))
-            {
-                inside = (a..b).contains(&at);
-            } else if inside && let Some(v) = l.strip_prefix("AnonHugePages:") {
-                return v.trim().trim_end_matches(" kB").parse::<u64>().unwrap() << 10;
-            }
-        }
-        panic!("{at:#x} is in no mapping");
-    }
-
     /// Chunks reach the guest as huge pages, whatever mix of zeros and data they hold: on 4 KiB
     /// ones a woken server under nested KVM needed minutes for what its next hibernate asks of it.
     #[test]
     fn whole_chunks_become_huge_pages() {
-        let me = match Huge::of(std::process::id()) {
+        let (img, src) = chunked_image();
+        become_huge(&img, &src);
+        // So do the blocks of a hot file, for a guest that is slow on small pages.
+        let d = tempfile::tempdir().unwrap();
+        let hot = d.path().join("hot.mem");
+        std::fs::write(&hot, &img).unwrap();
+        become_huge(&img, &MappedFile::open(&hot).unwrap().in_blocks_of(HUGE));
+    }
+
+    fn become_huge(img: &[u8], src: &dyn PageSource) {
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
+        let me = match Handover::of("test", std::process::id(), Arc::default(), move || {
+            s.counters.became_huge();
+        }) {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
-        let (img, src) = chunked_image();
         let Some(vm) = FakeVm::at(0, img.len()) else {
             return;
         };
-        let (counters, cause) = (Counters::default(), Mutex::new(None));
-        let mut srv = vm.server(&src, &counters, &cause);
+        let counters = &shared.counters;
+        let mut srv = vm.server(src, counters, &shared.cause);
         srv.huge = Some(me);
         let base = vm.base as u64;
         // Chunk 0 holds a page already: a fault served before.
@@ -1288,18 +1211,23 @@ mod tests {
         for c in 0..5 {
             assert_eq!(srv.serve(base + c * HUGE + 4096), Ok(Served::Yes), "chunk {c}");
         }
-        assert!(vm.slice() == &img[..], "guest memory matches the image");
+        assert!(vm.slice() == img, "guest memory matches the image");
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        // One that missed is made one a little later.
+        let t = Instant::now();
+        while n(&counters.small) > 0 && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             (n(&counters.huge), n(&counters.small)),
             (4, 0),
             "the tail is no whole chunk"
         );
-        assert_eq!(huge_bytes(base), 4 * HUGE);
+        assert_eq!(crate::testkit::huge_bytes(base), 4 * HUGE);
+        assert!(vm.slice() == img, "and still does");
     }
 
-    /// Where a chunk can't become a huge page it is served all the same, and once that is given up the
-    /// ones after it as before: their zeros as the kernel's zero page.
+    /// A chunk that can't become a huge page is served all the same, as data, for it to be made one later.
     #[test]
     fn a_chunk_that_cant_become_a_huge_page_is_served_on_small_ones() {
         let (img, src) = chunked_image();
@@ -1308,47 +1236,26 @@ mod tests {
         };
         // A process that is gone by the time its memory should change.
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-        let gone = Huge::of(child.id());
+        let gone = Handover::of("test", child.id(), Arc::default(), || {
+            panic!("nothing became one")
+        });
         child.kill().unwrap();
         child.wait().unwrap();
-        let mut gone = match gone {
+        let gone = match gone {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
-        gone.missed = MAX_MISSES - 3;
         let (counters, cause) = (Counters::default(), Mutex::new(None));
         let mut srv = vm.server(&src, &counters, &cause);
         srv.huge = Some(gone);
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        for c in 0..5 {
+        for c in 0..4 {
             assert_eq!(srv.serve(vm.base as u64 + c * HUGE), Ok(Served::Yes), "chunk {c}");
-            assert_eq!(srv.huge.is_some(), c < 2, "the third miss is the last");
-            assert_eq!(n(&counters.bytes_zeroed), 0, "chunk {c}");
         }
+        assert_eq!(n(&counters.bytes_zeroed), 0);
+        assert_eq!(srv.serve(vm.base as u64 + 4 * HUGE), Ok(Served::Yes), "the tail");
         assert!(vm.slice() == &img[..], "guest memory matches the image");
-        assert_eq!((n(&counters.huge), n(&counters.small)), (0, 3));
-    }
-
-    #[test]
-    fn huge_pages_are_given_up_after_misses_in_a_row_or_too_long() {
-        assert!(
-            Huge::of(0).unwrap_err().contains("pidfd_open") || !Path::new(PMD_SIZE).exists(),
-            "no such process"
-        );
-        let huge = |missed, lost| Huge {
-            pidfd: pipe().unwrap().0,
-            missed,
-            lost,
-        };
-        assert!(!huge(MAX_MISSES - 1, Duration::ZERO).hopeless());
-        assert!(huge(MAX_MISSES, Duration::ZERO).hopeless());
-        assert!(
-            huge(0, MISSES_MAX).hopeless(),
-            "a hit in between brings no time back"
-        );
-        // A pipe is no process: a miss, whose time counts.
-        let mut h = huge(0, Duration::ZERO);
-        assert!(!h.collapse(0) && h.missed == 1 && h.lost > Duration::ZERO);
+        assert_eq!((n(&counters.huge), n(&counters.small)), (0, 4));
     }
 
     /// A 2 MiB block with pages already present (here placed by hand, as another vCPU's fault

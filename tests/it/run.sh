@@ -47,7 +47,9 @@
 #                                #   refuses a hibernate; a JVM killed in the guest ends the
 #                                #   instance (volume: stopped; disposable: crashed, its tail);
 #                                #   a re-attach restoring a hibernate snapshot pushes past its
-#                                #   metadata version; a daemon restart saves the world first
+#                                #   metadata version; a daemon restart saves the world first; one
+#                                #   that hangs isn't put to sleep and runs on; a wake and a kill
+#                                #   call a hibernate off
 #   run.sh it16                  # wake on join: 30 SLPs asleep (no VM, p99 ≤ 5 ms), 4 logins → 1
 #                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
 #                                #   daemon restart keeping the gateway
@@ -1389,7 +1391,7 @@ wake_into() {
 
 # `restored FILE`: the instance in FILE came from its hibernate snapshot (paged from its chunks
 # through userfaultfd, clock stepped), not a cold boot.
-restored() { jq -e '.memory_backing == "uffd-4k" and .timings_ms.step != null' "$1" > /dev/null; }
+restored() { jq -e '.memory_backing == "uffd-4k" and .timings_ms.step != null and .cold_boot_reason == null' "$1" > /dev/null; }
 # `restored_since TAG SNAPSHOT EPOCH`: SNAPSHOT's `last_restored_at` is EPOCH (seconds) or later;
 # `restored_since TAG SNAPSHOT never`: it has none.
 restored_since() {
@@ -1403,6 +1405,8 @@ restored_since() {
   fi
 }
 cold_booted() { jq -e '.memory_backing == "file-4k" and .timings_ms.step == null' "$1" > /dev/null; }
+# `woke_cold FILE`: cold-booted for want of its saved memory, and the answer says why.
+woke_cold() { cold_booted "$1" && jq -e '.cold_boot_reason | length > 0' "$1" > /dev/null; }
 
 # `asleep_ok TAG ID VOLUME SNAPSHOT GEN`: no VM, no instance dir, no hot file, the volume free
 # at GEN with SNAPSHOT committed; the snapshot disk-tier only. Prints the guest RAM held (MiB).
@@ -1620,7 +1624,7 @@ cmd_it15() {
   inst_json "$id" | jq -e '.state == "stopped"' > /dev/null || die "IT-15: the instance isn't stopped without its snapshot"
   w=$IT/it15-w4.json
   wake_into "$w" "$id"
-  cold_booted "$w" || { jq . "$w" >&2; die "IT-15: no cold boot without the snapshot"; }
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-15: no cold boot without the snapshot"; }
   probe "$w" /state | jq -e '.mem == 0 and .dbBump == 2' > /dev/null || die "IT-15: after the cold boot: $(probe "$w" /state)"
   [ "$(markers "$id")" = "a d" ] || die "IT-15: markers after the cold boot: $(markers "$id")"
   log "IT-15: a deleted hibernate snapshot → cold boot in $(jq .timings_ms.api_to_ready "$w") ms, the flushed world intact"
@@ -1641,7 +1645,7 @@ cmd_it15() {
   vol_json "$vol" | jq -e '.lease == null' > /dev/null || die "IT-15: the lease survived reconcile"
   w=$IT/it15-w6.json
   wake_into "$w" "$id"
-  cold_booted "$w" || { jq . "$w" >&2; die "IT-15: the wake after the SIGKILL restored (stale RAM)"; }
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-15: the wake after the SIGKILL restored (stale RAM)"; }
   probe "$w" /state | jq -e '.mem == 0 and .dbBump == 3' > /dev/null || die "IT-15: after the SIGKILL: $(probe "$w" /state)"
   # (f) Removal: after the kill, and with --force while attached.
   sp kill "$id" > /dev/null
@@ -1667,6 +1671,33 @@ java_signal() {
   gsh "$1" "kill -$2 $pid" > /dev/null || die "$(id_of "$1"): kill -$2 java ($pid)"
 }
 
+# `prep_seen FILE CMD`: runs CMD in the guest of the instance in FILE as soon as a `prep` asks its server
+# for a garbage collection; `flush_seen FILE CMD`: as soon as its server writes the first files of a save
+# (by the time it logs that the world is saved, the VM may be paused already).
+prep_seen() { gsh "$1" "until grep -qs 'GC[.]run' /proc/[0-9]*/cmdline; do sleep 0.01; done; $2" > /dev/null; }
+flush_seen() {
+  local dir=/srv/server/world/dimensions/minecraft/overworld/data/minecraft
+  gsh "$1" ": > /tmp/ref; until [ $dir/world_clocks.dat -nt /tmp/ref ]; do :; done; $2" > /dev/null
+}
+
+# `hung_in PHASE CODE FILE JAVA`: the JVM (pid JAVA) of the instance in FILE stops in PHASE of a hibernate,
+# which is refused there with CODE; the instance is ready again.
+hung_in() {
+  local phase=$1 code=$2 f=$3 java=$4 id out=$IT/it15w-hib-$1 gc
+  id=$(id_of "$f")
+  "${phase}_seen" "$f" "kill -STOP $java" &
+  gc=$!
+  # The phases it got through, and its error.
+  sudo curl -sS --max-time 120 --unix-socket "$SOCK" -H 'Accept: application/x-ndjson' \
+    -H 'content-type: application/json' -d '{}' \
+    "http://propel/v1/instances/$id/hibernate" > "$out" || die "IT-15w: $phase: the hibernate's stream"
+  wait "$gc" || die "IT-15w: stopping the JVM in its $phase"
+  jq -e -s --arg last "$phase" --arg code "$code" '.[-1].error.code == $code and .[-2].phase == $last' "$out" > /dev/null \
+    || { cat "$out" >&2; die "IT-15w: a server that hangs in its $phase wasn't refused there"; }
+  log "IT-15w: $phase: $(jq -r -s '.[-1].error.message' "$out")"
+  inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-15w: not ready after hanging in its $phase"
+}
+
 # `nobody_online FILE`: waits ≤ 10 s until the game port of the instance in FILE lists 0
 # players (the server sees a client's disconnect a tick after it goes).
 nobody_online() {
@@ -1680,7 +1711,7 @@ nobody_online() {
 }
 
 cmd_it15w() {
-  local vol=it15w-world f id i v host c=$IT/it15w-c fw=$IT/it15w-fw
+  local vol=it15w-world f id i v gc java host c=$IT/it15w-c fw=$IT/it15w-fw
   local -a pids=()
   daemon_flags
   trap 'touch "$c.stop" "$fw.stop"; sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it15w-world > /dev/null 2>&1; true' EXIT
@@ -1757,7 +1788,7 @@ cmd_it15w() {
   state_within "$id" stopped 30 > /dev/null
   f=$IT/it15w-4.json
   wake_into "$f" "$id"
-  cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: a stopped volume instance didn't cold-boot"; }
+  woke_cold "$f" || { jq . "$f" >&2; die "IT-15w: a stopped volume instance didn't cold-boot"; }
   sp kill "$id" > /dev/null
   spawn_it "IT-15w (d)" "$IT/it15w-e.json" --name it15w-e
   id=$(id_of "$IT/it15w-e.json")
@@ -1800,12 +1831,66 @@ cmd_it15w() {
   [ "$(fc_n)" = 0 ] || die "IT-15w: a VM runs after the restart"
   f=$IT/it15w-7.json
   wake_into "$f" "$id"
-  cold_booted "$f" || { jq . "$f" >&2; die "IT-15w: the wake after the restart didn't cold-boot"; }
+  woke_cold "$f" || { jq . "$f" >&2; die "IT-15w: the wake after the restart didn't cold-boot"; }
   grep -qw f <<< "$(markers "$id")" || die "IT-15w: the restart lost the marker: $(markers "$id")"
   sp exec "$id" "execute if block 16 300 0 minecraft:diamond_block" --expect "Test passed" --timeout 20s > /dev/null \
     || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"
-  sp kill "$id" > /dev/null
   log "IT-15w: (f) a daemon restart saved the world before stopping it"
+  # (g) A server that hangs isn't put to sleep, and loses nothing by the attempt: `server_busy` (exit 4)
+  # when it gives no status, and when it hangs as `prep` asks it for a collection (which fails then, or
+  # ends too late: either way no status follows). It is ready again, lets a player in, takes metadata, and
+  # sleeps once it can.
+  java_signal "$f" STOP
+  refused_code "IT-15w (g) no status" 4 server_busy "$IT/it15w-hib3" sp --json hibernate "$id"
+  java_signal "$f" CONT
+  java=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
+  host=$(game_host "$f")
+  hung_in prep server_busy "$f" "$java"
+  java_signal "$f" CONT
+  client Late "$fw" --no-transfer
+  client_event "$fw" '.event == "play"' 30
+  sp --json metadata set "$id" '{"v": 4}' > /dev/null || die "IT-15w: (g) metadata set after hanging"
+  mds "$f" /v1/metadata | mds_body | jq -e '.v == 4' > /dev/null \
+    || die "IT-15w: (g) the guest doesn't serve the metadata set after hanging"
+  stop_clients "$fw"
+  nobody_online "$f"
+  # A wake while it still collects: it stays up, and the hibernate is told so.
+  sudo "$P" --json hibernate "$id" > "$IT/it15w-hib4.out" 2> "$IT/it15w-hib4.err" &
+  gc=$!
+  prep_seen "$f" true || die "IT-15w: (g) no prep"
+  wake_into "$IT/it15w-up.json" "$id"
+  wait "$gc" && die "IT-15w: (g) the hibernate went on under a server that was woken"
+  jq -e '.error.code == "in_use"' "$IT/it15w-hib4.err" > /dev/null \
+    || { cat "$IT/it15w-hib4.err" >&2; die "IT-15w: (g) what a hibernate says that a wake called off"; }
+  jq -e --argjson pid "$(jq .pid "$f")" '.pid == $pid and .state == "ready"' <<< "$(inst_json "$id")" > /dev/null \
+    || { inst_json "$id" >&2; die "IT-15w: (g) the woken server isn't the one that ran"; }
+  hibernate_into "$IT/it15w-h3.json" "$id"
+  f=$IT/it15w-8.json
+  wake_into "$f" "$id"
+  restored "$f" || { jq . "$f" >&2; die "IT-15w: (g) the wake didn't restore the memory"; }
+  log "IT-15w: (g) a hung server refused two hibernates and a wake called one off; it ran on, and slept once it could"
+  # (h) A kill in the middle of a hibernate calls it off and saves the world itself.
+  sp exec "$id" "setblock 16 301 0 minecraft:emerald_block" --expect "Changed the block" --timeout 10s > /dev/null \
+    || die "IT-15w: setblock (h)"
+  sudo "$P" --json hibernate "$id" > "$IT/it15w-hib5.out" 2> "$IT/it15w-hib5.err" &
+  gc=$!
+  prep_seen "$f" true || die "IT-15w: (h) no prep"
+  sp kill "$id" > /dev/null || die "IT-15w: (h) the kill during a hibernate"
+  wait "$gc" && die "IT-15w: (h) the hibernate was done before the kill"
+  jq -e '.error.code == "durable_ineligible"' "$IT/it15w-hib5.err" > /dev/null \
+    || { cat "$IT/it15w-hib5.err" >&2; die "IT-15w: (h) what the called off hibernate says"; }
+  f=$IT/it15w-9.json
+  spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach for (h)"
+  id=$(id_of "$f")
+  sp exec "$id" "execute if block 16 301 0 minecraft:emerald_block" --expect "Test passed" --timeout 20s > /dev/null \
+    || die "IT-15w: (h) the kill during a hibernate lost the unsaved block"
+  log "IT-15w: (h) a kill during a hibernate saved the world"
+  # (i) One that hangs in the middle of its `flush`, when new connections are held already: `flush_failed`
+  # after a minute, and it is ready again. (Its own watchdog ends it as soon as it goes on, so this is last.)
+  java=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
+  hung_in flush flush_failed "$f" "$java"
+  sp kill --force "$id" > /dev/null || die "IT-15w: (i) the kill of a server that hangs"
+  log "IT-15w: (i) a server that hung in its flush was ready again"
   sp volumes rm "$vol" > /dev/null
   [ "$(fc_n)" = 0 ] || die "IT-15w: firecracker left"
   trap - EXIT
@@ -2900,6 +2985,7 @@ deadline() {
     it13) echo $((480 + ${n:-3} * 60 + ${IT13_JOINS:-20} * 30)) ;;
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
+    it15w) echo 600 ;;
     it16) echo 1500 ;;
     it17) echo 1800 ;;
     it18) echo 1800 ;;

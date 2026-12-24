@@ -2,7 +2,7 @@
 //! either one in the instance directory; Firecracker then takes its orders over its API socket.
 
 use super::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, fresh_logs, restore_failure, snapshot_timeout};
-use crate::boot::{boot_failure, ms, stop_requested};
+use crate::boot::{boot_failure, ms, stop_checkpoint, stop_requested};
 use crate::fc::api::FcApi;
 use crate::fc::cgroup::{self, InstanceCgroup};
 use crate::fc::config::{self, BootConfig};
@@ -16,6 +16,7 @@ use crate::instance::{
 use crate::net::groups::Program;
 use crate::net::slots::Slot;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
+use crate::thp::Pages;
 use crate::uffd::linux::UffdServer;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
@@ -42,7 +43,7 @@ fn running(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// A VM and what is its own. Dropped, it is killed and reaped, then its UFFD handler goes (nothing
+/// A VM and what is its own. Dropped, it is killed and reaped, then what serves its memory goes (nothing
 /// faults any more), its sandbox's host side, its cgroup, and the spawner thread last: a VM dies
 /// with the thread that forked it.
 #[derive(Debug)]
@@ -51,6 +52,8 @@ pub struct Vm {
     dir: PathBuf,
     slot: Slot,
     child: Option<Child>,
+    /// What makes a booted guest's memory huge pages.
+    memory: Option<Pages>,
     uffd: Option<UffdServer>,
     /// A gVisor sandbox's host side (its netns, state, image dir).
     sandbox: Option<Sandbox>,
@@ -61,6 +64,7 @@ pub struct Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.stop();
+        self.memory.take();
         self.uffd.take();
         self.sandbox.take();
         if let Some(cg) = self.cgroup.take() {
@@ -84,6 +88,7 @@ impl Vm {
             dir: p.dir.to_path_buf(),
             slot: *p.slot,
             child: None,
+            memory: None,
             uffd: None,
             sandbox: None,
             cgroup,
@@ -178,17 +183,24 @@ impl Vm {
                 .unwrap_or_else(|| boot_failure(m, p.dir, &[]))
         })?;
         let api = vm.api(API_TIMEOUT);
-        let put = |c: &config::Call| {
-            api.put(c.path, &c.body)
-                .map_err(|e| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
+        let put = |api: &FcApi, c: &config::Call| {
+            api.put_unless(c.path, &c.body, &stop_requested).map_err(|e| {
+                let stopped = stop_checkpoint("during the boot").err();
+                stopped.unwrap_or_else(|| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
+            })
         };
         let calls = cfg.calls();
         let (start, configure) = calls.split_last().expect("calls end with InstanceStart");
         let t = Instant::now();
-        configure.iter().try_for_each(put)?;
+        configure.iter().try_for_each(|c| put(&api, c))?;
         let configure = t.elapsed();
+        let memory = u64::from(cfg.mem_mib) << 20;
+        let slow = crate::backing::small_pages_slow(crate::probe::env());
+        let hold = crate::thp::hold_max(memory, slow);
+        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, hold));
+        let api = vm.api(API_TIMEOUT + hold);
         let at = Instant::now();
-        put(start)?;
+        put(&api, start)?;
         let run = at.elapsed();
         Ok((
             vm,
@@ -214,7 +226,13 @@ impl Vm {
             let source: Arc<dyn PageSource> = match (&spec.pages, &spec.chunks) {
                 (Some(p), _) => p.source.clone(),
                 (None, Some(chunks)) => Arc::new(ChunkSource::open(chunks)?),
-                (None, None) => Arc::new(MappedFile::open(&spec.hot)?),
+                (None, None) => {
+                    let hot = MappedFile::open(&spec.hot)?;
+                    Arc::new(match spec.huge_blocks {
+                        true => hot.in_blocks_of(crate::uffd::HUGE),
+                        false => hot,
+                    })
+                }
             };
             vm.uffd = Some(UffdServer::start(
                 &p.dir.join(crate::uffd::SOCKET),
@@ -365,6 +383,9 @@ impl Vm {
 
     /// Stops its CPUs, for good.
     pub fn pause(&self) -> Result<()> {
+        // They would only be in the way of the dump that comes next.
+        self.memory.as_ref().inspect(|m| m.end());
+        self.uffd.as_ref().inspect(|u| u.end_huge_pages());
         match &self.sandbox {
             Some(sb) => sb.pause(),
             None => self

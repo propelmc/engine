@@ -419,7 +419,7 @@ cmd_it19b() {
   s3ctl reset > /dev/null
   w=$IT/it19b-w2.json
   wake_into "$w" "$id"
-  cold_booted "$w" || { jq . "$w" >&2; die "IT-19b (2): the next wake didn't cold-boot"; }
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-19b (2): the next wake didn't cold-boot"; }
   [ "$(markers "$id")" = b1 ] || die "IT-19b (2): markers after the cold boot: $(markers "$id")"
   log "IT-19b (2): corrupt chunk on wake → stopped ($(jq -r .error.message <<< "$out")); next wake cold-booted, the world intact"
 
@@ -453,7 +453,7 @@ cmd_it19b() {
   fi
   w=$IT/it19b-w4.json
   wake_into "$w" "$id"
-  cold_booted "$w" || { jq . "$w" >&2; die "IT-19b (3): the wake after the outage didn't cold-boot"; }
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-19b (3): the wake after the outage didn't cold-boot"; }
   [ "$(markers "$id")" = "b1 b2 b3" ] || die "IT-19b (3): markers after the cold boot: $(markers "$id")"
   log "IT-19b (3): outage mid-session → stopped ($(jq -r .error.message "$IT/it19b-outage.json")); cold boot kept b1 b2 b3"
 

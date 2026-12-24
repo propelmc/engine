@@ -115,8 +115,12 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   its `assets_hash` is unaffected by gVisor. A snapshot restores only on its own backend
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.
 - **`--memory-backing file-4k` is never chosen by `auto`,** and allowed only on bare-metal and
-  `kvm-nested` hosts without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the 2 MiB backing; there is no `uffd-2m`. On
-  macOS (`hvf`) it is the only one: a restore maps the snapshot's file.
+  `kvm-nested` hosts without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the
+  2 MiB backing; there is no `uffd-2m`. On macOS (`hvf`) it is the only one: a restore maps the
+  snapshot's file.
+- **Guest memory that is ordinary memory gets its 2 MiB pages one way** (`thp::Huge`: a cold boot, a
+  wake, `uffd-4k` on nested hosts but Hyper-V's), before the guest touches it: afterwards costs more
+  than it saves.
 - **Every Firecracker (and foreground `runsc`) is forked on an `fc-spawner` thread:** PDEATHSIG
   fires when the forking *thread* exits. The pre-exec hook never allocates.
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation is one
@@ -162,9 +166,15 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **Advance before write:** a VM that writes a volume forks only after `volume.lock`, `generation +=
   1`, the lease and `volume.json` are committed. A hibernate snapshot restores only onto its own
   generation, else the volume cold-boots.
+- **A hibernate does what is slow or may refuse it while `ready`** (`prep`, the store, room for its
+  dump), then holds clients and flushes: nearly all refusals come before any player is touched. Until the
+  pause a kill, a shutdown (which flush themselves) or a wake calls it off (`Ctl::call_off`).
 - **A hibernate commits in order** (manifest → `volume.json` → record, under a shared `store.lock`
   taken before the pause; the superseded snapshot removed only after). A failure before the pause
   leaves `ready`, after it `stopped` with the volume intact; a refused wake stays `asleep`.
+- **A busy server's memory is never saved** (`vm::settle`, the one rule for hibernates and checkpoints):
+  one that doesn't finish `prep` or answer a status ping in time runs on, and the caller gets
+  `server_busy`. Saved, it would wake too busy to answer.
 - **A checkpoint admits one memory plan before it drains** (`checkpoint::admit`, which the host model
   runs too) and pauses only at 0 players online; the gate turn is never held across the guest-paced
   drain, capture or fill. Refused before the pause, the VM is handed back `ready`; failed after it,

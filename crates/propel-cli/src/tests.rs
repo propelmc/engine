@@ -459,7 +459,12 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     let crate::ctx::HostSnapshot::Linux(tf) = tight.probe(crate::ctx::ProbeDepth::Backing) else {
         panic!()
     };
-    assert_eq!(crate::serve::headroom_short(&tf), Some((500, 1088)));
+    assert_eq!(crate::serve::headroom_short(&tf), Some((500, 1024)));
+    let fits = ctx(1024, 2048, true);
+    let crate::ctx::HostSnapshot::Linux(ff) = fits.probe(crate::ctx::ProbeDepth::Backing) else {
+        panic!()
+    };
+    assert_eq!(crate::serve::headroom_short(&ff), None, "one more fits");
     // Not root: refused next anyway.
     let unprivileged = crate::serve::decide(&ctx(500, 2048, false), &args()).unwrap();
     assert!(unprivileged.lock.is_none() && hot.exists());

@@ -1806,6 +1806,36 @@ fn hibernate_streams_its_phases_and_wake_brings_it_back() {
     assert_eq!(r.json()["state"], "asleep");
     assert_eq!(d.run(&["-q", "wake", "smp"]).out, format!("{I1}\n"));
     assert_eq!(d.run(&["-q", "hibernate", "smp"]).out, format!("{I1}\n"));
+    // A wake that had to boot the world says so, and whatever the daemon says is why; one that restored
+    // says nothing of the kind.
+    const BOOTED: &str = "started from its saved world, not from its memory";
+    d.fake.state().cold_boot = Some("its kernel is another".into());
+    let r = d.run(&["wake", "smp"]);
+    assert_eq!(
+        r.out.lines().nth(1).unwrap(),
+        format!("  {BOOTED}: its kernel is another"),
+        "{}",
+        r.out
+    );
+    d.run(&["hibernate", "smp"]);
+    let why = &d.run(&["--json", "wake", "smp"]).json()["cold_boot_reason"];
+    assert_eq!(why, "its kernel is another");
+    d.run(&["hibernate", "smp"]);
+    d.fake.state().cold_boot = None;
+    let r = d.run(&["wake", "smp"]);
+    assert!(r.out.starts_with("✓ smp") && !r.out.contains(BOOTED), "{}", r.out);
+    // A busy server isn't put to sleep: worth another try, and said as such.
+    let busy = propel_core::vm::silent(I1, std::time::Duration::from_secs(10));
+    d.fake.state().fail.insert("hibernate", busy);
+    let r = d.run(&["--json", "hibernate", "smp"]);
+    assert_eq!((r.code, r.error().error.code), (4, ErrorCode::ServerBusy));
+    assert!(
+        r.error().error.message.contains("answer a status ping"),
+        "{}",
+        r.err
+    );
+    d.fake.state().fail.clear();
+    d.run(&["hibernate", "smp"]);
     // Two asleep: wake needs a name.
     d.run(&["spawn", "lp-demo", "--volume", "w2", "--name", "b"]);
     d.run(&["hibernate", "b"]);

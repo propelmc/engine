@@ -38,13 +38,12 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The readiness poll: one SLP attempt per millisecond, each connect given up quickly.
 const SLP_POLL: Duration = Duration::from_millis(1);
 const SLP_CONNECT: Duration = Duration::from_millis(20);
-const SLP_TIMEOUT: Duration = Duration::from_millis(500);
 /// The metadata push's whole exchange (connect included).
 const MDS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The random renewal's whole exchange (connect included): the guest's own limit and a margin.
 const RENEW_TIMEOUT: Duration = propel_proto::control::RENEW_TIMEOUT.saturating_add(Duration::from_secs(1));
-/// How long [`Live::status_json`] gives the server (a loaded one may answer slower).
-pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a server is asked for its status until it is the one waited for.
+const STATUS_POLL: Duration = Duration::from_millis(20);
 /// How often a ready instance's VM is looked at: how late its end is noticed at most, where that
 /// doesn't ring the bell itself (as a stop does, and on a Mac the VM's end).
 const MONITOR: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 250 } else { 50 });
@@ -672,7 +671,7 @@ impl Live {
         let deadline = self.t_stepped + self.ready_timeout;
         loop {
             self.held.vm().check_restoring("before the server answered")?;
-            if slp::ping_with(self.direct, SLP_CONNECT, SLP_TIMEOUT).is_ok() {
+            if slp::ping_with(self.direct, SLP_CONNECT, slp::ANSWER_TIMEOUT).is_ok() {
                 break;
             }
             if Instant::now() >= deadline {
@@ -849,9 +848,45 @@ impl Live {
     }
 
     /// The status JSON the server answers SLP with right now (`None` when it doesn't in
-    /// [`STATUS_TIMEOUT`]): what its wake-on-join gateway serves once it sleeps.
+    /// [`slp::ANSWER_TIMEOUT`]): what its wake-on-join gateway serves once it sleeps.
     pub fn status_json(&self) -> Option<serde_json::Value> {
-        slp::status_json(self.direct, STATUS_TIMEOUT).ok()
+        slp::status_json(self.direct, slp::ANSWER_TIMEOUT).ok()
+    }
+
+    /// [`Live::status_json`], asked for up to `within`: a server whose memory is about to be saved has
+    /// to answer, or it won't after its restore either ([`crate::vm::silent`]).
+    pub fn answer(&self, within: Duration) -> Result<serde_json::Value> {
+        self.status_when(within, |_| true)
+    }
+
+    /// The first status that is `wanted`, or the last one there was after `within`; `server_busy` if
+    /// there was none. A stop and the VM's end cut it short.
+    pub fn status_when(
+        &self,
+        within: Duration,
+        wanted: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<serde_json::Value> {
+        let alive = || {
+            let r = self.held.vm().check("before its memory was saved", &[]);
+            r.map_err(|e| match stop_requested() {
+                true => e,
+                false => relabel(e, guest_crashed),
+            })
+        };
+        let until = Instant::now() + within;
+        let mut last = None;
+        alive()?;
+        loop {
+            match self.status_json() {
+                Some(s) if wanted(&s) => return Ok(s),
+                s => last = s.or(last),
+            }
+            alive()?;
+            if Instant::now() >= until {
+                return last.ok_or_else(|| crate::vm::silent(&self.record.instance.id, within));
+            }
+            std::thread::sleep(STATUS_POLL);
+        }
     }
 
     /// Holds new connections (they wait, unrefused) until `until`.

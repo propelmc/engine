@@ -166,6 +166,10 @@ pub struct SpawnSpec {
     /// serves (instead of the hot file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunks: Option<PathBuf>,
+    /// The UFFD handler serves the hot file in whole 2 MiB blocks, each a huge page of the guest's
+    /// ([`DaemonConfig::huge_blocks`](crate::daemon::supervisor::DaemonConfig::huge_blocks)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub huge_blocks: bool,
     /// A durable instance: the volume's disk, linked as `vol.ext4` in the instance dir before
     /// Firecracker starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,6 +534,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             transferred: None,
             volume: None,
             volume_name: None,
+            cold_boot_reason: None,
             wake: None,
         },
         holder_pid: std::process::id(),
@@ -1084,6 +1089,7 @@ pub(crate) mod testing {
                 transferred: None,
                 volume: None,
                 volume_name: None,
+                cold_boot_reason: None,
                 wake: None,
             },
             holder_pid: 41,

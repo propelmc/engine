@@ -42,6 +42,9 @@ pub(crate) fn facts(arch: Arch) -> HostFacts {
         },
         uffd: UffdFacts::Ok { features: 0x1ff },
         thp: Some("always [madvise] never".into()),
+        thp_size: None,
+        thp_aligned: None,
+        thp_collapse: None,
         dmesg_remote_tlb_flush: None,
         kvm_report_ignored_msrs: None,
     }

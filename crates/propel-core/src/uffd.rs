@@ -12,35 +12,33 @@
 //!
 //! **Faults.** A fault is served as the block around it — the source's
 //! [`PageSource::block_size`](crate::pagesource::PageSource::block_size), aligned in the memory
-//! file and clipped to its region: [`BLOCK`] (64 KiB, the granularity proven in [CF]) for a
-//! mapped hot file, a whole 2 MiB chunk for the disk and remote tiers, which verify and
-//! decompress a chunk at a time anyway (served at 64 KiB, a wake decompressed each chunk ~10
-//! times). Within a block, each run of all-zero [`BLOCK`]s is one `UFFDIO_ZEROPAGE` and each
-//! run of data one `UFFDIO_COPY`, unless the block becomes a huge page (below). A
-//! block once served is remembered: a later fault in it (queued before the copy woke its
+//! file and clipped to its region: [`BLOCK`] (64 KiB, the granularity proven in [CF]) for a mapped
+//! hot file ([`HUGE`] where small pages are slow: `BackingInput::huge_blocks`), a whole 2 MiB chunk for the
+//! disk and remote tiers, which verify and decompress a chunk at a time anyway (served at 64 KiB, a
+//! wake decompressed each chunk ~10 times). Within a block, each run of all-zero [`BLOCK`]s is one
+//! `UFFDIO_ZEROPAGE` and each run of data one `UFFDIO_COPY`, unless the block becomes a huge page
+//! (below). A block once served is remembered: a later fault in it (queued before the copy woke its
 //! thread) is served as its one page, so a 2 MiB block never costs 512 `EEXIST`s. The kernel's
-//! answers: a full copy wakes the range; a partial one (a page already present) returns the
-//! bytes done, and the rest is resumed after skipping (and waking) the present page; `EAGAIN`
-//! with nothing done means the address space is changing (a pending `UFFD_EVENT_REMOVE`, which
-//! only a balloon causes), so the fault is retried after the queue is drained, its block from
-//! the start (one `EEXIST` per page the first attempt placed); `ESRCH` means Firecracker's memory is gone
+//! answers: a full copy wakes the range; a partial one (a page already present) returns the bytes
+//! done, and the rest is resumed after skipping (and waking) the present page; `EAGAIN` with
+//! nothing done means the address space is changing (a pending `UFFD_EVENT_REMOVE`, which only a
+//! balloon causes), so the fault is retried after the queue is drained, its block from the start
+//! (one `EEXIST` per page the first attempt placed); `ESRCH` means Firecracker's memory is gone
 //! (the VM exited).
 //!
-//! **Huge pages.** A whole 2 MiB chunk becomes one huge page before the guest sees it: it is
-//! copied as one run of data, zeros included, without waking anyone (`DONTWAKE`), collapsed with
-//! `process_madvise(MADV_COLLAPSE)` through Firecracker's pidfd, and only then woken. Left on
-//! 4 KiB pages, a woken server is correct but, where KVM itself is nested, can be unusably slow:
+//! **Huge pages.** A whole 2 MiB chunk becomes one huge page before the guest sees it: it is copied
+//! as one run of data, zeros included, without waking anyone (`DONTWAKE`), collapsed
+//! (`crate::thp::Huge`, Linux only, which also says where that can't be), and only then woken. Left
+//! on 4 KiB pages, a woken server is correct but, where KVM itself is nested, can be unusably slow:
 //! each first touch of a page is a second-level page-table write, which the outer hypervisor may
 //! trap (0.3–0.5 ms each measured on one such host). The JVM's full GC before a hibernate touches
 //! hundreds of thousands, so it outlasted its 30 s, and the snapshot taken anyway woke up too busy
 //! to answer. In memory registered with userfaultfd the kernel collapses neither a hole nor its
 //! shared zero page, hence the zeros as data: a touched all-zero chunk costs its 2 MiB, which the
-//! instance's reservation already holds. A chunk stays on 4 KiB pages when no huge page is free;
-//! after a few such in a row, or 250 ms lost to them, no more are tried, because the kernel first
-//! looks for memory to free or move, and the guest waits. All stay on them where the daemon can't
-//! give the advice (before Linux 6.1, without `CAP_SYS_NICE`, where a huge page isn't 2 MiB) or
-//! Firecracker's memory isn't 2 MiB aligned. The advice also holds where an administrator turned
-//! transparent huge pages off. The 64 KiB blocks of a mapped hot file are never collapsed.
+//! instance's reservation already holds. A chunk for which the kernel has no huge page at that
+//! moment is handed over on 4 KiB pages and tried again while the guest runs, until its memory is
+//! about to be written down (`crate::thp::Handover`), and so are all others once such attempts have
+//! kept the guest waiting for 250 ms. 64 KiB blocks are never collapsed.
 //!
 //! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a
 //! pipe wakes its `poll`), closing the uffd and the socket. A fatal error is recorded for the

@@ -8,8 +8,11 @@
 //! with `trybuild` compile-fail cases; a source grep keeps Firecracker's in-place resume state
 //! string out of the codebase.
 
-use crate::Result;
+use crate::error::duration_ms;
 use crate::mc::slp::SlpResult;
+use crate::vsock::Control;
+use crate::{PropelError, Result};
+use propel_proto::control::PrepResult;
 use propel_proto::guest::LaunchEgress;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,67 @@ pub fn prep(backend: propel_proto::api::BackendId) -> propel_proto::control::Op 
         gc: true,
         drop_caches: true,
         tidy: backend == propel_proto::api::BackendId::Hvf,
+    }
+}
+
+/// Has the guest of the live instance `id`, over its `control`, do its [`prep`] before its memory is
+/// saved, for up to `within`: the one rule for every snapshot of a server that is in use (a build's own
+/// server has to do it, or the build fails).
+///
+/// `server_busy` when it takes longer: that server is in the middle of something, or its host so slow
+/// that a collection takes minutes. Saved like that it would come back just as busy, and be given up
+/// before it answers. It runs on, collection and all, and its caller tries again later. Any other failure
+/// only leaves more to save, and is logged.
+pub fn settle(
+    id: &str,
+    control: &mut Control,
+    backend: propel_proto::api::BackendId,
+    within: Duration,
+) -> Result<()> {
+    let stop: &dyn Fn() -> bool = &crate::boot::stop_requested;
+    match control.call_unless::<PrepResult>(prep(backend), within, Some(stop)) {
+        Ok(_) => Ok(()),
+        Err(PropelError::Timeout { .. }) => Err(PropelError::ServerBusy {
+            id: id.to_owned(),
+            what: "finish its garbage collection".into(),
+            after_ms: duration_ms(within),
+        }),
+        Err(e) if stop() => Err(e),
+        Err(e) => {
+            crate::logln!("propel-engine serve: {id}: prep: {e}");
+            Ok(())
+        }
+    }
+}
+
+/// How long [`drop_caches`] may take.
+const DROP_CACHES: Duration = Duration::from_secs(5);
+
+/// Has the guest behind `control`, settled before, drop what saving its world has brought back into its
+/// page cache. It only makes the snapshot smaller, so any failure but a stop is logged.
+pub fn drop_caches(id: &str, control: &mut Control) -> Result<()> {
+    let op = propel_proto::control::Op::Prep {
+        gc: false,
+        drop_caches: true,
+        tidy: false,
+    };
+    let stop: &dyn Fn() -> bool = &crate::boot::stop_requested;
+    match control.call_unless::<PrepResult>(op, DROP_CACHES, Some(stop)) {
+        Err(e) if stop() => Err(e),
+        Err(e) => {
+            crate::logln!("propel-engine serve: {id}: dropping its page cache: {e}");
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// `server_busy` of an instance whose server gave no answer to a status ping for `within`.
+pub fn silent(id: &str, within: Duration) -> PropelError {
+    PropelError::ServerBusy {
+        id: id.to_owned(),
+        what: "answer a status ping".into(),
+        after_ms: duration_ms(within),
     }
 }
 
@@ -260,4 +324,88 @@ pub trait Hypervisor {
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
     /// kills the VM and fails the bake. The image is left for the caller to fsck.
     fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport>;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    /// `f` with a guest that answers its one request with `reply` (nothing: never).
+    fn asked(reply: &'static str, f: impl FnOnce(&mut Control) -> Result<()>) -> Result<()> {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let answers = std::thread::spawn(move || {
+            let mut asked = String::new();
+            BufReader::new(&guest).read_line(&mut asked).unwrap();
+            assert!(asked.contains("prep"), "{asked}");
+            (&guest).write_all(reply.as_bytes()).unwrap();
+            guest
+        });
+        let mut c = Control::on(host).unwrap();
+        let r = f(&mut c);
+        drop(answers.join().unwrap());
+        r
+    }
+
+    fn settled(reply: &'static str, within: Duration) -> Result<()> {
+        asked(reply, |c| settle("ins_1", c, MICROVMS, within))
+    }
+
+    #[test]
+    fn a_page_cache_that_stays_refuses_nothing() {
+        const FAILED: &str =
+            "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"timeout\",\"message\":\"a slow disk\"}}\n";
+        asked(FAILED, |c| drop_caches("ins_1", c)).unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let r = crate::boot::with_cancel(stop, || asked("", |c| drop_caches("ins_1", c)));
+        assert!(r.unwrap_err().to_string().contains("stopped (cancelled) during"));
+    }
+
+    #[test]
+    fn only_a_server_that_isnt_done_in_time_is_busy() {
+        let s = Duration::from_secs(10);
+        settled(
+            "{\"id\":1,\"ok\":true,\"result\":{\"gc_ms\":300,\"drop_ms\":9}}\n",
+            s,
+        )
+        .unwrap();
+        // It costs a larger snapshot, no more.
+        settled(
+            "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"jcmd exited 1\"}}\n",
+            s,
+        )
+        .unwrap();
+        // The guest's own limit, and the host's.
+        let guests = settled(
+            "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"timeout\",\"message\":\"no exit after 120000 ms\"}}\n",
+            s,
+        );
+        let hosts = settled("", Duration::from_millis(50));
+        for (e, after_ms) in [(guests, 10_000), (hosts, 50)] {
+            let want = PropelError::ServerBusy {
+                id: "ins_1".into(),
+                what: "finish its garbage collection".into(),
+                after_ms,
+            };
+            assert_eq!(e.unwrap_err(), want);
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                stop.store(true, Ordering::SeqCst);
+            });
+            crate::boot::with_cancel(stop.clone(), || settled("", Duration::from_secs(60)))
+        });
+        assert!(r.unwrap_err().to_string().contains("stopped (cancelled) during"));
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
 }

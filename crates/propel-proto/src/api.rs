@@ -1334,7 +1334,8 @@ pub struct Timings {
     /// `hibernate`: the guest's `flush` (plugin save + `sync`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush: Option<f64>,
-    /// `hibernate`: the guest's `prep` (GC + drop caches).
+    /// `hibernate`: the guest's `prep` (GC + drop caches) while the instance is still `ready`, and the
+    /// caches dropped once more after the flush.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prep: Option<f64>,
     /// `hibernate`: pause → snapshot written → VM killed.
@@ -1469,6 +1470,10 @@ pub struct Instance {
     /// The volume's name, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_name: Option<String>,
+    /// Volume-backed: why its VM booted the world on the volume rather than restore the server's saved
+    /// memory. Absent when that was restored, on the volume's first start, and without a VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_boot_reason: Option<String>,
     /// Volume-backed: the wake-on-join gateway (its policy, its counters, and the address it
     /// answers on while the instance has no VM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1615,9 +1620,10 @@ impl Default for HibernateRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HibernatePhase {
+    Prep,
+    /// Only when players are kicked.
     Drain,
     Flush,
-    Prep,
     Pause,
     Snapshot,
     Compress,
@@ -1628,9 +1634,9 @@ pub enum HibernatePhase {
 
 impl HibernatePhase {
     pub const ALL: [HibernatePhase; 8] = [
+        HibernatePhase::Prep,
         HibernatePhase::Drain,
         HibernatePhase::Flush,
-        HibernatePhase::Prep,
         HibernatePhase::Pause,
         HibernatePhase::Snapshot,
         HibernatePhase::Compress,
@@ -1640,9 +1646,9 @@ impl HibernatePhase {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            HibernatePhase::Prep => "prep",
             HibernatePhase::Drain => "drain",
             HibernatePhase::Flush => "flush",
-            HibernatePhase::Prep => "prep",
             HibernatePhase::Pause => "pause",
             HibernatePhase::Snapshot => "snapshot",
             HibernatePhase::Compress => "compress",

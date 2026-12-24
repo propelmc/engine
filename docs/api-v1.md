@@ -373,9 +373,10 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
 | `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
 | `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
+| `server_busy` | 503 `*` | 4 `*` | yes | `{instance, what, after_ms, retry_after_s}`: before its memory was to be saved (a hibernate or a checkpoint), the instance's server didn't do `what` within `after_ms`: `finish its garbage collection` (a checkpoint asks for one only with `prep`) or `answer a status ping`. It is in the middle of something and would come back too busy to answer, so nothing was saved: it runs on as it was |
 
 Every 503 (`daemon_unreachable`, `capacity_exhausted`, `infra_kvm_entry_failed`,
-`download_failed`, `remote_fetch_failed`, `remote_store_failed`) carries `Retry-After`. Exit code 0 means success. The exit codes 1–10 are all
+`download_failed`, `remote_fetch_failed`, `remote_store_failed`, `server_busy`) carries `Retry-After`. Exit code 0 means success. The exit codes 1–10 are all
 used.
 
 Notes on where codes come from:
@@ -705,13 +706,13 @@ world and snapshot in it**: show it with those words, and never run it unasked.
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock)), `503 capacity_exhausted`, `500 restore_failed` |
-| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy`, `500 restore_failed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true`, `?force=true` | `200` `{"id","state":"gone"}` | `404`, `500 flush_failed` (a world it could not save; still running) |
-| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players; the [store](#the-store-lock)) / `snapshot_stale`, `500 flush_failed` |
+| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players; the [store](#the-store-lock)) / `snapshot_stale`, `503 server_busy` / `capacity_exhausted`, `500 flush_failed` |
 | `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted` / `remote_fetch_failed` / `remote_store_failed`, `500 boot_failed` |
 | `PUT /v1/instances/{id}/wake` | [WakePolicy](#wake-on-join) | `200` Instance | `400` (a bad policy), `404`, `409 durable_ineligible` (an instance without a volume) |
 | `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` / `durable_ineligible` (a checkpoint, a Folia or Velocity server) / `in_use` ([store](#the-store-lock)) |
@@ -1465,7 +1466,7 @@ is the volume; hibernate it instead).
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds each wait of its own: for capacity, for the players to leave, then for the successor's and each fork's SLP. Not writing the memory out, which takes as long as [its plan](#a-checkpoints-memory) does |
-| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink |
+| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink. A server that doesn't finish it in 158 s is `503 server_busy`, before anyone is touched |
 | `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a capacity turn ahead of the queue (what the
@@ -1480,8 +1481,8 @@ and drained exactly like a [zero-kick reset](#post-v1instancesidreset): new conn
 (with nobody to transfer too), `minecraft:transfer` sent to each 1.20.5+ player (`transfer` on
 Fabric and a vanilla jar; a Velocity proxy transfers nobody: its players are kicked), ≤ 500 ms for
 them to leave. Once the server lists
-nobody online (≤ 5 s; otherwise `409 in_use` and the instance is left `ready`, its held
-reconnects let back in), the guest is paused, snapshotted and killed — never resumed. The hot
+nobody online (≤ 5 s; otherwise `409 in_use`, or `503 server_busy` when it doesn't answer at all,
+and the instance is left `ready`, its held reconnects let back in), the guest is paused, snapshotted and killed — never resumed. The hot
 tier is filled, the manifest committed, and the successor restored from the new snapshot into the
 same slot and ports; the held reconnects are spliced into it. The forks come next, and only then
 does the snapshot's disk tier start being written in the background (as for a build) — or at
@@ -1752,14 +1753,16 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 
 | field | type | default | |
 |---|---|---|---|
-| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use` (players only the server lists get up to 3 s to leave its list first: one who just left), and so does a server whose status doesn't answer or lists no count (nobody can say); the server is asked once more after new connections are held, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
-| `timeout_ms` | integer | `120000` | the client's budget; the daemon finishes a started hibernate even when the client leaves |
+| `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use` (players only the server lists get up to 3 s to leave its list first: one who just left), and so does a status that lists no count (nobody can say). They are counted first and again after `prep`, and the server's own count once new connections are held and right before `pause`, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: after `prep`, `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
+| `timeout_ms` | integer | `120000` | the client's budget: what `prep` gets of it (at least 30 s, at most 158 s) and, after that, how long new connections wait (at least 30 s); the daemon finishes a started hibernate even when the client leaves |
 | `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
 
-**Phases**, in order: `drain` (only with players to kick), `flush` (the guest saves every world
+**Phases**, in order: `prep` (GC and dropped caches; a server too busy to finish it in time stays up,
+`503 server_busy`), `drain` (only with players to kick), `flush` (new connections wait from here, and
+the state is `hibernating`; the guest saves every world
 — the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
-`list` as a best-effort tick barrier on Fabric (≤ 2 s; its lapse doesn't fail the flush) — then `syncfs`es the volume; `flush_failed` leaves the instance `ready`),
-`prep` (GC and dropped caches, best effort), `pause`, `snapshot` (the VM state and memory are
+`list` as a best-effort tick barrier on Fabric (≤ 2 s; its lapse doesn't fail the flush) — then `syncfs`es the volume
+and drops its caches once more; `flush_failed` leaves the instance `ready`), `pause`, `snapshot` (the VM state and memory are
 written, then the VM is killed: never resumed in place; short of RAM for the memory, idle hot tiers
 evicted included, it is written to the store's disk like a [checkpoint's](#a-checkpoints-memory),
 which takes seconds longer and as much free space again for `compress`; the phase's `msg` and
@@ -1768,12 +1771,25 @@ which takes seconds longer and as much free space again for `compress`; the phas
 then `volume.json`, then the instance's record), and `push` (only with `push` or
 `--remote-push-hibernate`: the background upload is queued). The snapshot has `lifecycle: "durable"`,
 `fingerprint.disk_mode: "durable-volume"` and the volume's `disk_generation`; the previous one is
-removed once this one is committed. A failure before `pause` (the flush, a [store](#the-store-lock) a `prune` holds
-for longer than 30 s or the budget, neither RAM nor disk for the memory) leaves the instance `ready`; one after it leaves the instance
-`stopped`: its volume is intact and the next `wake` cold-boots it.
+removed once this one is committed.
+
+A server that doesn't answer a status ping for 10 s, at any point before `pause`, is
+`server_busy` too: what is saved while a server is in the middle of something wakes up just as busy and
+can't answer in time, and the wake would have to boot the world instead. Try again later, or `kill` it:
+that saves its world alone. The collection it was asked for goes on meanwhile; one of more than a minute
+is more than Paper's own watchdog allows, which saves the world and stops the server.
+
+`prep` takes most of the time, and almost all refusals come by its end (a busy server, a
+[store](#the-store-lock) a `prune` holds for longer than 30 s or the budget, neither RAM nor disk for
+the memory): until then the instance is `ready`, its players play on and others can join, and nobody is
+kicked. From `flush` to `pause` it is a few seconds. A failure before `pause` leaves the instance
+`ready`; one after it leaves the instance `stopped`: its volume is intact and the next `wake`
+cold-boots it. A `kill` (or the daemon's stop) before `pause` calls the hibernate off, which then fails
+with `409 durable_ineligible`, and saves the world as always. So does a [wake](#post-v1instancesidwake),
+which keeps the instance up: the hibernate fails with `409 in_use`.
 
 **Response:** `200` and the Instance, `state: "asleep"`, `ports: []`, `snapshot` the new hibernate
-snapshot, `timings_ms` with `flush`, `prep`, `snapshot`, `compress`, `commit` and `hibernate` (the
+snapshot, `timings_ms` with `prep` (the caches dropped after the flush included), `flush`, `snapshot`, `compress`, `commit` and `hibernate` (the
 whole call), and `drain` (the kick and its wait) when it kicked players. With `Accept: application/x-ndjson`, the phases stream as
 `{"event":"progress","phase":"flush"}` lines, then `{"event":"result","instance":{…}}` or
 `{"event":"error","error":{…}}`.
@@ -1782,7 +1798,8 @@ whole call), and `drain` (the kick and its wait) when it kicked players. With `A
 
 Brings an `asleep` or `stopped` instance back under the same id: on its previous slot (and host
 ports) while that is its [wake-on-join](#wake-on-join) gateway, on any free slot otherwise. Concurrent wakes of one instance share one restore and answer the same Instance; a
-wake of a `ready` instance returns it.
+wake of a `ready` instance returns it, and calls off a hibernate that hasn't come to its `pause` yet: whoever
+wakes it finds it up, whatever was asked before.
 
 **Request (`WakeRequest`, strict; an empty body is fine):**
 
@@ -1797,7 +1814,8 @@ is **restored** from it, its memory paged in on demand from the disk tier throug
 (`memory_backing: "uffd-4k"`, `timings_ms.step` present). Otherwise (`stopped`, the snapshot
 removed, stale or ineligible here) it **cold-boots** from the volume (`memory_backing: "file-4k"`,
 no `step`): the world is the one the last flush saved. A restore that fails falls back to a cold
-boot. A wake refused before its VM was forked (no capacity, a daemon shutting down) changes
+boot. Every cold boot says so in the answer: `cold_boot_reason` is why the saved memory wasn't used, and is
+absent after a restore. A wake refused before its VM was forked (no capacity, a daemon shutting down) changes
 nothing: an `asleep` instance stays `asleep`, its snapshot still committed. A hibernate snapshot is
 never restored onto a volume that moved on: spawning it directly is `409 snapshot_stale` on
 `fingerprint.disk_generation`.
@@ -1987,6 +2005,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `uffd` | object, optional | present with the `uffd-4k` backing |
 | `volume` | string, optional | the attached volume's id |
 | `volume_name` | string, optional | that volume's name |
+| `cold_boot_reason` | string, optional | volume-backed: why its VM booted the world on the volume rather than restore the server's saved memory (`hibernate snapshot snp_… is not eligible (fingerprint.host_kernel.release)`, `the restore failed: …`, `the instance stopped without a hibernate snapshot`): the world is the one last saved, whatever else the server had in memory is gone. For people. Absent when the memory was restored, on the volume's first start and while there is no VM |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; a Velocity proxy transfers nobody); a player who didn't follow it was cut at the drain timeout |
 | `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once, since the daemon started or the instance last took its slot (letting it go — `on_join: false`, past `--max-asleep` — zeroes them); `gateway` is the address the gateway answers on while the instance has no VM |
 
@@ -2009,7 +2028,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `killing` | a kill or a daemon shutdown is releasing it | yes |
 | `failed` | never became ready (restore failed, or no SLP answer within `timeout_ms`); `error` says why | only with `?all=true` |
 | `crashed` | was ready, then its VM exited or its UFFD handler failed; `error` carries the logs' tails. A server whose JVM exits without the host asking (a crash, an out-of-memory kill, an operator's `/stop`) powers its VM off, so it ends here too, the server's last lines in the tail | only with `?all=true` |
-| `hibernating` | volume-backed: a `hibernate` is saving it | yes |
+| `hibernating` | volume-backed: a `hibernate` is saving it (still `ready` during its `prep`) | yes |
 | `asleep` | volume-backed: hibernated; no VM, slot or RAM; `wake` restores it | yes |
 | `waking` | volume-backed: a `wake` is restoring or cold-booting it | yes |
 | `stopped` | volume-backed: its VM ended without a hibernate (crash, its server's JVM exiting, daemon restart, a failed hibernate, its snapshot removed); `wake` cold-boots it from the volume | yes |
@@ -2077,7 +2096,7 @@ All values are milliseconds (floats). A field is absent when its step didn't run
 | `slp` | from the end of the clock step until the server answers an SLP on the `direct` address and `renew` and the metadata push are done |
 | `load_to_slp` | the same from sending `PUT /snapshot/load`. This is the warm-restore acceptance metric |
 | `api_to_ready` | from the daemon receiving the spawn (or reset) request to ready, measured on `CLOCK_MONOTONIC`. It covers planning, queueing, `admit`, the restore and `slp` (and a zero-kick reset's `drain`) |
-| `flush`, `prep`, `snapshot`, `compress`, `commit` | a `hibernate`'s phases |
+| `prep`, `flush`, `snapshot`, `compress`, `commit` | a `hibernate`'s phases |
 | `hibernate` | the whole `hibernate` call |
 | `drain` | a zero-kick reset's or a kicking `hibernate`'s response only. For a reset: from holding the slot's new connections, through sending the console lines (≤ 500 ms), to the last transferred player gone (≤ 500 ms more; their disconnects end it early) |
 
@@ -2104,8 +2123,8 @@ counters, refreshed while the instance runs.
 | `demand_faults` | page-fault events served |
 | `bytes_copied` | bytes served with `UFFDIO_COPY` |
 | `zero_blocks` | 64 KiB blocks served with `UFFDIO_ZEROPAGE`: all-zero in the snapshot, and in no chunk that was to become a huge page (one is copied whole) |
-| `huge_chunks` | optional: 2 MiB chunks of a woken server's memory served as one huge page |
-| `small_chunks` | optional: those that were to be and stayed on 4 KiB pages, because no huge page was free. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
+| `huge_chunks` | optional: 2 MiB chunks of memory that are one huge page: a woken server's, and any instance's where KVM is nested under something other than Hyper-V |
+| `small_chunks` | optional: those that were to be and are on 4 KiB pages so far, because no huge page was free; they are tried again while the guest runs, for 5 minutes. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
 | `eexist` | faults whose block was already (partly) present |
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |
@@ -2277,7 +2296,7 @@ matched.
 | `api` | integer | `1` |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the [backend](#backends) every VM runs on, decided at startup. Open vocabulary |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
-| `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup |
+| `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |

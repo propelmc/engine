@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
 const HEALTH_EVERY: Duration = Duration::from_secs(1);
-const SLP_TIMEOUT: Duration = Duration::from_millis(500);
 /// How often the control channel is retried while the guest's listener comes up.
 const CONTROL_RETRY: Duration = Duration::from_millis(20);
 /// One control request during boot; a timeout is retried at the next poll.
@@ -269,7 +268,7 @@ impl Instance {
         wait.run(&mut control, vm, t_start, deadline)?;
         if wait.slp.is_none() && spec.mode == GuestMode::Run {
             // Ready by log line: one best-effort ping for the protocol number.
-            wait.slp = slp::ping(direct, SLP_TIMEOUT).ok();
+            wait.slp = slp::ping(direct, slp::ANSWER_TIMEOUT).ok();
         }
         let ready = t_fork.elapsed();
 
@@ -593,7 +592,7 @@ impl ReadyWait {
                 && self.log.is_none()
                 && self.done_at.is_some()
                 && self.slp_at.is_none()
-                && let Ok(s) = slp::ping(self.direct, SLP_TIMEOUT)
+                && let Ok(s) = slp::ping(self.direct, slp::ANSWER_TIMEOUT)
             {
                 self.slp_at = Some(t_start.elapsed());
                 self.slp = Some(s);

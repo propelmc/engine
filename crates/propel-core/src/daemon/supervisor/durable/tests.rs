@@ -122,8 +122,69 @@ fn concurrent_waiters_share_one_report() {
     *guard(&ctl.job) = Some(Job {
         req: HibernateRequest::default(),
         events: tx,
+        off: Arc::default(),
     });
     assert!(ctl.pending());
+}
+
+/// A kill or a wake calls a hibernate off as long as its VM runs; from the pause on it leaves it be.
+#[test]
+fn a_hibernate_is_called_off_only_before_its_pause() {
+    let (tx, _rx) = mpsc::channel();
+    let ctl = Ctl::new("vol_x".into(), tx);
+    assert!(
+        ctl.call_off(Later::Kill) && ctl.call_off(Later::Wake),
+        "none runs"
+    );
+    let begin = || {
+        let off = Arc::new(AtomicBool::new(false));
+        *guard(&ctl.hibernate) = Hibernate::Running {
+            off: off.clone(),
+            by: None,
+        };
+        off
+    };
+    use propel_proto::ErrorCode::{DurableIneligible, InUse, ServerBusy};
+    // Whoever called it off is in its answer, a kill before a wake.
+    for (later, says) in [
+        (&[Later::Wake][..], InUse),
+        (&[Later::Kill], DurableIneligible),
+        (&[Later::Wake, Later::Kill], DurableIneligible),
+        (&[Later::Kill, Later::Wake], DurableIneligible),
+    ] {
+        let off = begin();
+        for l in later {
+            assert!(ctl.call_off(*l) && off.load(Ordering::SeqCst), "its VM runs");
+        }
+        let e = with_cancel(off, || ctl.pausing().unwrap_err());
+        assert!(e.to_string().contains("before the pause"), "{e}");
+        assert_eq!(ctl.hibernate_ended("ins_x", e).code(), says, "{later:?}");
+        assert!(
+            matches!(*guard(&ctl.hibernate), Hibernate::None),
+            "another may come"
+        );
+    }
+    // Refused by itself, it says why.
+    begin();
+    let busy = PropelError::ServerBusy {
+        id: "ins_x".into(),
+        what: "answer".into(),
+        after_ms: 1,
+    };
+    assert_eq!(ctl.hibernate_ended("ins_x", busy).code(), ServerBusy);
+    let off = begin();
+    with_cancel(off.clone(), || ctl.pausing().unwrap());
+    for l in [Later::Kill, Later::Wake] {
+        assert!(!ctl.call_off(l) && !off.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn a_panic_in_an_instances_thread_is_an_error() {
+    assert_eq!(caught("ins_x", || 1).unwrap(), 1);
+    let e = caught("ins_x", || -> u8 { panic!("a test's panic") }).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Internal);
+    assert!(e.to_string().contains("ins_x's thread panicked"), "{e}");
 }
 
 #[test]
@@ -139,6 +200,17 @@ fn a_stopped_record_drops_its_vm_and_keeps_the_error() {
     );
     assert_eq!(stopped(r, None).instance.error, None);
     assert_eq!(state_str(InstanceState::Asleep), "asleep");
+}
+
+#[test]
+fn a_cold_boot_says_why_unless_nothing_ran_on_the_volume_yet() {
+    let cold = WakePath::ColdBoot("the restore failed".into());
+    assert_eq!(cold_boot_reason(&cold, 3).as_deref(), Some("the restore failed"));
+    assert_eq!(cold_boot_reason(&cold, 0), None);
+    let template = record(1, InstanceState::Ready, Some("vol_x"));
+    let mut r = template.clone();
+    r.instance.cold_boot_reason = cold_boot_reason(&cold, 3);
+    assert_eq!(stopped(r, None).instance.cold_boot_reason, None, "no VM, no boot");
 }
 
 #[test]

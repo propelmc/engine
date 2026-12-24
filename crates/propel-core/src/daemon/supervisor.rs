@@ -132,6 +132,9 @@ pub struct DaemonConfig {
     /// userfaultfd works here: a durable wake restores straight from its snapshot's chunks
     /// (without it, wakes cold-boot the volume).
     pub uffd: bool,
+    /// A restore through userfaultfd gets its memory in whole 2 MiB blocks, for the guest to have huge
+    /// pages ([`BackingInput::huge_blocks`](crate::backing::BackingInput::huge_blocks)).
+    pub huge_blocks: bool,
     /// The object store (`--remote-url`): push, pull, lazy remote restores, leases, remote GC.
     pub remote: Option<Arc<super::remote::Remote>>,
     /// Pre-warm the snapshot last restored from at start, when it fits (`--no-prewarm` off).
@@ -1502,6 +1505,7 @@ impl Inner {
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
             chunks: None,
+            huge_blocks: self.cfg.huge_blocks,
             drives: instance::drives(&m.artifacts, false),
             volume_disk: None,
             keep_slot: false,

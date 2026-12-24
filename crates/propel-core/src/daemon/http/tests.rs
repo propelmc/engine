@@ -1070,7 +1070,7 @@ async fn hibernate_streams_its_phases_and_wake_brings_the_instance_back() {
     assert_eq!(
         phases,
         [
-            "drain", "flush", "prep", "pause", "snapshot", "compress", "commit"
+            "prep", "drain", "flush", "pause", "snapshot", "compress", "commit"
         ]
     );
     let last = lines.last().unwrap();

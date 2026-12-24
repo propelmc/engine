@@ -258,6 +258,8 @@ pub struct Plan {
     pub decision: BackingDecision,
     /// userfaultfd works here: durable wakes page their memory from the disk tier's chunks.
     pub uffd: bool,
+    /// [`DaemonConfig::huge_blocks`](propel_core::daemon::supervisor::DaemonConfig::huge_blocks).
+    pub huge_blocks: bool,
     pub summary: HostSummary,
     pub assets: propel_core::assets::installed::InstalledAssets,
     pub listen: propel_core::daemon::listen::ListenConfig,
@@ -297,11 +299,12 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
             ),
         });
     };
-    let uffd = backend == BackendId::Firecracker
-        && BackingInput::from_facts(&facts, &probe::classify(&facts)).uffd != backing::UffdUse::Unavailable;
+    let input = BackingInput::from_facts(&facts, &probe::classify(&facts));
+    let uffd = backend == BackendId::Firecracker && input.uffd != backing::UffdUse::Unavailable;
     Ok(Plan {
         backend,
         uffd,
+        huge_blocks: uffd && input.huge_blocks(),
         assets: crate::snapshots::installed_assets_for(ctx, backend)?,
         summary: summary(&facts),
         listen: listen_config(ctx, a, propel_core::daemon::listen::propel_gid())?,
@@ -337,6 +340,7 @@ fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: 
             warnings: Vec::new(),
         },
         uffd: false,
+        huge_blocks: false,
         summary: HostSummary {
             arch: std::env::consts::ARCH.to_owned(),
             env: propel_proto::api::EnvClass::BareMetal,
@@ -454,6 +458,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         build_id: env!("PROPEL_BUILD_ID_RESOLVED").to_owned(),
         cgroup: cfg!(target_os = "linux"),
         uffd: p.uffd,
+        huge_blocks: p.huge_blocks,
         remote,
         prewarm: !a.no_prewarm,
     };

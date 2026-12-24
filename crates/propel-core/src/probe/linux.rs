@@ -7,6 +7,7 @@ use crate::hugepool::Defragment;
 use crate::uffd::{UFFD_API, UFFDIO_API};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default)]
 pub struct CollectOptions {
@@ -34,6 +35,25 @@ fn read_u64(p: impl AsRef<Path>) -> Option<u64> {
     read_trim(p)?.parse().ok()
 }
 
+/// This host's class, as [`classify`] finds it. Worked out once.
+pub fn env() -> EnvClass {
+    static KNOWN: OnceLock<EnvClass> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        let class = match Arch::host() {
+            Some(Arch::Aarch64) => classify_arm(detect_virt().as_deref(), &dmi()),
+            _ => classify_x86(cpuid().as_ref(), &dmi()),
+        };
+        class.env
+    })
+}
+
+fn dmi() -> DmiFacts {
+    DmiFacts {
+        sys_vendor: read_trim("/sys/class/dmi/id/sys_vendor").filter(|s| !s.is_empty()),
+        product_name: read_trim("/sys/class/dmi/id/product_name").filter(|s| !s.is_empty()),
+    }
+}
+
 pub fn collect(opts: CollectOptions) -> HostFacts {
     let crate::manifest::HostKernel {
         release: kernel_release,
@@ -52,10 +72,7 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         is_root,
         kvm: kvm(arch),
         cpuid: cpuid(),
-        dmi: DmiFacts {
-            sys_vendor: read_trim("/sys/class/dmi/id/sys_vendor").filter(|s| !s.is_empty()),
-            product_name: read_trim("/sys/class/dmi/id/product_name").filter(|s| !s.is_empty()),
-        },
+        dmi: dmi(),
         detect_virt: detect_virt(),
         hugetlb: hugetlb(
             is_root,
@@ -64,6 +81,9 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         ),
         uffd: uffd(),
         thp: read_trim("/sys/kernel/mm/transparent_hugepage/enabled"),
+        thp_size: crate::thp::size(),
+        thp_aligned: crate::thp::aligns(),
+        thp_collapse: crate::thp::collapses(),
         dmesg_remote_tlb_flush,
         kvm_report_ignored_msrs: kvm_report_ignored_msrs(),
     }
@@ -471,6 +491,6 @@ mod tests {
             assert!(f.cpuid.is_some());
         }
         // Classification never panics on real facts.
-        let _ = classify(&f);
+        assert_eq!(classify(&f).env, env());
     }
 }

@@ -266,11 +266,12 @@ fn real_probe(depth: ProbeDepth, run_dir: &Path) -> HostSnapshot {
     use propel_core::probe::{CollectOptions, collect};
     let trial = match depth {
         ProbeDepth::Quick => 0,
-        ProbeDepth::Backing | ProbeDepth::Full => propel_core::backing::min_pool_pages(),
+        ProbeDepth::Backing | ProbeDepth::Full => propel_core::backing::trial_pool_pages(),
     };
     HostSnapshot::Linux(Box::new(collect(CollectOptions {
         hugepage_trial_pages: trial,
-        hugepage_floor_pages: propel_core::backing::instance_pool_pages(),
+        hugepage_floor_pages: propel_core::backing::instance_pool_pages()
+            + propel_core::backing::POOL_SLACK_PAGES,
         run_dir: Some(run_dir.to_path_buf()),
         dmesg: depth == ProbeDepth::Full,
     })))

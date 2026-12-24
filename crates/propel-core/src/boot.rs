@@ -352,39 +352,39 @@ pub fn install_stop_signals() {
 }
 
 thread_local! {
-    /// The cancel flag of the operation this thread runs ([`with_cancel`]): a daemon build whose
-    /// client went away, or an instance being killed.
-    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
-        const { std::cell::RefCell::new(None) };
+    /// The cancel flags of the operations this thread runs, one within the other ([`with_cancel`]): a
+    /// daemon build whose client went away, an instance being killed, its hibernate called off.
+    static CANCEL: std::cell::RefCell<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` with `flag` as this thread's cancel flag: every [`stop_checkpoint`] (and every
-/// [`stop_requested`] poll) in it fails once the flag is set, as it would on SIGTERM. Nested
-/// calls restore the outer flag.
+/// [`stop_requested`] poll) in it fails once the flag is set, as it would on SIGTERM, or once that of
+/// an operation around it is.
 pub fn with_cancel<T>(flag: std::sync::Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
-    impl Drop for Restore {
+    struct Pop;
+    impl Drop for Pop {
         fn drop(&mut self) {
-            let prev = self.0.take();
-            CANCEL.with(|c| *c.borrow_mut() = prev);
+            CANCEL.with(|c| c.borrow_mut().pop());
         }
     }
-    let _restore = Restore(CANCEL.with(|c| c.borrow_mut().replace(flag)));
+    CANCEL.with(|c| c.borrow_mut().push(flag));
+    let _pop = Pop;
     f()
 }
 
 /// This thread's cancel flag ([`with_cancel`]), or a new one that nothing sets: what a nested
 /// operation runs under so that it is cancelled with its caller.
 pub fn current_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    CANCEL.with(|c| c.borrow().clone()).unwrap_or_default()
+    CANCEL.with(|c| c.borrow().last().cloned()).unwrap_or_default()
 }
 
 /// This thread's operation was cancelled ([`with_cancel`]).
 pub fn cancelled() -> bool {
     CANCEL.with(|c| {
         c.borrow()
-            .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+            .iter()
+            .any(|f| f.load(std::sync::atomic::Ordering::SeqCst))
     })
 }
 

@@ -16,6 +16,11 @@ struct Guest {
     offered: HashMap<u16, u64>,
 }
 
+/// The network of a guest that has none.
+fn nobody() -> Arc<Link> {
+    crate::net::Card::new(0).unwrap().link()
+}
+
 impl Guest {
     fn new(size: u32) -> Guest {
         let m = Arc::new(mem());
@@ -100,7 +105,7 @@ impl Guest {
         let (mut c, s) = UnixStream::pair().unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let d = self.dev.clone();
-        std::thread::spawn(move || client(&d, s));
+        std::thread::spawn(move || client(&d, &nobody(), s));
         c.write_all(b"CONNECT 52\n").unwrap();
         let (h, _) = self.hear();
         assert_eq!((h.op, h.dst, h.credit), (REQUEST, 52, CREDIT));
@@ -156,7 +161,7 @@ fn nobody_listens() {
     let mut g = Guest::new(4096);
     let (mut c, s) = UnixStream::pair().unwrap();
     let d = g.dev.clone();
-    std::thread::spawn(move || client(&d, s));
+    std::thread::spawn(move || client(&d, &nobody(), s));
     c.write_all(b"CONNECT 9\n").unwrap();
     let (h, _) = g.hear();
     g.answer(h, RST, 0, 0, 0, &[]);
@@ -171,7 +176,7 @@ fn nobody_listens() {
     ] {
         let (mut c, s) = UnixStream::pair().unwrap();
         c.write_all(line.as_bytes()).unwrap();
-        client(&g.dev, s);
+        client(&g.dev, &nobody(), s);
         assert_eq!(c.read(&mut [0; 1]).unwrap_or(0), 0, "{line}");
     }
     assert!(g.quiet());
@@ -269,7 +274,7 @@ fn packets_that_make_no_sense_stop_the_device() {
     assert!(lock(&g.dev).dev.conns.is_empty());
     let (mut c, s) = UnixStream::pair().unwrap();
     c.write_all(b"CONNECT 52\n").unwrap();
-    client(&g.dev, s);
+    client(&g.dev, &nobody(), s);
     assert_eq!(c.read(&mut [0; 1]).unwrap(), 0);
 }
 
@@ -312,7 +317,7 @@ fn clients_that_leave_early_leave_nothing_behind() {
         let (mut c, s) = UnixStream::pair().unwrap();
         let d = g.dev.clone();
         c.write_all(b"CONNECT 52\n").unwrap();
-        (c, std::thread::spawn(move || client(&d, s)))
+        (c, std::thread::spawn(move || client(&d, &nobody(), s)))
     };
     // The guest heard of it, and doesn't answer.
     let (c, t) = leave(&g);

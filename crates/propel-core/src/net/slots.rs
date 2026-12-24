@@ -128,7 +128,7 @@ pub struct Slot {
     pub net: SlotNet,
 }
 
-fn s(v: &[&str]) -> Vec<String> {
+pub(super) fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| (*x).to_owned()).collect()
 }
 
@@ -217,20 +217,22 @@ impl Slot {
         Ok(SlotLock { _held: held })
     }
 
-    fn ns(&self, rest: &[&str]) -> Vec<String> {
+    /// `<rest…>` inside the netns.
+    pub(super) fn ns(&self, rest: &[&str]) -> Vec<String> {
         let mut v = s(&["ip", "netns", "exec", &self.netns()]);
         v.extend(s(rest));
         v
     }
 
-    fn ip_ns(&self, rest: &[&str]) -> Vec<String> {
+    /// `ip <rest…>` inside the netns.
+    pub(super) fn ip_ns(&self, rest: &[&str]) -> Vec<String> {
         let mut v = s(&["ip", "-n", &self.netns()]);
         v.extend(s(rest));
         v
     }
 
     /// `iptables -w <rule…>` inside the netns.
-    fn ns_iptables(&self, rule: &[&str]) -> Vec<String> {
+    pub(super) fn ns_iptables(&self, rule: &[&str]) -> Vec<String> {
         let mut v = vec!["iptables", "-w"];
         v.extend(rule);
         self.ns(&v)
@@ -359,7 +361,7 @@ pub struct HostRule {
 }
 
 impl HostRule {
-    fn new(table: &'static str, chain: &'static str, spec: &[&str]) -> HostRule {
+    pub(super) fn new(table: &'static str, chain: &'static str, spec: &[&str]) -> HostRule {
         HostRule {
             table,
             chain,
@@ -422,11 +424,11 @@ pub fn host_jumps() -> [HostRule; 2] {
     ]
 }
 
-fn chain_op(op: &str, chain: &str) -> Vec<String> {
+pub(super) fn chain_op(op: &str, chain: &str) -> Vec<String> {
     s(&["iptables", "-w", "-t", "filter", op, chain])
 }
 
-fn run(r: &dyn Runner, argv: &[String]) -> crate::Result<()> {
+pub(super) fn run(r: &dyn Runner, argv: &[String]) -> crate::Result<()> {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     r.run(&refs)
 }

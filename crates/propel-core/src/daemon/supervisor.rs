@@ -302,7 +302,7 @@ struct Inner {
     /// Instances whose metadata push is on the wire. Only held briefly: never across a guest
     /// call, so one slow guest can't stall another instance's metadata, reset or snap.
     mds: super::inflight::InFlight,
-    /// Network groups (docs/api-v1.md): their rules follow their members' slots.
+    /// Network groups (docs/api-v1.md): their links follow their members' VMs.
     groups: Arc<Groups>,
     /// The start's pre-warm while it runs ([`Inner::start_prewarm`]).
     prewarm: Mutex<Option<PrewarmJob>>,
@@ -545,8 +545,8 @@ impl Supervisor {
             .persistent()
             .unwrap_or(0);
         let runner: Arc<dyn crate::setup::Runner + Send + Sync> = Arc::new(crate::setup::RealRunner);
-        // Networks live as long as the daemon: a previous one's host rules go (its slots' netns
-        // are rebuilt by the pool).
+        // Networks live as long as the daemon: what a previous one's left on the host goes (its slots'
+        // netns are rebuilt by the pool).
         let groups = Arc::new(Groups::new(cfg.net, runner.clone()));
         groups.clear();
         let gate = Gate::new();
@@ -1642,7 +1642,10 @@ impl Inner {
                 |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
             )?;
             let (slot, forwarder, release) = lease.into_parts();
-            Ok((Prepared::new(slot, forwarder, release, a), hot))
+            Ok((
+                Prepared::new(slot, forwarder, release, a, self.groups.clone()),
+                hot,
+            ))
         })?;
         p.admit_ms = crate::boot::ms(t.elapsed());
         p.queued_ms = crate::boot::ms(began - t);
@@ -1737,7 +1740,7 @@ impl Inner {
                 report.send(Err(e));
                 break (!stopped).then_some(r.instance);
             }
-            // Its network group's rules, before anyone hears it is ready.
+            // Its network group's links, before anyone hears it is ready.
             if let Some(n) = live.record().instance.slot {
                 self.groups.attach(&spec.id, n as u16);
             }
@@ -1984,7 +1987,7 @@ impl Inner {
     fn busy(&self) -> bool {
         let live = guard(&self.table).live.len() + self.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&self.builds).len();
-        super::busy_with(live, builds, self.background_jobs()) || !self.groups.is_empty()
+        super::busy_with(live, builds, self.background_jobs(), !self.groups.is_empty())
     }
 
     /// Disk tiers being written, pushes to do, and transfers running inside their request.
@@ -2642,8 +2645,7 @@ impl Backend for Supervisor {
         });
         spec.metadata = metadata;
         spec.metadata_version = spec.metadata_version.max(version + 1);
-        // Its network group's member is the successor from now on (same slot: the rules come
-        // down with the old VM and go up again once the new one is ready).
+        // Its network group's member is the successor from now on, whose links go up once it is ready.
         inner.groups.rename(&l.id, &spec.id);
         let held = inner.hold_for_successor(&spec);
         let _replacing = inner.replacing(&l);
@@ -2911,7 +2913,6 @@ impl Backend for Supervisor {
     fn create_network(&self, req: CreateNetworkRequest) -> Result<Network> {
         let inner = &self.inner;
         inner.refuse_if_shut()?;
-        inner.require(features::NETWORKS, "a network of instances")?;
         inner.groups.create(&req, &|arg| {
             // Running, or volume-backed and asleep (its wake attaches it).
             let l = inner.find(arg)?;

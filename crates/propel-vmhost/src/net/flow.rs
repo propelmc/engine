@@ -1,13 +1,15 @@
 //! A TCP connection of the guest, joined with a socket of the host.
 
-use super::ANSWER;
 use super::frame::Key;
+use super::{ANSWER, GAME};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddrV4, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Instant;
 
 /// A connection's buffer each way.
@@ -23,6 +25,117 @@ pub fn socket() -> tcp::Socket<'static> {
     s.set_nagle_enabled(false);
     s.set_ack_delay(None);
     s
+}
+
+/// The host's side of a connection.
+#[derive(Debug)]
+pub enum Far {
+    /// A client of a forwarded port, or a server on the internet.
+    Tcp(TcpStream),
+    /// The program of another VM: of the guest's proxy, or of its backend.
+    Vm(UnixStream),
+}
+
+impl From<TcpStream> for Far {
+    fn from(s: TcpStream) -> Far {
+        Far::Tcp(s)
+    }
+}
+
+impl AsRawFd for Far {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Far::Tcp(s) => s.as_raw_fd(),
+            Far::Vm(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Far {
+    /// The game port of the guest whose vsock is at `path`. That side answers for it at once or never.
+    pub fn game(path: &Path) -> io::Result<Far> {
+        let mut s = UnixStream::connect(path)?;
+        s.write_all(GAME.as_bytes())?;
+        let s = Far::Vm(s);
+        s.prepare()?;
+        Ok(s)
+    }
+
+    pub fn is_vm(&self) -> bool {
+        matches!(self, Far::Vm(_))
+    }
+
+    /// Makes it one that nobody waits for and that takes as much as it can.
+    pub fn prepare(&self) -> io::Result<()> {
+        match self {
+            Far::Tcp(s) => {
+                let _ = s.set_nodelay(true);
+                s.set_nonblocking(true)
+            }
+            Far::Vm(s) => {
+                // macOS gives a Unix socket 8 KiB each way, which would hold up a chunk stream.
+                let room = BUFFER as libc::c_int;
+                let _ = set(s.as_raw_fd(), libc::SO_SNDBUF, &room);
+                let _ = set(s.as_raw_fd(), libc::SO_RCVBUF, &room);
+                s.set_nonblocking(true)
+            }
+        }
+    }
+
+    /// Whether it came through, once it can be written to.
+    pub fn connected(&self) -> bool {
+        match self {
+            Far::Tcp(s) => matches!(s.take_error(), Ok(None)) && s.peer_addr().is_ok(),
+            Far::Vm(_) => true,
+        }
+    }
+
+    fn read(&self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Far::Tcp(s) => (&*s).read(b),
+            Far::Vm(s) => (&*s).read(b),
+        }
+    }
+
+    fn write(&self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Far::Tcp(s) => (&*s).write(b),
+            Far::Vm(s) => (&*s).write(b),
+        }
+    }
+
+    /// Says that nothing more comes from here.
+    fn finish(&self) {
+        let _ = match self {
+            Far::Tcp(s) => s.shutdown(Shutdown::Write),
+            Far::Vm(s) => s.shutdown(Shutdown::Write),
+        };
+    }
+
+    /// Ends it, with a reset if there is such a thing.
+    fn cut(self) {
+        if let Far::Tcp(s) = self {
+            cut(s);
+        }
+    }
+}
+
+/// Sets the option `name` of the socket `fd`.
+pub fn set<T>(fd: RawFd, name: libc::c_int, value: &T) -> io::Result<()> {
+    // SAFETY: a live value with its size; a file that isn't open, or no socket, is an error.
+    let r = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            name,
+            std::ptr::from_ref(value).cast(),
+            size_of::<T>() as libc::socklen_t,
+        )
+    };
+    match r {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Starts to connect to `to`, without waiting.
@@ -61,16 +174,7 @@ pub fn cut(s: TcpStream) {
         l_onoff: 1,
         l_linger: 0,
     };
-    // SAFETY: an open socket and a live option with its size.
-    unsafe {
-        libc::setsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            (&raw const l).cast(),
-            size_of_val(&l) as libc::socklen_t,
-        );
-    }
+    let _ = set(s.as_raw_fd(), libc::SO_LINGER, &l);
 }
 
 /// The two sides of a connection. It ends when both said goodbye and everything arrived, or when either
@@ -79,7 +183,9 @@ pub fn cut(s: TcpStream) {
 pub struct Flow {
     pub guest: SocketHandle,
     /// The host's side; `None` once it is gone, while the guest's hears of that.
-    pub host: Option<TcpStream>,
+    pub host: Option<Far>,
+    /// Whether that is, or was, another VM's program.
+    pub vm: bool,
     /// `None`: a client's, into the guest.
     pub out: Option<Key>,
     /// Since when the guest is to answer: the connection, then its reset.
@@ -100,9 +206,10 @@ pub struct Flow {
 }
 
 impl Flow {
-    pub fn new(guest: SocketHandle, host: TcpStream, out: Option<Key>) -> Flow {
+    pub fn new(guest: SocketHandle, host: Far, out: Option<Key>) -> Flow {
         Flow {
             guest,
+            vm: host.is_vm(),
             host: Some(host),
             out,
             since: Instant::now(),
@@ -122,9 +229,9 @@ impl Flow {
     }
 
     /// Ends both sides at once.
-    fn reset(&mut self, s: &mut tcp::Socket<'_>) {
+    pub fn reset(&mut self, s: &mut tcp::Socket<'_>) {
         if let Some(h) = self.host.take() {
-            cut(h);
+            h.cut();
         }
         self.rest.clear();
         s.abort();
@@ -174,7 +281,7 @@ impl Flow {
 
     /// Hands the host's side what the guest sent.
     fn guest_says(&mut self, s: &mut tcp::Socket<'_>) -> io::Result<bool> {
-        let Some(mut host) = self.host.as_ref() else {
+        let Some(host) = self.host.as_ref() else {
             return Ok(false);
         };
         use tcp::State::{CloseWait, Closed, Closing, LastAck, TimeWait};
@@ -216,14 +323,14 @@ impl Flow {
         }
         if self.guest_done && !self.told {
             self.told = true;
-            let _ = host.shutdown(Shutdown::Write);
+            host.finish();
         }
         Ok(moved)
     }
 
     /// Hands the guest what the host's side sent.
     fn host_says(&mut self, s: &mut tcp::Socket<'_>) -> io::Result<bool> {
-        let Some(mut host) = self.host.as_ref() else {
+        let Some(host) = self.host.as_ref() else {
             return Ok(false);
         };
         let mut moved = false;

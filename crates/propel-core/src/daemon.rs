@@ -201,11 +201,11 @@ pub trait Backend: Send + Sync + 'static {
     /// `GET /v1/networks/{id}`.
     fn get_network(&self, arg: &str) -> Result<Network>;
 
-    /// `DELETE /v1/networks/{id}`: its rules come down; its members keep running.
+    /// `DELETE /v1/networks/{id}`: its links come down; its members keep running.
     fn delete_network(&self, arg: &str) -> Result<Network>;
 
-    /// Whether anything runs (instances, builds, background disk tiers): an idle-exit daemon
-    /// stays up while it does ([`busy_with`]).
+    /// Whether anything runs (instances, builds, background disk tiers) or would be forgotten (network
+    /// groups): an idle-exit daemon stays up while it does ([`busy_with`]).
     fn busy(&self) -> bool;
 
     /// Stops everything the daemon runs (spec §3.2 SIGTERM): in-flight builds cancelled, every
@@ -214,12 +214,12 @@ pub trait Backend: Send + Sync + 'static {
     fn shutdown(&self);
 }
 
-/// The one rule every [`Backend::busy`] applies: a live instance, a build in flight or a
+/// The one rule every [`Backend::busy`] applies: a live instance, a build in flight, a
 /// background job (a disk tier still being written, a push still uploading or waiting to
-/// retry) keeps an idle-exit daemon up. Idle exit (and `--idle-poweroff` after it) never cuts
-/// any of them short.
-pub fn busy_with(live_instances: usize, builds: usize, background_jobs: u32) -> bool {
-    live_instances > 0 || builds > 0 || background_jobs > 0
+/// retry) or a network group (the daemon's memory is all that has it) keeps an idle-exit daemon up.
+/// Idle exit (and `--idle-poweroff` after it) never cuts any of them short.
+pub fn busy_with(live_instances: usize, builds: usize, background_jobs: u32, networks: bool) -> bool {
+    live_instances > 0 || builds > 0 || background_jobs > 0 || networks
 }
 
 #[cfg(test)]
@@ -227,12 +227,16 @@ mod tests {
     use super::busy_with;
 
     #[test]
-    fn instances_builds_and_pending_disk_tiers_each_keep_the_daemon_busy() {
-        assert!(!busy_with(0, 0, 0), "idle");
-        assert!(busy_with(1, 0, 0), "an instance");
-        assert!(busy_with(0, 1, 0), "a build");
-        assert!(busy_with(0, 0, 1), "a background disk tier alone");
-        assert!(busy_with(3, 2, 5));
+    fn instances_builds_pending_disk_tiers_and_networks_each_keep_the_daemon_busy() {
+        assert!(!busy_with(0, 0, 0, false), "idle");
+        assert!(busy_with(1, 0, 0, false), "an instance");
+        assert!(busy_with(0, 1, 0, false), "a build");
+        assert!(busy_with(0, 0, 1, false), "a background disk tier alone");
+        assert!(
+            busy_with(0, 0, 0, true),
+            "a network whose members are gone or asleep"
+        );
+        assert!(busy_with(3, 2, 5, true));
     }
 
     /// Firecracker offers everything; gVisor all but what the supervisor refuses there.
@@ -246,10 +250,7 @@ mod tests {
         assert!(fc.is_sorted() && fc.iter().any(|f| f == "volumes"));
         fake.state().backend = BackendId::Gvisor;
         let gv = fake.health().features;
-        assert!(
-            gv.is_sorted() && gv.len() > propel_proto::api::features::ALL_BACKENDS.len(),
-            "{gv:?}"
-        );
+        assert_eq!(gv, propel_proto::api::features::ALL_BACKENDS);
         for f in [
             "instances.checkpoint",
             "instances.checkpoint_lean",

@@ -1,11 +1,12 @@
 //! The gateway itself: smoltcp on the guest's side, sockets of the host on the other.
 
-use super::card::{Link, Shared};
-use super::flow::{Flow, dial, socket};
+use super::card::{Link, Order, Shared};
+use super::flow::{Far, Flow, dial, set, socket};
 use super::frame::{ETHERNET, GATEWAY, Key, LARGEST_DATAGRAM, MTU, Wants, datagram, introduction, wants};
 use super::{ANSWER, Setup, WAITING};
+use crate::wire::Backend;
 use crate::{lock, ready};
-use propel_proto::guest::{GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN};
+use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketSet};
 use smoltcp::phy::{self, Checksum, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
@@ -13,14 +14,15 @@ use smoltcp::time::Instant as At;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read};
-use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-/// The most clients, connections of the guest and UDP flows, each.
+/// The most clients of this machine, clients through another VM (a proxy's players), connections of the
+/// guest and UDP flows, each.
 pub const FLOWS: usize = 512;
 /// A UDP flow that is silent for this long is over.
 const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -94,8 +96,10 @@ pub struct Stack {
     iface: Interface,
     pub(super) socks: SocketSet<'static>,
     pub(super) flows: Vec<Flow>,
+    /// The other guests that this one reaches whatever its setup says.
+    backends: Vec<Backend>,
     /// Connections being made for the guest, with the SYN each will answer.
-    pub(super) dialing: HashMap<Key, (TcpStream, Vec<u8>)>,
+    pub(super) dialing: HashMap<Key, (Far, Vec<u8>)>,
     pub(super) udp: HashMap<Key, (UdpSocket, Instant)>,
     pub(super) born: Instant,
 }
@@ -137,6 +141,7 @@ impl Stack {
             iface,
             socks: SocketSet::new(Vec::new()),
             flows: Vec::new(),
+            backends: Vec::new(),
             dialing: HashMap::new(),
             udp: HashMap::new(),
             born: Instant::now(),
@@ -147,8 +152,19 @@ impl Stack {
     pub(super) fn step(&mut self) {
         self.link.rung.store(false, Ordering::SeqCst);
         let sent = std::mem::take(&mut *lock(&self.link.sent));
+        // What the guest said before one of them was still for whom it could reach then.
         for f in sent {
             self.take(f);
+        }
+        let orders = std::mem::take(&mut *lock(&self.link.orders));
+        for o in orders {
+            match o {
+                Order::Reach(backends, tell) => {
+                    self.reach(backends);
+                    let _ = tell.send(());
+                }
+                Order::Join(c) => self.client(Far::Vm(c), GAME_PORT),
+            }
         }
         self.room();
         self.turn();
@@ -282,6 +298,33 @@ impl Stack {
         }
     }
 
+    /// The guest reaches `backends` from now on: its connections to those it did before end here.
+    pub(super) fn reach(&mut self, backends: Vec<Backend>) {
+        let old = std::mem::replace(&mut self.backends, backends);
+        let now = &self.backends;
+        let gone = |k: &Key| old.iter().any(|b| b.at == k.1 && !now.contains(b));
+        for f in self.flows.iter_mut().filter(|f| f.out.as_ref().is_some_and(gone)) {
+            if f.host.is_some() {
+                f.reset(self.socks.get_mut(f.guest));
+            }
+        }
+        let over: Vec<Key> = self.dialing.keys().filter(|k| gone(k)).copied().collect();
+        for k in over {
+            if let Some((_, syn)) = self.dialing.remove(&k) {
+                self.pass(syn); // nobody listens there: it is reset
+            }
+        }
+    }
+
+    /// Starts to connect the guest to `to`, if it may go there and somebody answers.
+    fn dial(&self, to: SocketAddrV4) -> Option<Far> {
+        if let Some(b) = self.backends.iter().find(|b| b.at == to) {
+            return Far::game(&b.vsock).ok();
+        }
+        let may = self.setup.egress && !(self.setup.off_limits)(*to.ip());
+        may.then(|| dial(to).ok()).flatten().map(Far::from)
+    }
+
     /// The guest asks for a connection to `key`.
     pub(super) fn connect(&mut self, key: Key, syn: Vec<u8>) {
         if let Some((_, waiting)) = self.dialing.get_mut(&key) {
@@ -297,10 +340,8 @@ impl Stack {
             return;
         }
         let mine = self.flows.iter().filter(|f| f.out.is_some()).count() + self.dialing.len();
-        if self.setup.egress
-            && mine < FLOWS
-            && !(self.setup.off_limits)(*key.1.ip())
-            && let Ok(c) = dial(key.1)
+        if mine < FLOWS
+            && let Some(c) = self.dial(key.1)
         {
             self.dialing.insert(key, (c, syn));
         } else {
@@ -328,8 +369,7 @@ impl Stack {
                 addr: Some(IpAddress::Ipv4(*key.1.ip())),
                 port: key.1.port(),
             };
-            let through = matches!(c.take_error(), Ok(None)) && c.peer_addr().is_ok();
-            if !through || s.listen(here).is_err() {
+            if !c.connected() || s.listen(here).is_err() {
                 self.pass(syn);
                 continue;
             }
@@ -348,7 +388,7 @@ impl Stack {
     fn accept(&mut self, i: usize) {
         loop {
             match self.setup.ports[i].0.accept() {
-                Ok((c, _)) => self.client(c, self.setup.ports[i].1),
+                Ok((c, _)) => self.client(c.into(), self.setup.ports[i].1),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(_) => {
                     // No descriptors left, say: not again right away.
@@ -359,12 +399,12 @@ impl Stack {
         }
     }
 
-    pub(super) fn client(&mut self, c: TcpStream, port: u16) {
-        let clients = self.flows.iter().filter(|f| f.out.is_none()).count();
-        if clients >= FLOWS || c.set_nonblocking(true).is_err() {
+    pub(super) fn client(&mut self, c: Far, port: u16) {
+        // A proxy that has as many as there may be shuts out nobody else, nor do they shut it out.
+        let alike = self.flows.iter().filter(|f| f.out.is_none() && f.vm == c.is_vm());
+        if alike.count() >= FLOWS || c.prepare().is_err() {
             return;
         }
-        let _ = c.set_nodelay(true);
         self.pass(introduction());
         self.poll();
         // A port no live connection has: there are more of them than flows.
@@ -477,16 +517,7 @@ fn open(key: Key) -> io::Result<UdpSocket> {
     u.set_nonblocking(true)?;
     // macOS sends no more than 9 KiB at once without it, and the guest's link takes more.
     let room: libc::c_int = 64 << 10;
-    // SAFETY: an open socket and a live option with its size.
-    unsafe {
-        libc::setsockopt(
-            u.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&raw const room).cast(),
-            size_of_val(&room) as libc::socklen_t,
-        );
-    }
+    let _ = set(u.as_raw_fd(), libc::SO_SNDBUF, &room);
     u.connect(key.1)?;
     Ok(u)
 }

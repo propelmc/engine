@@ -527,7 +527,7 @@ pub enum NetworkCmd {
     Ls,
     /// Show one network group (id, unique id prefix, or name).
     Inspect { network: String },
-    /// Remove a network group: its rules come down, its members keep running.
+    /// Remove a network group: its links come down, its members keep running.
     Rm { network: String },
 }
 

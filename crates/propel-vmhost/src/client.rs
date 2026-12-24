@@ -3,15 +3,17 @@
 //! A [`Host`] owns its process: dropped, it is killed and reaped, and the VM is gone with it.
 //!
 //! Answers have no names, only their order. So a host that owes one (whoever asked gave up) is asked
-//! nothing more: its next answer would be taken for another question's.
+//! nothing more: its next answer would be taken for another question's. Nobody waits longer than they
+//! want to, whether the host is busy with somebody else's question, takes nothing or doesn't answer.
 
-use crate::wire::{Reply, Request, Spec};
+use crate::wire::{Backend, Reply, Request, Spec};
 use crate::{lock, ready, wait_while};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -63,10 +65,24 @@ impl std::fmt::Debug for Patience<'_> {
     }
 }
 
-impl Patience<'_> {
-    /// Whether to wait on, `since` when it began.
-    fn lasts(&self, since: Instant) -> bool {
-        since.elapsed() <= self.most && (self.wanted)()
+/// Somebody who waits, `since` when they began.
+#[derive(Clone, Copy)]
+struct Wait<'a> {
+    since: Instant,
+    p: Patience<'a>,
+}
+
+impl Wait<'_> {
+    fn new(p: Patience<'_>) -> Wait<'_> {
+        Wait {
+            since: Instant::now(),
+            p,
+        }
+    }
+
+    /// Whether to wait on.
+    fn lasts(&self) -> bool {
+        self.since.elapsed() <= self.p.most && (self.p.wanted)()
     }
 }
 
@@ -87,6 +103,8 @@ pub struct Host {
     pid: u32,
     talk: Mutex<Talk>,
     ended: Ended,
+    /// Its guest was stopped, for good.
+    paused: AtomicBool,
     /// Where this machine reaches each of the guest's ports ([`Spec::ports`]).
     pub ports: Vec<SocketAddr>,
 }
@@ -112,12 +130,20 @@ impl Host {
         let tell = ended.clone();
         let reap = move || {
             // Seen first and reaped under the lock, so that nobody kills a pid that is reused.
-            // SAFETY: waitid on this process's own child, writing one siginfo_t.
-            unsafe {
-                let mut i: libc::siginfo_t = std::mem::zeroed();
-                while libc::waitid(libc::P_PID, pid, &raw mut i, libc::WEXITED | libc::WNOWAIT) != 0
-                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                {}
+            loop {
+                // SAFETY: waitid on this process's own child, writing one siginfo_t.
+                let (r, i) = unsafe {
+                    let mut i: libc::siginfo_t = std::mem::zeroed();
+                    let r = libc::waitid(libc::P_PID, pid, &raw mut i, libc::WEXITED | libc::WNOWAIT);
+                    (r, i)
+                };
+                if r == 0 && i.si_code == libc::CLD_STOPPED {
+                    // It is only stopped (`kill -STOP`, a debugger). Nobody asked, but macOS says so again
+                    // and again until it goes on.
+                    std::thread::sleep(LOOK);
+                } else if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
             }
             let mut g = lock(&tell.0);
             *g = Some(child.wait().unwrap_or_default());
@@ -133,6 +159,11 @@ impl Host {
             }
             return Err(e.into());
         }
+        // SAFETY: an open pipe, whose other end isn't changed by this.
+        unsafe {
+            let flags = libc::fcntl(say.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(say.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
         let mut h = Host {
             pid,
             talk: Mutex::new(Talk {
@@ -141,6 +172,7 @@ impl Host {
                 owes: false,
             }),
             ended,
+            paused: AtomicBool::new(false),
             ports: Vec::new(),
         };
         match h.exchange(&serde_json::to_string(spec).map_err(io::Error::other)?, p)? {
@@ -160,28 +192,53 @@ impl Host {
     }
 
     /// The conversation, once whoever has it is done.
-    fn talk(&self, since: Instant, p: Patience<'_>) -> Result<MutexGuard<'_, Talk>, Error> {
+    fn talk(&self, w: Wait<'_>) -> Result<MutexGuard<'_, Talk>, Error> {
         loop {
             match self.talk.try_lock() {
                 Ok(t) => return Ok(t),
                 Err(TryLockError::Poisoned(t)) => return Ok(t.into_inner()),
-                Err(TryLockError::WouldBlock) if p.lasts(since) => std::thread::sleep(LOOK / 10),
+                Err(TryLockError::WouldBlock) if w.lasts() => std::thread::sleep(LOOK / 10),
                 Err(TryLockError::WouldBlock) => return Err(Error::GaveUp),
             }
         }
     }
 
+    /// Says all of `line`, as fast as the host takes it. The inner error is the pipe's: a host that ended
+    /// meanwhile takes nothing (EPIPE), but what it said last still counts.
+    fn say(&self, to: &mut ChildStdin, line: &str, w: Wait<'_>) -> Result<io::Result<()>, Error> {
+        let line = format!("{line}\n");
+        let mut left = line.as_bytes();
+        while !left.is_empty() {
+            match to.write(left) {
+                Ok(n) => left = &left[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.ended().is_some() {
+                        return Ok(Err(e));
+                    }
+                    if !w.lasts() {
+                        return Err(Error::GaveUp);
+                    }
+                    ready(to.as_raw_fd(), libc::POLLOUT, LOOK);
+                }
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(()))
+    }
+
     fn exchange(&self, line: &str, p: Patience<'_>) -> Result<Reply, Error> {
-        let since = Instant::now();
-        let mut t = self.talk(since, p)?;
-        let Talk { say, hear, owes } = &mut *t;
+        let w = Wait::new(p);
+        self.exchange_in(&mut *self.talk(w)?, line, w)
+    }
+
+    /// Asks in conversation `t`.
+    fn exchange_in(&self, t: &mut Talk, line: &str, w: Wait<'_>) -> Result<Reply, Error> {
+        let Talk { say, hear, owes } = t;
         if std::mem::replace(owes, true) {
             return Err(self.ended().map_or(Error::GaveUp, |s| Error::Ended(Some(s))));
         }
-        // A host that ended meanwhile takes nothing (EPIPE); what it said last still counts.
-        let said = say
-            .write_all(format!("{line}\n").as_bytes())
-            .and_then(|()| say.flush());
+        let said = self.say(say, line, w)?;
         while hear.buffer().is_empty() {
             // Not only the end of its output tells that it ended: another process may have got a copy.
             let ended = self.ended();
@@ -191,7 +248,7 @@ impl Host {
             if ended.is_some() {
                 return Err(Error::Ended(ended));
             }
-            if !p.lasts(since) {
+            if !w.lasts() {
                 return Err(Error::GaveUp);
             }
         }
@@ -220,7 +277,30 @@ impl Host {
     /// Stops the guest for good.
     pub fn pause(&self, p: Patience<'_>) -> Result<(), Error> {
         match self.ask(&Request::Pause, p)? {
-            Reply::Paused => Ok(()),
+            Reply::Paused => {
+                self.paused.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            r => Err(unexpected(&r)),
+        }
+    }
+
+    /// Lets the guest reach `backends` and nobody else ([`Request::Backends`]). A paused one reaches
+    /// nobody any more, so its host isn't asked: a snapshot of it may take a while.
+    pub fn link(&self, backends: Vec<Backend>, p: Patience<'_>) -> Result<(), Error> {
+        let line = serde_json::to_string(&Request::Backends(backends)).map_err(io::Error::other)?;
+        let w = Wait::new(p);
+        let paused = || self.paused.load(Ordering::SeqCst);
+        let until_paused = Patience {
+            most: p.most,
+            wanted: &|| !paused() && (p.wanted)(),
+        };
+        let t = self.talk(Wait { p: until_paused, ..w });
+        if paused() {
+            return Ok(());
+        }
+        match self.exchange_in(&mut *t?, &line, w)? {
+            Reply::Linked => Ok(()),
             r => Err(unexpected(&r)),
         }
     }
@@ -396,13 +476,96 @@ mod tests {
         let h = host(r#"read s; echo '{"ready":{"ports":[]}}'; exec sleep 60"#).unwrap();
         std::thread::scope(|s| {
             let first = s.spawn(|| h.pause(YES));
-            std::thread::sleep(Duration::from_millis(100));
+            until_busy(&h);
             let t = Instant::now();
             assert!(matches!(h.pause(Patience { most, ..YES }), Err(Error::GaveUp)));
             assert!(t.elapsed() < Duration::from_secs(1));
             h.kill();
             assert!(matches!(first.join().unwrap(), Err(Error::Ended(Some(_)))));
         });
+    }
+
+    /// Waits until somebody else has asked `h` something.
+    fn until_busy(h: &Host) {
+        let end = Instant::now() + YES.most;
+        while h.talk.try_lock().is_ok() {
+            assert!(Instant::now() < end, "nobody asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn backends(n: usize) -> Vec<Backend> {
+        let b = Backend {
+            at: "172.16.1.1:25565".parse().unwrap(),
+            vsock: "../b/v.sock".into(),
+        };
+        vec![b; n]
+    }
+
+    #[test]
+    fn a_host_is_told_whom_its_guest_reaches_until_it_is_paused() {
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'
+            read b; case $b in '{"backends":[{"at":"172.16.1.1:25565","vsock":"../b/v.sock"}]}') ;; *) exit 9;; esac
+            echo '"linked"'; read b; echo '"paused"'; read p; echo '"paused"'; read s; exec sleep 60"#,
+        )
+        .unwrap();
+        h.link(backends(1), YES).unwrap();
+        let e = h.link(backends(0), YES).unwrap_err().to_string();
+        assert!(e.contains("another question: Paused"), "{e}");
+        h.pause(YES).unwrap();
+        std::thread::scope(|s| {
+            // Busy with a snapshot, for as long as that takes: nobody waits to tell it.
+            let snap = s.spawn(|| h.snapshot("a".into(), "b".into(), YES));
+            until_busy(&h);
+            let t = Instant::now();
+            h.link(backends(1), YES).unwrap();
+            assert!(t.elapsed() < Duration::from_secs(1));
+            h.kill();
+            assert!(snap.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn a_host_that_takes_nothing_is_given_up() {
+        // It reads slowly at first, but all of it: more than a pipe holds.
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'; sleep 0.2; read b; echo '"linked"'; exec sleep 60"#,
+        )
+        .unwrap();
+        h.link(backends(5000), YES).unwrap();
+        // Now nothing at all.
+        let most = Duration::from_millis(100);
+        let t = Instant::now();
+        let e = h.link(backends(5000), Patience { most, ..YES });
+        assert!(matches!(e, Err(Error::GaveUp)), "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // One that ends instead is seen to.
+        let h = host(r#"read s; echo '{"ready":{"ports":[]}}'; sleep 0.2; exit 3"#).unwrap();
+        let e = h.link(backends(5000), YES);
+        assert!(
+            matches!(&e, Err(Error::Ended(Some(s))) if s.code() == Some(3)),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_that_is_stopped_hangs_nobody() {
+        let h = host(r#"read s; echo '{"ready":{"ports":[]}}'; exec sleep 60"#).unwrap();
+        let signal = |s| {
+            // SAFETY: the child above, which isn't reaped before `h` goes.
+            assert_eq!(unsafe { libc::kill(h.pid().cast_signed(), s) }, 0);
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        signal(libc::SIGSTOP);
+        assert!(h.ended().is_none());
+        signal(libc::SIGCONT);
+        assert!(h.ended().is_none());
+        signal(libc::SIGSTOP);
+        let most = Duration::from_millis(100);
+        let e = h.link(vec![], Patience { most, ..YES });
+        assert!(matches!(e, Err(Error::GaveUp)), "{e:?}");
+        assert_eq!(h.kill().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

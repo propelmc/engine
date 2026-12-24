@@ -13,29 +13,83 @@ use crate::fc::config::BootConfig;
 use crate::fsx::RemoveOnDrop;
 use crate::gvisor::GvisorBoot;
 use crate::instance::{Drive, Reservation, SpawnSpec};
+use crate::net::groups::{Backend, Program};
 use crate::snapshots::hot::View;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
 use propel_proto::api::UffdStats;
-use propel_proto::guest::{LaunchEgress, boot_cmdline};
+use propel_proto::guest::{GAME_PORT, LaunchEgress, VSOCK_UDS, boot_cmdline};
 use propel_vmhost::client::{Error, Host, Patience};
-use propel_vmhost::wire::{Disk, Spec, Start};
+use propel_vmhost::wire::{self, Disk, Spec, Start};
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A VM. Dropped, its program is killed and reaped, and nothing of it is left.
 #[derive(Debug)]
 pub struct Vm {
-    host: Host,
+    /// Its network group may have it too, for as long as its slot is taken ([`Vm::network`]).
+    host: Arc<Network>,
     dir: PathBuf,
     /// The guest's ports, as [`Host::ports`] are in order.
     ports: Vec<u16>,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.host.kill();
+    }
+}
+
+/// A VM's program, which is its guest's network.
+#[derive(Debug)]
+struct Network {
+    host: Host,
+    /// Why its network group ended it, if it did.
+    ended: OnceLock<String>,
+}
+
+impl std::ops::Deref for Network {
+    type Target = Host;
+    fn deref(&self) -> &Host {
+        &self.host
+    }
+}
+
+/// `all` as a VM's program is told of them: the instances' directories are beside its own, where it runs.
+/// (Their full paths may be longer than a socket's can be.)
+fn backends(all: &[Backend]) -> Vec<wire::Backend> {
+    all.iter()
+        .map(|b| wire::Backend {
+            at: SocketAddrV4::new(b.service, GAME_PORT),
+            vsock: Path::new("..").join(&b.instance).join(VSOCK_UDS),
+        })
+        .collect()
+}
+
+impl Program for Network {
+    fn reach(&self, all: &[Backend]) -> Result<()> {
+        // Whoever asks may be a server that is being stopped: this one's proxy is to hear of it all the same.
+        let p = Patience {
+            most: API_TIMEOUT,
+            wanted: &|| true,
+        };
+        match self.link(backends(all), p) {
+            Ok(()) | Err(Error::Ended(_)) => Ok(()),
+            Err(e) => Err(PropelError::Internal(e.to_string())),
+        }
+    }
+
+    fn end(&self, why: String) {
+        // Said before anybody can see that it ended.
+        let _ = self.ended.set(why);
+        self.kill();
+    }
 }
 
 fn disks(drives: &[Drive]) -> Vec<Disk> {
@@ -92,7 +146,10 @@ impl Vm {
         let host = Host::start(c, &spec, patience(most), crate::bell::ring).map_err(|e| failed(&e))?;
         started(host.pid());
         let vm = Vm {
-            host,
+            host: Arc::new(Network {
+                host,
+                ended: OnceLock::new(),
+            }),
             dir: p.dir.to_path_buf(),
             ports: p.ports.to_vec(),
         };
@@ -167,6 +224,11 @@ impl Vm {
             .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
     }
 
+    /// Its program, which is its guest's network.
+    pub fn network(&self) -> Option<Arc<dyn Program>> {
+        Some(self.host.clone())
+    }
+
     /// There are none.
     pub fn cgroup(&self) -> Option<PathBuf> {
         None
@@ -186,9 +248,10 @@ impl Vm {
         None
     }
 
-    /// Never, as [`Vm::failed`].
+    /// That its network group ended it, and why.
     pub fn cause(&self) -> Option<PropelError> {
-        None
+        let why = self.host.ended.get()?;
+        Some(boot_failure(why.clone(), &self.dir, &[]))
     }
 
     /// Not counted: the kernel serves them.
@@ -563,6 +626,39 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["vm-host"]);
+    }
+
+    #[test]
+    fn a_vm_that_its_group_ended_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Command::new("sh");
+        c.args(["-c", r#"read s; echo '{"ready":{"ports":[]}}'; exec sleep 60"#]);
+        let spec = Spec {
+            start: Start::Restore {
+                vmstate: "v".into(),
+                mem: "m".into(),
+            },
+            disks: vec![],
+            ports: vec![],
+            egress: false,
+        };
+        let host = Host::start(c, &spec, patience(API_TIMEOUT), || ()).unwrap();
+        let mut vm = Vm {
+            host: Arc::new(Network {
+                host,
+                ended: OnceLock::new(),
+            }),
+            dir: d.path().into(),
+            ports: vec![],
+        };
+        assert!(vm.running() && vm.cause().is_none());
+        let group = vm.network().unwrap();
+        group.end("it hung".into());
+        assert!(vm.exited().is_some());
+        let e = vm.cause().unwrap();
+        assert!(e.to_string().contains("it hung"), "{e}");
+        // Nobody has to tell it anything any more.
+        group.reach(&[]).unwrap();
     }
 
     #[test]

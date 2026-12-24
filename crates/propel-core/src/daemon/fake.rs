@@ -278,11 +278,12 @@ impl FakeBackend {
     }
 
     /// [`Backend::busy`] of state `s` (what `Health.busy` reports too).
-    fn busy_in(s: &FakeState) -> bool {
+    fn busy_in(&self, s: &FakeState) -> bool {
         super::busy_with(
             s.instances.len(),
             s.prepares_in_flight as usize,
             s.disk_tiers_pending + s.pushes_pending,
+            !self.groups().is_empty(),
         )
     }
 
@@ -451,7 +452,7 @@ impl Backend for FakeBackend {
                 leases: 0,
             }),
             features: super::features(s.backend),
-            busy: Some(Self::busy_in(&s)),
+            busy: Some(self.busy_in(&s)),
         }
     }
 
@@ -1457,7 +1458,7 @@ impl Backend for FakeBackend {
     }
 
     fn busy(&self) -> bool {
-        Self::busy_in(&self.state())
+        self.busy_in(&self.state())
     }
 
     fn shutdown(&self) {

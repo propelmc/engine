@@ -151,6 +151,21 @@ fn the_summary_reads_well() {
         single[2]
     );
     m.stats.remove("image_ms");
+    let mut layered = m.clone();
+    layered.stats.insert("restore_ms".into(), serde_json::json!(40.0));
+    layered
+        .stats
+        .insert("load_plugins_ms".into(), serde_json::json!(3100.0));
+    layered.extra.insert(
+        propel_core::layers::LAYERING.into(),
+        serde_json::json!({"used": true, "base": "snp_1", "late": ["A"]}),
+    );
+    let l = summary(&layered, false, None, took, p, true);
+    assert_eq!(
+        l[2],
+        "  base restored in 0.0 s  ·  plugins loaded in 3.1 s  ·  snapshot path –"
+    );
+    assert_eq!(l[3], "  plugins: A loaded into base snp_1");
     assert!(v[3].ends_with("hot none"), "{}", v[3]);
     assert_eq!(v[4], "  disk tier none (--store memory: lost on reboot)");
     let terse = summary(&m, false, None, took, p, false);
@@ -214,6 +229,8 @@ fn the_command_line_maps_onto_the_build_request() {
     let back: Recipe = serde_json::from_value(r.recipe.clone()).unwrap();
     assert_eq!(back, l.recipe);
     assert_eq!(r.recipe["server"]["type"], "paper@26.3");
+    // An older daemon refuses unknown keys.
+    assert!(r.recipe["snapshot"].get("layers").is_none());
 
     let a = args(&[
         dir,
@@ -227,6 +244,7 @@ fn the_command_line_maps_onto_the_build_request() {
         "90m",
         "--wait-capacity",
         "2m",
+        "--no-layers",
     ]);
     let mut l = load(&a).unwrap();
     l.lock = Some(propel_core::daemon::fake::lock());
@@ -237,6 +255,7 @@ fn the_command_line_maps_onto_the_build_request() {
     let r = request(&a, &l, Some(inputs.clone())).unwrap();
     assert_eq!(r.name.as_deref(), Some("lp"));
     assert_eq!(r.store, Store::Memory);
+    assert_eq!(r.recipe["snapshot"]["layers"], false);
     assert!(r.force && r.locked);
     assert_eq!(r.max_age_s, Some(5400));
     assert_eq!(r.wait_capacity_ms, 120_000);

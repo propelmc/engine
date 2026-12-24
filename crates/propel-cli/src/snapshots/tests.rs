@@ -268,3 +268,35 @@ fn push_pull_and_remote_prune_lines() {
         ]
     );
 }
+
+#[test]
+fn how_the_plugins_got_into_a_snapshot() {
+    let mut m: Manifest = serde_json::from_value(serde_json::Value::Object(
+        propel_core::daemon::fake::snapshot().manifest,
+    ))
+    .unwrap();
+    assert_eq!(layers_line(&m), None);
+    let mut line = |how: serde_json::Value| {
+        m.extra.insert(layers::LAYERING.into(), how);
+        layers_line(&m).unwrap()
+    };
+    let base = "snp_01JD3X8QZJ4M5N6P7R8S9TVWXY";
+    let short = crate::instances::short_id(base);
+    let late = serde_json::json!({"used": true, "base": base, "late": ["A", "B"]});
+    assert_eq!(line(late), format!("A, B loaded into base {short}"));
+    let none = serde_json::json!({"used": true, "base": base});
+    assert_eq!(line(none), format!("those of base {short}"));
+    let whole = serde_json::json!({"used": false, "reason": "no_base", "detail": "there is no base yet"});
+    assert_eq!(line(whole), "all started with the server: there is no base yet");
+
+    let mut s = propel_core::daemon::fake::snapshot();
+    s.manifest.insert("name".into(), Value::Null);
+    s.manifest
+        .insert(layers::BASE_WITHOUT.into(), serde_json::json!(["A", "B"]));
+    let r = Row::from_api(&s);
+    let ls = |verbose| ls_lines(std::slice::from_ref(&r), Style::PLAIN, verbose, now())[1].clone();
+    assert!(ls(false).starts_with(&format!("{} (base)  ", crate::instances::short_id(&r.id))));
+    assert!(ls(true).starts_with(&format!("{}  (base)  ", r.id)));
+    let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    assert!(inspect_lines(&m, false).contains(&"  plugins   a base for builds, without A, B".into()));
+}

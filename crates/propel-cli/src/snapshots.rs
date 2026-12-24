@@ -7,6 +7,7 @@ use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::duration::HumanDuration;
+use propel_core::layers;
 use propel_core::manifest::{Manifest, SnapshotState};
 use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
@@ -136,14 +137,20 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
                 let p = if u == "expired" { Paint::Warn } else { Paint::Dim };
                 Cell::new(u, p)
             };
-            let name = r
-                .name
-                .as_deref()
-                .unwrap_or_else(|| crate::instances::short_id(&r.id));
+            let base = r.base_without.as_ref().map(|_| "(base)");
+            let id = crate::instances::short_id(&r.id);
+            let name = match (&r.name, base) {
+                (Some(name), _) => name.clone(),
+                (None, Some(base)) => format!("{id} {base}"),
+                (None, None) => id.to_owned(),
+            };
             let mut v = Vec::new();
             if verbose {
                 v.push(Cell::new(&r.id, Paint::Dim));
-                v.push(Cell::new(r.name.as_deref().unwrap_or("–"), Paint::Strong));
+                v.push(Cell::new(
+                    r.name.as_deref().or(base).unwrap_or("–"),
+                    Paint::Strong,
+                ));
             } else {
                 v.push(Cell::new(name, Paint::Strong));
             }
@@ -170,6 +177,24 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
         &["NAME", "SERVER", "TIER", "SIZE", "RESTORED", "EXPIRES"]
     };
     ui::table(s, header, &cells)
+}
+
+/// How the plugins got into `m`, if there is something to say of that.
+pub fn layers_line(m: &Manifest) -> Option<String> {
+    if let Some(without) = layers::base_without(m) {
+        return Some(format!("a base for builds, without {}", without.join(", ")));
+    }
+    let l = layers::layering(m)?;
+    Some(if l.used {
+        let base = crate::instances::short_id(l.base.as_deref()?);
+        if l.late.is_empty() {
+            format!("those of base {base}")
+        } else {
+            format!("{} loaded into base {base}", l.late.join(", "))
+        }
+    } else {
+        format!("all started with the server: {}", l.detail?)
+    })
 }
 
 /// `inspect`'s text. Host paths (hot file, images) only with `verbose`.
@@ -247,6 +272,7 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         ));
     }
     v.push(format!("  recipe    {}", m.fingerprint.recipe_hash));
+    v.extend(layers_line(m).map(|l| format!("  plugins   {l}")));
     if verbose {
         for i in &m.artifacts.images {
             v.push(format!("  {:<9} {}", i.role.as_str(), i.path));
@@ -394,8 +420,9 @@ fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
 
 pub fn run(c: &Client, cmd: &SnapshotsCmd, o: Out, out: &mut dyn Write) -> Result<()> {
     match cmd {
-        SnapshotsCmd::Ls => {
-            let v: Vec<Snapshot> = c.get("/v1/snapshots")?;
+        SnapshotsCmd::Ls { bases } => {
+            let query = if *bases { "?bases=true" } else { "" };
+            let v: Vec<Snapshot> = c.get(&format!("/v1/snapshots{query}"))?;
             if o.json {
                 return emit_json(out, &v);
             }

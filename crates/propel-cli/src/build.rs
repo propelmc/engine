@@ -72,7 +72,10 @@ pub fn write_lock(path: &Path, lock: &Lock) -> Result<Option<String>> {
 
 pub fn load(a: &BuildArgs) -> Result<Loaded> {
     let path = crate::recipe_path(&a.recipe_arg());
-    let recipe = crate::check_recipe(&path, a.name.as_deref())?;
+    let mut recipe = crate::check_recipe(&path, a.name.as_deref())?;
+    if a.no_layers {
+        recipe.snapshot.layers = Some(false);
+    }
     let dir = propel_core::fsx::parent_dir(&path).to_path_buf();
     let lock_path = dir.join(LOCK_FILE);
     let lock = read_lock(&lock_path)?;
@@ -133,19 +136,28 @@ pub fn summary(
         if !cached {
             let st = |k: &str| m.stats.get(k).and_then(serde_json::Value::as_f64);
             let secs = |k: &str| st(k).map_or("–".to_owned(), |ms| format!("{:.1} s", ms / 1e3));
-            v.push(s.dim(format!(
-                "  bake {}  ·  boot→ready {}  ·  snapshot path {}",
-                if m.stats.contains_key("bake_ms") {
+            let started = if m.stats.contains_key("restore_ms") {
+                format!(
+                    "base restored in {}  ·  plugins loaded in {}",
+                    secs("restore_ms"),
+                    secs("load_plugins_ms")
+                )
+            } else {
+                let bake = if m.stats.contains_key("bake_ms") {
                     secs("bake_ms")
                 } else if m.stats.contains_key("image_ms") {
                     // Single boot: the image was packed, and the snapshot boot first-started it.
                     format!("none ({} single boot)", secs("image_ms"))
                 } else {
                     "cached".to_owned()
-                },
-                secs("boot_to_ready_ms"),
-                secs("critical_path_ms"),
+                };
+                format!("bake {bake}  ·  boot→ready {}", secs("boot_to_ready_ms"))
+            };
+            v.push(s.dim(format!(
+                "  {started}  ·  snapshot path {}",
+                secs("critical_path_ms")
             )));
+            v.extend(crate::snapshots::layers_line(m).map(|l| s.dim(format!("  plugins: {l}"))));
         }
         let hot = mem
             .tiers

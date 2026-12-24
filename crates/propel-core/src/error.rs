@@ -7,6 +7,10 @@ use propel_proto::error::DEFAULT_RETRY_AFTER_S;
 use propel_proto::{ErrorBody, ErrorCode, ErrorObject};
 use serde_json::{Value, json};
 
+/// `Retry-After` of a [`PropelError::ServerBusy`]: what keeps a server busy for that long rarely ends in
+/// a second.
+const BUSY_RETRY_AFTER_S: u32 = 30;
+
 pub type Result<T, E = PropelError> = std::result::Result<T, E>;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -123,6 +127,11 @@ pub enum PropelError {
     #[error("remote store failed: {message}")]
     RemoteStoreFailed { message: String },
 
+    /// What the server of instance `id` didn't do in time before its memory would have been saved
+    /// ([`crate::vm::settle`]).
+    #[error("instance {id} is busy: its server didn't {what} within {}; it runs on, try again later", human_ms(*.after_ms))]
+    ServerBusy { id: String, what: String, after_ms: u64 },
+
     /// An error another Propel process reported over the wire (an instance holder; the daemon
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
@@ -234,6 +243,7 @@ impl PropelError {
             PropelError::FlushFailed { .. } => ErrorCode::FlushFailed,
             PropelError::RemoteFetchFailed { .. } => ErrorCode::RemoteFetchFailed,
             PropelError::RemoteStoreFailed { .. } => ErrorCode::RemoteStoreFailed,
+            PropelError::ServerBusy { .. } => ErrorCode::ServerBusy,
             PropelError::Reported(o) => o.code,
         }
     }
@@ -257,6 +267,7 @@ impl PropelError {
     pub fn retry_after_s(&self) -> Option<u32> {
         match self {
             PropelError::CapacityExhausted { retry_after_s, .. } => Some(*retry_after_s),
+            PropelError::ServerBusy { .. } => Some(BUSY_RETRY_AFTER_S),
             PropelError::Reported(o) if o.code.sends_retry_after() => Some(
                 o.details
                     .as_ref()
@@ -327,6 +338,9 @@ impl PropelError {
             | PropelError::RestoreFailed { log_tail, .. }
             | PropelError::GuestCrashed { log_tail, .. } => tail(log_tail),
             PropelError::DownloadFailed { url, .. } => Some(json!({ "url": url })),
+            PropelError::ServerBusy { id, what, after_ms } => Some(json!({
+                "instance": id, "what": what, "after_ms": after_ms, "retry_after_s": BUSY_RETRY_AFTER_S
+            })),
             PropelError::Reported(o) => o.details.clone(),
         }
     }
@@ -571,6 +585,11 @@ mod tests {
             PropelError::RemoteStoreFailed {
                 message: s("PUT manifest.json: HTTP 403"),
             },
+            PropelError::ServerBusy {
+                id: s("ins_1"),
+                what: s("answer a status ping"),
+                after_ms: 10_000,
+            },
         ]
     }
 
@@ -640,6 +659,10 @@ mod tests {
         assert_eq!(msgs[2], "invalid recipe propel.toml: schema: must be 1");
         assert_eq!(msgs[5], "unauthorized: missing bearer token");
         assert_eq!(msgs[9], "snapshot \"snp_1\" is in use by ins_1, ins_2");
+        assert_eq!(
+            msgs[26],
+            "instance ins_1 is busy: its server didn't answer a status ping within 10 s; it runs on, try again later"
+        );
         assert_eq!(
             msgs[11],
             "snapshot snp_1 is stale on this host (fingerprint.host_kernel.release)"

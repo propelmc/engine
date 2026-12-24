@@ -155,6 +155,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **A hibernate commits in order** (manifest → `volume.json` → record, under a shared `store.lock`
   taken before the pause; the superseded snapshot removed only after). A failure before the pause
   leaves `ready`, after it `stopped` with the volume intact; a refused wake stays `asleep`.
+- **A busy server's memory is never saved** (`vm::settle`, the one rule for hibernates and checkpoints):
+  one that doesn't finish `prep` or answer a status ping in time runs on, and the caller gets
+  `server_busy`. Saved, it would wake too busy to answer.
 - **A checkpoint admits one memory plan before it drains** (`checkpoint::admit`, which the host model
   runs too) and pauses only at 0 players online; the gate turn is never held across the guest-paced
   drain, capture or fill. Refused before the pause, the VM is handed back `ready`; failed after it,

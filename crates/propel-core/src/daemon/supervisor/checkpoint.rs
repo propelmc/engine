@@ -4,14 +4,13 @@
 //! ahead of the queue, and its successor under one of its own room, so what the old VM frees goes to its
 //! successor alone: a fresh hot file, or the parent's taken over, and where the dump goes ([`Staged`],
 //! made before anyone is drained: beside the hot tier or, short of RAM on Linux, on the store's disk),
-//! allocated. It runs the
-//! guest's `prep` (GC) only when asked — before any player is drained, never while they wait —
-//! reserves the slot, drains it ([`super::handoff`]) and hands a [`Job`] to the instance's own
-//! thread, which owns the VM: it holds new connections, waits until the server lists nobody,
-//! pauses, snapshots and kills it, and reports the files. The request's thread then fills the hot
-//! tier ([`Inner::fill_hot`]), commits the manifest, restores the successor into the reserved slot
-//! (taking over the hand-off) and starts the forks; the disk tier is compressed only after them, so
-//! it never slows their restores.
+//! allocated. It runs the guest's `prep` (GC) only when asked — before any player is drained, never
+//! while they wait, and a server too busy for it is refused (`vm::settle`) — reserves the slot, drains
+//! it ([`super::handoff`]) and hands a [`Job`] to the instance's own thread, which owns the VM: it holds
+//! new connections, waits until the server lists nobody, pauses, snapshots and kills it, and reports the
+//! files. The request's thread then fills the hot tier ([`Inner::fill_hot`]), commits the manifest,
+//! restores the successor into the reserved slot (taking over the hand-off) and starts the forks; the
+//! disk tier is compressed only after them, so it never slows their restores.
 //!
 //! The request's timeout bounds each wait of its own (its turn, the drain, the successor, the
 //! forks), not their sum: a dump through the store's disk takes as long as the disk does
@@ -38,7 +37,7 @@ use crate::vm::{SnapshotFiles, StagingDir};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 use propel_proto::api::{CheckpointRequest, CheckpointResponse, CheckpointTimings};
-use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult};
+use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,16 +236,6 @@ fn ms(t: Instant) -> f64 {
     crate::boot::ms(t.elapsed())
 }
 
-/// The guest's `prep` (GC, dropped caches) over instance `id`'s control socket `uds`: best
-/// effort, logged on failure (fewer pages to copy is all it buys).
-fn prep(backend: propel_proto::api::BackendId, id: &str, uds: &Path) {
-    let r = Control::connect(uds, CONTROL_TIMEOUT)
-        .and_then(|(mut c, _)| c.call::<PrepResult>(crate::vm::prep(backend), PREP_TIMEOUT));
-    if let Err(e) = r {
-        crate::logln!("propel-engine serve: checkpoint {id}: prep: {e}");
-    }
-}
-
 /// Starts a committed snapshot's disk tier when dropped: on the checkpoint's success, after the
 /// successor and the forks; on any failure after the commit, at once.
 struct DiskAfter {
@@ -281,21 +270,25 @@ impl Inner {
         // No player's session is in the snapshot: the server saw them all leave.
         let until = Instant::now() + PLAYERS_GONE;
         loop {
-            match live.status_json() {
-                Some(s) if rules::nobody_online(&s) => break,
-                _ if Instant::now() >= until => {
-                    let e = PropelError::InUse {
+            let status = live.status_json();
+            if status.as_ref().is_some_and(rules::nobody_online) {
+                break;
+            }
+            if Instant::now() >= until {
+                let e = match status {
+                    Some(_) => PropelError::InUse {
                         kind: "instance".into(),
                         id: id.clone(),
                         dependents: vec![format!(
                             "the server still lists players {} s after they were drained",
                             PLAYERS_GONE.as_secs()
                         )],
-                    };
-                    return Err(back(live, e));
-                }
-                _ => std::thread::sleep(PLAYERS_POLL),
+                    },
+                    None => crate::vm::silent(&id, PLAYERS_GONE),
+                };
+                return Err(back(live, e));
             }
+            std::thread::sleep(PLAYERS_POLL);
         }
         // No `prep` here: a full dump writes every byte whatever the GC freed, so it would only
         // lengthen the blink (`prep: true` runs it before the drain instead).
@@ -530,10 +523,14 @@ impl Inner {
             staging: staged.dir().place(),
             ..mem_plan
         };
-        // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play.
+        // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play: a server
+        // too busy for it is refused before anyone is drained.
         if req.prep {
             let t = Instant::now();
-            prep(self.cfg.backend, &l.id, &l.dir.join(crate::fc::config::VSOCK_UDS));
+            let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
+            Control::connect(&uds, CONTROL_TIMEOUT)
+                .and_then(|(mut c, _)| crate::vm::settle(&l.id, &mut c, self.cfg.backend, PREP_TIMEOUT))
+                .map_err(|e| if job_slot.closed() { not_running(&l) } else { e })?;
             timings.prep = Some(ms(t));
         }
 

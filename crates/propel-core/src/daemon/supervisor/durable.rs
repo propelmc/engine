@@ -42,7 +42,7 @@ use propel_proto::api::{
     Volume, WaitMode, WakePolicy, WakeRequest, features,
 };
 
-use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PrepResult};
+use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PREP_TIMEOUT};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -53,9 +53,10 @@ use std::time::{Duration, Instant};
 const KICK: &str = "kick @a The server is going to sleep";
 /// How long a kick waits for the players' sessions to end.
 const KICK_WAIT: Duration = Duration::from_secs(5);
-/// A best-effort prep before the pause (GC, drop caches). Shorter than the guest's own limits: a
-/// server that is slow at it goes to sleep without.
-const PREP_TIMEOUT: Duration = Duration::from_secs(30);
+/// What a server gets for its `prep` when the request's budget leaves less.
+const PREP_LEAST: Duration = Duration::from_secs(30);
+/// How long it gets to answer a status ping, before that and after.
+const ANSWER: Duration = Duration::from_secs(10);
 /// How long a `kill` (or a shutdown) of a ready volume-backed instance gives its flush.
 pub(super) const KILL_FLUSH: Duration = Duration::from_secs(30);
 /// How often a kicking hibernate looks for its players gone (a status ping each, once the
@@ -767,8 +768,8 @@ impl Inner {
         }
     }
 
-    /// Hibernates `live` (spec §2.4). An error with the VM handed back left it `ready` (refused,
-    /// or its flush failed); one without came after the pause.
+    /// Hibernates `live` (spec §2.4). An error with the VM handed back left it `ready` (refused, its
+    /// flush failed, or its server is busy); one without came after the pause.
     #[allow(clippy::too_many_lines)]
     fn hibernate_live(
         &self,
@@ -786,6 +787,11 @@ impl Inner {
             let _ = job.events.send(Event::Phase(p, m));
         };
         let mut timings = Timings::default();
+
+        // A server that doesn't answer now won't for what follows either.
+        if let Err(e) = live.answer(ANSWER) {
+            return Err((Some(Box::new(live)), e));
+        }
 
         // 1. Players: refused, or kicked and waited out. Counted before the gate is touched
         // (any change of it ends every forwarded session); the server's own count covers
@@ -877,15 +883,19 @@ impl Inner {
             f.mechanism
         );
 
-        // 3. Prep (best effort): fewer live pages to compress.
+        // 3. Prep: fewer live pages to compress, and a server too busy for it stays up. Its status is
+        // what the gateway serves while it sleeps, nobody online.
         phase(HibernatePhase::Prep, None);
         let t = Instant::now();
-        if let Err(e) = c.call::<PrepResult>(crate::vm::prep(self.cfg.backend), PREP_TIMEOUT) {
-            crate::logln!("propel-engine serve: hibernate {id}: prep: {e}");
-        }
+        let left = deadline.saturating_duration_since(t);
+        let within = left.clamp(PREP_LEAST, PREP_TIMEOUT);
+        let settled =
+            crate::vm::settle(&id, &mut c, self.cfg.backend, within).and_then(|()| live.answer(ANSWER));
+        let status = match settled {
+            Ok(s) => s,
+            Err(e) => return Err(self.back_to_ready(live, e)),
+        };
         timings.prep = Some(crate::boot::ms(t.elapsed()));
-        // What the gateway serves while it sleeps: the server's own status, nobody online.
-        let status = live.status_json();
         // The metadata version its RAM serves (no `PUT` lands while it is `hibernating`).
         let mds_version = live.record().metadata_version;
         // Where the woken instance's log starts.
@@ -999,9 +1009,7 @@ impl Inner {
         let backing = self.wake_backing();
         r.cold_boot = backing.is_none();
         r.instance.memory_backing = backing.unwrap_or(MemoryBacking::File4k);
-        if status.is_some() {
-            r.gateway_status = status;
-        }
+        r.gateway_status = Some(status);
         timings.commit = Some(crate::boot::ms(t.elapsed()));
         timings.hibernate = Some(crate::boot::ms(t0.elapsed()));
         r.instance.timings_ms = timings;
@@ -1034,6 +1042,10 @@ impl Inner {
 
     /// A hibernate refused before its pause: the VM `ready` again, its clients let in.
     fn back_to_ready(&self, mut live: Vm, e: PropelError) -> (Option<Box<Vm>>, PropelError) {
+        crate::logln!(
+            "propel-engine serve: hibernate {}: refused: {e}",
+            live.record().instance.id
+        );
         live.open_clients();
         live.record_mut().instance.state = InstanceState::Ready;
         live.save();

@@ -359,6 +359,8 @@ fn io_err(e: io::Error) -> PropelError {
 /// leftovers) before it gives up on the reply: a guest that floods stale frames fails the call
 /// early instead of keeping it busy until its deadline.
 pub const MAX_STALE_FRAMES: usize = 256;
+/// How often [`Control::call_unless`] asks whether to stop.
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// A socket whose every `read` waits only until one shared deadline: a guest that trickles a
 /// byte at a time can't stretch a call past it (a per-read timeout restarts with each byte).
@@ -451,15 +453,33 @@ impl Control {
     /// deadline from the start, however the guest paces its bytes or how many stale frames
     /// (at most [`MAX_STALE_FRAMES`]) come first.
     pub fn call<T: serde::de::DeserializeOwned>(&mut self, op: Op, timeout: Duration) -> Result<T> {
+        self.call_unless(op, timeout, None)
+    }
+
+    /// [`Control::call`] that also ends, soon after `stop` says so, with [`crate::boot::stopped`].
+    pub fn call_unless<T: serde::de::DeserializeOwned>(
+        &mut self,
+        op: Op,
+        timeout: Duration,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<T> {
         let timeout = timeout.max(Duration::from_millis(1));
-        self.r.get_mut().deadline = Some(Instant::now() + timeout);
+        let deadline = Instant::now() + timeout;
         // A guest that never reads can't wedge the send either.
         let _ = self.w.set_write_timeout(Some(timeout));
         let name = op.name();
         let id = self.send(op)?;
         let mut stale = 0;
         loop {
+            self.r.get_mut().deadline = Some(match stop {
+                Some(_) => deadline.min(Instant::now() + STOP_POLL),
+                None => deadline,
+            });
             let f = match self.frame() {
+                Err(PropelError::Timeout { .. }) if stop.is_some_and(|stop| stop()) => {
+                    return Err(crate::boot::stopped(&format!("during the guest's `{name}`")));
+                }
+                Err(PropelError::Timeout { .. }) if Instant::now() < deadline => continue,
                 Err(PropelError::Timeout { .. }) => {
                     return Err(PropelError::timeout(
                         format!("the guest's reply to `{name}`"),

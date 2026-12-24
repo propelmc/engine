@@ -570,7 +570,8 @@ fn a_volume_backed_instance_refuses_with_a_way_forward() {
     let e = players_unknown("ins_a");
     assert_eq!(e.code(), ErrorCode::InUse);
     assert!(
-        e.to_string().contains("status didn't answer); pass --kick"),
+        e.to_string()
+            .contains("status doesn't say how many); pass --kick"),
         "{e}"
     );
 }

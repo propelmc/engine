@@ -42,11 +42,14 @@ pub enum ErrorCode {
     RemoteFetchFailed,
     /// The object store refused or failed a push, a pull, a lease or a remote prune.
     RemoteStoreFailed,
+    /// The instance's server is in the middle of something and didn't get ready for a snapshot of
+    /// its memory in time; it runs on.
+    ServerBusy,
 }
 
 impl ErrorCode {
     /// Every code, in declaration order.
-    pub const ALL: [ErrorCode; 26] = [
+    pub const ALL: [ErrorCode; 27] = [
         ErrorCode::Internal,
         ErrorCode::InvalidArgument,
         ErrorCode::RecipeInvalid,
@@ -73,6 +76,7 @@ impl ErrorCode {
         ErrorCode::FlushFailed,
         ErrorCode::RemoteFetchFailed,
         ErrorCode::RemoteStoreFailed,
+        ErrorCode::ServerBusy,
     ];
 
     /// The wire string (`"snapshot_stale"`, …).
@@ -104,6 +108,7 @@ impl ErrorCode {
             ErrorCode::FlushFailed => "flush_failed",
             ErrorCode::RemoteFetchFailed => "remote_fetch_failed",
             ErrorCode::RemoteStoreFailed => "remote_store_failed",
+            ErrorCode::ServerBusy => "server_busy",
         }
     }
 
@@ -116,7 +121,7 @@ impl ErrorCode {
             ErrorCode::InUse | ErrorCode::NameConflict => 2,
             // Completed: a missing or wrong API token means the client can't talk to the daemon.
             ErrorCode::DaemonUnreachable | ErrorCode::VersionMismatch | ErrorCode::Unauthorized => 3,
-            ErrorCode::Timeout | ErrorCode::ExpectNotMatched => 4,
+            ErrorCode::Timeout | ErrorCode::ExpectNotMatched | ErrorCode::ServerBusy => 4,
             ErrorCode::NotFound => 5,
             ErrorCode::SnapshotStale | ErrorCode::UnsupportedSnapshot | ErrorCode::DurableIneligible => 6,
             ErrorCode::CapacityExhausted => 7,
@@ -149,7 +154,8 @@ impl ErrorCode {
             ErrorCode::CapacityExhausted
             | ErrorCode::InfraKvmEntryFailed
             | ErrorCode::RemoteFetchFailed
-            | ErrorCode::RemoteStoreFailed => 503,
+            | ErrorCode::RemoteStoreFailed
+            | ErrorCode::ServerBusy => 503,
             ErrorCode::Internal => 500,
             // Completed rows (spec §5.2 leaves these open):
             ErrorCode::UnsupportedSnapshot => 409, // same family as snapshot_stale
@@ -175,6 +181,7 @@ impl ErrorCode {
                 | ErrorCode::DaemonUnreachable
                 | ErrorCode::RemoteFetchFailed
                 | ErrorCode::RemoteStoreFailed
+                | ErrorCode::ServerBusy
         )
     }
 
@@ -228,7 +235,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = a row the spec leaves open, completed here.
-    const TABLE: [(ErrorCode, &str, u8, u16, bool); 26] = [
+    const TABLE: [(ErrorCode, &str, u8, u16, bool); 27] = [
         (ErrorCode::Internal, "internal", 1, 500, false),
         (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),
         (ErrorCode::RecipeInvalid, "recipe_invalid", 2, 422, false),
@@ -267,6 +274,7 @@ mod tests {
         (ErrorCode::FlushFailed, "flush_failed", 9, 500, false),
         (ErrorCode::RemoteFetchFailed, "remote_fetch_failed", 10, 503, true),
         (ErrorCode::RemoteStoreFailed, "remote_store_failed", 10, 503, true),
+        (ErrorCode::ServerBusy, "server_busy", 4, 503, true),
     ];
 
     #[test]

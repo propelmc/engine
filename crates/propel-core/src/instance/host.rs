@@ -835,6 +835,25 @@ impl Live {
         slp::status_json(self.direct, STATUS_TIMEOUT).ok()
     }
 
+    /// [`Live::status_json`], asked for up to `within`: a server whose memory is about to be saved has
+    /// to answer, or it won't after its restore either ([`crate::vm::silent`]).
+    pub fn answer(&self, within: Duration) -> Result<serde_json::Value> {
+        let until = Instant::now() + within;
+        loop {
+            if let Some(s) = self.status_json() {
+                return Ok(s);
+            }
+            self.held
+                .vm()
+                .check("before its memory was saved", &[])
+                .map_err(|e| relabel(e, guest_crashed))?;
+            if Instant::now() >= until {
+                return Err(crate::vm::silent(&self.record.instance.id, within));
+            }
+            std::thread::sleep(SLP_POLL);
+        }
+    }
+
     /// Holds new connections (they wait, unrefused) until `until`.
     pub fn hold_clients(&self, until: Instant) {
         if let Some(f) = &self.held.forwarder {

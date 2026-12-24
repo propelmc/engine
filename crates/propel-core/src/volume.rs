@@ -565,7 +565,8 @@ pub fn players_unknown(instance: &str) -> PropelError {
         kind: "instance".into(),
         id: instance.to_owned(),
         dependents: vec![
-            "players the server may list (its status didn't answer); pass --kick to disconnect them".into(),
+            "players the server may list (its status doesn't say how many); pass --kick to disconnect them"
+                .into(),
         ],
     }
 }

@@ -1632,6 +1632,7 @@ impl Inner {
                 id: &spec.id,
                 egress: spec.egress,
                 keep: spec.keep_slot,
+                ports: spec.ports.len(),
             })?;
             let a = instance::with_eviction(
                 || {

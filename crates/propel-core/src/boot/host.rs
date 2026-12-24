@@ -201,20 +201,6 @@ pub struct Instance {
     held: Held,
 }
 
-/// The `in use` error for a slot whose host ports something else holds.
-pub(crate) fn ports_in_use(slot: &Slot, e: &std::io::Error) -> PropelError {
-    let ports = slot.host_ports();
-    PropelError::InUse {
-        kind: crate::net::slots::SLOT_KIND.into(),
-        id: slot.n.to_string(),
-        dependents: vec![format!(
-            "whatever holds a host port in {}–{} ({e}; pass another --slot)",
-            ports[0],
-            ports[ports.len() - 1]
-        )],
-    }
-}
-
 impl Instance {
     /// Boots `spec` and waits until it is ready: in run mode the `Done (` line **and** a real
     /// SLP on the direct address; in bake mode the `Done (` line.
@@ -233,13 +219,8 @@ impl Instance {
         mgr.ensure(&slot)?;
         mgr.set_egress(&slot, spec.egress)?;
         if spec.mode == GuestMode::Run && spec.forward {
-            let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &slot.host_ports()).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AddrInUse {
-                    ports_in_use(&slot, &e)
-                } else {
-                    PropelError::Internal(format!("forwarder: {e}"))
-                }
-            })?;
+            let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &slot.host_ports(1 + spec.extra_ports.len()))
+                .map_err(|e| slot.cannot_listen(&e))?;
             // Held from the start; re-armed with the boot's own deadline at `InstanceStart`.
             f.starting(Instant::now() + API_TIMEOUT + spec.ready_timeout);
             held.forwarder = Some(f);
@@ -689,18 +670,6 @@ mod tests {
         );
         assert!(d.path().exists(), "the instance dir stays");
         slot.lock(&locks).unwrap();
-    }
-
-    #[test]
-    fn a_taken_port_block_is_in_use_and_names_the_range() {
-        let slot = SlotNet::default().slot(2).unwrap();
-        let e = ports_in_use(
-            &slot,
-            &std::io::Error::new(std::io::ErrorKind::AddrInUse, "bind 127.0.0.1:25641: taken"),
-        );
-        assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
-        let s = e.to_string();
-        assert!(s.contains("25640–25659") && s.contains("25641: taken"), "{s}");
     }
 
     #[test]

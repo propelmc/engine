@@ -18,7 +18,11 @@ fn slot_names_addresses_and_ports_follow_the_spec_table() {
     assert_eq!(s3.direct(25565).to_string(), "10.201.3.2:25565");
     assert_eq!(s3.host_port(0), 25660);
     assert_eq!(s3.host_port(19), 25679);
-    assert_eq!(s3.host_ports().len(), 20);
+    assert_eq!(
+        s3.host_ports(3),
+        [s3.host_port(0), s3.host_port(1), s3.host_port(2)]
+    );
+    assert_eq!(s3.host_ports(20).len(), 20);
     let (direct, host) = s3.game();
     assert_eq!(
         (direct.to_string(), host.to_string()),
@@ -422,4 +426,15 @@ fn a_gvisor_slot_has_no_tap_and_isolates_its_veth() {
         ]
     );
     assert_eq!(plan.len(), 12, "the Tap plan less its 3 tuntap lines");
+}
+
+#[test]
+fn a_taken_host_port_is_in_use_and_named() {
+    let slot = SlotNet::default().slot(2).unwrap();
+    let taken = std::io::Error::new(std::io::ErrorKind::AddrInUse, "bind 127.0.0.1:25641: taken");
+    let e = slot.cannot_listen(&taken);
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+    assert!(e.to_string().contains("25641: taken"), "{e}");
+    let e = slot.cannot_listen(&std::io::Error::other("no threads left"));
+    assert_eq!(e.code(), propel_proto::ErrorCode::Internal);
 }

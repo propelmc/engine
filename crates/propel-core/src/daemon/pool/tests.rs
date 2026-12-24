@@ -162,11 +162,18 @@ fn req(id: &str) -> LeaseRequest<'_> {
         id,
         egress: LaunchEgress::None,
         keep: false,
+        ports: 1,
     }
 }
 
+/// Whether something listens on slot `n`'s host port `i`.
+fn listens(fx: &Fx, n: u16, i: u16) -> bool {
+    let at = (Ipv4Addr::LOCALHOST, fx.net.slot(n).unwrap().host_port(i));
+    std::net::TcpStream::connect(at).is_ok()
+}
+
 #[test]
-fn the_pool_skips_slots_held_elsewhere_and_binds_the_rest() {
+fn the_pool_skips_slots_held_elsewhere_and_locks_the_rest() {
     let fx = Fx::new();
     // Slot 0 is a build's; slot 1's first host port is someone else's.
     let s0 = fx.net.slot(0).unwrap().lock(&fx.lock_dir).unwrap();
@@ -175,16 +182,73 @@ fn the_pool_skips_slots_held_elsewhere_and_binds_the_rest() {
     let pool = fx.open(2);
     assert_eq!(pool.slots(), vec![2, 3]);
     assert_eq!((pool.size(), pool.free()), (2, 2));
-    // Its ports are bound (refused while idle) and its slots locked against builds.
-    assert!(
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, fx.net.slot(2).unwrap().host_port(0))).is_err()
-    );
+    // Its slots are locked against builds.
     assert!(matches!(
         fx.net.slot(3).unwrap().lock(&fx.lock_dir),
         Err(PropelError::InUse { .. })
     ));
     drop((s0, busy));
     assert!(format!("{pool:?}").contains("SlotPool"));
+}
+
+#[test]
+fn a_slots_ports_are_open_only_while_an_instance_has_it() {
+    let fx = Fx::new();
+    let pool = fx.open_with(1, 1);
+    let open = || [0, 1, 2].map(|i| listens(&fx, 0, i));
+    assert_eq!(open(), [false; 3]);
+    let two = LeaseRequest {
+        ports: 2,
+        ..req("ins_a")
+    };
+    let a = pool.lease(&two).unwrap();
+    assert_eq!(open(), [true, true, false], "the ones it asked for");
+    drop(a);
+    assert_eq!(open(), [false; 3], "unused, it closes them");
+    // Between a reset's two VMs they stay open, and close if the second never comes.
+    let a = pool.lease(&two).unwrap();
+    let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
+    end_vm(a);
+    assert_eq!(open(), [true, true, false]);
+    drop(r);
+    assert_eq!(open(), [false; 3]);
+    // So they do while an instance keeps the slot asleep.
+    let a = pool.lease(&LeaseRequest { keep: true, ..two }).unwrap();
+    end_vm(a);
+    assert_eq!(open(), [true, true, false]);
+    pool.unkeep(0, "ins_a");
+    assert_eq!(open(), [false; 3]);
+}
+
+#[test]
+fn a_lease_passes_over_slots_whose_ports_something_else_opened() {
+    let fx = Fx::new();
+    let taken = |n: u16, i: u16| {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, fx.net.slot(n).unwrap().host_port(i))).unwrap()
+    };
+    let pool = fx.open_with(2, 1);
+    let two = |id| LeaseRequest { ports: 2, ..req(id) };
+    let _busy = (taken(0, 0), taken(1, 1));
+    // Slot 1's second port only bothers who needs two; past both, the pool takes another slot.
+    assert_eq!(pool.lease(&req("ins_a")).unwrap().slot.n, 1);
+    let a = pool.lease(&two("ins_a")).unwrap();
+    assert_eq!((a.slot.n, pool.slots()), (2, vec![0, 1, 2]));
+    // With no more to take, the error says what is in the way.
+    let e = pool.lease(&two("ins_b")).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted);
+    assert!(
+        e.to_string().contains("host ports of the free ones, [0, 1]"),
+        "{e}"
+    );
+    // A slot asked for by number isn't swapped for another.
+    let e = pool
+        .lease(&LeaseRequest {
+            want: Some(0),
+            ..req("ins_b")
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+    assert_eq!(pool.used(), 1);
 }
 
 #[test]
@@ -428,7 +492,7 @@ fn closing_fails_waiters_and_teardown_removes_free_slots() {
     pool.teardown();
     assert!(!fx.netns(0) && !fx.netns(1));
     assert_eq!(pool.free(), 0, "nothing to lease after teardown");
-    // The ports are unbound (once a child another test forks meanwhile has exec'd, closing its
+    // The ports are closed (once a child another test forks meanwhile has exec'd, closing its
     // inherited copy of the listener).
     let port = fx.net.slot(0).unwrap().host_port(0);
     crate::net::forward::testutil::wait_until(|| {
@@ -796,21 +860,28 @@ fn wake_counters_belong_to_the_slots_keeper() {
 fn a_restarted_daemon_adopts_the_slots_its_sleepers_had() {
     let fx = Fx::new();
     let pool = fx.open_with(1, 2);
-    // A slot the pool holds already, and one beyond it (bound now).
-    pool.adopt(0, "ins_a").unwrap();
-    pool.adopt(5, "ins_b").unwrap();
+    // A slot the pool holds already, and one beyond it.
+    pool.adopt(0, "ins_a", 1).unwrap();
+    pool.adopt(5, "ins_b", 2).unwrap();
     assert_eq!(pool.slots(), vec![0, 5]);
     pool.sleep(5, "ins_b", sleep_gate()).unwrap();
-    pool.adopt(5, "ins_b").unwrap(); // its own: fine
-    assert!(matches!(pool.adopt(5, "ins_c"), Err(PropelError::InUse { .. })));
+    assert!(listens(&fx, 5, 0) && listens(&fx, 5, 1) && !listens(&fx, 5, 2));
+    pool.adopt(5, "ins_b", 2).unwrap(); // its own: fine
+    assert!(matches!(
+        pool.adopt(5, "ins_c", 1),
+        Err(PropelError::InUse { .. })
+    ));
     // A slot locked by something else (a build) can't be adopted.
     let _held = fx.net.slot(7).unwrap().lock(&fx.lock_dir).unwrap();
-    assert!(matches!(pool.adopt(7, "ins_c"), Err(PropelError::InUse { .. })));
+    assert!(matches!(
+        pool.adopt(7, "ins_c", 1),
+        Err(PropelError::InUse { .. })
+    ));
     // A slot leased by a VM is someone else's.
     pool.unkeep(0, "ins_a");
     let l = pool.lease(&req("ins_d")).unwrap();
     assert!(matches!(
-        pool.adopt(l.slot.n, "ins_a"),
+        pool.adopt(l.slot.n, "ins_a", 1),
         Err(PropelError::InUse { .. })
     ));
     drop(l);

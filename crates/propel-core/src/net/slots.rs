@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 pub const SLOT_KIND: &str = "slot";
 
 pub const PORT_BASE: u16 = 25600;
-/// Ports pre-bound per slot: `i = 0` is the game port, `1..20` the recipe's extra ports.
+/// Host ports a slot has: `i = 0` is the game port, `1..20` the recipe's extra ports.
 pub use crate::recipe::PORTS_PER_SLOT;
 /// The largest slot count: slot `n` is `10.201.<n>.0/24`, so `n < 256`.
 pub const MAX_SLOTS: u16 = 256;
@@ -185,8 +185,21 @@ impl Slot {
         self.net.port_base + self.n * PORTS_PER_SLOT + i
     }
 
-    pub fn host_ports(&self) -> Vec<u16> {
-        (0..PORTS_PER_SLOT).map(|i| self.host_port(i)).collect()
+    /// The first `n` of them: what an instance with so many ports listens on.
+    pub fn host_ports(&self, n: usize) -> Vec<u16> {
+        (0..PORTS_PER_SLOT).take(n).map(|i| self.host_port(i)).collect()
+    }
+
+    /// Why its host ports could not be opened: `in_use` when something else holds one.
+    pub(crate) fn cannot_listen(&self, e: &std::io::Error) -> PropelError {
+        if e.kind() != std::io::ErrorKind::AddrInUse {
+            return PropelError::Internal(format!("forwarder: {e}"));
+        }
+        PropelError::InUse {
+            kind: SLOT_KIND.into(),
+            id: self.n.to_string(),
+            dependents: vec![format!("whatever holds one of its host ports ({e})")],
+        }
     }
 
     pub fn game(&self) -> (SocketAddrV4, SocketAddrV4) {

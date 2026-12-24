@@ -1,5 +1,5 @@
-//! The `host` address forwarder (spec §4.3): every slot's port block is bound on `127.0.0.1`
-//! before any instance exists, and a [`Gate`] decides what a connection gets.
+//! The `host` address forwarder (spec §4.3): it listens on an instance's ports on `127.0.0.1`, and
+//! a [`Gate`] decides what a connection gets. The gate is its slot's and outlives the listening.
 //!
 //! - **Idle** (no instance): the connection is closed at once.
 //! - **Starting**: it is held until the slot goes live or the deadline passes, so no client
@@ -264,6 +264,8 @@ struct State {
     gate: Gate,
     /// Bumped on every gate change; proxies remember theirs.
     generation: u64,
+    /// Bumped on every change to `Idle`, which ends whatever was held then.
+    idled: u64,
     conns: HashMap<u64, Session>,
     /// A reset drains the gate or handed it over to its next instance: [`GateHandle::release`]
     /// leaves it be.
@@ -282,7 +284,6 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    stop: AtomicBool,
     next_id: AtomicU64,
     accepted: AtomicU64,
     proxied: AtomicU64,
@@ -337,6 +338,7 @@ fn apply(st: &mut State, gate: Gate, handoff: bool) {
         }
         _ => st.woke_at = None,
     }
+    st.idled += u64::from(gate == Gate::Idle);
     st.gate = gate;
     st.generation += 1;
     st.handoff = handoff;
@@ -351,26 +353,23 @@ fn apply(st: &mut State, gate: Gate, handoff: bool) {
     });
 }
 
-/// The gate side of a [`Forwarder`], shareable: the daemon keeps one per pooled slot, so a
-/// `reset` can drain the slot an instance holds.
+/// The gate side of a [`Forwarder`], shareable: the daemon keeps one per pooled slot, whether
+/// something listens for it or not, so a `reset` can drain the slot an instance holds.
 #[derive(Clone)]
 pub struct GateHandle {
     shared: Arc<Shared>,
-    ports: usize,
 }
 
 impl std::fmt::Debug for GateHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GateHandle")
-            .field("ports", &self.ports)
-            .field("gate", &self.gate())
-            .finish()
+        f.debug_struct("GateHandle").field("gate", &self.gate()).finish()
     }
 }
 
 pub struct Forwarder {
     handle: GateHandle,
     addrs: Vec<SocketAddr>,
+    stop: Arc<AtomicBool>,
     /// Written on drop to wake the accept thread's `poll`.
     wake: UnixStream,
     thread: Option<JoinHandle<()>>,
@@ -397,6 +396,22 @@ fn served_by_another(at: SocketAddrV4) -> bool {
         }
 }
 
+fn listener(at: SocketAddrV4) -> io::Result<TcpListener> {
+    let l = if served_by_another(at) {
+        Err(io::ErrorKind::AddrInUse.into())
+    } else {
+        TcpListener::bind(at)
+    };
+    let l = l.map_err(|e| io::Error::new(e.kind(), format!("bind {at}: {e}")))?;
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
+/// Whether nothing else listens on `port` right now.
+pub fn is_free(ip: Ipv4Addr, port: u16) -> bool {
+    listener(SocketAddrV4::new(ip, port)).is_ok()
+}
+
 impl std::ops::Deref for Forwarder {
     type Target = GateHandle;
 
@@ -418,58 +433,29 @@ impl Forwarder {
     }
 
     pub fn bind_with(ip: Ipv4Addr, ports: &[u16], opts: Options) -> io::Result<Forwarder> {
-        let mut listeners = Vec::new();
-        for &p in ports {
-            let at = SocketAddrV4::new(ip, p);
-            let l = if served_by_another(at) {
-                Err(io::ErrorKind::AddrInUse.into())
-            } else {
-                TcpListener::bind(at)
-            };
-            let l = l.map_err(|e| io::Error::new(e.kind(), format!("bind {at}: {e}")))?;
-            l.set_nonblocking(true)?;
-            listeners.push(l);
-        }
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                gate: Gate::Idle,
-                generation: 0,
-                conns: HashMap::new(),
-                handoff: false,
-                waking: None,
-                woke_at: None,
-                last_wake_ms: None,
-                first_joined: None,
-            }),
-            changed: Condvar::new(),
-            stop: AtomicBool::new(false),
-            next_id: AtomicU64::new(0),
-            accepted: AtomicU64::new(0),
-            proxied: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
-            answered: AtomicU64::new(0),
-            sessions: AtomicUsize::new(0),
-            opts,
-            wakes: AtomicU64::new(0),
-            coalesced: AtomicU64::new(0),
-            held: AtomicUsize::new(0),
-            held_max: AtomicUsize::new(0),
-        });
+        Forwarder::listen(&GateHandle::new(opts), ip, ports)
+    }
+
+    /// Listens on `ports` for `gate`, until it is dropped: that idles the gate and closes them.
+    pub fn listen(gate: &GateHandle, ip: Ipv4Addr, ports: &[u16]) -> io::Result<Forwarder> {
+        let listeners = ports
+            .iter()
+            .map(|&p| listener(SocketAddrV4::new(ip, p)))
+            .collect::<io::Result<Vec<_>>>()?;
         let addrs = listeners
             .iter()
             .map(|l| l.local_addr())
             .collect::<io::Result<Vec<_>>>()?;
         let (wake, woken) = UnixStream::pair()?;
-        let sh = shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sh, stopped) = (gate.shared.clone(), stop.clone());
         let thread = std::thread::Builder::new()
             .name(format!("fwd-{}", addrs.first().map_or(0, SocketAddr::port)))
-            .spawn(move || accept_loop(&sh, &listeners, &woken))?;
+            .spawn(move || accept_loop(&sh, &stopped, &listeners, &woken))?;
         Ok(Forwarder {
-            handle: GateHandle {
-                shared,
-                ports: addrs.len(),
-            },
+            handle: gate.clone(),
             addrs,
+            stop,
             wake,
             thread: Some(thread),
         })
@@ -486,6 +472,37 @@ impl Forwarder {
 }
 
 impl GateHandle {
+    /// An idle gate nothing listens for yet ([`Forwarder::listen`]).
+    pub fn new(opts: Options) -> GateHandle {
+        GateHandle {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    gate: Gate::Idle,
+                    generation: 0,
+                    idled: 0,
+                    conns: HashMap::new(),
+                    handoff: false,
+                    waking: None,
+                    woke_at: None,
+                    last_wake_ms: None,
+                    first_joined: None,
+                }),
+                changed: Condvar::new(),
+                next_id: AtomicU64::new(0),
+                accepted: AtomicU64::new(0),
+                proxied: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
+                answered: AtomicU64::new(0),
+                sessions: AtomicUsize::new(0),
+                opts,
+                wakes: AtomicU64::new(0),
+                coalesced: AtomicU64::new(0),
+                held: AtomicUsize::new(0),
+                held_max: AtomicUsize::new(0),
+            }),
+        }
+    }
+
     pub fn gate(&self) -> Gate {
         self.shared.lock().gate.clone()
     }
@@ -500,7 +517,7 @@ impl GateHandle {
         }
     }
 
-    /// The wake-on-join counters since the forwarder was bound.
+    /// The wake-on-join counters since the last [`GateHandle::reset_wake_stats`].
     pub fn wake_stats(&self) -> WakeStats {
         let sh = &self.shared;
         WakeStats {
@@ -563,8 +580,7 @@ impl GateHandle {
     }
 
     /// `targets[i]` serves listener `i`; missing entries close their connections.
-    pub fn live(&self, mut targets: Vec<Option<SocketAddr>>) {
-        targets.resize(self.ports, None);
+    pub fn live(&self, targets: Vec<Option<SocketAddr>>) {
         self.set(Gate::Live { targets }, false);
     }
 
@@ -664,7 +680,7 @@ impl GateHandle {
 
 impl Drop for Forwarder {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
         self.idle();
         let _ = (&self.wake).write_all(b"x");
         if let Some(t) = self.thread.take() {
@@ -679,8 +695,8 @@ const ACCEPT_POLL: Duration = Duration::from_millis(5);
 
 /// See the Unix variant: the listeners are non-blocking, so this polls them.
 #[cfg(not(unix))]
-fn accept_loop(sh: &Arc<Shared>, listeners: &[TcpListener], _woken: &UnixStream) {
-    while !sh.stop.load(Ordering::SeqCst) {
+fn accept_loop(sh: &Arc<Shared>, stop: &AtomicBool, listeners: &[TcpListener], _woken: &UnixStream) {
+    while !stop.load(Ordering::SeqCst) {
         let mut any = false;
         for (i, l) in listeners.iter().enumerate() {
             match l.accept() {
@@ -710,11 +726,11 @@ fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
 #[cfg(unix)]
 /// Polls every listener plus the wake socket; no timeout, so a dropped forwarder's ports stop
 /// listening the moment it is dropped, and a wake socket leaves no TIME_WAIT behind.
-fn accept_loop(sh: &Arc<Shared>, listeners: &[TcpListener], woken: &UnixStream) {
+fn accept_loop(sh: &Arc<Shared>, stop: &AtomicBool, listeners: &[TcpListener], woken: &UnixStream) {
     let mut fds: Vec<libc::pollfd> = listeners.iter().map(pollfd).collect();
     fds.push(pollfd(woken));
     let nfds = libc::nfds_t::try_from(fds.len()).expect("a few dozen fds");
-    while !sh.stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) {
         for p in &mut fds {
             p.revents = 0;
         }
@@ -817,6 +833,7 @@ impl Drop for HeldLogin<'_> {
 /// the gate is asleep or waking, for the gateway to answer ([`answer_cached`]).
 fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool) -> Admit {
     let mut st = sh.lock();
+    let idled = st.idled;
     // The wake this login waits on, and until when.
     let mut waited: Option<(Arc<Sleep>, Instant)> = None;
     let mut _held = None;
@@ -825,8 +842,9 @@ fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool) -> Admit {
         None => Admit::Refuse,
     };
     loop {
-        if sh.stop.load(Ordering::SeqCst) {
-            // A login held for a wake is told, never closed silently (the daemon is stopping).
+        if st.idled != idled {
+            // Idle in between, however short: what the gate does now is for the slot's next
+            // instance. A login held for a wake is told, never closed silently.
             return over(&waited);
         }
         match &st.gate {

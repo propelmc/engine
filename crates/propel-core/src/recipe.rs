@@ -30,7 +30,7 @@ use std::path::{Component, Path, PathBuf};
 pub const RECIPE_SCHEMA: u32 = 1;
 pub const RECIPE_FILE: &str = "propel.toml";
 pub use propel_proto::guest::GAME_PORT;
-/// Host ports pre-bound per network slot (spec §4.3): the game port plus the extra ports.
+/// Host ports of a network slot (spec §4.3): the game port plus the extra ports.
 pub const PORTS_PER_SLOT: u16 = 20;
 pub const MAX_EXTRA_PORTS: usize = PORTS_PER_SLOT as usize - 1;
 /// `[vm]` defaults; the memory size is also the working set `--memory-backing auto` sizes for.

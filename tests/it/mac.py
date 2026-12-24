@@ -112,6 +112,15 @@ def game(i):
     return next(p["host"] for p in i["ports"] if p.get("role") == "game")
 
 
+def listens(addr):
+    host, port = addr.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), 1).close()
+        return True
+    except ConnectionRefusedError:
+        return False
+
+
 class Player:
     """mcjoin.py in the background, with the events it has told so far."""
 
@@ -181,6 +190,13 @@ def start(e):
         e.run("exec", "one", "list", "--expect", "There are 0 of a max")
         e.run("ping", "one")
         e.run("kill", "one")
+        ok(not listens(game(i)), "a server that is gone leaves its port open")
+    host, port = game(i).rsplit(":", 1)
+    with socket.create_server((host, int(port))):
+        other = e.spawn(PLAIN, "beside")
+        ok(game(other) != game(i), "a server on a port of another program", other)
+        e.run("ping", "beside")
+        e.run("kill", "beside")
     measured["start_ms"] = round(statistics.median(ms), 1)
     ok(statistics.median(ms) < 400, "slow starts", ms)
     names = [f"m{k}" for k in range(4)]

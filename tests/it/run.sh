@@ -814,10 +814,12 @@ cmd_it7() {
   # Chunk-gen: one native sample is the reference, and on shared runners it is bimodal (most runs
   # 6.0-8.7 s, some 3.3-3.8 s, as fast as a hugetlb-2m restore), so a fast one failed uffd-4k's
   # usual 6.1-6.2 s at 1.5x. A 3 s floor absorbs that mode; a 2x regression still fails in both.
+  # Worst tick: one tick of two minutes, so it varies a lot. On GitHub's runners uffd-4k takes 1.3 to 3.7
+  # times native's (13 runs, on main and not): 446 to 1,207 ms. The stalls this looks for take 10 s and more.
   jq -n --slurpfile r "$f.bench" --slurpfile n "$IT/native.json" '$r[0] as $r | $n[0] as $n |
     {restored: $r, native: $n,
      steady_ok: ($r.steady_mspt <= ([1.5 * $n.steady_mspt, $n.steady_mspt + 1] | max)),
-     worst_ok: ($r.worst_tick_ms <= 1000),
+     worst_ok: ($r.worst_tick_ms <= 2000),
      chunkgen_ok: ($r.chunkgen_ms <= ([1.5 * $n.chunkgen_ms, $n.chunkgen_ms + 3000] | max))}' | tee "$f.verdict"
   jq -e '.steady_ok and .worst_ok and .chunkgen_ok' "$f.verdict" > /dev/null || die "IT-7 $backing: MSPT parity"
 }

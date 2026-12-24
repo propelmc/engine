@@ -401,5 +401,5 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         remote,
         prewarm: !a.no_prewarm,
     })?;
-    propel_core::daemon::listen::run(Arc::new(sup), &p.listen).map(drop)
+    propel_core::daemon::listen::run(Arc::new(sup), &p.listen)
 }

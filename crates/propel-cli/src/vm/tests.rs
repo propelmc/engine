@@ -22,7 +22,6 @@ fn win_facts(build: &str, wsl: Option<&str>) -> HostSnapshot {
         native_arch: None,
         wsl_exe: wsl.is_some(),
         wsl: wsl.map(str::to_owned),
-        cpus: Some(16),
     })
 }
 

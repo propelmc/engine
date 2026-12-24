@@ -46,15 +46,6 @@ pub const END_IF_UNUSED_WITHIN: Duration = Duration::from_millis(300);
 /// How often meanwhile.
 const ASKED_CHECK: Duration = Duration::from_millis(5);
 
-/// Why [`run_until`] returned, once every listener served and the backend shut down cleanly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitReason {
-    /// SIGTERM/SIGINT (or the stop future a test passes), or [`END_IF_UNUSED`] while it was.
-    Signal,
-    /// `--idle-exit` ran out with nothing running ([`Backend::busy`] false).
-    Idle,
-}
-
 /// Where and how the daemon listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenConfig {
@@ -578,9 +569,9 @@ async fn nobody_came(sock: &Path, unused: impl Fn() -> bool) -> bool {
 }
 
 /// Runs the daemon until SIGTERM/SIGINT (or idle exit, or [`END_IF_UNUSED`] while it is), then shuts
-/// `backend` down and returns why. In order (spec §3.2): remove the socket it bound, stop accepting,
+/// `backend` down. In order (spec §3.2): remove the socket it bound, stop accepting,
 /// [`Backend::shutdown`].
-pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<ExitReason> {
+pub fn run(backend: Arc<dyn Backend>, cfg: &ListenConfig) -> Result<()> {
     ignore_sigpipe();
     run_told(backend, cfg, signals, |_| {})
 }
@@ -599,13 +590,13 @@ pub fn ignore_sigpipe() {
 
 /// [`run`] until `stop` resolves; `ready` gets the TCP listener's address (if any) once every
 /// listener is up. An error means the daemon never served (a listener that could not open) or
-/// its shutdown did not finish (it panicked): never an [`ExitReason`].
+/// its shutdown did not finish (it panicked).
 pub fn run_until(
     backend: Arc<dyn Backend>,
     cfg: &ListenConfig,
     stop: impl Future<Output = ()>,
     ready: impl FnOnce(Option<SocketAddr>),
-) -> Result<ExitReason> {
+) -> Result<()> {
     let told = || Told {
         stop,
         end_if_unused: Arc::default(),
@@ -619,7 +610,7 @@ fn run_told<S: Future<Output = ()>>(
     cfg: &ListenConfig,
     told: impl FnOnce() -> Told<S>,
     ready: impl FnOnce(Option<SocketAddr>),
-) -> Result<ExitReason> {
+) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("propel-api")
@@ -758,19 +749,19 @@ fn run_told<S: Future<Output = ()>>(
                 }
                 if asked {
                     crate::logln!("propel-engine serve: unused; ending as asked");
-                    break ExitReason::Signal;
+                } else {
+                    crate::logln!("propel-engine serve: idle for {} s; exiting", d.as_secs());
                 }
-                crate::logln!("propel-engine serve: idle for {} s; exiting", d.as_secs());
-                break ExitReason::Idle;
+                break;
             }
         };
         // Whoever connected to an unused one has been waited for already ([`nobody_came`]).
-        let (reason, last_call) = tokio::select! {
+        let last_call = tokio::select! {
             () = stop => {
                 crate::logln!("propel-engine serve: stopping");
-                (ExitReason::Signal, true)
+                true
             }
-            reason = unused_end => (reason, false),
+            () = unused_end => false,
         };
         if bound {
             unbind(&cfg.unix);
@@ -785,7 +776,7 @@ fn run_told<S: Future<Output = ()>>(
         let b = backend.clone();
         let shut = tokio::task::spawn_blocking(move || b.shutdown()).await;
         shut.map_err(|e| PropelError::Internal(format!("shutting the daemon down: {e}")))?;
-        Ok(reason)
+        Ok(())
     });
     // Streams still open (a log follow) are cut, not waited for.
     rt.shutdown_timeout(Duration::from_millis(200));

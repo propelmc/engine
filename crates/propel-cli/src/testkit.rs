@@ -90,7 +90,7 @@ pub struct Daemon {
     pub http: SocketAddr,
     pub token: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<propel_core::Result<propel_core::daemon::listen::ExitReason>>>,
+    thread: Option<std::thread::JoinHandle<propel_core::Result<()>>>,
 }
 
 impl Daemon {

@@ -762,7 +762,6 @@ fn win(version: Option<&str>, arch: &str, wsl_exe: bool, wsl: Option<&str>) -> D
         native_arch: None,
         wsl_exe,
         wsl: wsl.map(str::to_owned),
-        cpus: Some(8),
     })
 }
 
@@ -808,7 +807,6 @@ fn windows_requirements() {
         native_arch: Some("aarch64".into()),
         wsl_exe: true,
         wsl: Some("WSL version: 2.3.26.0".into()),
-        cpus: None,
     };
     let r = windows_report(&f);
     assert_eq!(status_of(&r, "x86_64"), Status::Fail);

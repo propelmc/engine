@@ -13,6 +13,7 @@ use crate::instance::{
     GvisorRestore, ID_PREFIX, Reservation, SpawnSpec, anon_bytes, hugetlb_anon_pages, load_body,
     sandbox_bytes, sandbox_cgroup,
 };
+use crate::net::groups::Program;
 use crate::net::slots::Slot;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
 use crate::thp::Pages;
@@ -331,6 +332,11 @@ impl Vm {
     /// Where the host reaches the guest's `port`, past the forwarder.
     pub fn direct(&self, port: u16) -> SocketAddr {
         self.slot.direct(port).into()
+    }
+
+    /// None: its slot has a network namespace, and its network group's rules are for that.
+    pub fn network(&self) -> Option<Arc<dyn Program>> {
+        None
     }
 
     pub fn cgroup(&self) -> Option<PathBuf> {

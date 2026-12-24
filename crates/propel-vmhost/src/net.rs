@@ -7,6 +7,11 @@
 //!   the guest gets its answer when the other side has accepted, else a reset. UDP is relayed, one
 //!   socket per flow. Nothing that is [`off_limits`] is ever reached: no guest opens a connection to
 //!   this machine, its network or another guest.
+//! - **To another guest's game port**, the one exception, only for a server that was made a proxy of it
+//!   ([`Backend`]), with or without egress. This side goes to the other VM's own Unix socket and says
+//!   [`GAME`] there, and the stack behind that one makes a client of it: from the gateway, as any other.
+//!   The list of them is empty at first and changes while the VM runs ([`Link::reach`]); a connection to one
+//!   that is no longer in it ends with that. A backend knows nothing of it.
 //!
 //! [`card`] is the device, reached by the CPUs; [`stack`] runs on a thread of its own ([`start`]), with
 //! [`flow`] as one TCP connection and [`frame`] what it makes and reads of frames by itself. What holds
@@ -18,8 +23,10 @@
 //!   they come from somebody else.
 //! - **Every connection ends** with either of its two sides, and one that the guest never answers
 //!   after [`ANSWER`]. The other side always hears of it: of a goodbye once everything before it has
-//!   arrived, else of a reset, which waits for room if there is none. Clients and the guest's own
-//!   connections are counted apart, so that neither can take all the room of the other.
+//!   arrived, else of a reset, which waits for room if there is none. (Between two VMs' programs there is
+//!   no reset, only the end: what the other side says after that is what gets one.) Clients of this machine,
+//!   those that come through a proxy's VM, and the guest's own connections are counted apart, so that none
+//!   can take all the room of the others.
 //! - **A listener lives for one frame**, the SYN it was made for: smoltcp's know a port, not whom they
 //!   wait for, and would take any other connection's. One that the guest resets before it is up
 //!   listens again in smoltcp; it is closed before the next frame (`Stack::frame`).
@@ -34,6 +41,8 @@ mod stack;
 
 pub use card::{Card, Link, Shared};
 
+#[cfg(doc)]
+use crate::wire::Backend;
 use propel_proto::egress::nat_blocked;
 #[cfg(doc)]
 use propel_proto::guest::GUEST_GATEWAY;
@@ -45,6 +54,10 @@ use std::time::Duration;
 const WAITING: usize = 1024;
 /// How long the guest has to answer a new connection, or to take its reset.
 const ANSWER: Duration = Duration::from_secs(10);
+
+/// What a proxy's side says first on the vsock of a backend's VM, for its game port. The guest's own words
+/// come after it, and nobody reads those as anything else.
+pub const GAME: &str = "GAME\n";
 
 /// Whether no guest may reach `ip`: it is in one of [`propel_proto::egress::NAT_BLOCKED`], or this
 /// machine's own, whatever network it is on (Linux's rules drop what a guest sends to the host itself).

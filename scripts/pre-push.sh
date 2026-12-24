@@ -191,7 +191,7 @@ rust_checks() {
 
 # `shell_checks`: bash -n and shellcheck over every script (ci.yml's lint job runs these alone).
 shell_checks() {
-  local scripts=(tests/it/*.sh scripts/*.sh .githooks/* examples/*/*.sh .github/actions/*/*.sh)
+  local scripts=(tests/it/*.sh scripts/*.sh .githooks/* examples/*/*.sh .github/actions/*/*.sh third_party/*/*.sh)
   # shellcheck disable=SC2016 # expanded by the inner bash
   step "shell syntax" bash -c 'for f in "$@"; do bash -n "$f" || exit 1; done' _ "${scripts[@]}"
   if [ "$shell" = 0 ]; then

@@ -111,7 +111,7 @@ pub struct SlotPool {
     cv: Condvar,
     on_release: Box<dyn Fn() + Send + Sync>,
     /// Runs before a slot's lease ends (its instance no longer runs in it): network groups take
-    /// their rules down before anyone else can lease it. `false`: they may not all be down, so
+    /// its links down before anyone else can lease it. `false`: rules of theirs may still be up, so
     /// the slot's netns is torn down (and rebuilt by its next lease).
     before_release: std::sync::OnceLock<Box<dyn Fn(u16) -> bool + Send + Sync>>,
 }

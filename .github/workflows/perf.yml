@@ -1,0 +1,151 @@
+# Does a pull request make Propel slower or bigger? Its engine and `main`'s run in turn on one KVM runner
+# (tests/perf/compare.py): building a snapshot, starting, resetting, joining, sleep and wake; and what an
+# idle server has of its own after 1 and after 20 minutes, which takes a runner of its own.
+#
+# `verdict` fails on what got worse by more than its limit. Where that is the price of something better, give
+# the pull request the label `accept-slowdown` and run that job again: the table stays there to be read.
+#
+# Hosted Macs run no VMs: tests/perf/mac.sh is the same for a Mac, run by hand (AGENTS.md).
+name: perf
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "assets/**"
+      - "guest/**"
+      - "tests/perf/**"
+      - "tests/it/mcjoin.py"
+      - "xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/actions/dist/**"
+      - ".github/workflows/perf.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # A pull request's checkout is its merge into `main`, so its first parent is what it is compared with.
+      - id: base
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then base=$(git rev-parse HEAD^1); else base=$(git merge-base HEAD origin/main); fi
+          echo "commit=$base" >> "$GITHUB_OUTPUT"
+          git log -1 --format='compared with %h %s' "$base"
+      - uses: ./.github/actions/dist
+        with:
+          target: ${{ env.TARGET }}
+      - run: mkdir -p engines && cp "target/dist/$TARGET/propel-engine" engines/head
+      - id: kept
+        uses: actions/cache@v6
+        with:
+          path: engines/base
+          key: perf-base-${{ steps.base.outputs.commit }}
+      - if: steps.kept.outputs.cache-hit != 'true'
+        env:
+          BASE: ${{ steps.base.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach ../base "$BASE"
+          cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo xtask dist --target "$TARGET"
+          cp "$GITHUB_WORKSPACE/target/dist/$TARGET/propel-engine" "$GITHUB_WORKSPACE/engines/base"
+      - run: sha256sum engines/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engines
+          path: engines/
+
+  compare:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [speed, memory]
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: engines
+          path: engines
+      - name: host tools
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            sudo apt-get -qq update && sudo apt-get -qq install -y e2fsprogs iproute2 iptables > /dev/null && exit 0
+            echo "apt attempt $i failed; retrying"; sleep 20
+          done
+          exit 1
+      - name: compare
+        env:
+          WHAT: ${{ matrix.what }}
+        run: |
+          set -euo pipefail
+          chmod +x engines/*
+          code=0
+          python3 tests/perf/compare.py engines/base engines/head --home "$RUNNER_TEMP/perf" --only "$WHAT" \
+            --report report.md --json "$WHAT.json" || code=$?
+          if [ -f report.md ]; then cat report.md >> "$GITHUB_STEP_SUMMARY"; fi
+          # 3: something got worse, which is for `verdict` to say.
+          if [ "$code" != 3 ]; then exit "$code"; fi
+      - if: always()
+        run: tail -n 60 "$RUNNER_TEMP"/perf/*.log || true
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-${{ matrix.what }}
+          path: ${{ matrix.what }}.json
+          if-no-files-found: ignore
+
+  verdict:
+    needs: compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: perf-*
+          path: results
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          worse=$(jq -r '.rows[] | select(.worse) | .what' results/*/*.json)
+          if [ -z "$worse" ]; then echo "Nothing got worse by more than its limit."; exit 0; fi
+          echo "$worse"
+          # Asked now, not when the run began.
+          if [ -n "$PR" ] && gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx accept-slowdown; then
+            echo "::warning::slower or bigger, accepted by the label accept-slowdown"; exit 0
+          fi
+          echo "::error::slower or bigger than its limit allows: see the tables in the summary"; exit 1

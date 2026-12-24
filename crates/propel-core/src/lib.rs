@@ -99,6 +99,7 @@ pub fn version_info(build_id: &str) -> propel_proto::api::VersionInfo {
         api: propel_proto::API_VERSION,
         linux_aarch64_sha256: None,
         linux_x86_64_sha256: None,
+        e2fsprogs: None,
     }
 }
 

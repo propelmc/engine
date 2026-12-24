@@ -429,7 +429,7 @@ fn setup_installs_then_reruns_without_downloading() {
     );
 
     // A vanished rootfs, or --force, reinstalls.
-    std::fs::remove_file(h.home().join("runtime/rootfs/root.ext4")).unwrap();
+    std::fs::remove_file(record["rootfs"]["path"].as_str().unwrap()).unwrap();
     assert_eq!(json(&h.run(&["setup", "--json"]).out)["fresh"], true);
     assert_eq!(json(&h.run(&["setup", "--force", "--json"]).out)["fresh"], true);
     assert_eq!(h.installs(), 3);
@@ -821,7 +821,7 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
     h.root = false;
     let set_up = || h.home().join("runtime/hvf.lock.json").is_file();
     let r = h.run(&["setup", "--backend", "hvf", "--json"]);
-    if !propel_core::macos::hypervisor() || propel_core::tool::e2fsprogs("mke2fs").is_err() {
+    if !propel_core::macos::hypervisor() {
         // Said before anything is downloaded.
         assert_eq!((r.code, h.installs(), set_up()), (8, 0, false), "{}", r.err);
         return;
@@ -845,6 +845,27 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
     let r = h.run(&["setup", "--backend", "gvisor"]);
     assert_eq!(r.code, 8);
     assert!(r.err.contains("in the Lima VM instead"), "{}", r.err);
+    // `version` says which e2fsprogs it uses. (The pretended setup brings none.)
+    let own = propel_core::tool::Source::find();
+    let r = h.run(&["version"]);
+    let row = own
+        .as_ref()
+        .map_or("none (`propel-engine setup".to_owned(), |s| s.to_string());
+    assert!(r.out.contains(&format!("\n  e2fsprogs   {row}")), "{}", r.out);
+    let v = json(&h.run(&["version", "--json"]).out);
+    let dir = own.as_ref().map(|s| s.dir().display().to_string());
+    assert_eq!(v["e2fsprogs"].as_str(), dir.as_deref());
+    // Those that couldn't be had are tried again by `setup`, as nothing else is.
+    let record = h.home().join("runtime/hvf.lock.json");
+    let mut had = json(&std::fs::read_to_string(&record).unwrap());
+    had["e2fsprogs"]["missing"] = "HTTP 404".into();
+    std::fs::write(&record, had.to_string()).unwrap();
+    let r = h.run(&["setup"]);
+    assert_eq!((r.code, h.installs()), (0, 2), "{}", r.err);
+    assert!(r.out.contains("✓ e2fsprogs "), "{}", r.out);
+    if own.is_none() {
+        return;
+    }
     let r = h.run(&["doctor"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
@@ -855,7 +876,8 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
     assert_eq!(h.runner.take(), [""; 0], "nothing of the system is touched");
 
     // Uninstalled, its data stays until it is to go too; what isn't Propel's always does.
-    std::fs::create_dir_all(h.home().join("volumes/w")).unwrap();
+    let volume = h.home().join("volumes/vol_01JQ7Z0000000000000000000A");
+    std::fs::create_dir_all(&volume).unwrap();
     std::fs::write(h.home().join("mine"), "").unwrap();
     let r = h.run(&["uninstall"]);
     assert_eq!(r.code, 0, "{}", r.err);
@@ -864,7 +886,7 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
         "{}",
         r.out
     );
-    assert!(!set_up() && h.home().join("volumes/w").is_dir());
+    assert!(!set_up() && volume.is_dir());
     // The client is one of a Lima VM again, yet the data left is this Mac's own.
     let lima = tempfile::tempdir().unwrap();
     let b = crate::testkit::bridge(

@@ -518,19 +518,18 @@ fn rm_refuses_a_held_volume_and_removes_the_rest() {
 #[test]
 #[cfg(target_os = "linux")]
 fn e2fs_volumes_clone_sparse_and_grow_a_real_image() {
-    let (Ok(mke2fs), Ok(_), Ok(_)) = (
-        crate::tool::e2fsprogs("mke2fs"),
-        crate::tool::e2fsprogs("e2fsck"),
-        crate::tool::e2fsprogs("resize2fs"),
-    ) else {
+    if ["mke2fs", "e2fsck", "resize2fs"]
+        .iter()
+        .any(|t| crate::tool::e2fsprogs(t).is_err())
+    {
         return; // e2fsprogs is a documented host requirement; CI has it
-    };
+    }
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("src.ext4");
     let args: Vec<String> = ["-q", "-F", "-t", "ext4", &src.display().to_string(), "8M"]
         .map(String::from)
         .to_vec();
-    crate::tool::run(&mke2fs, &args, &[0]).unwrap();
+    crate::tool::e2fs("mke2fs", &args, &[0]).unwrap();
     let dst = d.path().join("dst.ext4");
     E2fsVolumes.clone_image(&src, &dst).unwrap();
     E2fsVolumes.grow(&dst, 16).unwrap();

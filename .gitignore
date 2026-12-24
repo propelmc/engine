@@ -8,3 +8,4 @@
 /examples/junit-ci/target/
 /examples/*/propel.lock
 *.profraw
+__pycache__/

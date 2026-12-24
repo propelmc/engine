@@ -75,8 +75,8 @@ fn version_json_reports_the_pinned_agent() {
     assert_eq!(v.linux_x86_64_sha256.as_deref(), x64);
     assert_eq!(
         keys.len(),
-        5 + usize::from(payload.is_some()) + usize::from(x64.is_some()),
-        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_aarch64_sha256 / linux_x86_64_sha256 when embedded): {keys:?}"
+        5 + usize::from(payload.is_some()) + usize::from(x64.is_some()) + usize::from(v.e2fsprogs.is_some()),
+        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_aarch64_sha256 / linux_x86_64_sha256 when embedded, e2fsprogs on a Mac set up without a VM): {keys:?}"
     );
     // Global flags work before the subcommand too.
     assert_eq!(propel(&["--json", "version"]).out, r.out);

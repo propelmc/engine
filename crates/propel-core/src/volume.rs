@@ -332,17 +332,8 @@ impl VolumeOps for E2fsVolumes {
     fn grow(&self, img: &Path, mib: u64) -> Result<()> {
         let img = img.display().to_string();
         // 0: clean, 1: errors fixed (a baked image is clean; anything else is refused).
-        crate::tool::run(
-            &crate::tool::e2fsprogs("e2fsck")?,
-            &["-fy".into(), img.clone()],
-            &[0, 1],
-        )?;
-        crate::tool::run(
-            &crate::tool::e2fsprogs("resize2fs")?,
-            &[img, format!("{mib}M")],
-            &[0],
-        )
-        .map(drop)
+        crate::tool::e2fs("e2fsck", &["-fy".into(), img.clone()], &[0, 1])?;
+        crate::tool::e2fs("resize2fs", &[img, format!("{mib}M")], &[0]).map(drop)
     }
 }
 

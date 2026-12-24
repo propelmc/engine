@@ -26,6 +26,7 @@ cargo xtask agent|flush-plugin|renew-agent [--check]   # the committed guest jar
 cargo xtask dist [--target TRIPLE]             # static guest init embedded into propel-engine
 cargo xtask lima-dev / cargo xtask it --lima -- build …   # macOS: daemon into propel-vm / ITs there
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|cleanup>       # KVM ITs on Linux as root (`build` first; names in kvm-it.yml)
+tests/perf/mac.sh [--only speed|memory]        # this branch against `main`, in turn, on this Mac: speed (10 min), memory (20 min)
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests
 ```
 
@@ -37,6 +38,11 @@ sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r '
   same change.
 - Re-run only the KVM ITs a change touches: `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
   The full run is for guest payload or boot path changes, and before a release.
+- **Nothing gets slower or bigger unnoticed.** `perf.yml` compares each pull request with `main` on one
+  Linux runner: build, start, reset, first join, sleep, wake, and an idle server's own memory and CPU after
+  1 and 20 minutes. Hosted Macs run no VMs, so one that touches what a Mac runs has `tests/perf/mac.sh`'s
+  table in its description. A price worth paying is said there too, and gets the label `accept-slowdown`
+  (then run the job `verdict` again).
 - `gh run watch <id>` once per literal id, never in a `for id in $ids` loop (zsh doesn't split it).
 
 ## Architecture
@@ -97,7 +103,12 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   defaults), extra ports and snapshot steps stay out: changing them re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`; a mismatch is
   `download_failed` with the file discarded. Changing a pin, the guest payload or `rootfs_build`
-  changes `assets_hash`, invalidating every snapshot built on the old one.
+  changes `assets_hash`, invalidating every snapshot built on the old one. (`[e2fsprogs]`, a Mac's
+  disk programs, is in no hash.)
+- **GPL programs are never part of Propel's binary:** a Mac's e2fsprogs are built by
+  `third_party/e2fsprogs`, published in a release of their own with their source, licences and recipe
+  beside them (`e2fsprogs.yml`), downloaded by `setup` and run as processes. Every run goes through
+  `tool::e2fs`, which empties the environment.
 - **The backend never changes a Firecracker host:** `auto` picks Firecracker wherever KVM works and
   its `assets_hash` is unaffected by gVisor. A snapshot restores only on its own backend
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.
@@ -115,8 +126,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   relative `v.sock` in the instance dir.
 - **A guest never opens a connection to the host or another slot,** whatever its egress; `nat`
   reaches the public internet only (`propel_proto::egress::NAT_BLOCKED`). The one exception is a network
-  group's proxy → its backends' game port, one way, through the service address (`net::groups`);
-  its rules come down before a member's slot returns to the pool.
+  group's proxy → its backends' game port, one way, through the service address (`net::groups`: rules
+  on Linux, on `hvf` a list in the proxy's own VM process); its links come down before a member's slot
+  returns to the pool.
 - **Admission before fork:** a spawn admits its worst case under `hot.lock` (every hugepage pool
   writer holds it); a build, hibernate or checkpoint admits everything it will need before it acts,
   and a refusal leaves the instance `ready`. Growing the pool never takes RAM promised to 4 KiB

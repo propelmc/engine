@@ -57,6 +57,7 @@ fn installed(runsc: Option<InstalledFile>) -> InstalledAssets {
         firecracker: None,
         kernel: None,
         runsc,
+        e2fsprogs: None,
         rootfs: file("/h/runtime/rootfs/r.ext4"),
     }
 }

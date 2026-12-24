@@ -6,7 +6,7 @@
 
 use propel_proto::guest::SERIAL_LOG;
 use propel_vmhost::client::{Error, Host, Patience};
-use propel_vmhost::wire::{Disk, Reply, Spec, Start};
+use propel_vmhost::wire::{Backend, Disk, Reply, Spec, Start};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -733,6 +733,23 @@ fn a_vm_ends_with_its_parent_though_somebody_else_has_its_input() {
     }
     assert_eq!(over, Ok(true));
     drop(say);
+}
+
+#[test]
+fn a_vm_is_told_whom_its_guest_reaches_until_it_is_paused() {
+    let Some(exe) = program() else { return };
+    let vm = boot(exe, counting(), 2, 64).unwrap();
+    // As many as a group has, which is more than fits into a pipe at once.
+    let all = (1..=254).map(|k| Backend {
+        at: std::net::SocketAddrV4::new([172, 16, 1, k].into(), 25565),
+        vsock: format!("../ins_{:0>200}/v.sock", k).into(),
+    });
+    let all: Vec<Backend> = all.collect();
+    vm.host.link(all.clone(), WAIT).unwrap();
+    vm.host.link(vec![], WAIT).unwrap();
+    vm.numbers(20);
+    vm.host.pause(WAIT).unwrap();
+    vm.host.link(all, WAIT).unwrap();
 }
 
 #[test]

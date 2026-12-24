@@ -1,6 +1,8 @@
 //! The program around a machine: reads its [`Spec`], starts it, and does what is asked of it until
 //! the guest or whoever asked is gone.
 
+#[cfg(doc)]
+use crate::client::Host;
 use crate::machine::{End, Machine, Parts};
 use crate::net::{self, Setup};
 use crate::serial::Log;
@@ -148,7 +150,15 @@ fn say(output: &mut impl Write, r: &Reply) {
 
 fn reply(m: &Machine, line: &str) -> Reply {
     let done = match serde_json::from_str(line) {
-        Ok(Request::Pause) => m.pause().map(|()| Reply::Paused),
+        Ok(Request::Pause) => m.pause().map(|()| {
+            // Its connections to other servers end with it: nobody asks for that any more ([`Host::link`]).
+            m.link.reach(Vec::new());
+            Reply::Paused
+        }),
+        Ok(Request::Backends(b)) => {
+            m.link.reach(b);
+            Ok(Reply::Linked)
+        }
         Ok(Request::Snapshot { vmstate, mem }) => {
             m.snapshot(&vmstate, &mem).map(|bytes| Reply::Saved { bytes })
         }
@@ -200,7 +210,8 @@ fn start(s: Spec, end: Sender<End>) -> Result<(Arc<Machine>, Vec<u16>), String> 
         off_limits: net::off_limits,
     };
     net::start(m.card.clone(), setup).map_err(|e| failed("the network", e))?;
-    let dev = m.vsock.clone();
-    crate::small_thread("vsock", move || vsock::serve(&dev, &clients)).map_err(|e| failed("a thread", e))?;
+    let (dev, net) = (m.vsock.clone(), m.link.clone());
+    crate::small_thread("vsock", move || vsock::serve(&dev, &net, &clients))
+        .map_err(|e| failed("a thread", e))?;
     Ok((m, here))
 }

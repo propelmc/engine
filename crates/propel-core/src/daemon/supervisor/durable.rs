@@ -683,7 +683,7 @@ impl Inner {
             }
             match live.await_ready(&spec) {
                 Ok(()) => {
-                    // Its network group's rules, before anyone hears it is ready.
+                    // Its network group's links, before anyone hears it is ready.
                     if let Some(n) = live.record().instance.slot {
                         self.groups.attach(id, n as u16);
                     }
@@ -1554,7 +1554,7 @@ impl Inner {
     }
 
     /// Ends instance `id` for good, as `kill` does: [`Inner::forget_instance`] (a failed save
-    /// refuses it unless `force`), then it leaves its network (whose rules for it came down with
+    /// refuses it unless `force`), then it leaves its network (whose links to it came down with
     /// its slot).
     pub(super) fn end_instance(&self, id: &str, force: bool) -> Result<()> {
         self.forget_instance(id, force)?;

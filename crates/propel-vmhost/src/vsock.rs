@@ -1,5 +1,6 @@
 //! The guest's vsock, on a Unix socket of the host, the way Firecracker does it: a client connects,
-//! says `CONNECT <port>\n` and gets `OK <host port>\n` once a program in the guest has accepted.
+//! says `CONNECT <port>\n` and gets `OK <host port>\n` once a program in the guest has accepted. One that
+//! says [`GAME`] instead is another VM's program, and is handed to the network ([`Link::join`]).
 //!
 //! Connections only go this way: the guest never opens one (it is reset). What holds whatever the
 //! guest does:
@@ -18,6 +19,7 @@
 
 use crate::device::{Device, Virtio};
 use crate::mem::{Bad, GuestMem};
+use crate::net::{GAME, Link};
 use crate::queue::Queue;
 use crate::{lock, ready, wait_while};
 use propel_proto::guest::GUEST_CID;
@@ -435,25 +437,28 @@ fn change<T>(dev: &Shared, f: impl FnOnce(&mut Vsock) -> T) -> Option<T> {
     Some(r)
 }
 
-/// Accepts clients on `l` for as long as the VM runs.
-pub fn serve(dev: &Shared, l: &UnixListener) {
+/// Accepts clients on `l` for as long as the VM runs, whose network is behind `net`.
+pub fn serve(dev: &Shared, net: &Arc<Link>, l: &UnixListener) {
     for c in l.incoming() {
         let Ok(c) = c else {
             // No descriptors left, say: not again right away.
             std::thread::sleep(Duration::from_millis(10));
             continue;
         };
-        let dev = dev.clone();
+        let (dev, net) = (dev.clone(), net.clone());
         // Without a thread for it the client sees its connection end.
-        let _ = crate::small_thread("vsock", move || client(&dev, c));
+        let _ = crate::small_thread("vsock", move || client(&dev, &net, c));
     }
 }
 
 /// One client, from its first line until both sides are done.
-fn client(dev: &Shared, mut s: UnixStream) {
+fn client(dev: &Shared, net: &Link, mut s: UnixStream) {
     let Ok(Some(line)) = read_handshake_line(&mut s) else {
         return;
     };
+    if line == GAME {
+        return net.join(s);
+    }
     let Ok(port) = decode_connect(&line) else { return };
     let Ok(writer) = s.try_clone() else { return };
     let Some((key, line)) = change(dev, |v| v.open(port)) else {

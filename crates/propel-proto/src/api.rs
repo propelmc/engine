@@ -53,6 +53,11 @@ pub struct VersionInfo {
     /// on Windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_x86_64_sha256: Option<String>,
+    /// On a Mac that runs servers without a Linux VM, the directory of the e2fsprogs their disks are made
+    /// with: Propel's own (`…/runtime/e2fsprogs/<version>`), or installed ones. Absent elsewhere, and
+    /// where there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2fsprogs: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,11 +328,12 @@ pub mod features {
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 9] = [
+    pub const ALL_BACKENDS: [&str; 10] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
         INSTANCES_OWNER,
+        NETWORKS,
         PLUGINS_RESOLVE,
         SNAPSHOTS_COOL,
         SNAPSHOTS_FAIL_ON_LOG,
@@ -343,14 +349,12 @@ pub mod features {
     ];
     /// What only Firecracker offers.
     pub const FIRECRACKER_ONLY: [&str; 2] = [INSTANCES_CHECKPOINT_LEAN, SNAPSHOTS_REMOTE];
-    /// What only Linux offers: its slots have a network namespace each.
-    pub const LINUX_ONLY: [&str; 1] = [NETWORKS];
 
     /// The features of a daemon running `backend`, sorted.
     pub fn for_backend(backend: BackendId) -> Vec<String> {
         let some: &[&[&str]] = match backend {
-            BackendId::Firecracker => &[&MICROVMS_ONLY, &FIRECRACKER_ONLY, &LINUX_ONLY],
-            BackendId::Gvisor => &[&LINUX_ONLY],
+            BackendId::Firecracker => &[&MICROVMS_ONLY, &FIRECRACKER_ONLY],
+            BackendId::Gvisor => &[],
             BackendId::Hvf => &[&MICROVMS_ONLY],
         };
         let mut v: Vec<String> = ALL_BACKENDS
@@ -1916,7 +1920,7 @@ pub struct NetworkMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     /// The slot the member's VM runs in now; `None` while it has none (killed, asleep, starting):
-    /// its rules are down meanwhile.
+    /// its links are down meanwhile.
     pub slot: Option<u32>,
 }
 
@@ -2136,6 +2140,7 @@ mod tests {
                 "instances.clock_offset",
                 "instances.metadata",
                 "instances.owner",
+                "networks",
                 "plugins.resolve",
                 "snapshots.cool",
                 "snapshots.fail_on_log",

@@ -90,9 +90,9 @@
 # The `shared-memory` job is IT-24 (tests/it/shared.sh): servers that share their snapshot's memory
 # (`file-4k`), which `auto` takes on bare metal. The daemon is told that the runner is that
 # (`PROPEL_FAKE_PROBE`: the runner's own facts without the hypervisor). Two servers on one snapshot, a
-# reset, a checkpoint with a fork, a world's hibernate and wake, a build; and the hot files that a
-# daemon on another backing left go at the next one's start, there and back. In a VM on a VM a start
-# takes seconds, so nothing is timed.
+# reset, a checkpoint with a fork, a world's hibernate and wake, a layered build and two servers of it, a
+# build; and the hot files that a daemon on another backing left go at the next one's start, there and
+# back. In a VM on a VM a start takes seconds, so nothing is timed.
 #
 # The `tight-ram` job is IT-tight (tests/it/tight.sh): the runner held to what a small VM has
 # (6 GiB: ~5.6 GiB MemAvailable through an mlock balloon, swap off, a 3 GiB
@@ -1772,7 +1772,7 @@ jobs:
         run: tests/it/run.sh build work/it
 
       - name: IT-24 servers share their snapshot's memory (file-4k), as on bare metal
-        run: tests/it/run.sh it24
+        run: tests/it/run.sh it24 inputs/late
 
       - name: nothing left
         run: tests/it/run.sh leftovers
@@ -1786,7 +1786,7 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 400 --no-pager
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 20 "$IT"/it24-*.err
+          tail -n 20 "$IT"/it24-*.err "$IT/it24-layers.txt"
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
           sudo ls -la /run/propel/hugetlbfs /run/propel/shm /run/propel/shm/hot
           mount | grep /run/propel

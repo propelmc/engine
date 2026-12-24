@@ -83,10 +83,11 @@
 #                                #   1.21.11 and 1.21.4: four real ones and those that
 #                                #   tests/fixtures/late/build.sh made in DIR; refusals, a snap, a reset,
 #                                #   failures
-#   run.sh it24                  # servers that share their snapshot's memory (tests/it/shared.sh), as
+#   run.sh it24 DIR              # servers that share their snapshot's memory (tests/it/shared.sh), as
 #                                #   on bare metal: 2 at once, a reset, a checkpoint and its fork, a
-#                                #   world's sleep and wake, a build; the hot files of the backing
-#                                #   before go at the daemon's start, there and back
+#                                #   world's sleep and wake, a layered build with a plugin from DIR and 2
+#                                #   servers of it, a build; the hot files of the backing before go at
+#                                #   the daemon's start, there and back
 #   run.sh it25 DIR              # layered builds (layers.py): one server built over and over as its plugins,
 #                                #   from DIR, change; what each build has to have, a world made of one;
 #                                #   plugins that a running server may not do right by; two recipes in

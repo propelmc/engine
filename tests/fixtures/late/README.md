@@ -1,6 +1,6 @@
 # Plugins for running servers
 
-What `tests/it/late.py` (IT-23) and `tests/it/layers.py` (IT-25) load into servers that run already, besides
+What `tests/it/late.py` (IT-23) and `tests/it/layers.py` (IT-25, and a part of IT-24) load into servers that run already, besides
 real plugins:
 
 - `First` starts before the worlds (`load: STARTUP`) and has a command that only Paper's lifecycle event

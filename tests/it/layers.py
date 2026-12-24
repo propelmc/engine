@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds that load what changed into a running server instead of starting it anew (`build::layered`).
 
-  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS
+  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [shared]
 
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
@@ -10,6 +10,9 @@ that others need, one that another's code asks for, one less. Another one has pl
 may not do right by: each time it has to have what a start gives, however it was built. A third is built
 from two recipes in turn. Then one with four plugins from Modrinth, of which one changes as well.
 The last line is JSON: how long the builds took, in seconds.
+
+`shared` is a part of IT-24 (shared.sh), for a daemon whose servers share memory: two at once of a layered
+snapshot. Its JSON has that one's id.
 """
 
 import io
@@ -375,6 +378,39 @@ def two(e, scratch, jars):
     b.clear()
 
 
+def shared(e, scratch, jars):
+    """Two servers at once of one layered snapshot, on one file in RAM (`file-4k`); its id."""
+    p = Project(e, scratch, jars, "layers-shared-it")
+    for name in ("First", "Second", "Mine"):
+        p.put(name)
+    p.whole("first_build")
+    p.put("Mine", "2")
+    p.whole("no_base")
+    p.await_base("Mine")
+    memory = lambda snapshot: e.json("snapshots", "inspect", snapshot)["artifacts"]["mem"]["tiers"]
+    for base in p.bases():
+        ok(not memory(base["id"]).get("hot"), "a base takes RAM", memory(base["id"]))
+    p.put("Mine", "3")
+    p.layered("Mine")
+
+    names = [p.name, f"{p.name}-2"]
+    has_it = lambda name: e.run("exec", name, "mine", "--expect", "version 3, ", "--timeout", "60s")
+    for name in names:
+        server = e.spawn(p.name, name, "--timeout", "180s")
+        ok(server["memory_backing"] == "file-4k", "its memory isn't shared", server)
+    hot = memory(p.built[-1])["hot"]["path"]
+    ok(hot.startswith("/run/propel/shm/hot/"), "its hot file is elsewhere", hot)
+    for name in names:
+        has_it(name)
+    e.run("reset", names[1], "--timeout", "180s")
+    for name in names:
+        has_it(name)
+    for name in names:
+        e.run("kill", name)
+    p.clear()
+    return p.built[-1]
+
+
 def every(e, scratch, jars):
     took = {"small": layers(e, scratch, jars)}
     odd(e, scratch, jars)
@@ -384,7 +420,10 @@ def every(e, scratch, jars):
 
 def main():
     e = Engine(os.path.realpath(sys.argv[1]))
-    print(json.dumps({"it": "layers", "build_s": every(e, sys.argv[2], sys.argv[3])}))
+    if sys.argv[4:] == ["shared"]:
+        print(json.dumps({"it": "layers", "snapshot": shared(e, sys.argv[2], sys.argv[3])}))
+    else:
+        print(json.dumps({"it": "layers", "build_s": every(e, sys.argv[2], sys.argv[3])}))
 
 
 if __name__ == "__main__":

@@ -239,7 +239,13 @@ impl Vm {
                 (None, None) => {
                     let hot = MappedFile::open(&spec.hot)?;
                     Arc::new(match spec.huge_blocks {
-                        true => hot.in_blocks_of(crate::uffd::HUGE),
+                        true => {
+                            let hot = hot.in_blocks_of(crate::uffd::HUGE).for_a_start();
+                            // The list is beside the snapshot's other files.
+                            let dir = crate::fsx::parent_dir(&spec.vmstate);
+                            first = Some(First::read(dir, hot.block_size()));
+                            hot
+                        }
                         false => hot,
                     })
                 }
@@ -406,8 +412,8 @@ impl Vm {
         }
     }
 
-    /// What it asked for first of its memory, for its next wake to load ahead. `None`: nothing served
-    /// it from chunks.
+    /// What it asked for first of its memory, for its next wake to load ahead, or for the next server of its
+    /// snapshot. `None`: it doesn't answer yet, or its memory isn't served in 2 MiB blocks.
     pub fn first(&self) -> Option<First> {
         self.uffd.as_ref()?.first()
     }

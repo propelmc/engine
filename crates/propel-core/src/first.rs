@@ -7,9 +7,17 @@
 //! same, and 10 were asked for no more. So the handler keeps the order, the next hibernate writes it
 //! beside the memory it makes, and the wake from there has them loaded by several threads at once.
 //!
+//! **A snapshot that many servers are started from** has none when it is made. Its first server is
+//! served without, and once it answers, what it asked for is written beside the snapshot
+//! ([`crate::snapshots::keep_first`]) for all others. That happens once: they all start from the same
+//! memory. One list serves them wherever that comes from, the hot file, the chunks on the disk or an
+//! object store, as all of them are loaded in units of 2 MiB. (Learned from chunks, it lacks those that are
+//! all zero: a start from the hot file asks for them itself.)
+//!
 //! **What isn't needed any more leaves it again.** A chunk that was loaded ahead is never asked for, so
 //! it can't be seen whether it was needed. Each wake leaves out one in [`LEAVE_OUT`], another one each
-//! time: it comes back if the server asks for it.
+//! time: it comes back if the server asks for it. Not so with a snapshot's list: it isn't learned again, so
+//! every start would do without the same ones, for nothing ([`First::for_all`]).
 //!
 //! **It goes where the snapshot goes** ([`crate::remote`]): a push uploads it, a pull brings it along.
 //!
@@ -20,7 +28,7 @@ use crate::{PropelError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Beside `mem.index.json` in a hibernate snapshot's directory.
+/// Beside `vmstate` in a snapshot's directory.
 pub const FILE: &str = "mem.first.json";
 const FORMAT: &str = "propel.first/v1";
 /// One in this many chunks isn't loaded ahead, to see whether it still has to be.
@@ -33,7 +41,7 @@ pub const MAX_BYTES: u64 = 2 << 20;
 pub struct First {
     format: String,
     page_bytes: u64,
-    /// The wakes it was learned from, one after the other.
+    /// The wakes it was learned from, one after the other; 0 for a list that isn't learned again.
     wakes: u64,
     /// Their indexes in the memory file, in units of `page_bytes`.
     pages: Vec<u64>,
@@ -60,14 +68,31 @@ impl First {
         }
     }
 
+    /// As the list of a snapshot, for all servers started from it: it stays as it is, so none is left out.
+    pub fn for_all(self) -> First {
+        First { wakes: 0, ..self }
+    }
+
+    pub fn page_bytes(&self) -> u64 {
+        self.page_bytes
+    }
+
     pub fn is_unknown(&self) -> bool {
         self.pages.is_empty()
     }
 
+    #[cfg(test)]
+    pub fn pages(&self) -> &[u64] {
+        &self.pages
+    }
+
     /// The chunks to load ahead, in order: all but those left out this time.
     pub fn ahead(&self) -> impl Iterator<Item = u64> + '_ {
-        let out = self.wakes % LEAVE_OUT;
-        self.pages.iter().copied().filter(move |p| p % LEAVE_OUT != out)
+        let out = (self.wakes > 0).then_some(self.wakes % LEAVE_OUT);
+        self.pages
+            .iter()
+            .copied()
+            .filter(move |p| Some(p % LEAVE_OUT) != out)
     }
 
     /// The one in snapshot dir `dir`, for memory in chunks of `page_bytes`; one that isn't there or can't
@@ -145,6 +170,10 @@ mod tests {
             left_out.extend(all.iter().filter(|p| !ahead.contains(p)));
         }
         assert_eq!(left_out.len(), 64);
+        assert!(
+            f.clone().for_all().ahead().eq(all.iter().copied()),
+            "none of a snapshot's"
+        );
         assert_eq!(First::unknown(PAGE).ahead().count(), 0);
         f.wakes = u64::MAX;
         assert_eq!(f.next(all).wakes, 0, "a file may say anything");

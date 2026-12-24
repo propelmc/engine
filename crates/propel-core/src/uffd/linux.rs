@@ -85,12 +85,12 @@ impl Shared {
     /// It, and the other end of its bell.
     fn new(source: Arc<dyn PageSource>, first: Option<First>) -> io::Result<(Shared, OwnedFd)> {
         let (rung, bell) = pipe()?;
-        let faults = source.over_network();
+        let (next, faults) = (source.brings(), source.over_network());
         let shared = Shared {
             source,
             counters: Counters::default(),
             saving: Arc::default(),
-            ahead: first.map(|known| Ahead::new(known, faults)),
+            ahead: first.map(|known| Ahead::new(known, next, faults)),
             connected: AtomicBool::new(false),
             peer_pid: AtomicU64::new(0),
             failed: Mutex::new(None),
@@ -229,9 +229,10 @@ impl UffdServer {
         if let Some(a) = &self.shared.ahead {
             a.settle();
         }
+        self.shared.source.settled();
     }
 
-    /// What it asked for first ([`UffdServer::settle`]), for its next wake.
+    /// What it asked for first ([`UffdServer::settle`]).
     pub fn first(&self) -> Option<First> {
         self.shared.ahead.as_ref()?.learned()
     }
@@ -1479,6 +1480,7 @@ mod tests {
         network: bool,
         reads: Mutex<Vec<(u64, usize)>>,
         by: Mutex<Vec<(u64, String)>>,
+        settled: AtomicBool,
     }
 
     impl PageSource for Counting {
@@ -1502,6 +1504,9 @@ mod tests {
         }
         fn chunk_stats(&self, login: Option<Instant>) -> Option<(crate::pagesource::ChunkTier, ChunkStats)> {
             self.inner.chunk_stats(login)
+        }
+        fn settled(&self) {
+            self.settled.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1530,6 +1535,7 @@ mod tests {
                 network: false,
                 reads: Mutex::default(),
                 by: Mutex::default(),
+                settled: AtomicBool::new(false),
             },
         )
     }
@@ -1625,6 +1631,7 @@ mod tests {
             network,
             reads: Mutex::default(),
             by: Mutex::default(),
+            settled: AtomicBool::new(false),
         }
     }
 
@@ -1663,7 +1670,10 @@ mod tests {
         let st = srv.stats(None);
         assert_eq!((st.demand_faults, ahead()), (2, 3), "{st:?}");
         assert_eq!(srv.first(), None, "it doesn't answer yet");
+        let told = || src.settled.load(Ordering::SeqCst);
+        assert!(!told());
         srv.settle();
+        assert!(told(), "the source counts it among those that start until then");
         assert_eq!(vm.slice()[7 * CHUNK], 8);
         wait_for(|| src.inner.decoded() == 6);
         let next = srv.first().unwrap();
@@ -1700,6 +1710,52 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(src.inner.decoded(), 4, "nothing comes with it any more");
         assert!(!srv.first().unwrap().is_unknown());
+    }
+
+    /// A hot file served in whole blocks, one of them all zero, is loaded ahead as chunks are: what the
+    /// last server asked for is there before this one asks, and nothing else of it.
+    #[test]
+    fn a_hot_file_in_huge_blocks_is_loaded_ahead_too() {
+        let d = tempfile::tempdir().unwrap();
+        let byte = |c: usize| if c == 3 { 0 } else { c as u8 + 1 };
+        let img: Vec<u8> = (0..6 * CHUNK).map(|i| byte(i / CHUNK)).collect();
+        let hot = d.path().join("mem");
+        std::fs::write(&hot, &img).unwrap();
+        let src = MappedFile::open(&hot).unwrap().in_blocks_of(HUGE);
+        let Some(vm) = FakeVm::at(0, img.len()) else {
+            return;
+        };
+        let sock = d.path().join("uffd.sock");
+        let last = UNKNOWN().next(vec![4, 3, 1, 2]).for_all();
+        let srv = UffdServer::start(&sock, Arc::new(src), Some(last), Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        wait_for(|| srv.served() == (0, 4));
+        for c in [1, 2, 3, 4] {
+            assert_eq!(vm.slice()[c * CHUNK + 9], byte(c));
+        }
+        assert_eq!(srv.served(), (0, 4), "nothing was asked for");
+        srv.settle();
+        assert_eq!(vm.slice()[5 * CHUNK], byte(5));
+        assert_eq!(srv.served(), (1, 4));
+        let mut given: Vec<u64> = srv.first().unwrap().pages().to_vec();
+        given.sort_unstable();
+        assert_eq!(given, [1, 2, 3, 4]);
+        assert_eq!(srv.failed(), None);
+        drop(srv);
+
+        // The first server: what it asks for is learned, and brings nothing along.
+        let Some(vm) = FakeVm::at(0, img.len()) else {
+            return;
+        };
+        let src = MappedFile::open(&hot).unwrap().in_blocks_of(HUGE);
+        let srv = UffdServer::start(&sock, Arc::new(src), Some(UNKNOWN()), Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        for c in [3, 0] {
+            assert_eq!(vm.slice()[c * CHUNK], byte(c));
+        }
+        srv.settle();
+        assert_eq!(srv.first().unwrap().pages(), [3, 0]);
+        assert_eq!(srv.served(), (2, 0));
     }
 
     /// Threads that fault everywhere while the helpers load the same chunks, and answer some of the faults if
@@ -1887,7 +1943,8 @@ mod tests {
         wait_for(|| srv.failed().is_some() || asks.iter().all(JoinHandle::is_finished));
         assert_eq!(srv.failed(), None);
         assert_eq!(asks.map(|a| a.join().unwrap()), [1, 2]);
-        assert_eq!(srv.served(), (2, 3));
+        // A load is counted once whoever waits for it has it.
+        wait_for(|| srv.served() == (2, 3));
     }
 
     /// A handler without helpers gives its buffer back once nothing was asked for in a while, and serves on.

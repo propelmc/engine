@@ -1237,7 +1237,7 @@ snapshots/<fingerprint_hash as sha256-…>/<id>/vmstate
                                             /mem.index.json
                                             /mem.chunks       propel.chunks/v1, the disk tier's bytes
                                             /boot.log         optional
-                                            /mem.first.json   optional: what the server asked for first when it last woke
+                                            /mem.first.json   optional: what a server from it asks for first
                                             /manifest.json    uploaded last
 leases/<id>/<host_id>                       {"expires_at", "snapshot", "host"}
 ```
@@ -1257,10 +1257,11 @@ it. Every fetched frame is also kept in an unlinked spill file on the daemon's d
 fetched once however often the guest comes back to it.
 
 A woken server asks for hundreds of chunks before it answers, so 16 threads load them ahead, each on
-a keep-alive connection of its own: those it asked for on its last wake (`mem.first.json`), or on a
-first wake the two after each it asks for. What it asks for itself always goes first, and one more
-thread loads nothing else. Once it is ready, four of these threads stay for what it asks for later.
-Without the list, or with a damaged one, the wake is only slower.
+a keep-alive connection of its own: those it asked for on its last wake, or the first server of its
+snapshot did (`mem.first.json`), or without such a list the two after each it asks for. What it asks
+for itself always goes first, and one more thread loads nothing else. Once it is ready, four of
+these threads stay for what it asks for later. Without the list, or with a damaged one, the wake is
+only slower.
 
 Each request gets 2 s, and a chunk 3 requests (50 → 400 ms backoff, a corrupt frame retried once). A
 chunk that fails while it is loaded ahead is tried again when the server asks for it (a thread that

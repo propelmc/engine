@@ -250,12 +250,14 @@ fn a_cancelled_push_stops_between_objects() {
     assert!(m.keys().is_empty());
 }
 
-/// A store that runs `on_put` when `mem.chunks` is uploaded (after reading part of it).
+/// A store that runs `on_put` when `mem.chunks` is uploaded (after reading part of it), and `on_head` when
+/// it is asked for `mem.first.json`.
 type Hook = Box<dyn Fn(&MemStore) + Send + Sync>;
 
 struct Hooked {
     inner: MemStore,
     on_put: Hook,
+    on_head: Hook,
 }
 
 impl std::fmt::Debug for Hooked {
@@ -300,6 +302,9 @@ impl ObjectStore for Hooked {
         self.inner.put(key, body, len, sha256)
     }
     fn head(&self, key: &str) -> std::result::Result<Option<u64>, StoreError> {
+        if key.ends_with("/mem.first.json") {
+            (self.on_head)(&self.inner);
+        }
         self.inner.head(key)
     }
     fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
@@ -310,6 +315,26 @@ impl ObjectStore for Hooked {
     }
 }
 
+/// The first server of a snapshot may replace a damaged list just then: what goes up is the one or the other.
+#[test]
+fn a_list_that_is_replaced_during_its_upload_doesnt_fail_the_push() {
+    let (_d, s) = testkit::store();
+    let local = testkit::commit(&s);
+    let list = s.snapshot_dir(ID).join(crate::first::FILE);
+    let before = std::fs::read(&list).unwrap();
+    let store = Hooked {
+        inner: MemStore::new(),
+        on_put: Box::new(|_| {}),
+        on_head: Box::new(move |_| crate::fsx::write_json_volatile(&list, &"another", 0o644).unwrap()),
+    };
+    push(&s, &testkit::cfg(), &store, ID, &no()).unwrap();
+    let key = format!(
+        "{}/mem.first.json",
+        snapshot_prefix(&testkit::cfg(), &local.fingerprint_hash, ID)
+    );
+    assert_eq!(store.inner.object(&key).unwrap(), before);
+}
+
 #[test]
 fn a_cancel_stops_a_push_inside_an_upload() {
     let (_d, s) = testkit::store();
@@ -318,6 +343,7 @@ fn a_cancel_stops_a_push_inside_an_upload() {
     let c = cancel.clone();
     let os = Hooked {
         inner: MemStore::new(),
+        on_head: Box::new(|_| {}),
         on_put: Box::new(move |_: &MemStore| c.store(true, Ordering::SeqCst)),
     };
     let e = push(&s, &testkit::cfg(), &os, ID, &cancel).unwrap_err();
@@ -339,6 +365,7 @@ fn an_object_removed_during_the_push_fails_it_before_the_manifest() {
     // A remote prune takes the (old-looking) vmstate while mem.chunks uploads.
     let os = Hooked {
         inner: MemStore::new(),
+        on_head: Box::new(|_| {}),
         on_put: Box::new(|m: &MemStore| {
             let k = m.keys().into_iter().find(|k| k.ends_with("/vmstate")).unwrap();
             m.delete(&k).unwrap();

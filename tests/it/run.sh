@@ -837,12 +837,19 @@ cmd_it7() {
 }
 
 cmd_it8() {
-  local n=${1:-20} i f
+  local n=${1:-20} i f list kept='' now
   daemon_flags --memory-backing uffd
   for i in $(seq 1 "$n"); do
     f=$IT/it8-$i.json
     spawn_it "IT-8 #$i" "$f"
     jq -e '.memory_backing == "uffd-4k" and .uffd != null' "$f" > /dev/null || die "IT-8: not uffd-4k"
+    # Served in 2 MiB blocks, the first server's list of what it asked for is kept, once, for the others.
+    if jq -e '.uffd | (.huge_chunks // 0) + (.small_chunks // 0) > 0' "$f" > /dev/null; then
+      list=/var/lib/propel/snapshots/$(jq -r .snapshot "$f")/mem.first.json
+      sudo jq -e '.pages | length > 0' "$list" > /dev/null || die "IT-8 #$i: no list of what it asked for first"
+      now=$(sudo stat -c '%i %y' "$list")
+      [ "${kept:=$now}" = "$now" ] || die "IT-8 #$i: the list was written again"
+    fi
     ladder "$f" "u$i"
     # The handler served the guest's faults: refresh its counters before the kill.
     sudo jq -c .uffd "$(idir "$f")/state.json" > "$f.uffd" || true

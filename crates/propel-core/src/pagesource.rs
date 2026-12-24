@@ -14,7 +14,7 @@ use crate::fsx::ReadAt;
 use crate::{PropelError, Result};
 use propel_proto::api::ChunkStats;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -70,15 +70,13 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     }
 
     /// How many threads may load blocks ahead of the guest just now, and, with one more, how many of its
-    /// faults may be answered at once ([`crate::uffd::ahead`]). Asked before each block; it never becomes
-    /// more.
+    /// faults may be answered at once ([`crate::uffd::ahead`]). As many begin as it says at the handshake,
+    /// and one that is too many before a block ends for good: if it says more later, nobody comes back.
     ///
     /// Unless the source knows better, as many as are of use where loading is work for a CPU: three are as
     /// fast as seven, as each huge page is made with Firecracker's address space to itself.
     fn helpers(&self) -> usize {
-        // Asked for before each block, and to count them is a system call and more.
-        static LESS_ONE: OnceLock<usize> = OnceLock::new();
-        *LESS_ONE.get_or_init(|| crate::chunks::threads_for(4, u64::MAX) - 1)
+        spare_cpus().min(3)
     }
 
     /// Whether whoever loads a block mostly waits for a network. Then the guest's faults are shared among the
@@ -89,11 +87,52 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// How many blocks after one that the guest asked for are loaded with it, while nothing is known about
+    /// what it asks for ([`crate::uffd::ahead`]).
+    fn brings(&self) -> u64 {
+        crate::uffd::ahead::NEXT
+    }
+
+    /// The guest answers: from now on it isn't one that starts.
+    fn settled(&self) {}
+
     /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first
     /// player joined); `None` for a mapped file.
     fn chunk_stats(&self, _login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
         None
     }
+}
+
+/// The CPUs there are for this process beside one for a guest.
+fn spare_cpus() -> usize {
+    // Asked for before each block, and to count them is a system call and more.
+    static SPARE: OnceLock<usize> = OnceLock::new();
+    *SPARE.get_or_init(|| crate::chunks::threads_for(usize::MAX, u64::MAX) - 1)
+}
+
+/// The servers that are starting from a file in memory at the moment ([`MappedFile::for_a_start`]).
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// One of [`STARTING`], for as long as it lives.
+#[derive(Debug)]
+struct Starting;
+
+impl Starting {
+    fn new() -> Starting {
+        STARTING.fetch_add(1, Ordering::Relaxed);
+        Starting
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether each of so many servers that start at once can have a helper on a CPU of its own.
+fn one_each(starting: usize, spare_cpus: usize) -> bool {
+    starting.max(1) <= spare_cpus
 }
 
 /// A chunk load that takes longer than this is counted as a stall ([`ChunkStats::stalls_over_100ms`]). The
@@ -290,6 +329,7 @@ pub struct MappedFile {
     ptr: *const u8,
     len: u64,
     block: u64,
+    starting: Mutex<Option<Starting>>,
 }
 
 // SAFETY: the mapping is read-only and lives as long as `self`; nothing writes through it.
@@ -310,6 +350,7 @@ impl MappedFile {
             ptr: Box::into_raw(b).cast::<u8>().cast_const(),
             len,
             block: crate::uffd::BLOCK,
+            starting: Mutex::default(),
         })
     }
 
@@ -342,12 +383,19 @@ impl MappedFile {
             ptr,
             len,
             block: crate::uffd::BLOCK,
+            starting: Mutex::default(),
         })
     }
 
     /// Served in blocks of `block` bytes.
     pub fn in_blocks_of(mut self, block: u64) -> MappedFile {
         self.block = block;
+        self
+    }
+
+    /// For a server that starts now: until it answers, it shares the CPUs with all others that start.
+    pub fn for_a_start(mut self) -> MappedFile {
+        self.starting = Mutex::new(Some(Starting::new()));
         self
     }
 
@@ -403,6 +451,25 @@ impl PageSource for MappedFile {
 
     fn block_size(&self) -> u64 {
         self.block
+    }
+
+    /// One, for a file in memory: the kernel copies a block into a server's memory and makes it a huge page
+    /// with that memory to itself (0.3 ms each), so three threads need as long for all blocks as one does.
+    /// They only take CPUs from the guest: a start took 350 ms with three, and 330 with one. None while more
+    /// servers start than there are CPUs for a helper each: four at once on 4 CPUs took 915 ms with one
+    /// each, and 880 without.
+    fn helpers(&self) -> usize {
+        usize::from(one_each(STARTING.load(Ordering::Relaxed), spare_cpus()))
+    }
+
+    /// None: to place a block is all the work there is, whether the guest needs it or not. Two more with
+    /// each made a first start no faster, and a server 15 % larger.
+    fn brings(&self) -> u64 {
+        0
+    }
+
+    fn settled(&self) {
+        *self.starting.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -563,6 +630,31 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.mapped(0, 0), Some(&[][..]));
         assert!(MappedFile::open(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn servers_that_start_at_once_share_the_cpus() {
+        assert!(one_each(1, 1) && one_each(3, 3) && !one_each(4, 3));
+        assert!(!one_each(1, 0) && !one_each(0, 0), "the only CPU is the guest's");
+
+        // One that starts counts until it answers, or is gone. (No other test has one start: a second one at
+        // the same time could take the helper of a test that counts on it.)
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mem");
+        std::fs::write(&p, image()).unwrap();
+        let start = || MappedFile::open(&p).unwrap().for_a_start();
+        let starting = || STARTING.load(Ordering::Relaxed);
+        let m = start();
+        assert_eq!(starting(), 1);
+        m.settled();
+        m.settled();
+        assert_eq!(starting(), 0);
+        drop(m);
+        assert_eq!(starting(), 0);
+        let failed = start();
+        assert_eq!(starting(), 1);
+        drop(failed);
+        assert_eq!(starting(), 0);
     }
 
     #[test]

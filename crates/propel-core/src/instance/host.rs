@@ -859,7 +859,7 @@ impl Live {
             .and_then(|f| f.handle().first_joined())
     }
 
-    /// What it asked for first of its memory when it woke, for its next wake.
+    /// What it asked for first of its memory ([`Vm::first`](crate::vmm::Vm::first)).
     pub fn first(&self) -> Option<crate::first::First> {
         self.held.vm().first()
     }

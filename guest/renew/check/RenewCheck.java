@@ -281,15 +281,16 @@ final class RenewCheck {
         server.thread.submit(() -> {}).get();
         check(lobby.held.isEmpty(), "nor later, when nobody waits any more: " + lobby.held);
 
-        // The other one stands next to the spawn, in (9, 0): 4 x 4 chunks are near both.
+        // The other one stands next to the spawn, in (9, 0): the 5 x 5 chunks around it are among the spawn's 7 x 7.
         reply = ask(socket, "hold Npc 2");
-        check(reply.equals("ok chunks=34 loaded=34") && spawn.held.size() == 34, "each of them once: " + reply);
+        check(reply.equals("ok chunks=49 loaded=49") && spawn.held.size() == 49, "each of them once: " + reply);
         reply = ask(socket, "hold Warm 1");
-        check(reply.equals("ok chunks=18 loaded=18"), reply);
-        check(lobby.held.size() == 9 && spawn.held.size() == 9, "the last one stands, alone: " + lobby.held);
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                check(lobby.held.contains(new ChunkPos(-2 + dx, 5 + dz)), "around it: " + lobby.held);
+        check(reply.equals("ok chunks=34 loaded=34"), reply);
+        check(lobby.held.size() == 9 && spawn.held.size() == 25, "the last one stands, alone: " + lobby.held);
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                boolean near = Math.max(Math.abs(dx), Math.abs(dz)) < 2;
+                check(!near || lobby.held.contains(new ChunkPos(-2 + dx, 5 + dz)), "around it: " + lobby.held);
                 check(spawn.held.contains(new ChunkPos(10 + dx, -1 + dz)), "around the spawn: " + spawn.held);
             }
         }
@@ -297,10 +298,10 @@ final class RenewCheck {
         Thread.sleep(1_500);
         online.remove(warm);
         Thread.sleep(1_500);
-        check(lobby.held.size() == 9 && spawn.held.size() == 9, "they stay when it has left");
+        check(lobby.held.size() == 9 && spawn.held.size() == 25, "they stay when it has left");
         online.add(new MinecraftServer.Player("Alice", server.lobby, 0, 0));
         Thread.sleep(2_500);
-        check(lobby.held.size() == 9 && spawn.held.size() == 9, "and while the next one gets its own");
+        check(lobby.held.size() == 9 && spawn.held.size() == 25, "and while the next one gets its own");
         for (int i = 0; i < 400 && !(lobby.held.isEmpty() && spawn.held.isEmpty()); i++) Thread.sleep(50);
         check(lobby.held.isEmpty() && spawn.held.isEmpty(), "and are let go then: " + lobby.held + spawn.held);
         check(lobby.elsewhere + spawn.elsewhere == 0, "all of it on the server's thread");

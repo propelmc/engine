@@ -444,9 +444,9 @@ A kick, a timeout or a missing `left the game` line fails the build with `boot_f
 the join; `warmup_join = false` builds without it.
 
 Paper lets a player in once the chunks around its spawn are loaded, and looks at them only once a tick, so
-the build leaves the 11 × 11 chunks around `PropelWarmup` loaded in the snapshot, and as many around the
-first world's spawn, in case a plugin sent it elsewhere: on a restored server the first player joins as fast
-as the second. They are loaded, but not ticked, so nothing in them moves or grows, and a server that nobody
+the build leaves those loaded in the snapshot: the 9 × 9 chunks around the first world's spawn, and the
+7 × 7 around `PropelWarmup`, in case a plugin sent it elsewhere. On a restored server the first player joins
+as fast as the second. They are loaded, but not ticked, so nothing in them moves or grows, and a server that nobody
 joins doesn't write to their memory. Ten seconds after the first player has come, Paper has them back and
 unloads them like any others. Until then plugins find them among the world's loaded chunks. If they can't be
 kept (a Paper build whose chunk system Propel doesn't know, a server that is busy), the build says so and

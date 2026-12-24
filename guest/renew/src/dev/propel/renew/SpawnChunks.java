@@ -41,8 +41,9 @@ final class SpawnChunks {
     }
 
     /**
-     * Those up to {@code radius} away from where {@code player} stands, and from the first world's spawn: a
-     * plugin may have sent it elsewhere since it came. One line: how many, and how many of them are loaded.
+     * Those up to {@code radius} away from where {@code player} stands, as a plugin may have sent it elsewhere,
+     * and from wherever players come in at the first world's spawn. One line: how many, and how many of them are
+     * loaded.
      */
     String hold(String player, int radius) throws Exception {
         Object server = paper.get();
@@ -141,7 +142,8 @@ final class SpawnChunks {
             World here = new World(call(call(stands, "level"), "getChunkSource"));
             World spawn = new World(call(call(first, "getHandle"), "getChunkSource"));
             around(here, stands, radius);
-            around(spawn.source == here.source ? here : spawn, call(first, "getSpawnLocation"), radius);
+            // Anywhere within 10 blocks of it (`spawnRadius`): in its chunk or one next to that.
+            around(spawn.source == here.source ? here : spawn, call(first, "getSpawnLocation"), radius + 1);
             try {
                 for (Chunk chunk : chunks) chunk.hold();
             } catch (ReflectiveOperationException e) {

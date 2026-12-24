@@ -34,10 +34,9 @@ const LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10
 /// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
 /// unloads and saves them.
 const UNLOAD_TICKS: u32 = 300;
-/// How far from the player and from the spawn chunks stay loaded. Whoever logs in waits for those up to 3 away
-/// from where it will stand, which is anywhere within 10 blocks of the spawn (`spawnRadius`), as this player's
-/// place was: up to 2 chunks further.
-const HOLD_RADIUS: u32 = 5;
+/// Whoever logs in waits for the chunks up to this far from where it will stand. More of them loaded would
+/// only make the build take longer: the server hasn't sent the player all of those yet, so it generates them.
+const HOLD_RADIUS: u32 = 3;
 /// The most each `tick` command of [`unload`] takes.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// The most a save takes. A server that still saves when the snapshot is taken goes on with it in every

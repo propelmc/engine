@@ -140,10 +140,10 @@ pub enum Op {
     /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`]. It doesn't wait for
     /// those that only the server's thread can renew ([`RenewRandomResult::server`]).
     RenewRandom,
-    /// Has a Paper or Purpur server keep the chunks up to `radius` away from `player` and from the world's
-    /// spawn loaded when it leaves, until another player comes, and answers once they are
-    /// ([`HoldChunksResult`]). They are not ticked, so a clone that nobody joins never writes to them. For
-    /// the build's warmup join, while it is there.
+    /// Has a Paper or Purpur server keep the chunks up to `radius` away from `player`, and from wherever
+    /// players come in at the world's spawn, loaded when it leaves, until another player comes, and answers
+    /// once they are ([`HoldChunksResult`]). They are not ticked, so a clone that nobody joins never writes to
+    /// them. For the build's warmup join, while it is there.
     HoldChunks {
         player: String,
         radius: u32,
@@ -742,9 +742,9 @@ mod tests {
             (
                 Op::HoldChunks {
                     player: "PropelWarmup".into(),
-                    radius: 5,
+                    radius: 3,
                 },
-                json!({"id":1,"op":"hold_chunks","player":"PropelWarmup","radius":5}),
+                json!({"id":1,"op":"hold_chunks","player":"PropelWarmup","radius":3}),
             ),
             (
                 Op::LoadPlugins {

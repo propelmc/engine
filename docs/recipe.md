@@ -77,7 +77,7 @@ path = "fixtures/world"         # a directory, packed and extracted as <level-na
 
 [vm]
 memory_mib = 2048
-vcpus      = 2
+vcpus      = 4
 run_mib    = 768                # guest /run tmpfs cap (overlay upper layer + Paper log)
 tmp_mib    = 256                # guest /tmp tmpfs cap
 
@@ -335,7 +335,7 @@ sha256 changes only when its content does.
 | Key | Type | Default | Rules |
 |---|---|---|---|
 | `memory_mib` | integer | `2048` | Even, in 512..=262144. Guest memory, and the working set `--memory-backing auto` sizes for. On macOS at most 63488. |
-| `vcpus` | integer | `2` | 1..=64. |
+| `vcpus` | integer | `4` | 1..=64, on Firecracker 1..=32. How many of the host's CPUs a server may use at once: they aren't set aside for it, and may be more than the host has. Paper gets `vcpus` − 1 chunk workers, at least 3. |
 | `run_mib` | integer | `768` | ≥ 64. Size cap of the guest's `/run` tmpfs, which holds the overlay upper layer and the Paper log. |
 | `tmp_mib` | integer | `256` | ≥ 16. Size cap of the guest's `/tmp` tmpfs. |
 
@@ -552,7 +552,7 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 | Value | Derived as |
 |---|---|
 | Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000 -DPaper.WorkerThreadCount=<vcpus − 1, at least 3>`. |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -DPaper.WorkerThreadCount=<vcpus − 1, at least 3> -XX:CICompilerCount=2 -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). `CICompilerCount` is only set for up to 4 CPUs: with 4 the JVM would take a third compiler thread, and servers of a snapshot built with that tick slower. The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000`. |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |
@@ -823,7 +823,8 @@ them by itself after 3 days.
 | `vm.run_mib`, `vm.tmp_mib`, `snapshot.debug_exec` | yes | yes |
 | Propel's runtime assets (`assets_hash`) | yes | yes |
 | `snapshot.bake` | when it changes whether the build is [single-boot](#single-boot-builds), or the bake's egress | yes |
-| `vm.memory_mib` when `java.heap` is set, `vm.vcpus` | no | yes |
+| `vm.vcpus` when it changes the number of chunk workers (above 4 CPUs) | yes | yes |
+| `vm.memory_mib` when `java.heap` is set, `vm.vcpus` up to 4 | no | yes |
 | `network.ports` | no | yes |
 | `snapshot.ready`, `warmup`, `settle`, `warmup_join`, `prep`, `max_age` | no | yes |
 | `name`, formatting, order, the spellings listed under [`recipe_hash`](#recipe_hash) | no | no (but see the name rule below) |
@@ -873,7 +874,7 @@ and `lock_changed`.
 
 - the snapshot `name` comes from `--name`, or is derived from the directory name;
 - the server is `type = "paper@26.3"` (`--paper` picks another version), its newest stable build;
-- `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 2`,
+- `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 4`,
   `egress = "none"`, `ready = "slp"`, and `settle` and `warmup_join = false` as comments;
 - `[server.properties]` and the `path` and `modrinth` plugin forms are included as comments;
 - `eula = false` is written unless `--accept-eula` is given, and `propel-engine build` refuses the recipe

@@ -116,7 +116,7 @@ pub struct Resolver<'a> {
     pub http: &'a Http,
     pub store: &'a Store,
     pub endpoints: Endpoints,
-    /// What the server will run on ([`crate::resolved::jvm_args_on`]).
+    /// What the server will run on ([`crate::resolved::jvm_args`]).
     pub backend: propel_proto::api::BackendId,
 }
 

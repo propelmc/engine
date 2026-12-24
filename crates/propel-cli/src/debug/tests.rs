@@ -1,6 +1,7 @@
 //! The debug commands against the real guest servers (`propel-guest-init`'s testkit fake VM).
 
 use propel_guest_init::testkit::{FakeVm, fake_vm};
+use propel_proto::api::BackendId;
 use propel_proto::{ErrorBody, ErrorCode};
 use serde_json::Value;
 use std::time::Duration;
@@ -400,14 +401,20 @@ fn a_directory_boot_plans_its_launch_config() {
     assert_eq!(launch.network.dns, propel_proto::guest::DEFAULT_NAT_DNS);
     assert_eq!(
         launch.java.args,
-        propel_core::resolved::jvm_args(Default::default(), 1024, &["-Dx=1".into()])
+        propel_core::resolved::jvm_args(
+            Default::default(),
+            BackendId::Firecracker,
+            propel_core::recipe::DEFAULT_VCPUS,
+            1024,
+            &["-Dx=1".into()]
+        )
     );
-    let super::Server::Dir { launch, .. } = parse(&["--memory-mib", "4096"]) else {
+    let super::Server::Dir { launch, .. } = parse(&["--memory-mib", "4096", "--vcpus", "8"]) else {
         panic!()
     };
     assert_eq!(launch.network, propel_proto::guest::LaunchNetwork::default());
     assert_eq!(
         launch.java.args,
-        propel_core::resolved::jvm_args(Default::default(), 2048, &[])
+        propel_core::resolved::jvm_args(Default::default(), BackendId::Firecracker, 8, 2048, &[])
     );
 }

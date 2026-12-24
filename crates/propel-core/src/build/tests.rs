@@ -1888,7 +1888,7 @@ fn a_stale_snapshot_rebuilds_offline_from_its_stored_recipe() {
     let dir = fx.store.recipe_dir(&first.manifest.fingerprint.recipe_hash);
     let json = dir.join(store::RECIPE_JSON);
     let mut r: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
-    r["vm"]["vcpus"] = serde_json::json!(4);
+    r["vm"]["vcpus"] = serde_json::json!(6);
     std::fs::write(&json, serde_json::to_vec(&r).unwrap()).unwrap();
     let e = fx.rebuild(&first.manifest).0.unwrap_err();
     assert_eq!(e.code(), ErrorCode::Internal);

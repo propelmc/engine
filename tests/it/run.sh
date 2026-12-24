@@ -18,7 +18,8 @@
 #                                #   intact; Java draws text
 #   run.sh it4 OFFSET N WATCH_S  # clock step: timers, nanoTime, wall, DNS, TLS over a watch
 #   run.sh it4snap               # --clock-from snapshot: no jump, after a reset either
-#   run.sh it7-native SERVER_DIR # native Paper on 2 host CPUs: the bench baseline
+#   run.sh it7-native SERVER_DIR # native Paper on as many CPUs and chunk workers as a server gets: the
+#                                #   bench baseline
 #   run.sh it7 [BACKING]         # a restored instance running the same bench (daemon forced to
 #                                #   BACKING unless auto)
 #   run.sh it8 [N]               # forced-uffd daemon: IT-2 N times (CI gate: median ≤ 450 ms, and
@@ -786,7 +787,7 @@ cmd_it7_native() {
   rm -f "$IT/native.in"
   mkfifo "$IT/native.in"
   exec 3<> "$IT/native.in"
-  (cd "$dir" && exec taskset -c 0,1 java -Xms1G -Xmx1G -XX:+UseG1GC -jar paper.jar --nogui < "$IT/native.in" > "$IT/native.log" 2>&1) &
+  (cd "$dir" && exec taskset -c 0-3 java -Xms1G -Xmx1G -XX:+UseG1GC -DPaper.WorkerThreadCount=3 -jar paper.jar --nogui < "$IT/native.in" > "$IT/native.log" 2>&1) &
   pid=$!
   # The subshell execs into taskset and then java: $! is the JVM, for `strays` and `cleanup`
   # should this run fail before the `stop`.

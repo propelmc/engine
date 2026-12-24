@@ -11,7 +11,7 @@ use propel_core::boot;
 use propel_core::fc::config::VSOCK_UDS;
 use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
-use propel_proto::api::ClockFrom;
+use propel_proto::api::{BackendId, ClockFrom};
 use propel_proto::control::Op;
 use propel_proto::guest::{DEFAULT_NAT_DNS, GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork};
 use serde_json::{Value, json};
@@ -231,6 +231,8 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
     };
     let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(
         GuestServer::Paper,
+        BackendId::Firecracker,
+        a.vcpus,
         heap,
         &a.java_args,
     ));

@@ -1,6 +1,6 @@
 # Does a pull request make Propel slower or bigger? Its engine and `main`'s run in turn on one KVM runner
-# (tests/perf/compare.py): building a snapshot, starting, resetting, joining, sleep and wake; and what an
-# idle server has of its own after 1 and after 20 minutes, which takes a runner of its own.
+# (tests/perf/compare.py): building a snapshot, starting, resetting, joining, new chunks, ticks, sleep and
+# wake; and what an idle server has of its own after 1 and after 20 minutes, which takes a runner of its own.
 #
 # `verdict` fails on what got worse by more than its limit. Where that is the price of something better, give
 # the pull request the label `accept-slowdown` and run that job again: the table stays there to be read.

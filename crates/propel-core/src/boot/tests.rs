@@ -5,6 +5,8 @@ use propel_proto::guest::{LaunchEgress, LaunchNetwork};
 fn launch() -> LaunchConfig {
     LaunchConfig::new(crate::resolved::jvm_args(
         Default::default(),
+        propel_proto::api::BackendId::Firecracker,
+        2,
         1024,
         &["-Dx=1".into()],
     ))

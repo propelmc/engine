@@ -44,7 +44,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:d6823bc90e8c01cd4bc800c03dcf383b94a7bd2c7427b67e6e8d51e6e6ca9c30";
+const GOLDEN_RECIPE_HASH: &str = "sha256:32dfbd6b035a3f4134251b29ff72835ebf72fe0c33b40a7afe2df470f3defec3";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -231,6 +231,8 @@ fn derives_the_exact_jvm_args_and_defaults() {
             "-javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock",
             "-Dsun.net.inetaddr.ttl=0",
             "-Djava.security.properties=/opt/propel/java.security.override",
+            "-DPaper.WorkerThreadCount=3",
+            "-XX:CICompilerCount=2",
             "-XX:-G1UseAdaptiveIHOP",
             "-XX:InitiatingHeapOccupancyPercent=85",
             "-XX:MaxNewSize=128M"
@@ -260,7 +262,13 @@ fn derives_the_exact_jvm_args_and_defaults() {
             (ArtifactRole::World, "world"),
         ]
     );
-    let extra = jvm_args(GuestServer::Fabric, 1536, &["-Da=b".into()]);
+    let extra = jvm_args(
+        GuestServer::Fabric,
+        BackendId::Firecracker,
+        2,
+        1536,
+        &["-Da=b".into()],
+    );
     assert_eq!(&extra[..2], ["-Xms1536M", "-Xmx1536M"]);
     assert_eq!(extra.last().unwrap(), "-Da=b");
     // Only who can load plugins late has the agent for it.
@@ -272,7 +280,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
         (GuestServer::Vanilla, false),
         (GuestServer::Velocity, false),
     ] {
-        let args = jvm_args(server, 1024, &[]);
+        let args = jvm_args(server, BackendId::Firecracker, 2, 1024, &[]);
         let agent = |name: &str| args.iter().any(|a| a.contains(name));
         assert!(agent("propel-guard-agent") && agent("propel-renew-agent"));
         assert_eq!(agent("propel-load-agent"), has, "{server:?}");
@@ -280,12 +288,38 @@ fn derives_the_exact_jvm_args_and_defaults() {
 }
 
 #[test]
-fn a_server_on_macos_starts_small_and_gives_back() {
-    let on = |backend, heap| jvm_args_on(GuestServer::Paper, backend, 2, heap, &["-Da=b".into()]);
+fn a_server_gets_a_chunk_worker_for_each_cpu_but_one() {
+    for (vcpus, workers) in [(1, 3), (4, 3), (6, 5)] {
+        let want = format!("-DPaper.WorkerThreadCount={workers}");
+        for backend in [BackendId::Firecracker, BackendId::Hvf] {
+            assert!(jvm_args(GuestServer::Paper, backend, vcpus, 1024, &[]).contains(&want));
+        }
+    }
+}
+
+#[test]
+fn up_to_4_cpus_the_jvm_compiles_with_2_threads() {
+    let on = |vcpus, extra: &[String]| {
+        let args = jvm_args(GuestServer::Paper, BackendId::Firecracker, vcpus, 1024, extra);
+        let mine = args.into_iter().filter(|a| a.starts_with("-XX:CICompilerCount="));
+        mine.collect::<Vec<_>>()
+    };
+    for vcpus in [1, 2, 4] {
+        assert_eq!(on(vcpus, &[]), ["-XX:CICompilerCount=2"], "{vcpus}");
+    }
+    assert!(on(5, &[]).is_empty(), "the JVM's own choice");
+    let own = "-XX:CICompilerCount=3".to_owned();
     assert_eq!(
-        on(BackendId::Gvisor, 1024),
-        jvm_args(GuestServer::Paper, 1024, &["-Da=b".into()])
+        on(4, std::slice::from_ref(&own)).last(),
+        Some(&own),
+        "the recipe's comes last"
     );
+}
+
+#[test]
+fn a_server_on_macos_starts_small_and_gives_back() {
+    let on = |backend, heap| jvm_args(GuestServer::Paper, backend, 2, heap, &["-Da=b".into()]);
+    assert_eq!(on(BackendId::Gvisor, 1024), on(BackendId::Firecracker, 1024));
     for (heap, start, new) in [
         (128, "-Xms128M", "-XX:MaxNewSize=128M"),
         (1024, "-Xms192M", "-XX:MaxNewSize=128M"),
@@ -299,10 +333,6 @@ fn a_server_on_macos_starts_small_and_gives_back() {
         }
         // The recipe's come last: they win.
         assert_eq!(a.last().unwrap(), "-Da=b");
-    }
-    for (vcpus, workers) in [(1, 3), (4, 3), (6, 5)] {
-        let want = format!("-DPaper.WorkerThreadCount={workers}");
-        assert!(jvm_args_on(GuestServer::Paper, BackendId::Hvf, vcpus, 1024, &[]).contains(&want));
     }
     let text = spec_example();
     let recipe = Recipe::from_toml(&text, None).unwrap();
@@ -323,6 +353,18 @@ fn a_server_larger_than_a_vm_on_macos_can_be_is_refused_before_its_build() {
     on(BackendId::Firecracker, &recipe).unwrap();
     let e = on(BackendId::Hvf, &recipe).unwrap_err().to_string();
     assert!(e.contains("up to 63488 MiB, not 63490"), "{e}");
+}
+
+#[test]
+fn a_server_with_more_cpus_than_firecracker_gives_is_refused_before_its_build() {
+    let mut recipe = Recipe::from_toml(&spec_example(), None).unwrap();
+    let on = |backend, recipe: &Recipe| ResolvedRecipe::new_on(backend, recipe, &resolution());
+    recipe.vm.vcpus = 32;
+    on(BackendId::Firecracker, &recipe).unwrap();
+    recipe.vm.vcpus = 33;
+    on(BackendId::Hvf, &recipe).unwrap();
+    let e = on(BackendId::Firecracker, &recipe).unwrap_err().to_string();
+    assert!(e.contains("up to 32 CPUs, not 33"), "{e}");
 }
 
 #[test]
@@ -573,6 +615,7 @@ fn the_bake_key_covers_the_image_content_and_the_assets_only() {
     for (from, to) in [
         ("heap = \"1G\"", "heap = \"768M\""),
         ("args = []", "args = [\"-Dx=1\"]"),
+        ("vcpus      = 2", "vcpus      = 6"),
         ("egress = \"none\"", "egress = \"nat\""),
         ("\"view-distance\" = 6", "\"view-distance\" = 8"),
         ("run_mib    = 768", "run_mib    = 512"),

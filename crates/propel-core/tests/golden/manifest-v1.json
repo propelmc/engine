@@ -93,6 +93,8 @@
       "-javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock",
       "-Dsun.net.inetaddr.ttl=0",
       "-Djava.security.properties=/opt/propel/java.security.override",
+      "-DPaper.WorkerThreadCount=3",
+      "-XX:CICompilerCount=2",
       "-XX:-G1UseAdaptiveIHOP",
       "-XX:InitiatingHeapOccupancyPercent=85",
       "-XX:MaxNewSize=128M"

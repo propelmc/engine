@@ -1,6 +1,6 @@
 # shellcheck shell=bash disable=SC2024 # outputs belong to the runner user, not root
 # shellcheck disable=SC2154,SC2153 # run.sh sets `here` and SNAP
-# IT-19a/b (remote paging), sourced by tests/it/run.sh: an S3-compatible store (objstore.py, SigV4)
+# IT-19a/b/c (remote paging), sourced by tests/it/run.sh: an S3-compatible store (objstore.py, SigV4)
 # in its own network namespace behind `tc netem` 4 Gbit / 1.5 ms each way, the daemon pushing to,
 # pulling from and paging in from it (`propel-engine serve --remote-url`).
 #
@@ -22,6 +22,9 @@
 #                      index → refused before the fork (asleep, generation kept); the lease while
 #                      an instance pages from the store, gone after; remote GC keeps leased and
 #                      committed snapshots and removes expired and superseded ones.
+#   run.sh it19c [N]   a store that isn't near: N lazy wakes each with 50 and with 120 ms added to every
+#                      request, with 120 ms and no list of what the server asks for first, and over a
+#                      link of 100 Mbit, which 16 loads at once more than fill. None fails.
 
 S3_NS=pit-s3
 S3_HOST_IF=pits0
@@ -40,6 +43,12 @@ REMOTE_URL=$S3_URL/$S3_BUCKET/$S3_PREFIX
 S3_SHAPE=(delay 1.5ms rate 4gbit limit 100000)
 OBJSTORE_CMD='[o]bjstore\.py --listen'
 
+# `s3_shape NETEM…`: shapes both directions of the store's link.
+s3_shape() {
+  sudo tc qdisc replace dev "$S3_HOST_IF" root netem "$@"
+  sudo ip netns exec "$S3_NS" tc qdisc replace dev "$S3_NS_IF" root netem "$@"
+}
+
 # Starts the store (idempotent): its netns, the shaped veth pair, the server with a fresh-once
 # secret in $S3_DIR/secret.
 objstore_up() {
@@ -53,8 +62,7 @@ objstore_up() {
   sudo ip -n "$S3_NS" link set lo up
   sudo ip -n "$S3_NS" addr replace "$S3_IP/30" dev "$S3_NS_IF"
   sudo ip -n "$S3_NS" link set "$S3_NS_IF" up
-  sudo tc qdisc replace dev "$S3_HOST_IF" root netem "${S3_SHAPE[@]}"
-  sudo ip netns exec "$S3_NS" tc qdisc replace dev "$S3_NS_IF" root netem "${S3_SHAPE[@]}"
+  s3_shape "${S3_SHAPE[@]}"
   if ! pgrep -f "$OBJSTORE_CMD" > /dev/null; then
     sudo ip netns exec "$S3_NS" setsid nohup python3 -I "$here/objstore.py" --listen "$S3_IP:$S3_PORT" \
       --root "$S3_DIR/data" --access-key "$S3_KEY" --secret-file "$S3_DIR/secret" > "$S3_DIR/serve.log" 2>&1 < /dev/null &
@@ -532,4 +540,60 @@ cmd_it19b() {
   # step (`leftovers`) wants none. A restart without the store also deletes nothing: no lease is held.
   DAEMON_ENV='' daemon_flags
   objstore_down
+}
+
+cmd_it19c() {
+  local n=${1:-3} vol=it19c-world f id h w c s i arm snap t0 wall
+  local host=''
+  # shellcheck disable=SC2034 # client() and stop_clients() use it
+  local -a pids=()
+  objstore_up
+  remote_daemon
+  trap 'it19_down it19c-world' EXIT
+  f=$IT/it19c-0.json
+  spawn_into "$f" "$SNAP" --volume "$vol" --name it19c || die "IT-19c: spawn --volume failed"
+  id=$(id_of "$f")
+  # A wake to learn from first, so that the others have a list.
+  hibernate_into "$IT/it19c-h-0.json" "$id"
+  wake_into "$IT/it19c-w-0.json" "$id"
+  for arm in 50ms 120ms 120ms-unknown 100mbit; do
+    : > "$IT/it19c-$arm.ms"
+    for i in $(seq 1 "$n"); do
+      h=$IT/it19c-h-$arm-$i.json
+      w=$IT/it19c-w-$arm-$i.json
+      c=$IT/it19c-c-$arm-$i.client
+      s=$w.stats
+      hibernate_into "$h" "$id"
+      snap=$(jq -r .snapshot "$h")
+      drop_local "$snap"
+      case $arm in
+        50ms) s3ctl 'set?delay=50' > /dev/null ;;
+        120ms) s3ctl 'set?delay=120' > /dev/null ;;
+        120ms-unknown)
+          s3ctl 'set?delay=120' > /dev/null
+          sudo rm "/var/lib/propel/snapshots/$snap/mem.first.json"
+          ;;
+        100mbit) s3_shape delay 1.5ms rate 100mbit limit 100000 ;;
+      esac
+      t0=$(mono_ms)
+      wake_into "$w" "$id"
+      restored "$w" || { jq . "$w" >&2; die "IT-19c $arm #$i: the wake didn't restore $snap"; }
+      # shellcheck disable=SC2034 # client() connects to it
+      host=$(game_host "$w")
+      client "Far$i" "$c" --no-transfer
+      await_play "$c" 120
+      wall=$(($(mono_ms) - t0))
+      s3ctl reset > /dev/null
+      s3_shape "${S3_SHAPE[@]}"
+      tele_wait "$id" remote "$s"
+      stop_clients "$c"
+      echo "$wall" >> "$IT/it19c-$arm.ms"
+      record "$s" it19c "{arm: \"$arm\", round: $i, wall_ms: $wall}"
+      log "IT-19c $arm #$i: wake → Play ${wall} ms; $(jq -c '.uffd | {demand_faults, remote}' "$s")"
+    done
+  done
+  sp kill "$id" > /dev/null
+  sp volumes rm "$vol" > /dev/null
+  trap - EXIT
+  for arm in 50ms 120ms 120ms-unknown 100mbit; do log "IT-19c $arm wake → Play ms $(stats < "$IT/it19c-$arm.ms")"; done
 }

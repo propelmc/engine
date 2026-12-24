@@ -18,6 +18,8 @@ Faults and observation, unsigned, under `/__ctl/` (never a bucket name):
                                           containing SUBSTR, skipping the first N such answers and
                                           corrupting at most M (default: all); `corrupt=` stops it
   POST /__ctl/set?missing=SUBSTR[,SUBSTR…]  404 for keys containing any of them (`missing=` stops it)
+  POST /__ctl/set?delay=MS                every S3 request answered that much later, however many there
+                                          are at once (a store that is far away); `delay=0` stops it
   POST /__ctl/reset                       all of the above off, the log and counters cleared
   GET  /__ctl/state                       the faults and counters (requests per method, bytes sent)
   GET  /__ctl/log                         every S3 request as a JSON array (method, key, range,
@@ -45,12 +47,12 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 CHUNK = 1 << 20
 
 LOCK = threading.Lock()
-FAULTS = {"outage": "off", "corrupt": "", "after": 0, "limit": -1, "missing": []}
+FAULTS = {"outage": "off", "corrupt": "", "after": 0, "limit": -1, "missing": [], "delay": 0}
 STATE = {"seen": 0, "corrupted": 0, "requests": {}, "bytes_sent": 0, "log": []}
 
 
 def reset_state():
-    FAULTS.update(outage="off", corrupt="", after=0, limit=-1, missing=[])
+    FAULTS.update(outage="off", corrupt="", after=0, limit=-1, missing=[], delay=0)
     STATE.update(seen=0, corrupted=0, requests={}, bytes_sent=0, log=[])
 
 
@@ -115,7 +117,9 @@ class Handler(BaseHTTPRequestHandler):
             self.drain_body()
             return self.control(url.path[len("/__ctl/"):], urllib.parse.parse_qs(url.query, keep_blank_values=True))
         with LOCK:
-            outage = FAULTS["outage"]
+            outage, delay = FAULTS["outage"], FAULTS["delay"]
+        if delay:
+            time.sleep(delay / 1000)
         if outage == "reset":
             # RST, not FIN: the client sees a transport error mid-request.
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -335,6 +339,8 @@ class Handler(BaseHTTPRequestHandler):
                     STATE.update(seen=0, corrupted=0)
                 if "missing" in q:
                     FAULTS["missing"] = [s for s in one("missing").split(",") if s]
+                if "delay" in q:
+                    FAULTS["delay"] = int(one("delay", "0"))
                 body = FAULTS
             elif op == "reset":
                 reset_state()

@@ -187,15 +187,40 @@ impl Ctl {
         guard(&self.job).is_some()
     }
 
-    /// Calls off a hibernate that hasn't paused the VM yet. `false`: it has, and ends with its snapshot.
-    fn call_off(&self) -> bool {
-        match &*guard(&self.hibernate) {
+    /// Calls off a hibernate that hasn't paused the VM yet, for who asks. `false`: it has, and ends with its
+    /// snapshot.
+    fn call_off(&self, who: Later) -> bool {
+        match &mut *guard(&self.hibernate) {
             Hibernate::None => true,
-            Hibernate::Running(off) => {
+            Hibernate::Running { off, by } => {
+                // A kill has the last word.
+                if *by != Some(Later::Kill) {
+                    *by = Some(who);
+                }
                 crate::bell::raise(off);
                 true
             }
             Hibernate::Paused => false,
+        }
+    }
+
+    /// The hibernate failed with `e` before its pause and is answered now: with who called it off, if
+    /// somebody did.
+    fn hibernate_ended(&self, id: &str, e: PropelError) -> PropelError {
+        let by = match std::mem::take(&mut *guard(&self.hibernate)) {
+            Hibernate::Running { by, .. } => by,
+            Hibernate::None | Hibernate::Paused => None,
+        };
+        match by {
+            Some(Later::Wake) if !stop_requested() => PropelError::InUse {
+                kind: "instance".into(),
+                id: id.to_owned(),
+                dependents: vec!["whoever woke it after this hibernate began".into()],
+            },
+            // As a hibernate that comes after the kill would be.
+            Some(_) => volume::not_ready(id, InstanceState::Killing),
+            None if stop_requested() => volume::not_ready(id, InstanceState::Killing),
+            None => e,
         }
     }
 
@@ -208,14 +233,24 @@ impl Ctl {
     }
 }
 
-/// A hibernate, as a kill sees it.
+/// A hibernate, as the requests that come after it see it.
 #[derive(Debug, Default)]
 enum Hibernate {
     #[default]
     None,
     /// The VM runs; the flag calls it off.
-    Running(Arc<AtomicBool>),
+    Running {
+        off: Arc<AtomicBool>,
+        by: Option<Later>,
+    },
     Paused,
+}
+
+/// A request that calls a hibernate off: it came later, so it is what is wanted now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Later {
+    Kill,
+    Wake,
 }
 
 #[derive(Debug)]
@@ -261,6 +296,13 @@ struct Start {
     recorder: Recorder,
     lock: crate::fsx::FileLock,
     ctl: Arc<Ctl>,
+}
+
+/// What `f` returns. A panic in it (the log has its message) is an error: its thread goes on, and takes the
+/// instance out of the table as after any other failure.
+fn caught<T>(id: &str, f: impl FnOnce() -> T) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| PropelError::Internal(format!("{id}'s thread panicked (see the daemon's log)")))
 }
 
 /// How a volume's VM thread ends: the record to keep (`asleep` or `stopped`; none once killed)
@@ -561,7 +603,8 @@ impl Inner {
         let dir = recorder.dir().to_path_buf();
         let mut mem_backing = MemoryBacking::File4k;
         let mut mem_mib = 0;
-        let out = match self.bring_up(&boot, &recorder, &ctl) {
+        let up = caught(&id, || self.bring_up(&boot, &recorder, &ctl));
+        let out = match up.and_then(|up| up) {
             Err(e) => {
                 let killed = stop_requested() && !self.shut.load(Ordering::SeqCst);
                 if let Err(e) = boot.lease.release() {
@@ -611,7 +654,11 @@ impl Inner {
                 let r = live.record().clone();
                 self.persist(&r);
                 ctl.report(&Ok(r.instance));
-                self.hold_durable(live, &boot, &recorder, &ctl, spec.mem_mib)
+                let held = caught(&id, || {
+                    self.hold_durable(live, &boot, &recorder, &ctl, spec.mem_mib)
+                });
+                // Its VM went with the panic, and a hibernate in it with its answer.
+                held.unwrap_or_else(|e| self.lost(stopped(recorder.get(), Some(&e)), &boot, &recorder))
             }
         };
         drop(boot.lease);
@@ -806,13 +853,7 @@ impl Inner {
                         "propel-engine serve: {id} crashed: {}",
                         r.instance.error.as_ref().map_or("", |e| e.message.as_str())
                     );
-                    let _ = b.lease.release();
-                    let s = recorder.put(&stopped(*r, None));
-                    self.persist(&s);
-                    return Outcome {
-                        keep: Some(s),
-                        answer: None,
-                    };
+                    return self.lost(stopped(*r, None), b, recorder);
                 }
                 Ended::Interrupted(l) => {
                     let Some(job) = guard(&ctl.job).take() else {
@@ -831,16 +872,11 @@ impl Inner {
                             };
                         }
                         Err((Some(l), e)) => {
-                            *guard(&ctl.hibernate) = Hibernate::None;
+                            let e = ctl.hibernate_ended(&id, e);
                             // Players are no news: an idle server's keeper asks again and again.
                             if e.code() != propel_proto::ErrorCode::InUse {
                                 crate::logln!("propel-engine serve: hibernate {id}: refused: {e}");
                             }
-                            // Ended by a kill, it is answered as one that comes after it would be.
-                            let e = match job.off.load(Ordering::SeqCst) || stop_requested() {
-                                true => volume::not_ready(&id, InstanceState::Killing),
-                                false => e,
-                            };
                             let _ = job.events.send(Event::Done(Box::new(Err(e))));
                             live = *l;
                         }
@@ -848,18 +884,25 @@ impl Inner {
                             crate::logln!(
                                 "propel-engine serve: {id}: hibernate failed after the pause: {e}; stopped"
                             );
-                            let _ = b.lease.release();
-                            let r = stopped(recorder.get(), Some(&e));
-                            recorder.put(&r);
-                            self.persist(&r);
                             return Outcome {
-                                keep: Some(r),
-                                answer: Some((job, Err(e))),
+                                answer: Some((job, Err(e.clone()))),
+                                ..self.lost(stopped(recorder.get(), Some(&e)), b, recorder)
                             };
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The VM ended without a snapshot: `r` (`stopped`) is what stays of its instance.
+    fn lost(&self, r: Record, b: &Boot, recorder: &Recorder) -> Outcome {
+        let _ = b.lease.release();
+        let r = recorder.put(&r);
+        self.persist(&r);
+        Outcome {
+            keep: Some(r),
+            answer: None,
         }
     }
 
@@ -1152,7 +1195,11 @@ impl Inner {
     /// A hibernate refused on its way to the pause: the VM `ready` again, its clients let in.
     fn back_to_ready(&self, mut live: Vm) -> Box<Vm> {
         live.open_clients();
+        let id = live.record().instance.id.clone();
+        // A `PUT …/metadata` is taken again once it is `ready`: it has to persist after this does.
+        let quiet = self.mds.quiet(&id);
         live.record_mut().instance.state = InstanceState::Ready;
+        let _running = quiet.begin();
         live.save();
         self.persist(live.record());
         Box::new(live)
@@ -1192,7 +1239,7 @@ impl Inner {
         let up = guard(&self.table).live.get(id).is_some_and(|l| {
             let state = l.recorder.get().instance.state;
             matches!(state, InstanceState::Ready | InstanceState::Hibernating)
-                && l.durable.as_ref().is_some_and(|ctl| ctl.call_off())
+                && l.durable.as_ref().is_some_and(|ctl| ctl.call_off(Later::Kill))
         });
         if !up {
             return Ok(());
@@ -1429,7 +1476,7 @@ impl Inner {
     }
 
     /// `wake`: an asleep or stopped instance started (one start however many ask); a waking one
-    /// waited for; a ready one returned as it is.
+    /// waited for; a ready one returned as it is, a hibernate that would still take it down called off.
     pub(super) fn wake(self: &Arc<Self>, arg: &str, req: WakeRequest) -> Result<Instance> {
         // Disk-tier compression yields until the wake reported (it pages from the disk tier).
         let _restoring = self.disk.restores().begin();
@@ -1542,11 +1589,13 @@ impl Inner {
             if let Some(rx) = ctl.wait() {
                 return Ok(Woken::Report(rx));
             }
+            // It is to be up now, whatever an idle server's keeper asked for before.
+            let stays = ctl.call_off(Later::Wake);
             let r = live.recorder.get();
-            if r.instance.state == InstanceState::Ready {
+            if stays && r.instance.state == InstanceState::Ready {
                 return Ok(Woken::Ready(Box::new(r.instance)));
             }
-            // Between two states (hibernating, or ending): look again shortly.
+            // Between two states (hibernating, called off or not, or ending): look again shortly.
             drop(t);
             if Instant::now() >= patience {
                 return Err(PropelError::timeout(
@@ -1600,7 +1649,10 @@ impl Inner {
                 });
             }
             let off = Arc::new(AtomicBool::new(false));
-            *hibernate = Hibernate::Running(off.clone());
+            *hibernate = Hibernate::Running {
+                off: off.clone(),
+                by: None,
+            };
             drop(hibernate);
             *job = Some(Job { req, events: tx, off });
             drop(job);

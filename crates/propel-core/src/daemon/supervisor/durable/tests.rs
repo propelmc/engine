@@ -127,27 +127,64 @@ fn concurrent_waiters_share_one_report() {
     assert!(ctl.pending());
 }
 
-/// A kill calls a hibernate off as long as its VM runs; from the pause on it leaves it be.
+/// A kill or a wake calls a hibernate off as long as its VM runs; from the pause on it leaves it be.
 #[test]
 fn a_hibernate_is_called_off_only_before_its_pause() {
     let (tx, _rx) = mpsc::channel();
     let ctl = Ctl::new("vol_x".into(), tx);
-    assert!(ctl.call_off(), "none runs");
+    assert!(
+        ctl.call_off(Later::Kill) && ctl.call_off(Later::Wake),
+        "none runs"
+    );
     let begin = || {
         let off = Arc::new(AtomicBool::new(false));
-        *guard(&ctl.hibernate) = Hibernate::Running(off.clone());
+        *guard(&ctl.hibernate) = Hibernate::Running {
+            off: off.clone(),
+            by: None,
+        };
         off
     };
-    let off = begin();
-    assert!(ctl.call_off() && off.load(Ordering::SeqCst));
-    with_cancel(off, || {
-        let e = ctl.pausing().unwrap_err();
+    use propel_proto::ErrorCode::{DurableIneligible, InUse, ServerBusy};
+    // Whoever called it off is in its answer, a kill before a wake.
+    for (later, says) in [
+        (&[Later::Wake][..], InUse),
+        (&[Later::Kill], DurableIneligible),
+        (&[Later::Wake, Later::Kill], DurableIneligible),
+        (&[Later::Kill, Later::Wake], DurableIneligible),
+    ] {
+        let off = begin();
+        for l in later {
+            assert!(ctl.call_off(*l) && off.load(Ordering::SeqCst), "its VM runs");
+        }
+        let e = with_cancel(off, || ctl.pausing().unwrap_err());
         assert!(e.to_string().contains("before the pause"), "{e}");
-        assert!(ctl.call_off(), "its VM still runs");
-    });
+        assert_eq!(ctl.hibernate_ended("ins_x", e).code(), says, "{later:?}");
+        assert!(
+            matches!(*guard(&ctl.hibernate), Hibernate::None),
+            "another may come"
+        );
+    }
+    // Refused by itself, it says why.
+    begin();
+    let busy = PropelError::ServerBusy {
+        id: "ins_x".into(),
+        what: "answer".into(),
+        after_ms: 1,
+    };
+    assert_eq!(ctl.hibernate_ended("ins_x", busy).code(), ServerBusy);
     let off = begin();
     with_cancel(off.clone(), || ctl.pausing().unwrap());
-    assert!(!ctl.call_off() && !off.load(Ordering::SeqCst));
+    for l in [Later::Kill, Later::Wake] {
+        assert!(!ctl.call_off(l) && !off.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn a_panic_in_an_instances_thread_is_an_error() {
+    assert_eq!(caught("ins_x", || 1).unwrap(), 1);
+    let e = caught("ins_x", || -> u8 { panic!("a test's panic") }).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::Internal);
+    assert!(e.to_string().contains("ins_x's thread panicked"), "{e}");
 }
 
 #[test]

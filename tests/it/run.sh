@@ -1661,9 +1661,13 @@ java_signal() {
   gsh "$1" "kill -$2 $pid" > /dev/null || die "$(id_of "$1"): kill -$2 java ($pid)"
 }
 
-# `gc_seen FILE CMD`: runs CMD in the guest of the instance in FILE as soon as a `prep` asks its server
-# for a garbage collection.
-gc_seen() { gsh "$1" "until grep -qs 'GC[.]run' /proc/[0-9]*/cmdline; do sleep 0.01; done; $2" > /dev/null; }
+# `prep_seen FILE CMD`: runs CMD in the guest of the instance in FILE as soon as a `prep` asks its server
+# for a garbage collection; `flush_seen FILE CMD`: as soon as its server says that a flush saved its world.
+prep_seen() { gsh "$1" "until grep -qs 'GC[.]run' /proc/[0-9]*/cmdline; do sleep 0.01; done; $2" > /dev/null; }
+flush_seen() {
+  local log=/srv/server/logs/latest.log
+  gsh "$1" "n() { grep -c 'PropelFlush. done' $log; }; was=\$(n); until [ \$(n) != \$was ]; do :; done; $2" > /dev/null
+}
 
 # `nobody_online FILE`: waits ≤ 10 s until the game port of the instance in FILE lists 0
 # players (the server sees a client's disconnect a tick after it goes).
@@ -1678,7 +1682,7 @@ nobody_online() {
 }
 
 cmd_it15w() {
-  local vol=it15w-world f id i v gc host c=$IT/it15w-c fw=$IT/it15w-fw
+  local vol=it15w-world f id i v gc java host c=$IT/it15w-c fw=$IT/it15w-fw
   local -a pids=()
   daemon_flags
   trap 'touch "$c.stop" "$fw.stop"; sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it15w-world > /dev/null 2>&1; true' EXIT
@@ -1804,41 +1808,63 @@ cmd_it15w() {
     || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"
   log "IT-15w: (f) a daemon restart saved the world before stopping it"
   # (g) A server that hangs isn't put to sleep, and loses nothing by the attempt: `server_busy` (exit 4)
-  # when it gives no status, and when it hangs in the middle of its `prep`. It is ready, lets a player
-  # in, takes metadata, and sleeps once it can.
+  # when it gives no status, when it hangs as `prep` asks it for a collection (which fails then, or ends
+  # too late: either way no status follows), and when it hangs once its world is saved and new
+  # connections are held already. Each time it is ready again, lets a player in, takes metadata, and
+  # sleeps once it can.
   java_signal "$f" STOP
   refused_code "IT-15w (g) no status" 4 server_busy "$IT/it15w-hib3" sp --json hibernate "$id"
   java_signal "$f" CONT
-  gc_seen "$f" "kill -STOP $(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)" &
-  gc=$!
-  refused_code "IT-15w (g) prep" 4 server_busy "$IT/it15w-hib4" sp --json hibernate "$id"
-  wait "$gc" || die "IT-15w: (g) stopping the JVM in its prep"
-  inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-15w: (g) not ready after the refusals"
-  java_signal "$f" CONT
+  java=$(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)
   host=$(game_host "$f")
-  client Late "$fw" --no-transfer
-  client_event "$fw" '.event == "play"' 30
-  sp --json metadata set "$id" '{"v": 4}' > /dev/null || die "IT-15w: (g) metadata set after the refusals"
-  stop_clients "$fw"
-  nobody_online "$f"
+  v=4
+  for i in prep flush; do
+    "${i}_seen" "$f" "kill -STOP $java" &
+    gc=$!
+    # The phases it got through, and its error.
+    sudo curl -sS --max-time 120 --unix-socket "$SOCK" -H 'Accept: application/x-ndjson' \
+      -H 'content-type: application/json' -d '{}' \
+      "http://propel/v1/instances/$id/hibernate" > "$IT/it15w-hib-$i" || die "IT-15w: (g) $i: the hibernate's stream"
+    wait "$gc" || die "IT-15w: (g) stopping the JVM in its $i"
+    jq -e -s --arg last "$i" '.[-1].error.code == "server_busy" and .[-2].phase == $last' "$IT/it15w-hib-$i" > /dev/null \
+      || { cat "$IT/it15w-hib-$i" >&2; die "IT-15w: (g) a server that hangs in its $i wasn't refused there"; }
+    log "IT-15w: (g) $i: $(jq -r -s '.[-1].error.message' "$IT/it15w-hib-$i")"
+    inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-15w: (g) not ready after hanging in its $i"
+    java_signal "$f" CONT
+    client Late "$fw" --no-transfer
+    client_event "$fw" '.event == "play"' 30
+    sp --json metadata set "$id" "{\"v\": $v}" > /dev/null || die "IT-15w: (g) metadata set after hanging in its $i"
+    mds "$f" /v1/metadata | mds_body | jq -e --argjson v "$v" '.v == $v' > /dev/null \
+      || die "IT-15w: (g) the guest doesn't serve the metadata set after hanging in its $i"
+    v=$((v + 1))
+    stop_clients "$fw"
+    nobody_online "$f"
+  done
+  # A wake while it still collects: it stays up, and the hibernate is told so.
+  sudo "$P" --json hibernate "$id" > "$IT/it15w-hib4.out" 2> "$IT/it15w-hib4.err" &
+  gc=$!
+  prep_seen "$f" true || die "IT-15w: (g) no prep"
+  wake_into "$IT/it15w-up.json" "$id"
+  wait "$gc" && die "IT-15w: (g) the hibernate went on under a server that was woken"
+  jq -e '.error.code == "in_use"' "$IT/it15w-hib4.err" > /dev/null \
+    || { cat "$IT/it15w-hib4.err" >&2; die "IT-15w: (g) what a hibernate says that a wake called off"; }
+  jq -e --argjson pid "$(jq .pid "$f")" '.pid == $pid and .state == "ready"' <<< "$(inst_json "$id")" > /dev/null \
+    || { inst_json "$id" >&2; die "IT-15w: (g) the woken server isn't the one that ran"; }
   hibernate_into "$IT/it15w-h3.json" "$id"
   f=$IT/it15w-8.json
   wake_into "$f" "$id"
   restored "$f" || { jq . "$f" >&2; die "IT-15w: (g) the wake didn't restore the memory"; }
-  log "IT-15w: (g) a hung server refused two hibernates, ran on, and slept once it answered"
+  log "IT-15w: (g) a hung server refused three hibernates and a wake called one off; it ran on, and slept once it could"
   # (h) A kill in the middle of a hibernate calls it off and saves the world itself.
   sp exec "$id" "setblock 16 301 0 minecraft:emerald_block" --expect "Changed the block" --timeout 10s > /dev/null \
     || die "IT-15w: setblock (h)"
   sudo "$P" --json hibernate "$id" > "$IT/it15w-hib5.out" 2> "$IT/it15w-hib5.err" &
   gc=$!
-  gc_seen "$f" true || die "IT-15w: (h) no prep"
+  prep_seen "$f" true || die "IT-15w: (h) no prep"
   sp kill "$id" > /dev/null || die "IT-15w: (h) the kill during a hibernate"
-  if wait "$gc"; then
-    log "IT-15w: (h) the hibernate was done before the kill"
-  else
-    jq -e '.error.code == "durable_ineligible"' "$IT/it15w-hib5.err" > /dev/null \
-      || { cat "$IT/it15w-hib5.err" >&2; die "IT-15w: (h) what the called off hibernate says"; }
-  fi
+  wait "$gc" && die "IT-15w: (h) the hibernate was done before the kill"
+  jq -e '.error.code == "durable_ineligible"' "$IT/it15w-hib5.err" > /dev/null \
+    || { cat "$IT/it15w-hib5.err" >&2; die "IT-15w: (h) what the called off hibernate says"; }
   f=$IT/it15w-9.json
   spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach for (h)"
   id=$(id_of "$f")

@@ -1793,7 +1793,8 @@ the memory): until then the instance is `ready`, its players play on and others 
 kicked. From `flush` to `pause` it is a few seconds. A failure before `pause` leaves the instance
 `ready`; one after it leaves the instance `stopped`: its volume is intact and the next `wake`
 cold-boots it. A `kill` (or the daemon's stop) before `pause` calls the hibernate off, which then fails
-with `409 durable_ineligible`, and saves the world as always.
+with `409 durable_ineligible`, and saves the world as always. So does a [wake](#post-v1instancesidwake),
+which keeps the instance up: the hibernate fails with `409 in_use`.
 
 **Response:** `200` and the Instance, `state: "asleep"`, `ports: []`, `snapshot` the new hibernate
 snapshot, `timings_ms` with `prep` (the caches dropped after the flush included), `flush`, `snapshot`, `compress`, `commit` and `hibernate` (the
@@ -1805,7 +1806,8 @@ whole call), and `drain` (the kick and its wait) when it kicked players. With `A
 
 Brings an `asleep` or `stopped` instance back under the same id: on its previous slot (and host
 ports) while that is its [wake-on-join](#wake-on-join) gateway, on any free slot otherwise. Concurrent wakes of one instance share one restore and answer the same Instance; a
-wake of a `ready` instance returns it.
+wake of a `ready` instance returns it, and calls off a hibernate that hasn't come to its `pause` yet: whoever
+wakes it finds it up, whatever was asked before.
 
 **Request (`WakeRequest`, strict; an empty body is fine):**
 

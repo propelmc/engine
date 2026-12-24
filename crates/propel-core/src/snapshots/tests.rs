@@ -18,7 +18,7 @@ fn prune(
         grace_s: req.grace_s.or(Some(0)),
         ..req.clone()
     };
-    super::prune(store, &req, host, now, env)
+    super::prune(store, &req, host, now, false, env)
 }
 
 /// A store in a temp dir with one rootfs and one server image of known content.
@@ -2810,7 +2810,7 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
         ..PruneRequest::new(true, true)
     };
     let now = Timestamp::now();
-    let r = super::prune(s, &dry, None, now, &PlainDirs).unwrap();
+    let r = super::prune(s, &dry, None, now, false, &PlainDirs).unwrap();
     let o = k_old.file_stem();
     let mut want = vec![
         (format!("blobs/sha256/{old}"), PruneReason::Unreferenced),
@@ -2840,16 +2840,16 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
         grace_s: Some(3 * 3600),
         ..dry.clone()
     };
-    let r = super::prune(s, &three_hours, None, later, &PlainDirs).unwrap();
+    let r = super::prune(s, &three_hours, None, later, false, &PlainDirs).unwrap();
     assert!(r.removed.is_empty(), "{:?}", reasons(&r));
     // A later one, the young ones an hour old: past the default grace.
-    let r = super::prune(s, &dry, None, later, &PlainDirs).unwrap();
+    let r = super::prune(s, &dry, None, later, false, &PlainDirs).unwrap();
     assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
     let none = PruneRequest {
         grace_s: Some(0),
         ..PruneRequest::new(true, true)
     };
-    let r = super::prune(s, &none, None, now, &PlainDirs).unwrap();
+    let r = super::prune(s, &none, None, now, false, &PlainDirs).unwrap();
     assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
     assert!(r.warnings.is_empty());
     assert!(!s.blob(&young).exists() && s.lookup_sha512(&h512(7)).is_none());
@@ -3071,6 +3071,7 @@ fn into_base(fx: &Fx, m: &Manifest, memory_mib: u32) -> Manifest {
     m.fingerprint_hash = m.fingerprint.hash().unwrap();
     m.name = None;
     m.extra.insert(crate::layers::BASE_WITHOUT.into(), json!(["A"]));
+    m.extra.insert(crate::layers::BASE_WITH.into(), json!([]));
     let dir = fx.store.recipe_dir(&m.fingerprint.recipe_hash);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(store::RECIPE_JSON), serde_json::to_vec(&r).unwrap()).unwrap();
@@ -3105,28 +3106,95 @@ fn bases_go_by_rules_of_their_own() {
     said.sort();
     assert_eq!(said, want, "{dry:?}");
 
-    // One that an instance runs from stays for now.
+    // One that an instance runs from stays for now, as does one that a build has.
     let live = live_instance(s, &bases[0]);
-    let drop_them = || drop_surplus_bases(s, Some(&host), now(), &PlainDirs).unwrap();
-    assert_eq!(drop_them(), [bases[3].id.clone()]);
+    let held = crate::fsx::lock_file_shared(&tier_lock_path(s, &bases[3].id)).unwrap();
+    let drop_one = |short_of| drop_a_base(s, &[], Some(&host), now(), short_of, &PlainDirs);
+    assert_eq!(drop_one(None), None);
+    drop(held);
+    assert_eq!(drop_one(None), Some(bases[3].id.clone()));
     drop(live);
     std::fs::remove_dir_all(s.instances()).unwrap();
-    assert_eq!(drop_them(), [bases[0].id.clone()]);
-    assert_eq!(drop_them(), [""; 0]);
+    assert_eq!(drop_one(None), Some(bases[0].id.clone()));
+    assert_eq!(drop_one(None), None);
 
-    // The daemon's own prune takes them for a full disk too.
+    // Whoever prunes, all of them go when the disk is full.
     let go = AtomicBool::new(false);
-    let own = |short| prune_unasked(s, now(), false, short, &PlainDirs, &go).unwrap();
-    assert!(own(false).removed.is_empty());
-    let r = own(true);
+    let dry = PruneRequest {
+        dry_run: true,
+        ..PruneRequest::default()
+    };
+    for short in [false, true] {
+        let own = prune_unasked(s, now(), true, short, &PlainDirs, &go).unwrap();
+        let asked = super::prune(s, &dry, Some(&host), now(), short, &PlainDirs).unwrap();
+        for r in [own, asked] {
+            let is_base = |p: &&Pruned| p.reason == PruneReason::Superseded;
+            let why: Vec<_> = r
+                .removed
+                .iter()
+                .filter(is_base)
+                .map(|p| p.detail.clone())
+                .collect();
+            let all = vec![Some("a base: the host is short of room".to_owned()); 2];
+            assert_eq!(why, if short { all } else { vec![] });
+        }
+    }
+}
+
+/// Whatever is short, a request gets the room of a base before that of anything of a user's.
+#[test]
+fn a_base_goes_before_the_users_hot_tiers() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let short = |resource: &str, need: u64| PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: resource.into(),
+        need,
+        available: 0,
+        retry_after_s: 1,
+    };
+    let disk = format!("{}/x", hot::DUMP_SPACE);
+    let (user, env) = (fx.with_disk(Some("a"), 1, 1), Counting::default());
+    // 6 MiB of RAM and more than 4 of the disk.
+    let base = |seed, memory_mib| {
+        let mut m = into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
+        m.artifacts.mem.bytes = 6 << 20;
+        std::fs::write(s.shm_hot(&m.id), vec![1; 6 << 20]).unwrap();
+        std::fs::write(s.snapshot_dir(&m.id).join("more"), vec![1; 4 << 20]).unwrap();
+        write_manifest(s, &m).unwrap();
+        m
+    };
+    let evict =
+        |except: &[&str], resource: &str, need| evict_one_for(s, except, &env, &short(resource, need));
+
+    // Beside the 8 MiB of the user's. Of the disk a hot tier in RAM is no part.
+    let first = base(2, 1024);
+    for (resource, all) in [("RAM", 8 + 6), (disk.as_str(), 8 + 4)] {
+        assert!(eviction_could_help(s, &[], &short(resource, all)));
+        assert!(!eviction_could_help(s, &[&*first.id], &short(resource, all)));
+        assert_eq!(evict(&[], resource, all + 1), None, "all of it wouldn't do");
+    }
+    // Two bases: the longer unused first, but not the one that the request starts from.
+    let next = base(3, 2048);
+    restored_ago(s, &first.id, 2);
+    restored_ago(s, &next.id, 9);
+    assert_eq!(evict(&[&*next.id], "RAM", 1), Some(first.id));
+    assert_eq!(evict(&[], &disk, 1), Some(next.id));
+    assert_eq!(evict(&[], "RAM", 1), Some(user.id.clone()));
+    assert_eq!(hot_state(&load(s, &user.id).unwrap()), HotState::None);
+
+    // One that takes nothing of what is short stays.
+    let mut cold = base(4, 1024);
+    evict_idle(s, &cold.id, "a test", &env).unwrap();
+    cold = load(s, &cold.id).unwrap();
     assert_eq!(
-        r.removed
-            .iter()
-            .filter(|p| p.reason == PruneReason::Superseded)
-            .count(),
-        2
+        (taken_by(s, &cold, Resource::Memory), evict(&[], "RAM", 1)),
+        (0, None)
     );
-    assert!(r.removed[0].detail.as_deref().unwrap().contains("nearly full"));
+    assert_eq!(
+        drop_a_base(s, &[], None, now(), Some(Resource::Disk), &env),
+        Some(cold.id)
+    );
 }
 
 #[test]

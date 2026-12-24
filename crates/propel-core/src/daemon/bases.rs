@@ -15,13 +15,12 @@
 //!
 //! What gave way is tried again after the next quiet, at most [`TRIES`] times. One that the host had no room
 //! for stays wanted, however long that lasts, and the room is looked at every [`ROOM_AGAIN`]: right after a
-//! build there is the least of it. A wanted base that no turn came for is replaced by what the server's next
-//! build wants; those of [`KEPT`] servers are kept.
+//! build there is the least of it. A wanted base that no turn came for goes when a later build says that nobody
+//! needs it any more ([`Queue::want`]); of the others [`KEPT`] are kept.
 //!
 //! This module only says whose turn it is: the supervisor's thread makes them ([`Queue::next`]).
 
 use crate::behind::Behind;
-use crate::digest::Digest;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -33,7 +32,7 @@ pub const QUIET: Duration = Duration::from_secs(2);
 const ROOM_AGAIN: Duration = Duration::from_secs(10);
 /// How often one base is begun.
 const TRIES: u32 = 5;
-/// How many servers' wanted bases wait: as many as there are bases ([`crate::layers::MAX_BASES`]).
+/// How many wanted bases wait: as many as there are bases ([`crate::layers::MAX_BASES`]).
 const KEPT: usize = crate::layers::MAX_BASES;
 /// How long anybody waits for a base to be out of the way.
 const GIVES_WAY_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -63,7 +62,6 @@ struct State<T> {
 
 #[derive(Debug)]
 struct Wanted<T> {
-    server: Digest,
     what: Arc<T>,
     /// How long the build took that wanted it.
     took: Duration,
@@ -78,6 +76,8 @@ struct Now<T> {
     took: Duration,
     since: Instant,
     work: Arc<Behind>,
+    /// Nobody needs it any more, so it isn't tried again.
+    is_outdated: bool,
 }
 
 /// One base being made, until it is dropped.
@@ -117,17 +117,22 @@ impl<T> Queue<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `what` is worth making, says a build of `server` that took so long.
-    pub fn want(&self, server: Digest, what: T, took: Duration) {
+    /// `what`, if anything, is worth making, says a build that took so long; and no more is what
+    /// `is_outdated`.
+    pub fn want(&self, what: Option<T>, took: Duration, is_outdated: impl Fn(&T) -> bool) {
         let mut s = self.lock();
-        s.wanted.retain(|w| w.server != server);
-        s.wanted.push_front(Wanted {
-            server,
-            what: Arc::new(what),
-            took,
-            begun: 0,
-            has_no_room: false,
-        });
+        s.wanted.retain(|w| !is_outdated(&w.what));
+        if let Some(n) = &mut s.now {
+            n.is_outdated |= is_outdated(&n.what);
+        }
+        if let Some(what) = what {
+            s.wanted.push_front(Wanted {
+                what: Arc::new(what),
+                took,
+                begun: 0,
+                has_no_room: false,
+            });
+        }
         s.wanted.truncate(KEPT);
         self.changed.notify_all();
     }
@@ -160,6 +165,7 @@ impl<T> Queue<T> {
                     took: wanted.took,
                     since: Instant::now(),
                     work: work.clone(),
+                    is_outdated: false,
                 });
                 return Some(Turn {
                     queue: self,
@@ -282,14 +288,13 @@ impl<T> Turn<'_, T> {
 impl<T> Drop for Turn<'_, T> {
     fn drop(&mut self) {
         let mut s = self.queue.lock();
-        s.now = None;
+        let is_outdated = s.now.take().is_some_and(|n| n.is_outdated);
         if self.waits_for_room {
             s.quiet_from = s.quiet_from.max(Instant::now() + ROOM_AGAIN);
         }
-        let is_again = (self.waits_for_room || self.work.is_ended()) && !s.closed;
+        let is_again = (self.waits_for_room || self.work.is_ended()) && !s.closed && !is_outdated;
         if let Some(w) = self.wanted.take().filter(|w| is_again && w.begun < TRIES)
             && s.wanted.len() < KEPT
-            && s.wanted.iter().all(|other| other.server != w.server)
         {
             s.wanted.push_back(w);
         }
@@ -302,8 +307,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    fn server(n: u8) -> Digest {
-        Digest([n; 32])
+    impl<T> Queue<T> {
+        /// It wants this too.
+        fn also(&self, what: T, took: Duration) {
+            self.want(Some(what), took, |_| false);
+        }
     }
 
     /// `f` as if no build had run for long.
@@ -336,11 +344,12 @@ mod tests {
     }
 
     #[test]
-    fn the_last_wanted_is_made_first_and_each_server_wants_one() {
+    fn the_last_wanted_is_made_first_unless_nobody_needs_it_any_more() {
         let q = Queue::default();
-        for (s, what) in [(1, "a"), (2, "b"), (1, "c")] {
-            q.want(server(s), what, LONG);
+        for what in ["a", "b"] {
+            q.also(what, LONG);
         }
+        q.want(Some("c"), LONG, |w| *w == "a");
         assert!(!q.is_making());
         let t = after_quiet(&q);
         assert_eq!(*t.what, "c");
@@ -348,17 +357,24 @@ mod tests {
         drop(t);
         assert_eq!(*after_quiet(&q).what, "b");
         assert!(q.lock().wanted.is_empty(), "made, and not again");
-        for s in 0..9 {
-            q.want(server(s), "x", LONG);
+        for _ in 0..9 {
+            q.also("x", LONG);
         }
         assert_eq!(q.lock().wanted.len(), KEPT);
+        // A build may want none, and say so of what is there and of the one that is being made.
+        let t = after_quiet(&q);
+        q.want(None, LONG, |_| true);
+        assert!(q.lock().wanted.is_empty());
+        t.work.end();
+        drop(t);
+        assert!(q.lock().wanted.is_empty(), "given up, for good");
     }
 
     #[test]
     fn none_is_made_while_a_build_runs_or_right_after_it() {
         let q = Queue::default();
         let (a, b) = (q.building(), q.building());
-        q.want(server(1), (), LONG);
+        q.also((), LONG);
         std::thread::scope(|s| {
             let waits = s.spawn(|| q.next().is_some());
             drop(a);
@@ -375,7 +391,7 @@ mod tests {
     fn one_that_gives_way_is_tried_again_but_not_for_ever() {
         let q = Queue::default();
         assert!(!q.give_way(), "there is none");
-        q.want(server(1), "a", LONG);
+        q.also("a", LONG);
         for i in 1..=TRIES {
             let t = after_quiet(&q);
             std::thread::scope(|s| {
@@ -389,33 +405,33 @@ mod tests {
             assert_eq!(q.lock().wanted.len(), usize::from(i < TRIES));
         }
         // One that was there by then isn't.
-        q.want(server(1), "a", LONG);
+        q.also("a", LONG);
         let mut t = after_quiet(&q);
         t.work.end();
         t.made();
         drop(t);
         assert!(q.lock().wanted.is_empty());
-        // What its server wants meanwhile comes instead.
-        q.want(server(1), "b", LONG);
+        // What a later build wants instead takes its place.
+        q.also("b", LONG);
         let t = after_quiet(&q);
-        q.want(server(1), "c", LONG);
+        q.want(Some("c"), LONG, |w| *w == "b");
         t.work.end();
         drop(t);
         assert_eq!(*after_quiet(&q).what, "c");
+        assert!(q.lock().wanted.is_empty());
     }
 
     #[test]
     fn one_without_room_stays_wanted_until_there_is_some() {
         let q = Queue::default();
-        q.want(server(1), "a", LONG);
+        q.also("a", LONG);
         for i in 0..2 * TRIES {
             assert_eq!(after_quiet(&q).no_room(), i == 0, "said once");
             let s = q.lock();
             assert!(s.quiet_from > Instant::now() + ROOM_AGAIN / 2, "not at once");
             assert_eq!(s.wanted.len(), 1);
         }
-        // What its server wants meanwhile comes instead.
-        q.want(server(1), "b", LONG);
+        q.want(Some("b"), LONG, |w| *w == "a");
         assert_eq!(*after_quiet(&q).what, "b");
         assert!(q.lock().wanted.is_empty());
     }
@@ -437,7 +453,7 @@ mod tests {
             (SHORT, LONG, false),
             (SHORT, LONG, true),
         ] {
-            q.want(server(1), "a", took);
+            q.also("a", took);
             let t = after_quiet(&q);
             begun_long_ago(&q, ago);
             std::thread::scope(|s| {
@@ -449,7 +465,7 @@ mod tests {
         }
         // The second time it is known how long one takes.
         for ago in [LONG, LONG / 2] {
-            q.want(server(1), "a", LONG);
+            q.also("a", LONG);
             let mut t = after_quiet(&q);
             let vm = Arc::new(Vm::default());
             t.work.runs(vm.clone());
@@ -468,7 +484,7 @@ mod tests {
         }
         assert_eq!(waits, 2);
         // A cancelled build doesn't.
-        q.want(server(1), "a", LONG);
+        q.also("a", LONG);
         let _t = after_quiet(&q);
         begun_long_ago(&q, LONG);
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -479,7 +495,7 @@ mod tests {
     #[test]
     fn nobody_waits_for_ever() {
         let q = Queue::default();
-        q.want(server(1), "a", LONG);
+        q.also("a", LONG);
         let t = after_quiet(&q);
         let vm = Arc::new(Vm::default());
         t.work.runs(vm.clone());
@@ -500,9 +516,9 @@ mod tests {
     #[test]
     fn none_is_made_once_it_is_closed() {
         let q = Queue::default();
-        q.want(server(1), "a", LONG);
+        q.also("a", LONG);
         let t = after_quiet(&q);
-        q.want(server(2), "b", LONG);
+        q.also("b", LONG);
         q.close();
         assert!(t.work.is_ended());
         drop(t);

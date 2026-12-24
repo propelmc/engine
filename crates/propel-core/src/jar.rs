@@ -2,10 +2,13 @@
 //! a plugin's `plugin.yml`, the vanilla bundler's `META-INF/libraries.list`, the image's fonts.
 //!
 //! Only what those need: the central directory (no zip64, no encryption), stored and deflated
-//! entries, every entry's CRC checked, and a size cap on what is inflated.
+//! entries, every entry's CRC checked, and a size cap on what is inflated. [`uses`] goes through all of a
+//! plugin's classes.
 
 use crate::digest::Sha256Hex;
 use std::io::{Read, Seek, SeekFrom};
+
+pub mod uses;
 
 /// One central directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +130,29 @@ impl<R: Read + Seek> Jar<R> {
         if named.next().is_some() {
             return Err(format!("{name}: the jar has more than one entry by that name"));
         }
+        self.copy_entry(&e, max, out).map(Some)
+    }
+
+    /// The content of each entry whose name `wanted` says yes to, in directory order: `each` gets the name
+    /// too. As [`Jar::read`] otherwise.
+    pub fn read_each(
+        &mut self,
+        wanted: impl Fn(&str) -> bool,
+        max: u64,
+        mut each: impl FnMut(&str, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let some: Vec<Entry> = self.entries.iter().filter(|e| wanted(&e.name)).cloned().collect();
+        let mut body = Vec::new();
+        for e in some {
+            body.clear();
+            self.copy_entry(&e, max, &mut body)?;
+            each(&e.name, &body)?;
+        }
+        Ok(())
+    }
+
+    fn copy_entry(&mut self, e: &Entry, max: u64, out: &mut dyn std::io::Write) -> Result<u64, String> {
+        let name = &e.name;
         if e.size > max {
             return Err(format!("{name}: {} bytes, more than the {max} read", e.size));
         }
@@ -162,7 +188,7 @@ impl<R: Read + Seek> Jar<R> {
         if crc.crc.sum() != e.crc {
             return Err(format!("{name}: CRC mismatch"));
         }
-        Ok(Some(crc.n))
+        Ok(crc.n)
     }
 }
 
@@ -459,6 +485,8 @@ pub fn world_hook(path: &std::path::Path) -> Option<String> {
 pub struct PluginInfo {
     pub name: String,
     pub provides: Vec<String>,
+    /// The package of its main class. Empty where that isn't clear.
+    pub package: String,
     /// The plugins it is loaded after, whether it needs them or not.
     pub after: Vec<String>,
     /// Those that it wants to be loaded before.
@@ -497,8 +525,15 @@ pub fn plugin_info(path: &std::path::Path) -> Result<PluginInfo, String> {
     if name.is_empty() || !name.chars().all(is_usual) {
         return Err(format!("Propel can't read the name in its {file}"));
     }
+    let package = match yaml_top_level(main, "main") {
+        Yaml::Value(class) => unquote(&class)
+            .rsplit_once('.')
+            .map(|(package, _)| package.to_owned()),
+        _ => None,
+    };
     let mut info = PluginInfo {
         name,
+        package: package.unwrap_or_default(),
         needs_start: world_hook(path),
         ..PluginInfo::default()
     };
@@ -518,15 +553,11 @@ pub fn plugin_info(path: &std::path::Path) -> Result<PluginInfo, String> {
         info.provides.extend(names(file, doc, "provides")?);
         info.has_libraries |= !names(file, doc, "libraries")?.is_empty();
     }
-    if let Some(p) = &paper {
-        if yaml_top_level(p, "loader") != Yaml::Absent {
-            info.needs_start
-                .get_or_insert("its paper-plugin.yml has a loader".into());
-        }
-        if bukkit.is_none() {
-            info.needs_start
-                .get_or_insert("it has only a paper-plugin.yml".into());
-        }
+    // A start loads it as Paper's then, with a plugin.yml beside it too: it finds the classes of no other plugin
+    // but those that it names there. A running server takes it for Bukkit's.
+    if paper.is_some() {
+        info.needs_start
+            .get_or_insert("it has a paper-plugin.yml, and only a start loads Paper's plugins".into());
     }
     Ok(info)
 }

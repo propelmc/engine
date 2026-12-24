@@ -457,16 +457,11 @@ impl Model {
             mapped: None,
         };
         match crate::snapshots::evict_one_for(&self.store, except, &env, short) {
-            Some(e) => {
+            Some(id) => {
+                assert!(!except.contains(&&*id), "evicted {id} it was told to keep");
                 assert!(
-                    !except.contains(&e.id.as_str()),
-                    "evicted {} it was told to keep",
-                    e.id
-                );
-                assert!(
-                    !self.holders.iter().any(|h| h.snapshot() == Some(e.id.as_str())),
-                    "evicted {}, which a live instance maps",
-                    e.id
+                    !self.holders.iter().any(|h| h.snapshot() == Some(&*id)),
+                    "evicted {id}, which a live instance maps"
                 );
                 true
             }

@@ -6,10 +6,19 @@
 //! [`Behind::hurry`] has it treated as any other work from then on. [`Behind::end`] does that as well, sets
 //! the thread's cancel flag and takes its VM away, so that whatever the thread asks of that is over at once.
 //! Neither waits for the work, and both hold for a VM that it starts later.
+//!
+//! A request may also wait for a lock that the thread holds, and nobody can tell. So the thread takes one
+//! that requests take too only as any other work ([`up_front`]).
 
+use std::cell::RefCell;
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+thread_local! {
+    /// The work of this thread, if that gives way.
+    static HERE: RefCell<Weak<Behind>> = const { RefCell::new(Weak::new()) };
+}
 
 /// A VM, as whoever waits for it has it. It may have ended.
 pub trait Running: Debug + Send + Sync {
@@ -31,6 +40,8 @@ pub struct Behind {
 #[derive(Debug, Default)]
 struct State {
     hurried: bool,
+    /// There is an [`UpFront`].
+    up_front: bool,
     vm: Option<Arc<dyn Running>>,
 }
 
@@ -38,11 +49,21 @@ impl Behind {
     /// The work of the calling thread, from now on.
     pub fn here() -> Arc<Behind> {
         rank(false);
-        Arc::new(Behind {
+        let work = Arc::new(Behind {
             cancel: Arc::default(),
             thread: Thread::current(),
             state: Mutex::default(),
-        })
+        });
+        HERE.set(Arc::downgrade(&work));
+        work
+    }
+
+    fn go_up_front(&self, mut s: MutexGuard<'_, State>) {
+        s.up_front = true;
+        #[cfg(target_os = "linux")]
+        renice(self.thread.id);
+        #[cfg(not(target_os = "linux"))]
+        rank(true);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -90,6 +111,32 @@ impl Behind {
         self.thread.hurry();
         if let Some(vm) = vm {
             vm.hurry();
+        }
+    }
+}
+
+/// While it is there, the thread that made it ranks as any other does.
+#[derive(Debug)]
+pub struct UpFront(Option<Arc<Behind>>);
+
+/// For a lock that a request may wait for: made before that is taken, and dropped after it.
+pub fn up_front() -> UpFront {
+    let work = HERE.with_borrow(Weak::upgrade).filter(|w| {
+        let s = w.lock();
+        let is_behind = !s.hurried && !s.up_front;
+        is_behind.then(|| w.go_up_front(s)).is_some()
+    });
+    UpFront(work)
+}
+
+impl Drop for UpFront {
+    fn drop(&mut self) {
+        let Some(work) = &self.0 else { return };
+        let mut s = work.lock();
+        s.up_front = false;
+        // Whoever waits by now has raised it, or is about to.
+        if !s.hurried {
+            rank(false);
         }
     }
 }
@@ -243,6 +290,43 @@ mod tests {
             // SAFETY: no preconditions.
             let is_root = unsafe { libc::geteuid() } == 0;
             assert_eq!(rank_now(), if is_root { 0 } else { 19 });
+        });
+    }
+
+    /// Whether the thread has said that it goes behind again: only root may take its nice value back.
+    fn is_up_front(b: &Behind) -> bool {
+        b.lock().up_front
+    }
+
+    #[test]
+    fn a_lock_is_taken_as_any_other_work_takes_it() {
+        // This thread gives way to nobody.
+        assert!(up_front().0.is_none());
+        aside(|| {
+            let b = Behind::here();
+            {
+                let outer = up_front();
+                assert!(outer.0.is_some() && is_up_front(&b));
+                // A lock within a lock changes nothing.
+                drop(up_front());
+                assert!(is_up_front(&b));
+            }
+            assert!(!is_up_front(&b));
+            #[cfg(target_os = "linux")]
+            assert_eq!(rank_now(), 19);
+
+            // Somebody comes to wait meanwhile: it stays as they want it.
+            let lock = up_front();
+            b.hurry();
+            drop(lock);
+            // SAFETY: no preconditions.
+            #[cfg(target_os = "linux")]
+            assert_eq!(rank_now(), if unsafe { libc::geteuid() } == 0 { 0 } else { 19 });
+            assert!(up_front().0.is_none(), "it gives way to nobody any more");
+
+            // The work is over.
+            drop(b);
+            assert!(up_front().0.is_none());
         });
     }
 

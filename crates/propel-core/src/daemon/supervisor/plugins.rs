@@ -270,6 +270,7 @@ mod tests {
             },
             changed: true,
             theirs: true,
+            is_lost: false,
             plugin: Some("A".into()),
         };
         let (after, answer) = outcome("ins_a", Err(failed), false);
@@ -378,11 +379,11 @@ mod tests {
         // Of use as long as nothing was changed, whoever is to blame.
         let code = |r: Result<LoadPluginsResponse>| r.unwrap_err().code();
         let error = |error: PropelError, changed| {
-            let theirs = false;
             Err(LoadError {
                 error,
                 changed,
-                theirs,
+                theirs: false,
+                is_lost: false,
                 plugin: None,
             })
         };

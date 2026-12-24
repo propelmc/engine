@@ -53,7 +53,7 @@ use super::convert;
 use super::disk::DiskJobs;
 use super::gate::{BuildAdmission, Gate, Order, Turn, deadline};
 use super::handoff;
-use super::keeper::{self, Keeper, Limits, Memory, Why};
+use super::keeper::{self, Keeper, Limits, Memory, Resource, Why};
 use super::pool::{LeaseRequest, PoolConfig, Reserved, SlotPool};
 use super::remote::Stop;
 use super::{Backend, OpenBlob};
@@ -1027,6 +1027,16 @@ impl Inner {
             freed = true;
             mem = self.cache_room().map_or(mem, |(_, m)| m);
         }
+        // The bases go before anything of a user's.
+        for of in [Resource::Disk, Resource::Memory] {
+            while match of {
+                Resource::Disk => self.disk_is_short(),
+                Resource::Memory => k.is_short(mem),
+            } && self.tends(|| self.drop_a_base(Some(of))) == Some(true)
+            {
+                mem = self.cache_room().map_or(mem, |(_, m)| m);
+            }
+        }
         // Nobody asks between the two, whose tier the list then wouldn't have.
         let (mut tiers, unwanted) = {
             let mut asked = guard(&self.unwanted);
@@ -1034,15 +1044,8 @@ impl Inner {
             let unwanted = keeper::unwanted(&mut asked, &tiers);
             (tiers, unwanted)
         };
-        // `None`: not now, the next look.
-        let evict = |id: &str, why: Why| -> Option<bool> {
-            if self.keeper_stop.is_stopped() {
-                return None;
-            }
-            let _tending = guard(&self.tending);
-            // Held alone by an `rm`, `prune` or `warm`.
-            let _store = store.try_lock_shared().ok()?;
-            Some(snapshots::evict_idle(store, id, why, &self.lingering_env()).is_some())
+        let evict = |id: &str, why: Why| {
+            self.tends(|| snapshots::evict_idle(store, id, why, &self.lingering_env()).is_some())
         };
         for id in unwanted {
             let Some(gone) = evict(&id, Why::Unwanted) else {
@@ -1071,6 +1074,17 @@ impl Inner {
             self.gate.released();
         }
         !tiers.is_empty() || crate::hugepool::Pool::host(self.run()).grown() > 0
+    }
+
+    /// What the memory keeper does with the store in its hands. `None`: not now, the next look.
+    fn tends(&self, f: impl FnOnce() -> bool) -> Option<bool> {
+        if self.keeper_stop.is_stopped() {
+            return None;
+        }
+        let _tending = guard(&self.tending);
+        // Held alone by an `rm`, `prune` or `warm`.
+        let _store = self.cfg.store.try_lock_shared().ok()?;
+        Some(f())
     }
 
     /// How long no instance and no build has run; `None` while one does.
@@ -1474,8 +1488,10 @@ impl Inner {
         self.as_build(cancel, || {
             let t = Instant::now();
             let mut b = f()?;
-            if let Some(base) = b.wants_base.take() {
-                self.bases.want(base.server, base, t.elapsed());
+            if let Some(mut wish) = b.bases.take() {
+                let base = wish.base.take();
+                self.bases
+                    .want(base, t.elapsed(), |earlier| wish.is_instead_of(earlier));
             }
             // While it still counts as a build: the store's own prune takes what nothing is writing for
             // leftovers.
@@ -1492,6 +1508,7 @@ impl Inner {
     fn as_template(&self, mut m: Manifest, deadline: Option<Instant>) -> Result<Manifest> {
         // A world made of a base is somebody's, and so are its snapshots.
         m.extra.remove(crate::layers::BASE_WITHOUT);
+        m.extra.remove(crate::layers::BASE_WITH);
         // A checkpoint makes no volume, whatever its image.
         if !crate::layers::is_layered(&m) || crate::checkpoint::is_checkpoint(&m) {
             return Ok(m);
@@ -1959,7 +1976,7 @@ impl Inner {
 
     /// Short of room (refusal `short`): drops the least recently used idle hot tier
     /// ([`snapshots::evict_one_for`]) but those in `except` (what the operation restores from).
-    /// Whether one went. Sooner than that a base that is being made gives way.
+    /// Whether one went. Sooner than that a base that is being made gives way, and one that is there goes.
     fn evict_idle_hot(&self, except: &[&str], short: &PropelError) -> bool {
         if self.bases.give_way() {
             return true;
@@ -2489,6 +2506,7 @@ impl Backend for Supervisor {
                 req,
                 Some(&c.host),
                 jiff::Timestamp::now(),
+                inner.disk_is_short(),
                 &inner.hot_env(),
             )
         });

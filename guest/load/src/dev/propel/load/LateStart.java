@@ -18,6 +18,7 @@ import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandMap;
 import org.bukkit.command.FormattedCommandAlias;
+import org.bukkit.command.PluginIdentifiableCommand;
 import org.bukkit.command.defaults.HelpCommand;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
@@ -130,7 +131,10 @@ final class LateStart {
         for (Plugin p : earlier) {
             if (!p.isEnabled()) unlike.put(p.getName() + " doesn't run, and may at a start with " + names(late()), null);
         }
-        for (Plugin p : late()) missedAtItsStart(p);
+        for (Plugin p : late()) {
+            missedAtItsStart(p);
+            cameSecond(p);
+        }
     }
 
     /**
@@ -162,17 +166,52 @@ final class LateStart {
         }
     }
 
+    /**
+     * Of two plugins with the same command the first to register it has it, and a start takes them in no
+     * particular order, but for what they say of it. Here the plugins from before are always first.
+     */
+    private void cameSecond(Plugin p) {
+        PluginDescriptionFile yml = p.getDescription();
+        yml.getCommands().forEach((command, more) -> {
+            Object aliases = more.get("aliases");
+            Stream<?> others = aliases instanceof List<?> list ? list.stream() : Stream.ofNullable(aliases);
+            Stream.concat(Stream.of(command), others).map(String::valueOf).forEach(label -> {
+                Command there = commands.getKnownCommands().get(label.toLowerCase(Locale.ROOT));
+                if (!(there instanceof PluginIdentifiableCommand c) || !earlier.contains(c.getPlugin())) return;
+                PluginDescriptionFile other = c.getPlugin().getDescription();
+                boolean isAfter = names(yml.getDepend(), other)
+                        || names(yml.getSoftDepend(), other)
+                        || names(other.getLoadBefore(), yml);
+                // A command's own name goes before an alias, whoever is first.
+                boolean isTheirs = !label.equals(command) && there.getLabel().equalsIgnoreCase(label);
+                if (isAfter || isTheirs) return;
+                String name = p.getName();
+                unlike.put(name + " has a command /" + label + ", and so has " + other.getName() + ", which came first", name);
+            });
+        });
+    }
+
     private static Stream<RegisteredListener> handlers(HandlerList event) {
         return Arrays.stream(event.getRegisteredListeners());
     }
 
-    /** Whether {@code l} hears of creatures: whoever wants an item's or an arrow's event is in the same list. */
-    private static boolean isForLandOrCreatures(RegisteredListener l) {
-        List<Class<?>> spawns = Arrays.stream(l.getListener().getClass().getDeclaredMethods())
-                .filter(m -> m.getParameterCount() == 1)
-                .<Class<?>>map(m -> m.getParameterTypes()[0])
-                .filter(EntitySpawnEvent.class::isAssignableFrom)
-                .toList();
+    /**
+     * Whether {@code l}, of the list {@code event}, hears of new land or of creatures: whoever wants an item's or
+     * an arrow's event is in the same list as these.
+     */
+    private static boolean isForLandOrCreatures(HandlerList event, RegisteredListener l) {
+        if (event != EntitySpawnEvent.getHandlerList()) return true;
+        List<Class<?>> spawns;
+        try {
+            spawns = Arrays.stream(l.getListener().getClass().getDeclaredMethods())
+                    .filter(m -> m.getParameterCount() == 1)
+                    .<Class<?>>map(m -> m.getParameterTypes()[0])
+                    .filter(EntitySpawnEvent.class::isAssignableFrom)
+                    .toList();
+        } catch (LinkageError e) {
+            // A method of its class names one that isn't there, so it can't be told.
+            return true;
+        }
         return spawns.isEmpty() || spawns.contains(EntitySpawnEvent.class) || spawns.contains(CreatureSpawnEvent.class);
     }
 
@@ -207,8 +246,7 @@ final class LateStart {
         }
         for (Plugin p : late()) {
             boolean hears = paper.newLand.stream()
-                    .flatMap(LateStart::handlers)
-                    .anyMatch(l -> l.getPlugin() == p && isForLandOrCreatures(l));
+                    .anyMatch(e -> handlers(e).anyMatch(l -> l.getPlugin() == p && isForLandOrCreatures(e, l)));
             if (hears) problems.add(p.getName() + " didn't hear of the land around the spawn, nor of the mobs there");
         }
         problems.addAll(errors.of(late().stream().map(Plugin::getDescription).toList()));

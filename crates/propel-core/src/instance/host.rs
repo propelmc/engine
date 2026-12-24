@@ -114,8 +114,10 @@ impl Drop for Admission {
     }
 }
 
-fn hot_lock(run_dir: &Path) -> Result<crate::fsx::FileLock> {
-    crate::fsx::lock_file(&hot_lock_path(run_dir))
+/// Every spawn takes it.
+fn hot_lock(run_dir: &Path) -> Result<(crate::fsx::FileLock, crate::behind::UpFront)> {
+    let up_front = crate::behind::up_front();
+    Ok((crate::fsx::lock_file(&hot_lock_path(run_dir))?, up_front))
 }
 
 /// Hands back grown hugepages that neither a hot file nor a live instance's promise needs,

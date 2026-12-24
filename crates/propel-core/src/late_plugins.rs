@@ -15,6 +15,9 @@
 //! answers, whether the server is of any use, and what a build may remember. That is a refusal, which is
 //! for good ([`LoadError::is_refusal`]). A failure isn't: plugins that found no network fail too.
 //!
+//! What a guest says is for a terminal in the end, and a plugin may have had a hand in it: it is text here,
+//! without anything that a terminal would act on.
+//!
 //! Of one that succeeds the agent says what isn't as after a start ([`Loaded`]). Who asked for a running
 //! server is told and has it; a build, whose result has to be a start's, does without it. [`running`] asks
 //! which plugins a server runs, before others are loaded into copies of it.
@@ -85,6 +88,8 @@ pub struct LoadError {
     /// Whether it is the plugins' doing, as far as that can be told. Never so for one that took too
     /// long, or was heard of no more.
     pub theirs: bool,
+    /// Whether the guest was heard of no more, which says nothing of the plugins: its host may have ended it.
+    pub is_lost: bool,
     /// The plugin that it is about, if it is about one.
     pub plugin: Option<String>,
 }
@@ -101,6 +106,7 @@ impl LoadError {
             error,
             changed: false,
             theirs: false,
+            is_lost: false,
             plugin: None,
         }
     }
@@ -110,6 +116,7 @@ impl LoadError {
             error: PropelError::InvalidArgument(why),
             changed: false,
             theirs: true,
+            is_lost: false,
             plugin,
         }
     }
@@ -119,6 +126,7 @@ impl LoadError {
             error: PropelError::PluginLoadFailed { message, log_tail },
             changed: true,
             theirs: false,
+            is_lost: false,
             plugin: None,
         }
     }
@@ -214,7 +222,10 @@ fn ask(
                         error,
                         ..LoadError::failed(String::new(), Vec::new())
                     },
-                    Ok(()) => LoadError::failed(format!("the server was heard of no more: {e}"), log),
+                    Ok(()) => LoadError {
+                        is_lost: true,
+                        ..LoadError::failed(format!("the server was heard of no more: {e}"), log)
+                    },
                 });
             }
         };
@@ -237,14 +248,14 @@ fn ask(
         };
         return match reply {
             Ok(LoadPluginsResult::Loaded(l)) => Ok(Loaded {
-                plugins: l.plugins,
-                problems: l.problems,
-                unlike: l.unlike,
+                plugins: l.plugins.iter().map(plain_plugin).collect(),
+                problems: l.problems.iter().map(|p| plain(p)).collect(),
+                unlike: l.unlike.iter().map(plain_unlike).collect(),
                 load_ms: l.load_ms,
                 log_offset,
             }),
             Ok(LoadPluginsResult::NotLoaded(n)) => Err(not_loaded(n, log)),
-            Err(e) => Err(LoadError::failed(e.message, log)),
+            Err(e) => Err(LoadError::failed(plain(&e.message), log)),
         };
     }
 }
@@ -308,14 +319,42 @@ fn unexpected(f: &GuestFrame) -> String {
 fn guest_error(e: ControlError) -> PropelError {
     match e.code {
         ControlErrorCode::Unsupported => PropelError::EnvUnsupported {
-            message: e.message,
+            message: plain(&e.message),
             remedy: None,
         },
-        _ => vsock::control_error(e),
+        _ => vsock::control_error(ControlError {
+            message: plain(&e.message),
+            ..e
+        }),
+    }
+}
+
+/// `text` without what a terminal would act on.
+fn plain(text: &str) -> String {
+    let is_shown = |c: &char| !c.is_control();
+    strip_ansi(text).chars().filter(is_shown).collect()
+}
+
+fn plain_plugin(p: &LoadedPlugin) -> LoadedPlugin {
+    LoadedPlugin {
+        name: plain(&p.name),
+        version: plain(&p.version),
+    }
+}
+
+fn plain_unlike(u: &Unlike) -> Unlike {
+    Unlike {
+        plugin: u.plugin.as_deref().map(plain),
+        what: plain(&u.what),
     }
 }
 
 fn not_loaded(n: NotLoaded, log: Vec<String>) -> LoadError {
+    let n = NotLoaded {
+        why: plain(&n.why),
+        plugin: n.plugin.as_deref().map(plain),
+        ..n
+    };
     match (n.changed, n.theirs) {
         (true, theirs) => LoadError {
             theirs,

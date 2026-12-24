@@ -4,20 +4,15 @@
 //! want of RAM: without room there is no base.
 
 use super::super::bases::Turn;
-use super::super::keeper::{Limits, Memory};
+use super::super::keeper::{Limits, Memory, Resource};
 use super::{Inner, guard};
+use crate::Result;
 use crate::build::Builder;
 use crate::build::layered::{Bases, CloneFrom, WantedBase};
 use crate::snapshots::{self, hot::SystemHot};
 use crate::vm::host::HostVms;
-use crate::{PropelError, Result};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// How often the bases are looked through for one too many after a new one, and how long that waits for
-/// whoever uses the store.
-const TIDY_TRIES: u32 = 10;
-const TIDY_AGAIN: Duration = Duration::from_secs(1);
+use std::time::Instant;
 
 impl Bases for Inner {
     fn make_way(&self, fits: &dyn Fn(&WantedBase) -> bool, waits: &mut dyn FnMut()) -> bool {
@@ -85,10 +80,15 @@ impl Inner {
             let t = Instant::now();
             let made = crate::boot::with_cancel(turn.work.cancel.clone(), || self.make_base(&turn));
             let gave_way = turn.work.is_ended();
+            // Requests may wait for what follows, and once the turn is over nobody can hurry it.
+            let work = turn.work.clone();
+            work.hurry();
             if matches!(made, Ok(Some(_))) {
                 turn.made();
             }
             drop(turn);
+            // Whoever is short of room may have it now, however this ended.
+            self.gate.released();
             match made {
                 Ok(None) => {}
                 Ok(Some(id)) => {
@@ -139,35 +139,23 @@ impl Inner {
         self.disk_room().is_some_and(|(l, now)| l.short_by(now) > 0)
     }
 
-    /// Removes the bases that the last one is one too many for. Tried for some seconds while others use the
-    /// store: later the store's own prune does it.
+    /// Removes the bases that the last one is one too many for. Later the store's own prune does it.
     fn drop_surplus_bases(&self) {
-        let (store, now) = (&self.cfg.store, jiff::Timestamp::now());
-        for _ in 0..TIDY_TRIES {
-            let gone = {
-                let _tending = guard(&self.tending);
-                let alone = store.lock_exclusive();
-                alone.and_then(|_alone| {
-                    snapshots::drop_surplus_bases(store, Some(&self.cfg.host), now, &self.lingering_env())
-                })
-            };
-            match gone {
-                Ok(gone) => {
-                    if !gone.is_empty() {
-                        crate::logln!("propel-engine serve: removed the base(s) {}", gone.join(", "));
-                        self.gate.released();
-                    }
-                    return;
-                }
-                Err(PropelError::InUse { .. }) => {}
-                Err(e) => {
-                    crate::logln!("propel-engine serve: bases stay that no build is likely to use: {e}");
-                    return;
-                }
-            }
-            if self.keeper_stop.sleep(TIDY_AGAIN) {
-                return;
-            }
+        let _tending = guard(&self.tending);
+        match self.cfg.store.lock_shared() {
+            Ok(_store) => while self.drop_a_base(None) {},
+            Err(e) => crate::logln!("propel-engine serve: bases stay that no build is likely to use: {e}"),
         }
+    }
+
+    /// Whether a base went ([`snapshots::drop_a_base`]). The caller holds the store.
+    pub(super) fn drop_a_base(&self, short_of: Option<Resource>) -> bool {
+        let (store, host) = (&self.cfg.store, Some(&self.cfg.host));
+        let now = jiff::Timestamp::now();
+        let gone = snapshots::drop_a_base(store, &[], host, now, short_of, &self.lingering_env());
+        if gone.is_some() {
+            self.gate.released();
+        }
+        gone.is_some()
     }
 }

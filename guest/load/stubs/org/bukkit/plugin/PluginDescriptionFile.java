@@ -12,6 +12,8 @@ public final class PluginDescriptionFile {
 
     public native String getVersion();
 
+    public native java.util.Map<String, java.util.Map<String, Object>> getCommands();
+
     public native java.util.List<String> getDepend();
 
     public native java.util.List<String> getLoadBefore();

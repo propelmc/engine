@@ -1952,8 +1952,9 @@ impl SystemHot {
         crate::instance::with_eviction(attempt, evict)
     }
 
-    fn host_lock(&self) -> Result<crate::fsx::FileLock> {
-        crate::fsx::lock_file(&self.store.hot_lock())
+    fn host_lock(&self) -> Result<(crate::fsx::FileLock, crate::behind::UpFront)> {
+        let up_front = crate::behind::up_front();
+        Ok((crate::fsx::lock_file(&self.store.hot_lock())?, up_front))
     }
 
     fn pool(&self) -> crate::hugepool::Pool {

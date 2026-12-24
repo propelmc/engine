@@ -3,21 +3,32 @@ use crate::recipe::Recipe;
 use crate::resolved::{Resolution, ResolvedFile};
 use std::cell::RefCell;
 
-/// Plugins as a line each: `A 1`, or `A 2 after B,C before D provides E libraries start afar 200M`; or a
-/// file, `A/config.yml 1`. The number is the version.
+/// Plugins as a line each: `A 1`, or `A 2 after B,C before D provides E asks F libraries start afar 200M`; or
+/// a file, `A/config.yml 1`. The number is the version.
 #[derive(Default)]
-struct Jars(RefCell<BTreeMap<Sha256Hex, (PluginInfo, bool, u64)>>);
+struct Jars(RefCell<BTreeMap<Sha256Hex, Jar>>);
+
+#[derive(Default)]
+struct Jar {
+    info: PluginInfo,
+    uses: Uses,
+    is_from_afar: bool,
+    bytes: u64,
+}
 
 impl super::Jars for Jars {
     fn info(&self, jar: &Sha256Hex) -> Result<PluginInfo, String> {
-        let known = self.0.borrow().get(jar).map(|j| j.0.clone());
+        let known = self.0.borrow().get(jar).map(|j| j.info.clone());
         known.filter(|i| i.name != "Odd").ok_or("no such jar".into())
     }
+    fn uses(&self, jar: &Sha256Hex) -> Uses {
+        self.0.borrow()[jar].uses.clone()
+    }
     fn bytes(&self, file: &Sha256Hex) -> u64 {
-        self.0.borrow().get(file).map_or(1, |j| j.2)
+        self.0.borrow().get(file).map_or(1, |j| j.bytes)
     }
     fn is_from_afar(&self, jar: &Sha256Hex) -> bool {
-        self.0.borrow()[jar].1
+        self.0.borrow()[jar].is_from_afar
     }
 }
 
@@ -41,11 +52,12 @@ impl Jars {
                 res.files.push(ResolvedFile { dest, sha256 });
                 continue;
             }
-            let mut info = PluginInfo {
-                name: name.into(),
-                ..PluginInfo::default()
+            let mut jar = Jar {
+                bytes: 1,
+                ..Jar::default()
             };
-            let (mut afar, mut bytes) = (false, 1);
+            let info = &mut jar.info;
+            info.name = name.into();
             words.next();
             while let Some(w) = words.next() {
                 let mut names = || words.next().unwrap().split(',').map(plugin_key).collect();
@@ -53,13 +65,14 @@ impl Jars {
                     "after" => info.after = names(),
                     "before" => info.before = names(),
                     "provides" => info.provides = names(),
+                    "asks" => jar.uses = Uses::by_name(names()),
                     "libraries" => info.has_libraries = true,
                     "start" => info.needs_start = Some("it says so".into()),
-                    "afar" => afar = true,
-                    size => bytes = size.strip_suffix('M').unwrap().parse::<u64>().unwrap() << 20,
+                    "afar" => jar.is_from_afar = true,
+                    size => jar.bytes = size.strip_suffix('M').unwrap().parse::<u64>().unwrap() << 20,
                 }
             }
-            self.0.borrow_mut().insert(sha256, (info, afar, bytes));
+            self.0.borrow_mut().insert(sha256, jar);
             let dest = format!("plugins/{name}.jar");
             res.plugins.push(ResolvedFile { dest, sha256 });
         }
@@ -82,7 +95,7 @@ impl Jars {
     fn after(&self, builds: &[&[&str]]) -> Record {
         let mut r = Record::default();
         for b in builds {
-            r.built(&self.plugins(b));
+            r.built(&self.plugins(b), Some(&keys(&[])), at(0));
         }
         r
     }
@@ -248,6 +261,21 @@ fn what_is_late_and_which_base_is_wanted() {
             "",
         ),
         (&[&["A 1"]], &[&[]], &["A 2 libraries"], "needs_bake", ""),
+        // Nor is one loaded into a server that shows its code asking for it: what it found isn't there then.
+        (
+            &[&["A 1 provides Old", "B 1 asks Old", "C 1"]],
+            &[&["C 1"], &["B 1 asks Old", "C 1"]],
+            &["A 2 provides Old", "B 1 asks Old", "C 1"],
+            "base0+A,B",
+            "",
+        ),
+        (
+            &[&["A 1", "B 1 asks A", "S 1 start asks B"]],
+            &[],
+            &["A 2", "B 1 asks A", "S 1 start asks B"],
+            "needs_start: S: it says so, and it comes after A",
+            "",
+        ),
         // What a running server takes has a limit, for one and for all.
         (
             &[&["A 1"]],
@@ -285,74 +313,119 @@ fn keys(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
 
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+
+/// What a build of `now` says of `record`, with these bases, at `t`.
+fn how(now: &Plugins, record: &Record, bases: &[Base], t: i64) -> String {
+    said(now, &choose(now, record, bases, at(t))).0
+}
+
+/// How long nothing is tried again, from the first time that it doesn't work to the sixth in a row.
+const LASTS: [i64; 6] = [HOUR, 2 * HOUR, 4 * HOUR, 8 * HOUR, 16 * HOUR, DAY];
+
 #[test]
-fn a_refusal_lasts_and_a_failure_is_for_an_hour() {
+fn what_failed_is_tried_again_and_again_but_less_and_less() {
     let j = Jars::default();
     let mut record = j.after(&[&["A 1", "B 1"]]);
     let bases = [j.base("base0", &["B 1"]), j.base("base1", &[])];
     let now = j.plugins(&["A 2", "B 1"]);
-    let how = |now: &Plugins, r: &Record, t| said(now, &choose(now, r, &bases, at(t))).0;
-    assert_eq!(how(&now, &record, 0), "base0+A");
+    assert_eq!(how(&now, &record, &bases, 0), "base0+A");
+    let fails = |record: &mut Record, now: &Plugins, fault, t| {
+        record.failed(
+            now,
+            &keys(&["a"]),
+            None,
+            "it threw",
+            fault,
+            Some(&keys(&[])),
+            at(t),
+        );
+    };
 
-    record.failed(&now, &keys(&["a"]), None, "no network", Fault::Failed, at(0));
-    assert_eq!(
-        how(&now, &record, 3599),
-        "failed_before: A didn't load into a running server before: no network"
-    );
-    assert_eq!(how(&now, &record, 3600), "base0+A");
-    // Another version is another matter.
-    let next = j.plugins(&["A 3", "B 1"]);
-    assert_eq!(how(&next, &record, 1), "base0+A");
-
-    record.failed(&now, &keys(&["a"]), None, "not this one", Fault::Refused, at(0));
-    assert!(how(&now, &record, 29 * 86_400).contains("not this one"));
-    // It may be about any plugin of the recipe: A needs one that isn't there, or its command is B's.
-    for changed in [&["A 2", "B 2"][..], &["A 2", "B 1", "C 1"]] {
-        let bases = [j.base("base2", &changed[1..])];
-        let now = j.plugins(changed);
-        let (how, _) = said(&now, &choose(&now, &record, &bases, at(3601)));
-        assert_eq!(how, "base2+A");
+    let mut t = 0;
+    for (i, lasts) in LASTS.into_iter().chain([DAY]).enumerate() {
+        fails(&mut record, &now, Fault::Failed, t);
+        let why = "failed_before: A isn't loaded into a running server for now. The last time: it threw";
+        assert_eq!(how(&now, &record, &bases, t + lasts - 1), why, "time {i}");
+        assert_eq!(how(&now, &record, &bases, t + lasts), "base0+A", "time {i}");
+        t += lasts;
     }
-
-    // A base that can't be restored is left alone for a while.
-    record.broken("base0", "gone".into(), at(0));
-    assert_eq!(how(&next, &record, 1), "base1+A,B");
-    assert_eq!(how(&next, &record, 3600), "base0+A");
-    // Nor is another made at once of the recipe that one couldn't be made of.
-    record.broken(&bases[0].recipe_hash.to_string(), "too slow".into(), at(4000));
-    assert_eq!(how(&next, &record, 4001), "base1+A,B");
-    let hash = bases[0].recipe_hash.to_string();
-    assert_eq!(record.is_broken(&hash, at(4001)), Some("too slow"));
-    assert_eq!(record.is_broken(&hash, at(7600)), None);
-    // What is over is forgotten, and a record survives its file.
-    record.broken("base1", "gone".into(), at(7600));
-    assert_eq!(record.unfit.len(), 2);
-    let text = serde_json::to_string(&record).unwrap();
-    assert_eq!(serde_json::from_str::<Record>(&text).unwrap(), record);
+    // Once it works, nothing is left of that.
+    record.loaded(&keys(&["a"]));
+    assert!(record.trouble.is_empty());
+    fails(&mut record, &now, Fault::Failed, t);
+    assert_eq!(how(&now, &record, &bases, t + HOUR), "base0+A");
+    // Nor after a day without a try.
+    fails(&mut record, &now, Fault::Failed, t + 2 * DAY);
+    assert_eq!(how(&now, &record, &bases, t + 2 * DAY + HOUR), "base0+A");
 }
 
 #[test]
-fn what_a_plugin_does_too_late_is_every_versions_doing() {
+fn the_first_time_is_about_a_version_and_the_second_about_the_plugin() {
     let j = Jars::default();
-    let mut record = j.after(&[&["A 1", "B 1"]]);
     let bases = [j.base("base0", &["B 1"])];
-    let now = j.plugins(&["A 2", "B 1"]);
-    record.failed(
-        &now,
-        &keys(&["a"]),
-        Some("A"),
-        "it makes land",
-        Fault::Unlike,
-        at(0),
-    );
-    let next = j.plugins(&["A 3", "B 1"]);
-    let how = |t| said(&next, &choose(&next, &record, &bases, at(t))).0;
-    let why = "failed_before: A didn't load into a running server before: it makes land";
-    assert_eq!(how(3599), why);
-    assert_eq!(how(3600), "base0+A");
+    let [one, two, three] = ["A 1", "A 2", "A 3"].map(|a| j.plugins(&[a, "B 1"]));
+    let failed = |record: &mut Record, now: &Plugins, fault, t| {
+        record.failed(
+            now,
+            &keys(&["a"]),
+            Some("A"),
+            "no",
+            fault,
+            Some(&keys(&[])),
+            at(t),
+        );
+    };
+    let is_layered = |record: &Record, now: &Plugins, t| how(now, record, &bases, t) == "base0+A";
+
+    // A mistake in one version: the next is tried at once.
+    let mut record = j.after(&[&["A 0", "B 1"]]);
+    failed(&mut record, &one, Fault::Failed, 0);
+    assert!(!is_layered(&record, &one, 1) && is_layered(&record, &two, 1));
+    // It fails too, so whoever builds the third isn't kept waiting for that as well.
+    failed(&mut record, &two, Fault::Failed, 1);
+    assert!(!is_layered(&record, &three, 2 * HOUR) && is_layered(&record, &three, 2 * HOUR + 1));
+
+    // What it does as the server's running already, whichever version it is.
+    let mut record = j.after(&[&["A 0", "B 1"]]);
+    failed(&mut record, &one, Fault::Unfit, 0);
+    assert!(!is_layered(&record, &two, HOUR - 1) && is_layered(&record, &two, HOUR));
 }
 
-/// Its `plugin.yml` doesn't say so, but Shop turns itself off where there is no Vault.
+#[test]
+fn what_is_off_after_a_start_too_isnt_held_against_anybody() {
+    let j = Jars::default();
+    let bases = [j.base("base0", &["B 1"])];
+    let now = j.plugins(&["A 2", "B 1"]);
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let (a, none) = (keys(&["a"]), keys(&[]));
+    record.failed(&now, &a, None, "it threw", Fault::Failed, Some(&a), at(0));
+    record.built(&now, Some(&a), at(0));
+    assert!(record.trouble.is_empty());
+    let c = choose(&now, &record, &bases, at(1));
+    let why = "failed_before: A was off in the last build's server, and so isn't loaded into a running one";
+    assert_eq!(said(&now, &c), (why.into(), String::new()));
+    // It is in the base that the next builds want, for another plugin's sake; and its next version may run.
+    let c = choose(&j.plugins(&["A 2", "B 2"]), &record, &[], at(1));
+    assert_eq!(c.wanted, Some(keys(&["b"])));
+    assert_eq!(how(&j.plugins(&["A 3", "B 1"]), &record, &bases, 1), "base0+A");
+
+    // Whether it runs is asked of each version, and beside the same others.
+    let line_up = now.line_up();
+    assert_eq!(record.ran(&line_up, &now, "a"), Some(false));
+    assert_eq!(record.ran(&line_up, &now, "b"), Some(true));
+    let other = j.plugins(&["A 3", "B 1", "C 1"]);
+    assert_eq!(record.ran(&line_up, &other, "a"), None);
+    assert_eq!(record.ran(&other.line_up(), &other, "b"), None);
+    record.built(&other, Some(&none), at(1));
+    assert_eq!(record.ran(&line_up, &now, "b"), Some(true), "what is known stays");
+    // Nobody looked: what is known of these versions still holds.
+    record.built(&other, None, at(1));
+    assert_eq!(record.ran(&other.line_up(), &other, "a"), Some(true));
+}
+
+/// Its `plugin.yml` doesn't say so, nor does its code, but Shop turns itself off where there is no Vault.
 #[test]
 fn a_plugin_that_is_off_without_a_late_one_is_late_with_it() {
     let j = Jars::default();
@@ -370,27 +443,97 @@ fn a_plugin_that_is_off_without_a_late_one_is_late_with_it() {
     assert_eq!(base.off(&[runs("b"), runs("shop"), runs("Else")]), keys(&[]));
     let off = base.off(&[runs("B")]);
     assert_eq!(off, keys(&["shop"]));
-    record.off(&off, &keys(&["vault"]));
+    assert_eq!(record.ran(&now.line_up(), &base, "shop"), Some(true));
+    record.off(&base, &off, &keys(&["vault"]), "Shop was off", at(0));
     let next = choose(&now, &record, &[], at(0));
     assert_eq!(next.wanted, Some(keys(&["shop", "vault"])));
     // Not even one that is there is used as it was.
     let bases = [j.base("old", &["Shop 1", "B 1"]), j.base("new", &["B 1"])];
-    assert_eq!(
-        said(&now, &choose(&now, &record, &bases[..1], at(0)))
-            .0
-            .split(':')
-            .next(),
-        Some("no_base")
-    );
-    assert_eq!(
-        said(&now, &choose(&now, &record, &bases, at(0))).0,
-        "new+Shop,Vault"
-    );
+    assert!(how(&now, &record, &bases[..1], 0).starts_with("no_base"));
+    assert_eq!(how(&now, &record, &bases, 0), "new+Shop,Vault");
+    // It is that version's, and for a while: maybe it had been a database that didn't answer.
+    let shop = j.plugins(&["Vault 2", "Shop 2", "B 1"]);
+    let old = [j.base("old", &["Shop 2", "B 1"])];
+    assert_eq!(how(&shop, &record, &old, 0), "old+Vault");
+    assert_eq!(how(&now, &record, &bases[..1], HOUR), "old+Vault");
+    // Another that it was off without comes to it; a base that shows it running takes that away again.
+    record.off(&base, &off, &keys(&["b"]), "Shop was off", at(1));
+    let without = |r: &Record| r.trouble.get("base shop").map(|u| u.without.clone());
+    assert_eq!(without(&record), Some(keys(&["b", "vault"])));
+    record.made("hash", &base, &keys(&["vault"]));
+    assert_eq!(without(&record), Some(keys(&["b"])));
+    record.made("hash", &base, &keys(&["b"]));
+    assert_eq!(without(&record), None);
+}
 
-    record.built(&now);
-    assert_eq!(record.needs.len(), 1);
-    record.built(&j.plugins(&["Vault 2", "B 1"]));
-    assert!(record.needs.is_empty(), "it is gone from the recipe");
+#[test]
+fn a_base_that_doesnt_do_is_left_alone_for_a_while() {
+    let j = Jars::default();
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let bases = [j.base("base0", &["B 1"]), j.base("base1", &[])];
+    let now = j.plugins(&["A 2", "B 1"]);
+    record.broken("base0", "gone", at(0));
+    assert_eq!(how(&now, &record, &bases, 1), "base1+A,B");
+    assert_eq!(how(&now, &record, &bases, HOUR), "base0+A");
+    // Nor is another made at once of the recipe that one couldn't be made of, until one is.
+    let hash = bases[0].recipe_hash.to_string();
+    record.broken(&hash, "too slow", at(HOUR));
+    assert_eq!(how(&now, &record, &bases, HOUR), "base1+A,B");
+    assert_eq!(record.is_broken(&hash, at(HOUR)), Some("too slow"));
+    assert_eq!(record.is_broken(&hash, at(2 * HOUR)), None);
+    record.made(&hash, &bases[0].plugins, &keys(&["a"]));
+    assert_eq!(record.is_broken(&hash, at(HOUR)), None);
+    // A record survives its file, and somebody may want all of it tried again.
+    record.failed(&now, &keys(&["a"]), None, "no", Fault::Unfit, None, at(HOUR));
+    let text = serde_json::to_string(&record).unwrap();
+    assert_eq!(serde_json::from_str::<Record>(&text).unwrap(), record);
+    assert!(!record.trouble.is_empty());
+    record.forget_trouble();
+    assert_eq!(how(&now, &record, &bases, 1), "base0+A");
+    assert_eq!(record.builds, 1, "that is no trouble");
+}
+
+/// A test server and the real one, or two branches: what the other's builds had is no change of this one's.
+#[test]
+fn two_recipes_of_a_server_in_turn() {
+    let j = Jars::default();
+    let (test, real) = (["B 1", "Test 1"], ["B 1", "Real 1"]);
+    let with = |mine: &str, others: [&str; 2]| j.plugins(&[mine, others[0], others[1]]);
+    let mut record = Record::default();
+    let build = |record: &mut Record, now: &Plugins, t| record.built(now, Some(&keys(&[])), at(t));
+    for _ in 0..3 {
+        build(&mut record, &with("Mine 1", test), 0);
+        build(&mut record, &with("Mine 1", real), 0);
+    }
+    // Mine alone has changed for either of them, and one base for each is all that they need.
+    let both = [j.base("test", &test), j.base("real", &real)];
+    for (n, others) in [(2, test), (3, real), (4, test), (5, real)] {
+        let now = with(&format!("Mine {n}"), others);
+        assert_eq!(
+            choose(&now, &record, &[], at(0)).wanted,
+            Some(keys(&["mine"])),
+            "{n}"
+        );
+        let c = choose(&now, &record, &both, at(0));
+        let id = if others == test { "test" } else { "real" };
+        assert_eq!(said(&now, &c), (format!("{id}+Mine"), String::new()));
+        build(&mut record, &now, 0);
+    }
+
+    // For how long the other one may not be built.
+    let one = j.plugins(&["Mine 9", "B 1"]);
+    let is_new = |r: &Record| r.changed(&with("Mine 9", real)).contains("real");
+    let mut often = record.clone();
+    for _ in 0..50 {
+        build(&mut often, &one, 1);
+    }
+    assert!(!is_new(&often));
+    build(&mut often, &one, 1);
+    assert!(is_new(&often));
+    build(&mut record, &one, 30 * DAY);
+    assert!(!is_new(&record));
+    build(&mut record, &one, 30 * DAY + 1);
+    assert!(is_new(&record));
 }
 
 #[test]
@@ -400,16 +543,46 @@ fn another_runtime_has_another_chance() {
     let (server, old, new) = (Digest([1; 32]), Digest([2; 32]), Digest([3; 32]));
     let j = Jars::default();
     let r = remember(&store, &server, &old, |r| {
-        r.built(&j.plugins(&["A 1"]));
-        r.broken("base0", "no".into(), at(0));
-        r.off(&keys(&["shop"]), &keys(&["a"]));
+        r.built(&j.plugins(&["A 1"]), None, at(0));
+        r.broken("base0", "no", at(0));
     });
     assert_eq!(remembered(&store, &server, &old), r.unwrap());
     let r = remembered(&store, &server, &new);
+    assert_eq!((r.builds, r.is_broken("base0", at(1))), (1, None));
+}
+
+/// At a start such a one may come first, and finds nobody then.
+#[test]
+fn a_late_plugin_that_asks_for_one_that_is_there_is_said() {
+    let j = Jars::default();
+    let p = j.plugins(&[
+        "Vault 1",
+        "A 1 asks Vault,Gone",
+        "B 1 after Vault asks Vault",
+        "C 1 asks A",
+        "D 1",
+    ]);
+    assert_eq!(p.undeclared(&keys(&["b", "c", "d"])).len(), 1);
     assert_eq!(
-        (r.builds, r.is_broken("base0", at(1)), r.needs.len()),
-        (1, None, 0)
+        p.undeclared(&keys(&["a", "b", "c", "d"])),
+        ["A uses Vault, which its plugin.yml doesn't name: at a start A may come first"]
     );
+    assert!(p.undeclared(&keys(&["a", "b", "c", "vault"])).is_empty());
+}
+
+#[test]
+fn a_wanted_base_is_outdated_by_another_version_of_what_it_has() {
+    let j = Jars::default();
+    let base = j.plugins(&["B 1", "x.txt 1"]);
+    for (newer, is_outdated) in [
+        (&["A 3", "B 1", "x.txt 1"][..], false),
+        (&["B 2", "x.txt 1"], true),
+        (&["B 1", "x.txt 2"], true),
+        // Another recipe of the server.
+        (&["C 1"], false),
+    ] {
+        assert_eq!(base.is_outdated_by(&j.plugins(newer)), is_outdated, "{newer:?}");
+    }
 }
 
 /// The word of each reason is the API's, and what it means is in the docs, which whoever sees one looks up.
@@ -439,6 +612,8 @@ fn every_reason_is_explained() {
 #[test]
 fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
     let j = Jars::default();
+    let none = keys(&[]);
+    let blamed = |r: &Record| r.trouble.keys().cloned().collect::<Vec<_>>();
     // A changes all the time. S comes, and fails.
     let mut record = j.after(&[&["A 1", "B 1"], &["A 2", "B 1"]]);
     let mut bases = vec![j.base("base0", &["B 1"])];
@@ -447,11 +622,12 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
     assert_eq!(said(&with_s, &choice), ("base0+A,S".into(), String::new()));
     let late = choice.how.unwrap().late;
     // Somebody who isn't among them is no help.
-    record.failed(&with_s, &late, Some("B"), "too late", Fault::Failed, at(0));
-    record.built(&with_s);
-    assert_eq!(record.unfit.len(), 1);
+    let fault = Fault::Failed;
+    record.failed(&with_s, &late, Some("B"), "too late", fault, Some(&none), at(0));
+    record.built(&with_s, Some(&none), at(0));
+    assert_eq!(blamed(&record), ["late s"]);
     let again = choose(&with_s, &record, &bases, at(1));
-    let why = "failed_before: S didn't load into a running server before: too late";
+    let why = "failed_before: S isn't loaded into a running server for now. The last time: too late";
     assert_eq!(said(&with_s, &again), (why.into(), "A".into()));
     bases.push(j.base("base1", &["B 1", "S 1"]));
     let next = j.plugins(&["A 3", "B 1", "S 1"]);
@@ -459,18 +635,23 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
     assert_eq!(said(&next, &choice), ("base1+A".into(), String::new()));
 
     // Nothing had changed: it may have been any of them.
-    record.built(&next);
+    record.built(&next, Some(&none), at(0));
     let late = choice.how.unwrap().late;
-    record.failed(&next, &late, None, "no", Fault::Failed, at(1));
-    assert_eq!(record.unfit.len(), 2);
+    record.failed(&next, &late, None, "no", fault, Some(&none), at(1));
+    assert_eq!(blamed(&record), ["late a", "late s"]);
     // Two came, and the server says which one it was.
     let two = j.plugins(&["A 3", "B 1", "S 1", "T 1", "U 1"]);
     let mut record = j.after(&[&["A 3", "B 1", "S 1"]]);
-    record.failed(&two, &keys(&["t", "u"]), Some("U"), "no", Fault::Failed, at(1));
-    assert_eq!(
-        record.unfit.keys().collect::<Vec<_>>(),
-        [&two.list["u"].digest().to_string()]
+    record.failed(
+        &two,
+        &keys(&["t", "u"]),
+        Some("U"),
+        "no",
+        fault,
+        Some(&none),
+        at(1),
     );
+    assert_eq!(blamed(&record), ["late u"]);
 }
 
 #[test]
@@ -536,17 +717,16 @@ fn a_base_is_the_server_without_the_late_plugins_and_the_warmup_lines() {
 }
 
 #[test]
-fn the_bases_that_are_kept_for_nothing() {
-    let day = 86_400;
-    // Its server (0: no build can use it), and the days since it was made and used.
-    let base = |(i, &(server, made, used)): (usize, &(u8, i64, i64))| Kept {
+fn which_bases_go_and_in_which_order() {
+    // What it is of (0: no build can use it), and the days since it was made and used.
+    let base = |(i, &(of, made, used)): (usize, &(u8, i64, i64))| Kept {
         id: i.to_string(),
-        server: (server > 0).then_some(Digest([server; 32])),
-        made: at(100 * day - made * day),
-        used: at(100 * day - used * day),
+        of: (of > 0).then_some(Digest([of; 32])),
+        made: at(100 * DAY - made * DAY),
+        used: at(100 * DAY - used * DAY),
     };
     let gone = |bases: &[(u8, i64, i64)], short| {
-        let gone = surplus_of(bases.iter().enumerate().map(base).collect(), at(100 * day), short);
+        let gone = surplus_of(bases.iter().enumerate().map(base).collect(), at(100 * DAY), short);
         let word = |why: &str| why.split(' ').next_back().unwrap().to_owned();
         gone.iter()
             .map(|(id, why)| format!("{id} {}", word(why)))
@@ -555,16 +735,61 @@ fn the_bases_that_are_kept_for_nothing() {
     let none: [&str; 0] = [];
     assert_eq!(gone(&[], false), none);
     assert_eq!(gone(&[(1, 9, 1), (2, 1, 1)], false), none);
-    // The newer one of a server stays, though the other was used since it was made.
+    // The newer one of the same stays, though the other was used since it was made.
     assert_eq!(gone(&[(1, 3, 1), (1, 2, 2)], false), ["0 one"]);
-    // Beyond two, by their last use, then by when they were made.
+    // Beyond two, by their last use.
     assert_eq!(
         gone(&[(1, 9, 1), (2, 1, 1), (3, 2, 2), (4, 9, 0)], false),
-        ["0 since", "2 since"]
+        ["2 since", "0 since"]
     );
     assert_eq!(
         gone(&[(0, 0, 0), (1, 9, 4), (2, 9, 3)], false),
         ["0 it", "1 days"]
     );
-    assert_eq!(gone(&[(1, 9, 1), (2, 9, 4)], true), ["0 full", "1 days"]);
+    // All of them, if there is no room: those kept for nothing first, then the longest unused.
+    assert_eq!(
+        gone(&[(1, 9, 0), (2, 9, 4), (3, 5, 1)], true),
+        ["1 days", "2 room", "0 room"]
+    );
+}
+
+/// A base of the same server that has or lacks others is another recipe's.
+#[test]
+fn a_base_takes_the_place_of_the_one_with_the_same_plugins() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let j = Jars::default();
+    let base = |id: &str, made: i64, has: &[&str], without: &[&str]| {
+        let r = j.recipe("", has);
+        let dir = store.recipe_dir(&r.recipe_hash());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::store::RECIPE_JSON), r.canonical_json()).unwrap();
+        let mut m = crate::manifest::tests::sample();
+        m.id = id.into();
+        m.created_at = at(made);
+        m.fingerprint.recipe_hash = r.recipe_hash();
+        m.extra.insert(BASE_WITHOUT.into(), serde_json::json!(without));
+        let with = j.plugins(has).all_names();
+        m.extra.insert(BASE_WITH.into(), serde_json::json!(with));
+        m
+    };
+    let bases = [
+        base("old", 1, &["B 1", "T 1"], &["A"]),
+        base("new", 2, &["B 2", "T 1"], &["A"]),
+        base("other", 1, &["B 1", "R 1"], &["A"]),
+    ];
+    let gone = |usable: &dyn Fn(&Manifest) -> bool| surplus(&store, &bases, usable, at(3), false);
+    assert_eq!(gone(&|_| true), [("old".to_owned(), "there is a newer one")]);
+    let gone = gone(&|m| m.id != "new");
+    assert_eq!(gone, [("new".to_owned(), "no build can use it")]);
+    assert!(
+        surplus(
+            &store,
+            &[crate::manifest::tests::sample()],
+            &|_| true,
+            at(3),
+            true
+        )
+        .is_empty()
+    );
 }

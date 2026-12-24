@@ -517,8 +517,17 @@ fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
             before: words(&["a", "b"]),
             needs_start: None,
             has_libraries: false,
+            package: String::new(),
         })
     );
+
+    let package = |main: &str| {
+        info(&[("plugin.yml", &format!("name: P\nmain: {main}\n"))])
+            .unwrap()
+            .package
+    };
+    assert_eq!(package("'net.essentialsx.Main'"), "net.essentialsx");
+    assert_eq!((package("Main"), package("|")), (String::new(), String::new()));
 
     // A Paper plugin: the server knows it by that name.
     let paper = "name: P\nloader: p.L\ndependencies:\n  server:\n    Vault:\n      load: BEFORE\n";
@@ -529,11 +538,14 @@ fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
     .unwrap();
     assert_eq!(p.name, "P");
     assert!(p.after.contains(&"vault".into()), "{p:?}");
-    assert!(p.has_libraries && p.needs_start.unwrap().contains("a loader"));
+    let papers = "it has a paper-plugin.yml, and only a start";
+    assert!(p.has_libraries && p.needs_start.unwrap().starts_with(papers));
     for (files, why) in [
+        (&[("paper-plugin.yml", "name: P\n")][..], papers),
+        // One for each kind of server: Paper reads its own.
         (
-            &[("paper-plugin.yml", "name: P\n")][..],
-            "only a paper-plugin.yml",
+            &[("paper-plugin.yml", "name: P\n"), ("plugin.yml", "name: P\n")],
+            papers,
         ),
         (
             &[

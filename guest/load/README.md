@@ -36,8 +36,8 @@ goes on; the agent reads that off the log while it works, and answers with it. A
 server has a part of the plugins, and is no use.
 
 A request without any plugin loads nothing and is a question: the answer has a line per plugin that is
-enabled. A build asks before it keeps a server for others to load into, as a plugin that is off there may
-need one of theirs.
+enabled. A build asks before each snapshot that it makes, of a started server as of one that plugins were
+loaded into.
 
 Plugins may run and yet have problems. An error that one logged as it loaded is no failure, as many
 plugins log one at every start, but it is in the answer. So is an order that came too late: a plugin
@@ -49,7 +49,11 @@ make it another server than a start would have (`unlike`), and a build then star
   spawn is there already.
 - A plugin registers a service by a class that isn't from one of the late plugins, Vault's `Economy` for
   one, while plugins run that may have looked for it.
-- A plugin from before is off. It may have disabled itself for want of one of the late ones.
+- A plugin's `plugin.yml` has a command, or an alias of one, that a plugin from before has. Of two the first
+  keeps it, and which that is at a start only their names' order in the directory says, unless one of them
+  loads after the other. (A command's own name goes before an alias of that name, whoever is first.)
+- A plugin from before is off. It may have disabled itself for want of one of the late ones. A build looks for
+  itself what is off, and compares it with what was off after the last start.
 
 ## What it doesn't load
 
@@ -83,7 +87,10 @@ completion, permissions, help, listeners, services and pending tasks are the sam
   that handles the events of either.
 - Plugins from before don't wait for a late one, whatever its `loadbefore` or their `softdepend` says.
   The answer names such pairs.
-- One that is also a Paper plugin is Bukkit's here: other plugins see its classes.
+- One that is also a Paper plugin is Bukkit's here: it finds the classes of every plugin, and at a start only
+  those of the plugins that it names. A build doesn't load such a one late.
+- Of two handlers of one event with the same priority, that of the plugin that loaded first is called first. The
+  late ones' always come second.
 - Between plugins that don't depend on each other the order only depends on their file names. At a start it
   depends on that of the directory, which is no particular one.
 - `permissions.yml` was read before these plugins. So it is at a start, unless `config/paper-global.yml`

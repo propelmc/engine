@@ -97,6 +97,10 @@ struct FakeHv {
     load_logs: Cell<Option<&'static str>>,
     /// The first plugin turns itself off in a server that starts without the second.
     needs: Cell<Option<(&'static str, &'static str)>>,
+    /// A plugin that turns itself off in every server.
+    off: Cell<Option<&'static str>>,
+    /// One that does so after a while in a server that plugins were loaded into.
+    off_late: Cell<Option<&'static str>>,
     /// What each VM's `jcmd` does (a shell script).
     jcmd: Cell<Option<&'static str>>,
     /// Who may end the VMs from outside.
@@ -142,6 +146,8 @@ impl FakeHv {
             load_says: Cell::new(None),
             load_logs: Cell::new(None),
             needs: Cell::new(None),
+            off: Cell::new(None),
+            off_late: Cell::new(None),
             jcmd: Cell::new(None),
             behind: RefCell::new(None),
         }
@@ -262,13 +268,7 @@ impl Hypervisor for FakeHv {
             });
         }
         let vm = self.start(spec);
-        let image = std::fs::read_to_string(&spec.server_image).unwrap_or_default();
-        let mut names = plugin_names(image.lines());
-        if let Some((one, other)) = self.needs.get()
-            && !names.iter().any(|n| n == other)
-        {
-            names.retain(|n| n != one);
-        }
+        let names = self.started_with(&spec.server_image);
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             assert!(
                 !dir.join("plugins").exists(),
@@ -282,7 +282,7 @@ impl Hypervisor for FakeHv {
     fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>> {
         self.calls.lock().unwrap().clones.push(spec.clone());
         if self.fail.get() == Fail::Restore {
-            return Err(PropelError::Internal("snapshot/load: 400 boom".into()));
+            return Err(PropelError::restore_failed("snapshot/load: 400 boom"));
         }
         let mut vm = self.start_as(&spec.id, &spec.started, true);
         if self.fail.get() == Fail::PauseClone {
@@ -290,13 +290,23 @@ impl Hypervisor for FakeHv {
         }
         let (calls, says, logs) = (self.calls.clone(), self.load_says.get(), self.load_logs.get());
         let guest = vm._vm.guest.clone();
+        // The rootfs is the first drive.
+        let running = Mutex::new(self.started_with(&spec.drives[1].path));
+        let off = [self.off.get(), self.off_late.get()].map(Option::unwrap_or_default);
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
+            let mut running = running.lock().unwrap();
+            if !dir.join("plugins").exists() {
+                return loaded(&running) + "ok\n";
+            }
             let files: Vec<String> = tree(dir).into_keys().collect();
             if let Some(line) = logs {
                 guest.java.console(line).unwrap();
                 propel_guest_init::testkit::wait_for_line(&guest.logs, line);
             }
-            let all = loaded(&plugin_names(files.iter().map(String::as_str)));
+            let names = plugin_names(files.iter().map(String::as_str));
+            let all = loaded(&names);
+            running.extend(names);
+            running.retain(|n| !off.contains(&&**n));
             calls.lock().unwrap().loads.push(files);
             match says {
                 // The plugins run all the same.
@@ -357,6 +367,18 @@ impl Hypervisor for FakeHv {
 }
 
 impl FakeHv {
+    /// The plugins that run once the server in `image` has started.
+    fn started_with(&self, image: &Path) -> Vec<String> {
+        let image = std::fs::read_to_string(image).unwrap_or_default();
+        let all = plugin_names(image.lines());
+        let lacks = |name: &str| !all.iter().any(|n| n == name);
+        let is_off = |n: &str| {
+            let needs = self.needs.get().filter(|(one, _)| *one == n);
+            self.off.get() == Some(n) || needs.is_some_and(|(_, other)| lacks(other))
+        };
+        all.iter().filter(|n| !is_off(n)).cloned().collect()
+    }
+
     /// A running fake VM for `spec`: the guest's control server over a fake vsock, a fake game
     /// server on its direct address.
     fn start(&self, spec: &VmSpec) -> FakeRunning {

@@ -343,6 +343,7 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
             req,
             Some(&host()),
             Timestamp::now(),
+            false,
             &crate::snapshots::hot::PlainDirs,
         )
         .unwrap()
@@ -391,6 +392,7 @@ fn prune_retires_hibernate_snapshots_by_generation_never_by_count() {
         &propel_proto::api::PruneRequest::default(),
         Some(&other),
         Timestamp::now(),
+        false,
         &crate::snapshots::hot::PlainDirs,
     )
     .unwrap();

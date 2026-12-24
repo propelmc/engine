@@ -1069,7 +1069,8 @@ grace); and, unless `keep_expired` / `keep_stale`, expired snapshots and stale o
 expiry: a kernel, CPU or Propel upgrade changed its fingerprint, an image went missing or changed
 size, a volume moved on from a hibernate snapshot's generation; never one built for the other
 backend, whose `fingerprint.vmm.name` differs: a warning names it, and `snapshots rm` removes
-it). An expired snapshot that is also
+it). A [base](recipe.md#layered-builds) goes as it does when [the daemon prunes by
+itself](#what-the-daemon-prunes-by-itself), all of them on a disk that is nearly full too. An expired snapshot that is also
 stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable but
 what changed within the grace.
 The CLI (`propel-engine snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`
@@ -1086,8 +1087,8 @@ A few minutes after its start and every 6 hours, the daemon removes
 - snapshots that expired more than 3 days ago (until then [`rebuild_stale`](#post-v1instances) can
   rebuild them);
 - the leftovers of interrupted operations, and hot files no snapshot records;
-- [bases](recipe.md#layered-builds) that no build used for 3 days, that a newer one of the same server
-  replaced or that are more than two, and all of them when the disk is nearly full;
+- [bases](recipe.md#layered-builds) that no build used for 3 days, that a newer one of the same server and
+  the same plugins replaced or that are more than two, and all of them when the disk is nearly full;
 - unreferenced recipes, images, blobs and caches that haven't changed for 3 days.
 
 It never removes a snapshot for another reason (stale, invalid, lost, superseded, its manifest
@@ -1681,7 +1682,7 @@ guest's memory.
 | field | type | |
 |---|---|---|
 | `loaded` | `[{"name", "version"}]` | the plugins, in the order they were enabled in. Paper's own `spark` passes over another one, which isn't in here |
-| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), each earlier plugin that would have come after one of these at a start, and what they do that comes too late now (generate land, hear of the chunks and mobs around the spawn, offer a service to plugins that have looked for it), and each earlier plugin that is off. A line each, some 50 at most |
+| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), each earlier plugin that would have come after one of these at a start, and what they do that comes too late now (generate land, hear of the chunks and mobs around the spawn, offer a service to plugins that have looked for it, have a command that an earlier plugin has too), and each earlier plugin that is off. A line each, some 50 at most |
 | `duration_ms` | integer | how long the server took, without the files' way into the guest. Its main thread stands still for most of it: nobody can play meanwhile |
 
 **Errors.** Whatever isn't `422` has left the server as it was.
@@ -2262,8 +2263,8 @@ than cold-booting without the RAM it slept with.
 `used: true` this is a [layered build](recipe.md#layered-builds): the plugins `late` (their names, in the
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
-start (an order that came too late, events around the spawn that a plugin would have heard of), a line
-each. Else every plugin started with the server, for the `reason` (a word, see
+start (an order that came too late, events around the spawn that a plugin would have heard of, a plugin of the
+base that a late one uses and doesn't name), a line each, and which plugins are off as after a start. Else every plugin started with the server, for the `reason` (a word, see
 [the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json

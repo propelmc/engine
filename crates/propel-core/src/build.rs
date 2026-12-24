@@ -361,6 +361,8 @@ struct Subject {
     image: BakedImage,
     /// What a restored base got. `None`: it booted.
     loaded: Option<Loaded>,
+    /// That base, which stays as long as the VM may read it.
+    _base: Option<crate::fsx::FileLock>,
 }
 
 /// A baked image's record (`images/sha256-<key>.json`): what a build needs without rehashing.
@@ -502,7 +504,7 @@ struct Prepared {
     cached: bool,
     /// Its server image came from the bake cache.
     bake_cached: bool,
-    wants_base: Option<layered::WantedBase>,
+    bases: Option<layered::Wish>,
 }
 
 /// What a build produced.
@@ -520,8 +522,8 @@ pub struct Built {
     pub disk: Option<DiskReport>,
     /// This run's timings (a cached hit has only `resolve`).
     pub timings_ms: BTreeMap<String, f64>,
-    /// A base that would make the next builds of this server quicker ([`Builder::make_base`]).
-    pub wants_base: Option<layered::WantedBase>,
+    /// What it has to say of the bases of its server.
+    pub bases: Option<layered::Wish>,
 }
 
 /// `--name` ([`crate::recipe::validate_snapshot_name`]).
@@ -763,7 +765,7 @@ impl Builder<'_> {
             downloads: out.downloads,
             disk: p.disk,
             timings_ms: timings,
-            wants_base: p.wants_base,
+            bases: p.bases,
         })
     }
 
@@ -797,7 +799,7 @@ impl Builder<'_> {
             downloads: 0,
             disk: p.disk,
             timings_ms: timings,
-            wants_base: p.wants_base,
+            bases: p.bases,
         })
     }
 
@@ -844,7 +846,7 @@ impl Builder<'_> {
                 disk,
                 cached: true,
                 bake_cached: true,
-                wants_base: None,
+                bases: None,
             });
         }
         if reuse == Reuse::OrSayWhyNot
@@ -853,14 +855,14 @@ impl Builder<'_> {
             progress(BuildPhase::Resolve, format!("{BUILDING_AGAIN}{why}"));
         }
         boot::stop_checkpoint("before the bake")?;
-        let mut layers = self.layers(r, lock, eff, progress)?;
+        let mut layers = self.layers(r, lock, eff, reuse == Reuse::No, progress)?;
         if let Some((manifest, disk)) = self.layered(r, &fp, eff, &mut layers, timings, progress)? {
             return Ok(Prepared {
                 manifest,
                 disk,
                 cached: false,
                 bake_cached: true,
-                wants_base: self.built(layers, r, lock),
+                bases: self.built(layers, r, lock),
             });
         }
         let (image, bake_cached) = self.image(r, false, timings, progress)?;
@@ -869,13 +871,14 @@ impl Builder<'_> {
         let marks = layers.marks();
         let subject = self.boot(r, &image, eff, timings, progress)?;
         self.warm(r, &subject, timings, progress)?;
+        self.see_who_is_off(&mut layers, &subject);
         let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
             manifest,
             disk,
             cached: false,
             bake_cached,
-            wants_base: self.built(layers, r, lock),
+            bases: self.built(layers, r, lock),
         })
     }
 
@@ -1488,6 +1491,7 @@ impl Builder<'_> {
             t_critical,
             image: image.clone(),
             loaded: None,
+            _base: None,
         };
         Ok(self.stage_ahead(subject, mem_bytes))
     }
@@ -1539,8 +1543,7 @@ impl Builder<'_> {
             )?;
         }
         timings.insert("warmup".to_owned(), ms_since(t));
-        // A base had its visitor.
-        if r.snapshot.warmup_join && subject.loaded.is_none() {
+        if r.snapshot.warmup_join {
             boot::stop_checkpoint("before the warmup join")?;
             let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
             let host = warmup_join::Host {
@@ -1551,7 +1554,8 @@ impl Builder<'_> {
             };
             warmup_join::before_snapshot(host, timings)?;
         }
-        let settle = Duration::from_millis(r.snapshot.settle_ms);
+        let still = subject.loaded.as_ref().map(Loaded::has_to_run_for);
+        let settle = Duration::from_millis(r.snapshot.settle_ms).max(still.unwrap_or_default());
         progress(BuildPhase::Settle, format!("settling {} s", settle.as_secs_f64()));
         let t = Instant::now();
         sleep_checked(settle)?;
@@ -1584,6 +1588,7 @@ impl Builder<'_> {
             vm,
             allocating,
             mut loaded,
+            _base,
         } = subject;
         let id = store::snapshot_id();
         let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;

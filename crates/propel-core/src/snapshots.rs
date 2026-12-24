@@ -11,6 +11,10 @@
 //! to a checkpoint of its only live instance (the file moved, [`rehome_take`]; given back while
 //! unwritten, [`rehome_give_back`]).
 //!
+//! The bases of layered builds ([`crate::layers`]) are nobody's but Propel's. So whatever runs short, RAM or
+//! disk, for a request, a prune or by the keeper's looks, one that no build uses goes before anything else
+//! does: [`drop_a_base`] alone removes it, and [`crate::layers::surplus`] alone says which.
+//!
 //! Forward compatibility: a manifest this build can't read (a newer schema, an I/O error) or one
 //! with values it doesn't know is never removed by `prune`, and while one exists nothing it might
 //! reference (images, recipes, blobs) is collected either.
@@ -25,6 +29,7 @@ pub mod stamp;
 
 use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
+use crate::daemon::keeper::Resource;
 use crate::digest::Sha256Hex;
 use crate::eligibility::{Eligibility, FsProbe, HostFacts};
 use crate::first::First;
@@ -1319,7 +1324,7 @@ fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
 }
 
 /// The hot tiers (of `kind`; `None`: either) for which [`hot_can_leave`] says `verdict`, least
-/// recently used ([`hot_in_use`]) first.
+/// recently used ([`hot_in_use`]) first. A base's goes with that ([`drop_a_base`]).
 fn idle_hot(
     store: &Store,
     kind: Option<&HotKind>,
@@ -1330,6 +1335,7 @@ fn idle_hot(
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
+        .filter(|m| !crate::layers::is_base(m))
         .filter(|m| hot_can_leave(store, m, kind, &instances, None) == *verdict);
     by(|m| hot_in_use(store, m), idle)
         .into_iter()
@@ -1473,36 +1479,150 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
     None
 }
 
-/// [`evict_one`] for refusal `short`, unless even every idle hot tier together couldn't cover it
-/// ([`eviction_could_help`]): a request too big for the host leaves the cache alone.
+/// What a capacity refusal is short of: a dump that isn't in RAM goes to the store's disk.
+fn short_of(short: &PropelError) -> Resource {
+    match short {
+        PropelError::CapacityExhausted { resource, .. } if resource.starts_with(hot::DUMP_SPACE) => {
+            Resource::Disk
+        }
+        _ => Resource::Memory,
+    }
+}
+
+/// How much of `what` snapshot `m` takes, in bytes.
+fn taken_by(store: &Store, m: &Manifest, what: Resource) -> u64 {
+    let hot = m.artifacts.mem.tiers.hot.as_ref();
+    let in_ram = hot.filter(|h| h.kind.takes_ram()).map_or(0, hot_bytes);
+    match what {
+        Resource::Memory => in_ram,
+        Resource::Disk => snapshot_bytes(store, m) - in_ram,
+    }
+}
+
+/// The bases that nobody uses and that go ([`crate::layers::surplus`]), in their order, with why and what
+/// that frees in bytes: those kept for nothing or, if the host is `short_of` something, all that take some of it.
+fn idle_bases(
+    store: &Store,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short_of: Option<Resource>,
+) -> Result<Vec<(Manifest, &'static str, u64)>> {
+    let all = list(store)?;
+    let mut going = surplus_bases(store, &all, host, now, short_of.is_some());
+    let instances = crate::instance::list_here(&store.instances());
+    going.retain(|(id, _)| crate::instance::dependents_in(&instances, id).next().is_none());
+    let mut bases: BTreeMap<_, _> = all
+        .into_iter()
+        .filter_map(Entry::ok)
+        .map(|m| (m.id.clone(), m))
+        .collect();
+    let going = going
+        .into_iter()
+        .filter_map(|(id, why)| Some((bases.remove(&id)?, why)));
+    Ok(going
+        .map(|(m, why)| {
+            let frees = taken_by(store, &m, short_of.unwrap_or(Resource::Disk));
+            (m, why, frees)
+        })
+        .filter(|(_, _, frees)| short_of.is_none() || *frees > 0)
+        .collect())
+}
+
+/// Removes the first of the bases that go ([`crate::layers::surplus`]) and that no build, no instance and
+/// nobody of `except` uses: one kept for nothing or, if the host is `short_of` something, whichever takes
+/// some of it. They are Propel's own, so they go before anything of a user's does. The caller holds the
+/// store lock (shared). Answers its id; `None`: there is none.
+pub fn drop_a_base(
+    store: &Store,
+    except: &[&str],
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short_of: Option<Resource>,
+    env: &dyn HotEnv,
+) -> Option<String> {
+    let drop_it = |m: &Manifest, why: &str, frees: u64| -> Result<bool> {
+        let id = &m.id;
+        // A build holds it while its VM is there.
+        let Some(_alone) = crate::fsx::try_lock_file(&tier_lock_path(store, id))? else {
+            return Ok(false);
+        };
+        if !crate::instance::dependents(&store.instances(), id).is_empty() {
+            return Ok(false);
+        }
+        with_room_back(store, frees, || remove(store, id, Some(m), env))?;
+        crate::logln!(
+            "propel-engine serve: removed the base {id} ({} MiB): {why}",
+            frees >> 20
+        );
+        Ok(true)
+    };
+    let bases = idle_bases(store, host, now, short_of)
+        .inspect_err(|e| crate::logln!("propel-engine serve: bases stay: {e}"))
+        .ok()?;
+    let mut bases = bases
+        .into_iter()
+        .filter(|(m, ..)| !except.contains(&m.id.as_str()));
+    let gone = bases.find(|(m, why, frees)| {
+        drop_it(m, why, *frees).unwrap_or_else(|e| {
+            crate::logln!("propel-engine serve: the base {} stays: {e}", m.id);
+            false
+        })
+    });
+    gone.map(|(m, ..)| m.id)
+}
+
+/// Makes some of the room that refusal `short` names: a base goes ([`drop_a_base`]) or, without one, an idle
+/// hot tier ([`evict_one`]). Unless even all of them together couldn't cover it
+/// ([`eviction_could_help`]): a request too big for the host leaves them alone. Answers whose went.
 pub fn evict_one_for(
     store: &Store,
     except: &[&str],
     env: &dyn HotEnv,
     short: &PropelError,
-) -> Option<Evictable> {
+) -> Option<String> {
     if !eviction_could_help(store, except, short) {
         return None;
     }
+    let (what, now) = (Some(short_of(short)), Timestamp::now());
+    if let Some(id) = drop_a_base(store, except, None, now, what, env) {
+        return Some(id);
+    }
+    let bytes = shortfall_mib(short).unwrap_or(0) << 20;
+    with_room_back(store, bytes, || evict_one(store, except, env)).map(|e| e.id)
+}
+
+/// `remove`, and then until `bytes` of what that frees are there.
+fn with_room_back<T>(store: &Store, bytes: u64, remove: impl FnOnce() -> T) -> T {
     // Hot tiers are on a disk on macOS alone, whose directory is only there.
     let dir = store.hot_dir(&HotKind::Disk);
     let room = dir.exists().then(|| hot::RoomBack::before(&dir));
-    let gone = evict_one(store, except, env)?;
+    let gone = remove();
     if let Some(room) = room {
-        room.wait(shortfall_mib(short).unwrap_or(0) << 20);
+        room.wait(bytes);
     }
-    Some(gone)
+    gone
 }
 
-/// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity
-/// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
+/// Whether the bases that nobody uses and every idle hot tier but `except`'s could cover the shortfall
+/// capacity refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
 /// back to the kernel). One for anything else (slots, instances) never evicts.
 pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
     let Some(short_mib) = shortfall_mib(short) else {
         return false;
     };
-    let evictable = mib_of(&evictable_as(store, None), except);
+    let evictable = can_go_mib(store, except, short);
     evictable > 0 && evictable >= short_mib
+}
+
+/// What of the room that refusal `short` names can be had now, in MiB.
+fn can_go_mib(store: &Store, except: &[&str], short: &PropelError) -> u64 {
+    let bases = idle_bases(store, None, Timestamp::now(), Some(short_of(short))).unwrap_or_default();
+    let of_bases: u64 = bases
+        .iter()
+        .filter(|(m, ..)| !except.contains(&m.id.as_str()))
+        .map(|(_, _, frees)| frees)
+        .sum();
+    (of_bases >> 20) + mib_of(&evictable_as(store, None), except)
 }
 
 /// The idle hot tiers (but `except`'s) whose disk tier is still to be written, when evicting
@@ -1517,7 +1637,7 @@ pub fn evictable_once_written(store: &Store, except: &[&str], short: &PropelErro
         .into_iter()
         .filter(|c| !except.contains(&c.id.as_str()))
         .collect();
-    let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None), except);
+    let all = mib_of(&pending, except) + can_go_mib(store, except, short);
     if pending.is_empty() || all < short_mib {
         return Vec::new();
     }
@@ -2073,31 +2193,22 @@ pub fn check_prune(req: &PruneRequest) -> Result<()> {
 /// (needs `host`) snapshots unless `keep_expired` / `keep_stale` (never another backend's:
 /// `vmm.name` differs). `keep_last` and `verify` remove more. A snapshot this build can't fully judge
 /// (a newer schema or unknown values) is never removed. The caller holds the store lock
-/// exclusively.
+/// exclusively. `short` as for [`crate::layers::surplus`]: the disk is nearly full.
 pub fn prune(
     store: &Store,
     req: &PruneRequest,
     host: Option<&HostFacts>,
     now: Timestamp,
+    short: bool,
     env: &dyn HotEnv,
 ) -> Result<PruneReport> {
-    prune_as(store, req, host, now, env, Asker::Request)
+    prune_as(store, req, host, now, short, env, None)
 }
 
 /// How long the daemon's own cleanup ([`prune_unasked`]) leaves an expired snapshot, since a spawn
 /// may still ask to rebuild it from its recorded recipe (`rebuild_stale`), and a file nothing
 /// references.
 pub const UNASKED_GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
-
-/// On whose word a prune removes.
-#[derive(Debug, Clone, Copy)]
-enum Asker<'a> {
-    /// A request's ([`prune`]).
-    Request,
-    /// Nobody's: the daemon's own ([`prune_unasked`]), which ends between two removals once
-    /// `stop` is set. `short` as for [`crate::layers::surplus`].
-    Daemon { stop: &'a AtomicBool, short: bool },
-}
 
 /// What the daemon prunes by itself: snapshots that expired more than [`UNASKED_GRACE`] ago, bases that no
 /// build is likely to use ([`crate::layers::surplus`]; `short`: the disk is nearly full),
@@ -2120,24 +2231,25 @@ pub fn prune_unasked(
         grace_s: Some(UNASKED_GRACE.as_secs()),
         ..PruneRequest::default()
     };
-    prune_as(store, &req, None, now, env, Asker::Daemon { stop, short })
+    prune_as(store, &req, None, now, short, env, Some(stop))
 }
 
-/// [`prune`] or [`prune_unasked`].
+/// [`prune`], or with a `stop` [`prune_unasked`].
 fn prune_as(
     store: &Store,
     req: &PruneRequest,
     host: Option<&HostFacts>,
     now: Timestamp,
+    short: bool,
     env: &dyn HotEnv,
-    asker: Asker,
+    stop: Option<&AtomicBool>,
 ) -> Result<PruneReport> {
     check_prune(req)?;
     let mut plan = Plan {
         store,
         items: Vec::new(),
     };
-    let unasked = matches!(asker, Asker::Daemon { .. });
+    let unasked = stop.is_some();
     // A snapshot that expired before this goes.
     let expired_by = if unasked {
         let kept = jiff::SignedDuration::try_from(UNASKED_GRACE).map_err(PropelError::internal)?;
@@ -2213,8 +2325,9 @@ fn prune_as(
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
     let entries = list(store)?;
-    let short = matches!(asker, Asker::Daemon { short: true, .. });
-    let mut surplus = surplus_bases(store, &entries, host, now, short);
+    let mut surplus: BTreeMap<_, _> = surplus_bases(store, &entries, host, now, short)
+        .into_iter()
+        .collect();
     for e in entries {
         let m = match e.manifest {
             Ok(m) => m,
@@ -2482,7 +2595,7 @@ fn prune_as(
     if !req.dry_run {
         let mut done = 0;
         for (action, _) in &plan.items {
-            if matches!(asker, Asker::Daemon { stop, .. } if stop.load(Ordering::SeqCst)) {
+            if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 break;
             }
             match action {
@@ -2512,7 +2625,7 @@ fn surplus_bases(
     host: Option<&HostFacts>,
     now: Timestamp,
     short: bool,
-) -> BTreeMap<String, &'static str> {
+) -> Vec<(String, &'static str)> {
     let all: Vec<Manifest> = all
         .iter()
         .filter_map(|e| e.manifest.as_ref().ok())
@@ -2522,24 +2635,6 @@ fn surplus_bases(
         m.state == SnapshotState::Ready && (host.is_none() || eligibility(store, m, host, now).is_eligible())
     };
     crate::layers::surplus(store, &all, &usable, now, short)
-}
-
-/// Removes the bases that `store` keeps for nothing, which [`prune_unasked`] would do some time. The caller
-/// holds the store lock exclusively. Answers their ids.
-pub fn drop_surplus_bases(
-    store: &Store,
-    host: Option<&HostFacts>,
-    now: Timestamp,
-    env: &dyn HotEnv,
-) -> Result<Vec<String>> {
-    let instances = crate::instance::list_here(&store.instances());
-    let is_idle = |id: &String| crate::instance::dependents_in(&instances, id).next().is_none();
-    let surplus = surplus_bases(store, &list(store)?, host, now, false);
-    let gone: Vec<String> = surplus.into_keys().filter(is_idle).collect();
-    for id in &gone {
-        remove(store, id, load(store, id).ok().as_ref(), env)?;
-    }
-    Ok(gone)
 }
 
 /// Plans the removal of `paths` whose key (of their file name) isn't `live`, but those under a

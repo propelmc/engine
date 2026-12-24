@@ -47,7 +47,9 @@
 #                                #   refuses a hibernate; a JVM killed in the guest ends the
 #                                #   instance (volume: stopped; disposable: crashed, its tail);
 #                                #   a re-attach restoring a hibernate snapshot pushes past its
-#                                #   metadata version; a daemon restart saves the world first
+#                                #   metadata version; a daemon restart saves the world first; one
+#                                #   that hangs isn't put to sleep and runs on; a wake and a kill
+#                                #   call a hibernate off
 #   run.sh it16                  # wake on join: 30 SLPs asleep (no VM, p99 ≤ 5 ms), 4 logins → 1
 #                                #   wake, the cold-boot Disconnect and Starting…, the allowlist, a
 #                                #   daemon restart keeping the gateway
@@ -2981,6 +2983,7 @@ deadline() {
     it13) echo $((480 + ${n:-3} * 60 + ${IT13_JOINS:-20} * 30)) ;;
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
+    it15w) echo 600 ;;
     it16) echo 1500 ;;
     it17) echo 1800 ;;
     it18) echo 1800 ;;

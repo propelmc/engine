@@ -627,11 +627,12 @@ def full_disk(e):
     e.end_daemon()
     parts = [f"{e.home}/{d}" for d in ("runtime", "images", "snapshots")]
     # Room for two servers' memory files beside them, however many earlier runs left something there.
-    du = subprocess.run(["du", "-ck", *parts], check=True, capture_output=True, text=True).stdout
+    # (With what are holes there: the copies have none.)
+    du = subprocess.run(["du", "-Ack", *parts], check=True, capture_output=True, text=True).stdout
     with small_disk(int(du.splitlines()[-1].split()[0]) // (1 << 20) + 6) as disk:
         home = f"{disk}/home"
         os.mkdir(home)
-        # (Without its holes: with them a file takes `cp` many times as long.)
+        # (With holes a file takes `cp` many times as long.)
         for d in parts:
             subprocess.run(["cp", "-RS", d, home], check=True)
         # Files are recorded with their full paths.

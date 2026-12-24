@@ -6,6 +6,7 @@
 use super::super::bases::Turn;
 use super::super::keeper::{Limits, Memory};
 use super::{Inner, guard};
+use crate::build::Builder;
 use crate::build::layered::{Bases, CloneFrom, WantedBase};
 use crate::snapshots::{self, hot::SystemHot};
 use crate::vm::host::HostVms;
@@ -120,22 +121,12 @@ impl Inner {
             evict: false,
             ..self.hot_env()
         };
-        let made = self
-            .builder(&http, &hv, &env, None)
-            .make_base(want, &mut |_, _| ())?;
-        let Some(m) = made else {
-            return Ok(None);
+        let builder = Builder {
+            compress: &|mem, out, cancel| self.disk.compress(mem, out, cancel),
+            ..self.builder(&http, &hv, &env, None)
         };
-        if self.clones() == Some(CloneFrom::Chunks) {
-            // Only its disk tier is of use.
-            let used = snapshots::last_used(&self.cfg.store, &m);
-            guard(&self.unwanted).insert(m.id.clone(), used);
-            self.disk
-                .rush(std::slice::from_ref(&m.id), Duration::from_secs(600));
-        } else {
-            self.disk.start(&m.id);
-        }
-        Ok(Some(m.id))
+        let made = builder.make_base(want, &mut |_, _| ())?;
+        Ok(made.map(|m| m.id))
     }
 
     /// The free space on the store's disk, and how much of it is to stay free.

@@ -1,7 +1,9 @@
 //! Layered builds ([`crate::build::layered`]) against the guest's own code with a scripted load agent.
 
 use super::*;
+use crate::behind::Behind;
 use crate::build::layered::{Bases, CloneFrom, WantedBase};
+use crate::first::First;
 use crate::layers::{is_base, is_layered, layering};
 use propel_proto::api::Layering;
 use std::sync::atomic::AtomicBool;
@@ -48,9 +50,18 @@ fn build(fx: &Fx) -> (Built, Vec<String>) {
 }
 
 fn try_base(fx: &Fx, want: &WantedBase) -> Result<Option<Manifest>> {
+    try_base_and(fx, want, &mut |_| ())
+}
+
+/// `seen` hears what it does.
+fn try_base_and(fx: &Fx, want: &WantedBase, seen: &mut dyn FnMut(&str)) -> Result<Option<Manifest>> {
     let h = http(online());
-    let mut seen = |_, _| ();
-    fx.builder(&h, None).make_base(want, &mut seen)
+    fx.builder(&h, None).make_base(want, &mut |_, m| seen(&m))
+}
+
+/// How many snapshots there are, bases too.
+fn snapshots_in(fx: &Fx) -> usize {
+    snapshots::list(&fx.store).unwrap().len()
 }
 
 /// [`three`] once it was built, A changed, and there is a base without it.
@@ -104,6 +115,10 @@ fn a_changed_plugin_is_loaded_into_a_base() {
         assert!(is_base(&base) && !is_layered(&base) && base.name.is_none());
         let own = PathBuf::from(&base.artifacts.images[1].path);
         assert_eq!(plugins_in(&own), ["plugins/b.jar", "plugins/c.jar"]);
+        // One tier: the one that it is restored from.
+        let tiers = &base.artifacts.mem.tiers;
+        let is_hot = clones == CloneFrom::Hot;
+        assert_eq!((tiers.hot.is_some(), tiers.disk.is_some()), (is_hot, !is_hot));
         // Its warmup line may be A's.
         let log = std::fs::read_to_string(fx.store.snapshot_dir(&base.id).join("boot.log")).unwrap();
         assert!(!log.contains("successfully created") && base.stats.contains_key("warmup_join_ms"));
@@ -198,27 +213,89 @@ fn a_base_is_nobodys_snapshot() {
 
 #[test]
 fn what_does_not_load_is_built_whole_and_not_tried_again() {
-    let refused = "refused\tA needs D, which isn't there\n";
-    let failed = "failed\tA did not enable: no\n";
-    type Said = Option<&'static str>;
-    let cases: [(Fail, Said, Said, &str, &str); 5] = [
-        (Fail::None, Some(refused), None, "refused", "A needs D"),
-        (Fail::None, Some(failed), None, "load_failed", "A did not enable"),
-        (
-            Fail::None,
-            None,
-            Some("boom at noon"),
-            "load_failed",
-            "the server logged: ",
-        ),
-        (Fail::PauseClone, None, None, "load_failed", "pause: 400"),
-        (Fail::Restore, None, None, "base_failed", "couldn't be restored: "),
+    #[derive(Default)]
+    struct Case {
+        fail: Option<Fail>,
+        /// What the server says, and what it logs.
+        says: Option<&'static str>,
+        logs: Option<&'static str>,
+        reason: &'static str,
+        detail: &'static str,
+        /// The reason of the next build of the same, and of one with another version of A (none: layered).
+        again: &'static str,
+        other: &'static str,
+    }
+    let cases = [
+        Case {
+            says: Some("refused\tA needs D, which isn't there\tA\n"),
+            reason: "refused",
+            detail: "A didn't load into a running server: A needs D",
+            again: "failed_before",
+            ..Case::default()
+        },
+        Case {
+            says: Some("failed\tA did not enable: no\n"),
+            reason: "load_failed",
+            detail: "A didn't load into a running server: A did not enable",
+            again: "failed_before",
+            ..Case::default()
+        },
+        Case {
+            logs: Some("boom at noon"),
+            reason: "load_failed",
+            detail: "the server logged: ",
+            again: "failed_before",
+            ..Case::default()
+        },
+        // It runs, but in another server than a start gives. Every version of it does that.
+        Case {
+            says: Some("unlike\tA\tA makes land\n"),
+            reason: "needs_start",
+            detail: "A makes land",
+            again: "failed_before",
+            other: "failed_before",
+            ..Case::default()
+        },
+        Case {
+            logs: Some("[A] No news: java.net.UnknownHostException: news.example"),
+            reason: "needs_bake",
+            detail: "A found no network, which a bake would have given: ",
+            again: "failed_before",
+            other: "failed_before",
+            ..Case::default()
+        },
+        // The base's doing: no other of its recipe is any better.
+        Case {
+            says: Some("unlike\t\tB doesn't run\n"),
+            reason: "base_failed",
+            detail: "can't be used: B doesn't run",
+            again: "base_not_made",
+            other: "base_not_made",
+            ..Case::default()
+        },
+        // This one's alone.
+        Case {
+            fail: Some(Fail::Restore),
+            reason: "base_failed",
+            detail: "can't be used: ",
+            again: "no_base",
+            other: "no_base",
+            ..Case::default()
+        },
+        // The host's, which says nothing of the plugins or the base.
+        Case {
+            fail: Some(Fail::PauseClone),
+            reason: "snapshot_failed",
+            detail: "no snapshot could be made of base ",
+            again: "snapshot_failed",
+            ..Case::default()
+        },
     ];
-    for (fail, says, logs, reason, detail) in cases {
+    for c in cases {
         let (fx, _) = with_base(CloneFrom::Chunks);
-        fx.hv.fail.set(fail);
-        fx.hv.load_says.set(says);
-        fx.hv.load_logs.set(logs);
+        fx.hv.fail.set(c.fail.unwrap_or(Fail::None));
+        fx.hv.load_says.set(c.says);
+        fx.hv.load_logs.set(c.logs);
         let opts = BuildOptions {
             fail_on_log: vec!["boom".into()],
             force: true,
@@ -227,34 +304,77 @@ fn what_does_not_load_is_built_whole_and_not_tried_again() {
         let before = counts(&fx);
         let (r, events) = try_build(&fx, THREE, &opts);
         let l = how(&r.unwrap());
-        assert_eq!((l.used, l.reason.as_deref()), (false, Some(reason)));
-        assert!(l.detail.as_deref().unwrap().contains(detail), "{l:?}");
-        assert!(
-            events.contains(&format!("whole build: {}", l.detail.unwrap())),
-            "{events:?}"
-        );
+        assert_eq!((l.used, l.reason.as_deref()), (false, Some(c.reason)));
+        let detail = l.detail.unwrap();
+        assert!(detail.contains(c.detail), "{detail}");
+        assert!(events.contains(&format!("whole build: {detail}")), "{events:?}");
         assert_eq!((counts(&fx).0, counts(&fx).1), (before.0 + 1, before.1 + 1));
 
-        // Not tried again with these plugins on this base.
         let (r, _) = try_build(&fx, THREE, &opts);
-        let r = r.unwrap();
-        let again = if fail == Fail::Restore {
-            "no_base"
-        } else {
-            "failed_before"
-        };
-        assert_eq!(how(&r).reason.as_deref(), Some(again));
-        assert_eq!(counts(&fx).1, before.1 + 1);
+        assert_eq!(how(&r.unwrap()).reason.as_deref(), Some(c.again));
+        let is_tried = c.again == c.reason;
+        assert_eq!(
+            counts(&fx).1,
+            before.1 + 1 + usize::from(is_tried),
+            "{}",
+            c.detail
+        );
         fx.assert_clean();
-        // Others are.
-        if fail != Fail::Restore {
-            put(&fx, "a", 4);
-            fx.hv.fail.set(Fail::None);
-            fx.hv.load_says.set(None);
-            fx.hv.load_logs.set(None);
-            assert!(how(&build(&fx).0).used);
-        }
+        put(&fx, "a", 4);
+        fx.hv.fail.set(Fail::None);
+        fx.hv.load_says.set(None);
+        fx.hv.load_logs.set(None);
+        let l = how(&build(&fx).0);
+        assert_eq!(l.reason.as_deref().unwrap_or_default(), c.other, "{}", c.detail);
     }
+}
+
+/// Where no bake would have had a network either, there is nothing that the plugins lack.
+#[test]
+fn a_plugin_without_a_network_is_only_told_from_one_that_would_have_had_it() {
+    let recipe = THREE.replace("prep = false", "prep = false\nbake = false");
+    let build = |fx: &Fx| try_build(fx, &recipe, &BuildOptions::default()).0.unwrap();
+    let fx = three(CloneFrom::Chunks);
+    build(&fx);
+    put(&fx, "a", 2);
+    let want = build(&fx).wants_base.unwrap();
+    try_base(&fx, &want).unwrap().unwrap();
+    put(&fx, "a", 3);
+    fx.hv
+        .load_logs
+        .set(Some("java.net.ConnectException: Network is unreachable"));
+    assert!(how(&build(&fx)).used);
+}
+
+/// What the base logged was never looked at for whoever builds with `--fail-on-log`, as it was made for
+/// everybody.
+#[test]
+fn a_base_whose_log_a_build_forbids_is_no_way_round_it() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    // Without A there is nothing to load.
+    std::fs::remove_file(fx.dir.join("plugins/a.jar")).unwrap();
+    let opts = BuildOptions {
+        fail_on_log: vec![r"Done \(".into()],
+        ..Default::default()
+    };
+    let before = counts(&fx);
+    let (r, events) = try_build(&fx, THREE, &opts);
+    // Which looks at its own server's.
+    let l = how(&r.unwrap());
+    assert_eq!(
+        (l.used, l.reason.as_deref()),
+        (false, Some("base_failed")),
+        "{events:?}"
+    );
+    assert!(l.detail.unwrap().contains("the server logged: "));
+    assert_eq!((counts(&fx).0, counts(&fx).1), (before.0 + 1, before.1 + 1));
+    // It is as good as before for the others.
+    let opts = BuildOptions {
+        force: true,
+        ..Default::default()
+    };
+    let l = how(&try_build(&fx, THREE, &opts).0.unwrap());
+    assert!(l.used && l.late.is_empty());
 }
 
 #[test]
@@ -304,23 +424,140 @@ fn neither_a_cancel_nor_a_full_host_is_worth_a_whole_build() {
     assert!(how(&build(&fx).0).used, "neither says anything of the plugins");
 }
 
-/// The daemon writes the disk tier afterwards, and a base that is read from it is of no use before.
+/// The daemon writes other snapshots' disk tiers afterwards. A base that can't be read is of no use.
 #[test]
-fn a_base_is_there_once_a_build_can_read_it() {
+fn a_base_is_there_with_the_memory_that_a_build_reads() {
     let fx = three(CloneFrom::Chunks);
     build(&fx);
     put(&fx, "a", 2);
     let want = build(&fx).0.wants_base.unwrap();
     fx.defer.set(true);
-    let base = try_base(&fx, &want).unwrap().unwrap();
+    let mut base = try_base(&fx, &want).unwrap().unwrap();
+    assert!(snapshots::disk_ready(&base));
+    snapshots::verify_chunks(&fx.store, &base).unwrap();
+
+    // One that lacks it, whatever the reason, isn't waited for: another takes its place.
+    snapshots::mark_disk_pending(&mut base);
+    snapshots::write_manifest(&fx.store, &base).unwrap();
     put(&fx, "a", 3);
     let (b, _) = build(&fx);
     assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
-    assert!(try_base(&fx, &want).unwrap().is_none(), "but it isn't made twice");
-    let go = AtomicBool::new(false);
-    snapshots::finish_disk_tier(&fx.store, &base.id, &go, &snapshots::compress_now).unwrap();
+    let other = try_base(&fx, &b.wants_base.unwrap()).unwrap().unwrap();
+    assert_ne!(other.id, base.id);
+
+    // What a clone of it asks for first is no part of what is made of the clone: its memory is another.
+    let dir = fx.store.snapshot_dir(&other.id);
+    let known = First::unknown(2 << 20).next(vec![7]);
+    known.write(&dir).unwrap();
     put(&fx, "a", 4);
-    assert_eq!(how(&build(&fx).0).base, Some(base.id));
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).base, Some(other.id));
+    let made = fx.store.snapshot_dir(&b.manifest.id);
+    assert!(made.join(crate::store::MANIFEST).exists() && !made.join(crate::first::FILE).exists());
+}
+
+/// B's `plugin.yml` doesn't name A, but B turns itself off where A isn't.
+#[test]
+fn a_plugin_that_does_not_run_in_the_base_is_loaded_with_the_one_it_needs() {
+    let fx = three(CloneFrom::Chunks);
+    fx.hv.needs.set(Some(("B", "A")));
+    build(&fx);
+    put(&fx, "a", 2);
+    let want = build(&fx).0.wants_base.unwrap();
+    assert_eq!(want.without, ["A"]);
+    let there = snapshots_in(&fx);
+    let e = try_base(&fx, &want).unwrap_err();
+    assert!(e.to_string().contains("B doesn't run without A"), "{e}");
+    assert_eq!(snapshots_in(&fx), there);
+    fx.assert_clean();
+
+    put(&fx, "a", 3);
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
+    let want = b.wants_base.unwrap();
+    assert_eq!(want.without, ["A", "B"]);
+    try_base(&fx, &want).unwrap().unwrap();
+    put(&fx, "a", 4);
+    assert_eq!(how(&build(&fx).0).late, ["A", "B"]);
+}
+
+/// Whoever ends it doesn't wait for what its server is doing.
+#[test]
+fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
+    let fx = three(CloneFrom::Chunks);
+    let prep = THREE.replace("prep = false", "prep = true");
+    let quick = "case $* in *GC.run*) echo Command executed successfully;; esac";
+    fx.hv.jcmd.set(Some(quick));
+    try_build(&fx, &prep, &BuildOptions::default()).0.unwrap();
+    put(&fx, "a", 2);
+    let (b, _) = try_build(&fx, &prep, &BuildOptions::default());
+    let want = b.unwrap().wants_base.unwrap();
+    let there = snapshots_in(&fx);
+
+    fx.hv.jcmd.set(Some("sleep 20"));
+    std::thread::scope(|s| {
+        let (tell, preps) = std::sync::mpsc::channel();
+        let work = Behind::here();
+        *fx.hv.behind.borrow_mut() = Some(work.clone());
+        let ends = s.spawn({
+            let work = work.clone();
+            move || {
+                preps.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                work.end();
+                Instant::now()
+            }
+        });
+        let r = crate::boot::with_cancel(work.cancel.clone(), || {
+            try_base_and(&fx, &want, &mut |m| {
+                if m.starts_with("GC.run") {
+                    tell.send(()).unwrap();
+                }
+            })
+        });
+        let over = Instant::now();
+        r.unwrap_err();
+        assert!(over - ends.join().unwrap() < Duration::from_secs(5));
+    });
+    *fx.hv.behind.borrow_mut() = None;
+    assert_eq!(snapshots_in(&fx), there);
+    fx.assert_clean();
+
+    // It says nothing of the server: the next build wants the same.
+    fx.hv.jcmd.set(Some(quick));
+    assert!(try_base(&fx, &want).unwrap().is_some());
+}
+
+#[test]
+fn a_base_that_has_to_end_is_never_committed() {
+    for (clones, at) in [
+        (CloneFrom::Hot, "pause + snapshot/create"),
+        (CloneFrom::Hot, " MiB → "),
+        (CloneFrom::Hot, "snp_"),
+        (CloneFrom::Chunks, "pause + snapshot/create"),
+        (CloneFrom::Chunks, "snp_"),
+    ] {
+        let fx = three(clones);
+        build(&fx);
+        put(&fx, "a", 2);
+        let want = build(&fx).0.wants_base.unwrap();
+        let there = snapshots_in(&fx);
+        let hot = || std::fs::read_dir(fx.store.hot_dir(&fx.hot_kind)).map_or(0, |d| d.count());
+        let hot_before = hot();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r = crate::boot::with_cancel(cancel.clone(), || {
+            try_base_and(&fx, &want, &mut |m| {
+                if m.contains(at) {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        });
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst), "{at}");
+        r.unwrap_err();
+        assert_eq!((snapshots_in(&fx), hot()), (there, hot_before), "{at}");
+        fx.assert_clean();
+        assert!(try_base(&fx, &want).unwrap().is_some(), "nor is it remembered");
+    }
 }
 
 #[test]
@@ -329,16 +566,24 @@ fn a_base_that_cannot_be_made_is_not_wanted_again() {
     build(&fx);
     put(&fx, "a", 2);
     let want = build(&fx).0.wants_base.unwrap();
-    // One that gave way says nothing of the server.
+    // One that gave way says nothing of the server, nor does one that got no CPU.
     let gone = Arc::new(AtomicBool::new(true));
     crate::boot::with_cancel(gone, || try_base(&fx, &want)).unwrap_err();
+    fx.hv.fail.set(Fail::Boot);
+    let e = try_base(&fx, &want).unwrap_err();
+    assert!(crate::boot::took_too_long(&e), "{e}");
+    fx.hv.fail.set(Fail::None);
     put(&fx, "a", 3);
     let want = build(&fx).0.wants_base.unwrap();
-    fx.hv.fail.set(Fail::Boot);
+    fx.hv.fail.set(Fail::Pause);
     try_base(&fx, &want).unwrap_err();
     fx.hv.fail.set(Fail::None);
     put(&fx, "a", 4);
-    let (b, _) = build(&fx);
+    let (b, events) = build(&fx);
+    let l = how(&b);
+    assert_eq!(l.reason.as_deref(), Some("base_not_made"));
+    let why = "whole build: there is no base without A: boot failed: pause: 400 boom";
+    assert!(events.iter().any(|m| m.starts_with(why)), "{events:?}");
     assert!(b.wants_base.is_none());
     fx.assert_clean();
 }
@@ -374,30 +619,53 @@ fn a_layered_snapshot_has_an_image_of_its_own_when_it_is_asked_for() {
     );
     assert_eq!(meta.sha256, sha256_file(&path).unwrap());
     assert_eq!(own(&b.manifest).0, path);
-    assert_eq!(own(&base).0, opened);
+
+    // One from another host, whose recipe isn't here.
+    std::fs::remove_dir_all(fx.store.recipe_dir(&b.manifest.fingerprint.recipe_hash)).unwrap();
+    let e = fx
+        .builder(&h, None)
+        .own_image(&b.manifest, &mut |_, _| ())
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    let e = e.to_string();
+    assert!(
+        e.contains("build the recipe here") && e.contains("--no-layers"),
+        "{e}"
+    );
 }
 
+/// It goes to other stores with what is made of it: under the name that a build there gives its own image of
+/// that recipe, it would be taken for that one.
 #[test]
-fn no_other_store_has_an_image_of_the_name_of_a_bases() {
-    let name = |m: &Manifest| {
-        PathBuf::from(&m.artifacts.images[1].path)
-            .file_name()
-            .unwrap()
-            .to_owned()
-    };
-    let ((here, base), (_there, theirs)) = (with_base(CloneFrom::Chunks), with_base(CloneFrom::Chunks));
-    assert_eq!(base.fingerprint.recipe_hash, theirs.fingerprint.recipe_hash);
-    assert_ne!(
-        name(&base),
-        name(&theirs),
-        "a snapshot may bring its image to a store with that base"
-    );
-    // This one finds it again: a base that gave way isn't baked twice.
-    std::fs::remove_dir_all(here.store.snapshot_dir(&base.id)).unwrap();
-    let (b, _) = build(&here);
-    let bakes = here.calls().bakes.len();
-    let again = try_base(&here, &b.wants_base.unwrap()).unwrap().unwrap();
-    assert_eq!((name(&again), here.calls().bakes.len()), (name(&base), bakes));
+fn a_bases_image_is_called_by_what_is_in_it() {
+    let (fx, base) = with_base(CloneFrom::Chunks);
+    let image = base.artifacts.server_image().unwrap();
+    let path = fx.store.image(&Store::content_key(&image.sha256));
+    assert_eq!(Path::new(&image.path), path);
+    assert_eq!(crate::remote::image_of(&base), Some(image));
+    let (layered, _) = build(&fx);
+    assert!(how(&layered).used);
+    assert_eq!(layered.manifest.artifacts.server_image(), Some(image));
+    assert!(crate::remote::image_of(&layered.manifest).is_some());
+
+    // The recipe's own has another name, though it is the same directory.
+    std::fs::remove_file(fx.dir.join("plugins/a.jar")).unwrap();
+    let whole = THREE.replace("prep = false", "prep = false\nlayers = false");
+    let (r, _) = try_build(&fx, &whole, &BuildOptions::default());
+    let own = r.unwrap().manifest;
+    let theirs = own.artifacts.server_image().unwrap();
+    assert_eq!(plugins_in(Path::new(&theirs.path)), plugins_in(&path));
+    assert_ne!(theirs.path, image.path);
+    assert!(crate::remote::image_of(&own).is_none());
+
+    // It is found again: a base that gave way isn't baked twice.
+    std::fs::remove_dir_all(fx.store.snapshot_dir(&base.id)).unwrap();
+    put(&fx, "a", 4);
+    let (b, _) = build(&fx);
+    let bakes = fx.calls().bakes.len();
+    let again = try_base(&fx, &b.wants_base.unwrap()).unwrap().unwrap();
+    assert_eq!(again.artifacts.server_image(), Some(image));
+    assert_eq!(fx.calls().bakes.len(), bakes);
 }
 
 /// Somebody who makes bases: what a build asks of them.

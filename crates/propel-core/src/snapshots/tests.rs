@@ -3135,7 +3135,7 @@ fn what_is_remembered_of_a_server_goes_when_it_wasnt_built_for_long() {
     let s = &fx.store;
     let record = |n: u8, days: u64| {
         let key = crate::digest::Digest([n; 32]);
-        crate::layers::remember(s, &key, |_| ()).unwrap();
+        crate::layers::remember(s, &key, &key, |_| ()).unwrap();
         let p = s.layers_record(&key);
         let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
         std::fs::File::open(&p).unwrap().set_modified(at).unwrap();

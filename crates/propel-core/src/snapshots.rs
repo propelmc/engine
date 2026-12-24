@@ -88,7 +88,6 @@ pub fn commit_hibernate(
     op: &str,
     hot: Option<(&HotKind, &dyn HotEnv)>,
 ) -> Result<HibernateReport> {
-    let t = Instant::now();
     let staging = store.snapshot_staging(op);
     std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
     let guard = RemoveOnDrop::new(&staging);
@@ -106,10 +105,7 @@ pub fn commit_hibernate(
     m.stats
         .insert(crate::staging::STAT.to_owned(), json!(dump.place()));
     let Some((kind, env)) = hot else {
-        let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false), &compress_now)?;
-        dump.check_read()?;
-        m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
-        let report = record_disk_tier(m, &index, &json, t);
+        let report = stage_disk_tier(&staging, m, &dump, &AtomicBool::new(false), &compress_now)?;
         m.seal()?;
         commit(store, &staging, m)?;
         guard.disarm();
@@ -477,6 +473,22 @@ fn write_chunk_files(
     let json = index.to_json();
     crate::fsx::write_atomic(&index_path, &json, 0o444)?;
     Ok((index, json))
+}
+
+/// `dump`, the memory of a snapshot that is being made in `staging`, as its disk tier: ready with the
+/// commit, and without a hot tier.
+pub fn stage_disk_tier(
+    staging: &Path,
+    m: &mut Manifest,
+    dump: &hot::Dump<'_>,
+    cancel: &AtomicBool,
+    compress: Compress<'_>,
+) -> Result<DiskReport> {
+    let t = Instant::now();
+    let (index, json) = write_chunk_files(staging, m, dump.path(), cancel, compress)?;
+    dump.check_read()?;
+    m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
+    Ok(record_disk_tier(m, &index, &json, t))
 }
 
 /// Records a written disk tier in `m` (ready) and returns its report.

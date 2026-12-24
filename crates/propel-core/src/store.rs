@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! $PROPEL_HOME/images/sha256-<bake key>.ext4    0444 baked server layers (+ .json: bytes, sha256)
+//!             images/sha256-<content key>.ext4  the same for a base, by what is in it
+//!                                               ([`Store::content_key`])
 //!             images/.tmp-<op>.ext4             bake scratch
 //!             blobs/sha256/<hex>                inputs: paper and plugin jars, files, world tars
 //!             blobs/sha512/<hex>                the sha256 of the blob with this sha512 (an index)
@@ -284,6 +286,13 @@ impl Store {
     /// The baked image's record (its bytes and sha256, so a build never rehashes it).
     pub fn image_meta(&self, key: &Digest) -> PathBuf {
         self.images_dir().join(format!("{}.json", key.file_stem()))
+    }
+    /// What an image that other stores get is named by, instead of its bake key: its content. A layered
+    /// snapshot brings its base's along, and whoever makes a snapshot says what its image is called. Under a
+    /// bake key it would be taken for this store's own of that recipe; this is never one, as what those are
+    /// the digests of is JSON.
+    pub fn content_key(sha256: &Sha256Hex) -> Digest {
+        Digest::of(format!("image {sha256}").as_bytes())
     }
     pub fn image_tmp(&self, op: &str) -> PathBuf {
         self.images_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.ext4"))

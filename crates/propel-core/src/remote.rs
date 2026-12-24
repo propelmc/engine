@@ -375,12 +375,15 @@ pub const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
 /// The server image of a snapshot that brings it along ([`image_of`]).
 pub const SERVER_IMAGE: &str = "server.ext4";
 
-/// The server image that goes with `m` when it is pushed and pulled: a layered snapshot's
-/// ([`crate::layers`]), which is a base's, of a name that only the store has that made it. Any other
-/// snapshot's is its recipe's own, which a host that restores it is given as before.
+/// The server image that goes with `m` when it is pushed and pulled: one that is named by its content
+/// ([`crate::store::Store::content_key`]), as a base's is, which every snapshot has that was made of it
+/// ([`crate::layers`]). Any other is the recipe's own, which a host that restores the snapshot is given as
+/// before.
 pub fn image_of(m: &crate::manifest::Manifest) -> Option<&crate::manifest::ImageRef> {
-    let mut images = m.artifacts.images.iter().filter(|_| crate::layers::is_layered(m));
-    images.find(|i| i.role == crate::manifest::ImageRole::Server)
+    let image = m.artifacts.server_image()?;
+    let name = std::path::Path::new(&image.path).file_name()?.to_str()?;
+    let key = crate::store::Store::image_key(name).filter(|_| name.ends_with(".ext4"));
+    (key == Some(crate::store::Store::content_key(&image.sha256))).then_some(image)
 }
 
 /// A snapshot's key prefix: `<prefix>/snapshots/sha256-<fingerprint hash>/<id>`.

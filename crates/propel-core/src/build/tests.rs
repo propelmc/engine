@@ -43,7 +43,7 @@ enum Fail {
     Snapshot,
     /// A base can't be restored.
     Restore,
-    /// Nor a server that got plugins be made a snapshot of.
+    /// Nor a clone be made a snapshot of.
     PauseClone,
 }
 
@@ -95,6 +95,30 @@ struct FakeHv {
     load_says: Cell<Option<&'static str>>,
     /// What a clone's server logs as it loads plugins.
     load_logs: Cell<Option<&'static str>>,
+    /// The first plugin turns itself off in a server that starts without the second.
+    needs: Cell<Option<(&'static str, &'static str)>>,
+    /// What each VM's `jcmd` does (a shell script).
+    jcmd: Cell<Option<&'static str>>,
+    /// Who may end the VMs from outside.
+    behind: RefCell<Option<Arc<crate::behind::Behind>>>,
+}
+
+impl crate::behind::Running for propel_guest_init::testkit::Connections {
+    fn end(&self) {
+        self.cut();
+    }
+    fn hurry(&self) {}
+}
+
+/// The plugins whose jars are among `files`, by the names that these tests give them.
+fn plugin_names<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let jar = |f: &str| Some(f.strip_prefix("plugins/")?.strip_suffix(".jar")?.to_uppercase());
+    files.into_iter().filter_map(jar).collect()
+}
+
+/// What the load agent says of plugins that run.
+fn loaded(names: &[String]) -> String {
+    names.iter().map(|n| format!("loaded\t{n}\t1.0\n")).collect()
 }
 
 impl FakeHv {
@@ -117,6 +141,9 @@ impl FakeHv {
             bake_serves: Cell::new(false),
             load_says: Cell::new(None),
             load_logs: Cell::new(None),
+            needs: Cell::new(None),
+            jcmd: Cell::new(None),
+            behind: RefCell::new(None),
         }
     }
 }
@@ -234,7 +261,22 @@ impl Hypervisor for FakeHv {
                 log_tail: vec![],
             });
         }
-        Ok(Box::new(self.start(spec)))
+        let vm = self.start(spec);
+        let image = std::fs::read_to_string(&spec.server_image).unwrap_or_default();
+        let mut names = plugin_names(image.lines());
+        if let Some((one, other)) = self.needs.get()
+            && !names.iter().any(|n| n == other)
+        {
+            names.retain(|n| n != one);
+        }
+        load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
+            assert!(
+                !dir.join("plugins").exists(),
+                "it is only asked which plugins run"
+            );
+            loaded(&names) + "ok\n"
+        });
+        Ok(Box::new(vm))
     }
 
     fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>> {
@@ -248,21 +290,20 @@ impl Hypervisor for FakeHv {
         }
         let (calls, says, logs) = (self.calls.clone(), self.load_says.get(), self.load_logs.get());
         let guest = vm._vm.guest.clone();
-        std::fs::create_dir_all(vm._vm.dir.path().join("server")).unwrap();
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             let files: Vec<String> = tree(dir).into_keys().collect();
             if let Some(line) = logs {
                 guest.java.console(line).unwrap();
                 propel_guest_init::testkit::wait_for_line(&guest.logs, line);
             }
-            let jar = |f: &String| Some(f.strip_prefix("plugins/")?.strip_suffix(".jar")?.to_uppercase());
-            let loaded = files
-                .iter()
-                .filter_map(jar)
-                .map(|n| format!("loaded\t{n}\t1.0\n"));
-            let all = loaded.collect::<String>() + "problem\t[A] no database\nok\n";
+            let all = loaded(&plugin_names(files.iter().map(String::as_str)));
             calls.lock().unwrap().loads.push(files);
-            says.map_or(all, str::to_owned)
+            match says {
+                // The plugins run all the same.
+                Some(but) if but.starts_with("unlike") => all + but + "ok\n",
+                Some(not) => not.to_owned(),
+                None => all + "problem\t[A] no database\nok\n",
+            }
         });
         Ok(Box::new(vm))
     }
@@ -329,6 +370,16 @@ impl FakeHv {
             std::fs::write(vm.dir.path().join(f), b"").unwrap();
         }
         let server_dir = vm.dir.path().join("server");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        if let Some(script) = self.jcmd.get() {
+            use std::os::unix::fs::PermissionsExt;
+            let p = vm.dir.path().join("jcmd");
+            std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if let Some(b) = &*self.behind.borrow() {
+            b.runs(Arc::new(vm.connections.clone()));
+        }
         if self.unremovable_player.get() {
             std::fs::create_dir_all(server_dir.join(WARMUP_FILES[0]).join("in-the-way")).unwrap();
         }
@@ -732,6 +783,7 @@ impl Fx {
             hot_env: &self.pool,
             admission: admission.map(|a| a as &dyn Admission),
             defer_disk_tier: self.defer.get(),
+            compress: &snapshots::compress_now,
             clones: self.clones.get(),
             bases: self.bases.as_deref(),
         }

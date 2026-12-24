@@ -1246,7 +1246,7 @@ snapshots/<fingerprint_hash as sha256-…>/<id>/vmstate
                                             /mem.chunks       propel.chunks/v1, the disk tier's bytes
                                             /boot.log         optional
                                             /mem.first.json   optional: what a server from it asks for first
-                                            /server.ext4      only a layered snapshot's: its server image
+                                            /server.ext4      only of a base or what was made of one: its server image
                                             /manifest.json    uploaded last
 leases/<id>/<host_id>                       {"expires_at", "snapshot", "host"}
 ```
@@ -1302,7 +1302,7 @@ Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks`, a
 `mem.first.json` if it has them, then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
 tier still being written; a snapshot without one (`store: "memory"`) is `400`. A host that restores
 it needs the same server image, which isn't uploaded, but for a [layered](recipe.md#layered-builds)
-snapshot's: that is a base's, so no other host has it. Pushing a snapshot that is already there uploads only what is
+snapshot's, a base's and those of their checkpoints: that is the base's, so no other host has it. Pushing a snapshot that is already there uploads only what is
 missing; a different snapshot under the same id is refused. A public snapshot pulled without
 `trust_publisher` is `400` (pushed, it would reach other hosts as this store's own): pull it
 again with `trust_publisher` first.
@@ -1320,8 +1320,8 @@ again with `trust_publisher` first.
 Fetches a remote snapshot's manifest, `vmstate` and `mem.index.json`, verifies them against the
 manifest, and commits it locally with its remote tier (and, with `chunks`, a disk tier). `boot.log` and
 `mem.first.json` come along if they are there; the manifest doesn't cover them, and nothing depends
-on them. A layered snapshot's server image (some 300 MB) comes along, unless this host has it.
-A snapshot already here gains what it lacks.
+on them. A layered snapshot's server image (some 300 MB) comes along, unless this host has it. It is named
+by its content, so no build here takes it for its own. A snapshot already here gains what it lacks.
 
 **Request (`PullRequest`, strict):**
 
@@ -1946,7 +1946,7 @@ instance holding its lease. Killing or crashing an instance never deletes its vo
 
 | field | type | default | |
 |---|---|---|---|
-| `from_snapshot` | string | required | the snapshot whose server image becomes the world (of a [layered](recipe.md#layered-builds) one, the server image of its recipe with every plugin in it, which is made first, once, in some seconds): a built snapshot, not a hibernate one, nor a checkpoint (`409 durable_ineligible`: its world is in its memory, not its server image) |
+| `from_snapshot` | string | required | the snapshot whose server image becomes the world (of a [layered](recipe.md#layered-builds) one, the server image of its recipe with every plugin in it, which is made first, once: in some seconds, or as long as a build's bake takes if its plugins need one. Without its recipe on this host that is `400`: build the recipe here, or use a snapshot built with `--no-layers`): a built snapshot, not a hibernate one, nor a checkpoint (`409 durable_ineligible`: its world is in its memory, not its server image) |
 | `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `vol_`; unique (`409 name_conflict`) |
 | `size_mib` | integer | `8192` | the disk's size; at least the image's |
 
@@ -2262,7 +2262,8 @@ than cold-booting without the RAM it slept with.
 `used: true` this is a [layered build](recipe.md#layered-builds): the plugins `late` (their names, in the
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
-start, a line each. Else every plugin started with the server, for the `reason` (a word, see
+start (an order that came too late, events around the spawn that a plugin would have heard of), a line
+each. Else every plugin started with the server, for the `reason` (a word, see
 [the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json

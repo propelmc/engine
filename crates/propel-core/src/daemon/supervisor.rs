@@ -1361,6 +1361,7 @@ impl Inner {
             hot_env: env,
             admission: admission.map(|a| a as &dyn crate::build::Admission),
             defer_disk_tier: true,
+            compress: &snapshots::compress_now,
             clones: self.clones(),
             bases: Some(self),
         }
@@ -1419,9 +1420,7 @@ impl Inner {
         }
         let image = m
             .artifacts
-            .images
-            .iter()
-            .find(|i| i.role == crate::manifest::ImageRole::Server)
+            .server_image()
             .ok_or_else(|| PropelError::Internal(format!("snapshot {} names no server image", m.id)))?;
         // The root is unpacked from it as root: only an image this store baked.
         if let Some(why) =

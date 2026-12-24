@@ -473,8 +473,9 @@ A plugin's `onEnable()`, and every task it starts with the server, runs in the b
 boot, whose memory the snapshot captures (and, when the build bakes, first in the bake boot, of
 which only what it wrote to disk is kept). A `spawn` or `reset` restores the snapshot boot's
 memory, so nothing in it runs again, and every clone resumes with what it left (a timer keeps its
-schedule, a connection made then is long gone). Work each instance does for itself starts after
-the restore:
+schedule, a connection made then is long gone). In a [layered build](#layered-builds) a plugin that
+changed starts in a server that runs already, whose worlds and other plugins are there; what else is
+different is listed there. Work each instance does for itself starts after the restore:
 
 - from the host, a console command once the instance is ready:
   `propel-engine exec INSTANCE "LINE" --expect REGEX`;
@@ -771,8 +772,8 @@ files the bake writes (`defaults`: path → content), and the whole `launch.json
 `run_mib` / `tmp_mib`, and `debug_exec`. The image is stored as `images/sha256-<key>.ext4`. A build
 whose key already has an image reuses it, and concurrent builds of one key bake it only once.
 `assets_hash` covers Propel's pinned runtime inputs and guest payload, so a Propel release that
-changes them re-bakes everything. The key of a [base's](#layered-builds) image also has a mark of its
-store in it: snapshots made of the base take that image to other stores, where nothing else has its name.
+changes them re-bakes everything. The image of a [base](#layered-builds) is named by its own content
+instead: snapshots made of the base take it to other stores, where no build may take it for its own.
 
 ### Patched once, started directly
 
@@ -811,35 +812,61 @@ the recipe, and works for Paper and Purpur on every backend but gVisor.
 - **The warmup commands, `settle` and `--fail-on-log`** come after the plugins, as in any build. The warmup
   join is the base's.
 
-The server is to be the one that a start would have given. So a build is whole where that is in doubt:
+The server is to be the one that a start would have given. So a build is whole where that is in doubt,
+or where the running server or its log show that it isn't:
 
 | `reason` | Why every plugin started with the server |
 |---|---|
 | `first_build` | This server wasn't built before. |
-| `no_base` | There is no base yet that goes with these plugins. One is made after this build. |
-| `no_room` | There is none, and no room to make one: the disk is nearly full, or the host is short of memory. |
-| `needs_start` | A plugin that changed has a `bootstrapper` or `loader`, or no `plugin.yml`, or a file that a running server can't take. |
-| `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. With `egress = "nat"` or `snapshot.bake = false` this doesn't apply. Or the recipe has `snapshot.bake = true`. |
-| `load_failed` | The plugins didn't load into the running server, or logged what `--fail-on-log` looks for. The build started the whole server instead. |
-| `refused` | The server refused to load them. |
-| `failed_before` | A plugin didn't load into a running server before, as it is now. From then on it is in the base, and tried again once it changes or an hour later. |
-| `base_failed` | The base couldn't be restored. |
+| `no_base` | No base goes with these plugins. One is made after this build if that helps the next ones: if a plugin changed, and nothing else. |
+| `base_not_made` | There is none, as making one failed; `detail` says why. It is tried again after an hour. |
+| `no_room` | There is none, and no room to make one: the disk is nearly full, or the host is short of memory (it takes twice the server's). It is made once there is. |
+| `needs_start` | A plugin that changed only works if it starts with the server: it has a `bootstrapper` or `loader`, no `plugin.yml`, `load: STARTUP` (a server that somebody uses [takes it](api-v1.md#post-v1instancesidplugins), but it may be there for how worlds are made), or a file that a running server can't take. Or it was loaded and came too late: it takes part in generating land (a `BlockPopulator`, or a handler of `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`), or offers other plugins a service that isn't its own, as an economy plugin does for Vault. |
+| `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. Or it was loaded, and the log shows that something looked for a network. With `egress = "nat"` or `snapshot.bake = false` neither applies. Or the recipe has `snapshot.bake = true`. |
+| `load_failed` | The plugins didn't load into the running server, or logged what `--fail-on-log` looks for. |
+| `refused` | The server refused to load them, for example as one that they need isn't there. |
+| `failed_before` | A plugin didn't load into a running server before. It is in the base from then on. It is tried again after an hour, or once it changes, if it failed; once any plugin of the recipe changes, if it was refused; and after an hour, whatever changes, if it came too late or looked for a network. |
+| `base_failed` | The base couldn't be restored, or a plugin in it doesn't run, or it logged what `--fail-on-log` looks for. |
+| `snapshot_failed` | The plugins run, but the host couldn't make a snapshot of that server. |
 | `too_big` | The plugins that changed have more than 128 MiB or 500 files. |
 | `plugin_files` | A file in `plugins/` changed that is in no plugin's folder. |
-| `update_folder`, `unclear_plugin` | There is a `plugins/update/`, or a jar whose plugin can't be told. |
-| `ready_log`, `java_args`, `server_files` | `snapshot.ready` waits for a line of the log, `java.args` names a file in `plugins/`, or the recipe has a `permissions.yml` or `help.yml`, which a server reads only once. |
-| `server_type`, `backend` | Not Paper or Purpur, or a host that can't restore a server for a build. |
+| `update_folder` | There is a `plugins/update/`, which only a starting server looks at. |
+| `unclear_plugin` | There is a jar whose plugin can't be told. |
+| `ready_log` | `snapshot.ready` waits for a line of the log, which only a start may write. |
+| `java_args` | `java.args` names a file in `plugins/`. |
+| `server_files` | The recipe has a `permissions.yml` or `help.yml`, which a server reads only once. |
+| `server_type` | It isn't Paper or Purpur. |
+| `backend` | This host can't restore a server for a build. |
 | `disabled` | `snapshot.layers = false`, or `--no-layers`. |
 
 The build says so in a line (`whole build: …`), and the snapshot in [`layering`](api-v1.md#snapshots):
-which plugins were loaded late, into which base, and the errors that they logged as they came.
-`propel-engine snapshots inspect` shows it. What a plugin may notice is that worlds, commands and the other
-plugins are there before it, as after any [load into a running server](api-v1.md#post-v1instancesidplugins).
-If one doesn't bear that but doesn't fail either, set `snapshot.layers = false`.
+which plugins were loaded late, into which base, and what of them may be otherwise than after a start: the
+errors that they logged, an order that came too late. `propel-engine snapshots inspect` shows it.
+
+What is different, and only told if it can be seen:
+
+- **Worlds, commands and the other plugins are there before a late plugin**, as after any [load into a
+  running server](api-v1.md#post-v1instancesidplugins). It didn't hear of the chunks and mobs around the
+  spawn; the build names a plugin that listens to those events.
+- **The plugins in the base were up before it.** One that looks for others once, as the server has started
+  (`ServerLoadEvent`, its first tick), doesn't find a late one. If its `plugin.yml` names that in
+  `softdepend`, it is loaded after it. One that turns itself off for want of another needs no such line:
+  Propel sees that when it makes the base, and leaves both out of the next.
+- **A plugin from the recipe's own directory has no network and one start.** A build that bakes gives it both a
+  network, whatever the recipe's `egress`, and a second start: what it only writes as the server stops, or
+  prepares on its first start for the next, isn't there. If it looks for a network and logs that there is
+  none, the build is whole.
+
+If a plugin doesn't bear one of these, set `snapshot.layers = false`.
 
 Propel keeps at most two bases, one per server, and removes one that no build used for three days, or when
-the disk is nearly full. `propel-engine snapshots ls --bases` lists them. No snapshot needs its base once it is
-made: a volume and a `snapshots push` bring a server directory with every plugin or the base's.
+the disk is nearly full. `propel-engine snapshots ls --bases` lists them. No snapshot needs its base once it
+is made.
+
+A layered snapshot has the server image of its base. A volume made of it gets one with every plugin, which
+is made when it is first needed. A `snapshots push` uploads the base's image with the snapshot; to make a
+volume of it on another host, build the recipe there first, or push a snapshot that was built with
+`--no-layers`.
 
 ### One world per recipe
 
@@ -867,7 +894,8 @@ them by itself after 3 days.
 
 | Change | Re-bake | New snapshot |
 |---|---|---|
-| Paper version or build, any plugin, file or world content, a plugin file name, a `dest`, `level-name` or any other property | yes | yes |
+| any plugin, its files or its file name | yes, but for a [layered build](#layered-builds), which bakes nothing | yes |
+| Paper version or build, any other file or world content, a `dest`, `level-name` or any other property | yes | yes |
 | `java.heap`, `java.args` | yes | yes |
 | `vm.memory_mib` when `java.heap` is not set (the default heap changes the JVM args) | yes | yes |
 | `network.egress`, `network.dns` (with `nat`) | yes | yes |
@@ -878,6 +906,7 @@ them by itself after 3 days.
 | `vm.memory_mib` when `java.heap` is set, `vm.vcpus` up to 4 | no | yes |
 | `network.ports` | no | yes |
 | `snapshot.ready`, `warmup`, `settle`, `warmup_join`, `prep`, `max_age` | no | yes |
+| `snapshot.layers` | no | only to `false`, when the snapshot that is there is a layered one |
 | `name`, formatting, order, the spellings listed under [`recipe_hash`](#recipe_hash) | no | no (but see the name rule below) |
 
 ### Snapshot cache: `cached: true`

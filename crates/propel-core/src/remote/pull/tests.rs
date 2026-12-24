@@ -545,12 +545,22 @@ fn pulling_a_public_snapshot_again_with_its_publisher_trusted_makes_it_restorabl
     assert!(pull(&s, &os, &trusted, ID, false, &no()).unwrap().1.already);
 }
 
+/// Where a snapshot that [`testkit::commit_with`] made is, once it is pushed.
+fn pushed(m: &Manifest) -> Source {
+    Source {
+        store: testkit::cfg().store_id(),
+        prefix: snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID),
+        public: false,
+        trusted: false,
+    }
+}
+
 #[test]
 fn a_layered_snapshot_brings_its_server_image() {
     let (_d, other) = testkit::store();
     let m = testkit::commit_layered(&other);
     let os = MemStore::new();
-    let (_, pushed) = crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
+    let (_, up) = crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
     let names = [
         "vmstate",
         "mem.index.json",
@@ -560,45 +570,57 @@ fn a_layered_snapshot_brings_its_server_image() {
         "server.ext4",
         "manifest.json",
     ];
-    assert_eq!(pushed.uploaded, names);
-    let prefix = snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID);
-    let src = Source {
-        store: testkit::cfg().store_id(),
-        prefix: prefix.clone(),
-        public: false,
-        trusted: false,
-    };
+    assert_eq!(up.uploaded, names);
+    let src = pushed(&m);
     let image = |s: &Store, m: &Manifest| {
         let i = crate::remote::image_of(m).unwrap();
         assert_eq!(Path::new(&i.path).parent(), Some(s.images_dir().as_path()));
         std::fs::read(&i.path).ok()
     };
 
-    // Another host: the image, with the record that a build there would have written.
+    // Another host: the image, but no record of it as of one that a build made.
     let (_d, here) = testkit::store();
     let (got, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
     assert!(r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
-    assert_eq!(image(&here, &got).unwrap(), b"a server directory");
-    let i = crate::remote::image_of(&got).unwrap();
-    let key = Store::image_key(Path::new(&i.path).file_name().unwrap().to_str().unwrap()).unwrap();
-    let meta: ImageMeta = serde_json::from_slice(&std::fs::read(here.image_meta(&key)).unwrap()).unwrap();
-    assert_eq!((meta.bytes, meta.sha256), (i.bytes, i.sha256));
+    assert_eq!(image(&here, &got).unwrap(), testkit::SERVER_DIR);
+    assert_eq!(std::fs::read_dir(here.images_dir()).unwrap().count(), 1);
 
-    // One of that name is never written over, whose ever it is.
+    // One that is here isn't written over: others may use it, and a restore checks it.
     let (_d, has_one) = testkit::store();
-    let path = has_one.image(&key);
+    let key = Store::content_key(&Sha256Hex::of(testkit::SERVER_DIR));
     std::fs::create_dir_all(has_one.images_dir()).unwrap();
-    std::fs::write(&path, "mine").unwrap();
+    std::fs::write(has_one.image(&key), "mine").unwrap();
     let (got, r) = pull(&has_one, &os, &src, ID, false, &no()).unwrap();
     assert!(!r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
     assert_eq!(image(&has_one, &got).unwrap(), b"mine");
 
     // What isn't the manifest's: nothing of it stays.
-    let key = format!("{prefix}/server.ext4");
+    let key = format!("{}/server.ext4", src.prefix);
     os.delete(&key).unwrap();
     crate::remote::put_bytes(&os, &key, b"another directory!").unwrap();
     let (_d, bad) = testkit::store();
     let e = pull(&bad, &os, &src, ID, false, &no()).unwrap_err();
     assert!(e.to_string().contains("server.ext4: 18 bytes"), "{e}");
     assert!(!bad.images_dir().exists() && snapshots::load(&bad, ID).is_err());
+}
+
+/// Whoever pushes writes the manifest: one that calls its image as a build here would call its own doesn't get
+/// it there.
+#[test]
+fn no_snapshot_brings_an_image_for_the_builds_of_this_host() {
+    let (_d, other) = testkit::store();
+    let bake_key = crate::digest::Digest([7; 32]);
+    let m = testkit::commit_with(&other, &bake_key);
+    assert!(
+        crate::layers::is_layered(&m),
+        "it says that it has one of its own"
+    );
+    let os = MemStore::new();
+    crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
+    let src = pushed(&m);
+    crate::remote::put_bytes(&os, &format!("{}/server.ext4", src.prefix), testkit::SERVER_DIR).unwrap();
+    let (_d, here) = testkit::store();
+    let (_, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
+    assert!(!r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
+    assert!(!here.image(&bake_key).exists() && !here.image_meta(&bake_key).exists());
 }

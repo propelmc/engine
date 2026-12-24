@@ -689,6 +689,12 @@ impl ResolvedRecipe {
         self.snapshot.bake != Some(false) && self.artifacts.iter().any(Artifact::is_plugin_jar)
     }
 
+    /// Whether a bake is the only start that has a network for a plugin's first one: the snapshot's VM has what
+    /// the recipe gives, and without a bake that has to do.
+    pub fn only_a_bake_is_online(&self) -> bool {
+        self.snapshot.bake != Some(false) && self.network.egress != Egress::Nat
+    }
+
     /// Whether the bake runs offline: everything the server's first start needs is in the
     /// image. A Paperclip (managed, or custom with `seed_files`) finds its vanilla jar seeded;
     /// Velocity and a vanilla jar download nothing; Fabric's launcher downloads the game and its

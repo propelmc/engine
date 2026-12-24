@@ -19,7 +19,7 @@
 
 use crate::eligibility::{FsProbe, ImageProbe, VolumeFacts};
 use crate::fsx::{self, RemoveOnDrop};
-use crate::manifest::{ImageRole, Lifecycle, Manifest};
+use crate::manifest::{Lifecycle, Manifest};
 use crate::store::Store;
 use crate::{PropelError, Result};
 use propel_proto::api::{ClonedFrom, Volume, VolumeLease, VolumeServer};
@@ -380,14 +380,9 @@ pub fn create(
             reason: reason.into(),
         });
     }
-    let image = template
-        .artifacts
-        .images
-        .iter()
-        .find(|i| i.role == ImageRole::Server)
-        .ok_or_else(|| {
-            PropelError::InvalidArgument(format!("snapshot {} has no server image", template.id))
-        })?;
+    let image = template.artifacts.server_image().ok_or_else(|| {
+        PropelError::InvalidArgument(format!("snapshot {} has no server image", template.id))
+    })?;
     // The copy's source: only an image this store baked, never a path the manifest made up
     // (another tenant's volume, a host file).
     if let Some(why) =

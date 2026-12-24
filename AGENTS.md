@@ -185,14 +185,12 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   the instance is `failed` and its staging is removed.
 - **A build and a hibernate admit their dump through `staging::admit`** (the host model runs it
   too): RAM first, idle hot tiers evicted, else the store's disk; a hibernate decides before the pause.
-- **A layered build can always become a whole one** (`build::layered`): what goes wrong with a base or
-  the plugins loaded into it, but for a cancel or a want of room, costs that try and nothing else; the
-  whole build's result is the answer, its error too. What is in doubt isn't tried (`layers::choose`).
-- **Nobody waits for a base to be made**, unless that is the quicker way to their own build
-  (`daemon::bases`): it comes after the build that wants it, behind everything else on the host, and
-  gives way to any build, removal or request short of room. A layered snapshot needs its base no more;
-  its server image is the base's, so a volume gets the recipe's own (`Builder::own_image`) and a push
-  brings it (`remote::image_of`).
+- **A layered snapshot is what a whole build would have made**, or the build goes whole, or whoever builds
+  is told what differs (`build::layered`, `layers::choose`).
+- **Nobody waits for a base to be made**, unless that is the quicker way to their own build, and whoever
+  waits for its end doesn't wait long (`daemon::bases`, `behind`).
+- **An image that goes to other stores is named by its content** (`Store::content_key`), never by a bake key:
+  a build would take it for its own.
 - **A hot file is written only while no VM maps it:** a parent's handed to its checkpoint
   (`snapshots::rehome_take`) only once that VM is gone, and until then it can go back.
 - **A zero-kick reset never idles a gate it handed off** (`daemon::handoff`): the gate is drained

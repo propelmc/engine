@@ -7,13 +7,13 @@
 //! vmstate's sha256 and size, the index against the remote tier's `index_sha256`, and the chunks
 //! against `chunks_sha256` and every frame against the index. The two optional files have no
 //! checksum: whoever reads them expects anything in them. A layered snapshot's server image
-//! ([`super::image_of`]) comes along, checked against the manifest, unless this store has one of its
-//! name. The commit is the local rule: a staging dir renamed into place, the manifest written last.
+//! ([`super::image_of`]) comes along, checked against the manifest and so against its name, unless
+//! this store has it: no build ever takes it for one of its own. The commit is the local rule: a
+//! staging dir renamed into place, the manifest written last.
 
 use super::chunks::{FetchPolicy, with_retries};
 use super::{ObjectStore, RemoteConfig, SMALL_OBJECT_LIMIT, StoreError, list_snapshots};
 use crate::assets::download::sha256_file;
-use crate::build::ImageMeta;
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::digest::Sha256Hex;
 use crate::fsx::RemoveOnDrop;
@@ -344,8 +344,7 @@ fn download_chunks(
     })
 }
 
-/// Brings the server image that goes with `m` ([`super::image_of`]) by way of `dir`, unless one of its
-/// name is here. That one stays, whatever is in it: others may use it, and a restore checks it.
+/// Brings the server image that goes with `m` ([`super::image_of`]) by way of `dir`, unless it is here.
 fn fetch_image(
     store: &Store,
     os: &dyn ObjectStore,
@@ -357,10 +356,7 @@ fn fetch_image(
     let Some(image) = super::image_of(m) else {
         return Ok(());
     };
-    let path = Path::new(&image.path);
-    let key = path.file_name().and_then(|n| Store::image_key(n.to_str()?));
-    let key = key.ok_or_else(|| PropelError::Internal(format!("{} is no image's name", image.path)))?;
-    let _baking = crate::fsx::lock_file(&store.bake_lock(&key))?;
+    let path = store.image(&Store::content_key(&image.sha256));
     if path.exists() {
         return Ok(());
     }
@@ -377,8 +373,7 @@ fn fetch_image(
     }
     let images = store.images_dir();
     std::fs::create_dir_all(&images).map_err(|e| PropelError::io("create", &images, e))?;
-    crate::fsx::publish(&dir.join(super::SERVER_IMAGE), path, 0o444)?;
-    crate::fsx::write_json(&store.image_meta(&key), &ImageMeta { bytes, sha256 }, 0o444)
+    crate::fsx::publish(&dir.join(super::SERVER_IMAGE), &path, 0o444)
 }
 
 /// The tier as this host records it: where it pulled it from.

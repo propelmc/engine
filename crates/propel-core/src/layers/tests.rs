@@ -96,7 +96,7 @@ fn at(s: i64) -> Timestamp {
 fn said(now: &Plugins, c: &Choice) -> (String, String) {
     let how = match &c.how {
         Ok(l) => format!("{}+{}", l.base.id, now.names(&l.late).join(",")),
-        Err(w) => format!("{}: {}", w.reason, w.detail),
+        Err(w) => format!("{}: {}", w.reason.as_str(), w.detail),
     };
     let wanted = c.wanted.as_ref();
     (how, wanted.map(|w| now.names(w).join(",")).unwrap_or_default())
@@ -281,20 +281,22 @@ fn what_is_late_and_which_base_is_wanted() {
     }
 }
 
+fn keys(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
 #[test]
-fn a_refusal_is_for_good_and_a_failure_for_an_hour() {
+fn a_refusal_lasts_and_a_failure_is_for_an_hour() {
     let j = Jars::default();
     let mut record = j.after(&[&["A 1", "B 1"]]);
     let bases = [j.base("base0", &["B 1"]), j.base("base1", &[])];
     let now = j.plugins(&["A 2", "B 1"]);
     let how = |now: &Plugins, r: &Record, t| said(now, &choose(now, r, &bases, at(t))).0;
-    let late = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
     assert_eq!(how(&now, &record, 0), "base0+A");
 
-    record.failed(&now, &late(&["a"]), "no network", false, at(0));
-    let said = how(&now, &record, 3599);
+    record.failed(&now, &keys(&["a"]), None, "no network", Fault::Failed, at(0));
     assert_eq!(
-        said,
+        how(&now, &record, 3599),
         "failed_before: A didn't load into a running server before: no network"
     );
     assert_eq!(how(&now, &record, 3600), "base0+A");
@@ -302,18 +304,136 @@ fn a_refusal_is_for_good_and_a_failure_for_an_hour() {
     let next = j.plugins(&["A 3", "B 1"]);
     assert_eq!(how(&next, &record, 1), "base0+A");
 
-    record.failed(&now, &late(&["a"]), "not this one", true, at(0));
-    assert!(how(&now, &record, 1 << 30).contains("not this one"));
+    record.failed(&now, &keys(&["a"]), None, "not this one", Fault::Refused, at(0));
+    assert!(how(&now, &record, 29 * 86_400).contains("not this one"));
+    // It may be about any plugin of the recipe: A needs one that isn't there, or its command is B's.
+    for changed in [&["A 2", "B 2"][..], &["A 2", "B 1", "C 1"]] {
+        let bases = [j.base("base2", &changed[1..])];
+        let now = j.plugins(changed);
+        let (how, _) = said(&now, &choose(&now, &record, &bases, at(3601)));
+        assert_eq!(how, "base2+A");
+    }
 
     // A base that can't be restored is left alone for a while.
     record.broken("base0", "gone".into(), at(0));
     assert_eq!(how(&next, &record, 1), "base1+A,B");
     assert_eq!(how(&next, &record, 3600), "base0+A");
+    // Nor is another made at once of the recipe that one couldn't be made of.
+    record.broken(&bases[0].recipe_hash.to_string(), "too slow".into(), at(4000));
+    assert_eq!(how(&next, &record, 4001), "base1+A,B");
+    let hash = bases[0].recipe_hash.to_string();
+    assert_eq!(record.is_broken(&hash, at(4001)), Some("too slow"));
+    assert_eq!(record.is_broken(&hash, at(7600)), None);
     // What is over is forgotten, and a record survives its file.
-    record.broken("base1", "gone".into(), at(7200));
+    record.broken("base1", "gone".into(), at(7600));
     assert_eq!(record.unfit.len(), 2);
     let text = serde_json::to_string(&record).unwrap();
     assert_eq!(serde_json::from_str::<Record>(&text).unwrap(), record);
+}
+
+#[test]
+fn what_a_plugin_does_too_late_is_every_versions_doing() {
+    let j = Jars::default();
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let bases = [j.base("base0", &["B 1"])];
+    let now = j.plugins(&["A 2", "B 1"]);
+    record.failed(
+        &now,
+        &keys(&["a"]),
+        Some("A"),
+        "it makes land",
+        Fault::Unlike,
+        at(0),
+    );
+    let next = j.plugins(&["A 3", "B 1"]);
+    let how = |t| said(&next, &choose(&next, &record, &bases, at(t))).0;
+    let why = "failed_before: A didn't load into a running server before: it makes land";
+    assert_eq!(how(3599), why);
+    assert_eq!(how(3600), "base0+A");
+}
+
+/// Its `plugin.yml` doesn't say so, but Shop turns itself off where there is no Vault.
+#[test]
+fn a_plugin_that_is_off_without_a_late_one_is_late_with_it() {
+    let j = Jars::default();
+    let lines = ["Vault 1", "Shop 1", "B 1"];
+    let mut record = j.after(&[&lines]);
+    let now = j.plugins(&["Vault 2", "Shop 1", "B 1"]);
+    let first = choose(&now, &record, &[], at(0));
+    assert_eq!(first.wanted, Some(keys(&["vault"])));
+
+    let base = j.plugins(&["Shop 1", "B 1"]);
+    let runs = |name: &str| LoadedPlugin {
+        name: name.into(),
+        version: "1".into(),
+    };
+    assert_eq!(base.off(&[runs("b"), runs("shop"), runs("Else")]), keys(&[]));
+    let off = base.off(&[runs("B")]);
+    assert_eq!(off, keys(&["shop"]));
+    record.off(&off, &keys(&["vault"]));
+    let next = choose(&now, &record, &[], at(0));
+    assert_eq!(next.wanted, Some(keys(&["shop", "vault"])));
+    // Not even one that is there is used as it was.
+    let bases = [j.base("old", &["Shop 1", "B 1"]), j.base("new", &["B 1"])];
+    assert_eq!(
+        said(&now, &choose(&now, &record, &bases[..1], at(0)))
+            .0
+            .split(':')
+            .next(),
+        Some("no_base")
+    );
+    assert_eq!(
+        said(&now, &choose(&now, &record, &bases, at(0))).0,
+        "new+Shop,Vault"
+    );
+
+    record.built(&now);
+    assert_eq!(record.needs.len(), 1);
+    record.built(&j.plugins(&["Vault 2", "B 1"]));
+    assert!(record.needs.is_empty(), "it is gone from the recipe");
+}
+
+#[test]
+fn another_runtime_has_another_chance() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let (server, old, new) = (Digest([1; 32]), Digest([2; 32]), Digest([3; 32]));
+    let j = Jars::default();
+    let r = remember(&store, &server, &old, |r| {
+        r.built(&j.plugins(&["A 1"]));
+        r.broken("base0", "no".into(), at(0));
+        r.off(&keys(&["shop"]), &keys(&["a"]));
+    });
+    assert_eq!(remembered(&store, &server, &old), r.unwrap());
+    let r = remembered(&store, &server, &new);
+    assert_eq!(
+        (r.builds, r.is_broken("base0", at(1)), r.needs.len()),
+        (1, None, 0)
+    );
+}
+
+/// The word of each reason is the API's, and what it means is in the docs, which whoever sees one looks up.
+#[test]
+fn every_reason_is_explained() {
+    let docs = include_str!("../../../../docs/recipe.md");
+    for r in Reason::ALL {
+        let row = format!("| `{}` |", r.as_str());
+        assert_eq!(docs.matches(&row).count(), 1, "{row}");
+    }
+    let said = |r: &str, detail: Option<&str>, used| Layering {
+        used,
+        reason: Some(r.into()),
+        detail: detail.map(str::to_owned),
+        ..Layering::default()
+    };
+    let l = Whole::new(Reason::NoRoom, "the disk is nearly full").layering();
+    assert_eq!(worth_saying(&l), Some("the disk is nearly full"));
+    assert_eq!(worth_saying(&said("first_build", Some("x"), false)), None);
+    assert_eq!(worth_saying(&said("disabled", None, false)), None);
+    // A later version's.
+    assert_eq!(worth_saying(&said("tired", None, false)), Some("tired"));
+    assert_eq!(worth_saying(&said("no_room", None, true)), None);
+    assert_eq!(worth_saying(&Layering::default()), None);
 }
 
 #[test]
@@ -325,7 +445,9 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
     let with_s = j.plugins(&["A 2", "B 1", "S 1"]);
     let choice = choose(&with_s, &record, &bases, at(0));
     assert_eq!(said(&with_s, &choice), ("base0+A,S".into(), String::new()));
-    record.failed(&with_s, &choice.how.unwrap().late, "too late", false, at(0));
+    let late = choice.how.unwrap().late;
+    // Somebody who isn't among them is no help.
+    record.failed(&with_s, &late, Some("B"), "too late", Fault::Failed, at(0));
     record.built(&with_s);
     assert_eq!(record.unfit.len(), 1);
     let again = choose(&with_s, &record, &bases, at(1));
@@ -338,8 +460,17 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
 
     // Nothing had changed: it may have been any of them.
     record.built(&next);
-    record.failed(&next, &choice.how.unwrap().late, "no", false, at(1));
+    let late = choice.how.unwrap().late;
+    record.failed(&next, &late, None, "no", Fault::Failed, at(1));
     assert_eq!(record.unfit.len(), 2);
+    // Two came, and the server says which one it was.
+    let two = j.plugins(&["A 3", "B 1", "S 1", "T 1", "U 1"]);
+    let mut record = j.after(&[&["A 3", "B 1", "S 1"]]);
+    record.failed(&two, &keys(&["t", "u"]), Some("U"), "no", Fault::Failed, at(1));
+    assert_eq!(
+        record.unfit.keys().collect::<Vec<_>>(),
+        [&two.list["u"].digest().to_string()]
+    );
 }
 
 #[test]
@@ -355,14 +486,14 @@ fn some_recipes_are_never_layered() {
         ("", &["bukkit.yml 1"], ""),
     ] {
         let r = refusal(&j.recipe(more, files));
-        assert_eq!(r.map_or("", |w| w.reason), reason, "{more} {files:?}");
+        assert_eq!(r.map_or("", |w| w.reason.as_str()), reason, "{more} {files:?}");
     }
     let mut folia = j.recipe("", &[]);
     folia.server.kind = crate::recipe::ServerType::Folia;
     let why = refusal(&folia).unwrap();
     assert_eq!(
         (why.reason, &*why.detail),
-        ("server_type", "a running Folia server takes no plugins")
+        (Reason::ServerType, "a running Folia server takes no plugins")
     );
 
     for (lines, reason) in [
@@ -371,7 +502,7 @@ fn some_recipes_are_never_layered() {
         (&["update/A.jar 1"], "update_folder"),
     ] {
         let why = Plugins::of(&j.recipe("", lines), &j).unwrap_err();
-        assert_eq!(why.reason, reason, "{}", why.detail);
+        assert_eq!(why.reason.as_str(), reason, "{}", why.detail);
     }
     // Where a jar goes may rule it out as well; and the recipe may say that a bake isn't needed.
     let mut r = j.recipe("", &["A 1"]);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::manifest::ImageRole;
 use crate::manifest::tests::sample;
 use std::cell::RefCell;
 

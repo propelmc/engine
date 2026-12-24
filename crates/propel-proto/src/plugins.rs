@@ -1,15 +1,16 @@
 //! `load_plugins`: plugins for a server that runs already, on a control connection of its own.
 //!
 //! 1. The host asks ([`crate::control::Op::LoadPlugins`]) with the list of files.
-//! 2. The guest checks the list and answers [`crate::control::Event::Send`], or refuses.
+//! 2. The guest answers [`crate::control::Event::Send`], or an error.
 //! 3. The host sends the files' bytes in the list's order, with nothing between or after them.
-//! 4. The guest checks every sha256, has the agent in the server's JVM load them (`guest/load`), and
-//!    replies: [`LoadPluginsResult`], or an error.
+//! 4. The guest checks every sha256 and has the agent in the server's JVM load them (`guest/load`).
+//!    If the server isn't what it was after that, and no better, the last lines that it logged since step
+//!    2 come first ([`crate::control::Event::Log`], at most [`LOG_LINES`]).
+//! 5. Its reply is a [`LoadPluginsResult`].
 //!
-//! [`ControlErrorCode::PluginsRefused`] says that the server is as it was. After any other error since
-//! step 2 it may have a part of the plugins, and is no use.
-//!
-//! [`ControlErrorCode::PluginsRefused`]: crate::control::ControlErrorCode::PluginsRefused
+//! Two things matter of a load that came to nothing, and [`NotLoaded`] says both: whether the server is
+//! still what it was, and whether it is the plugins' doing. An error reply, at whatever step, means that
+//! nothing was changed and that it isn't: no agent, no room, a damaged file.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BYTES: u64 = 128 << 20;
 /// The longest destination.
 pub const MAX_DEST: usize = 255;
+/// The most log lines that come with a load that failed.
+pub const LOG_LINES: usize = 100;
 /// Where a server's plugins and their files are, relative to its directory.
 pub const DIR: &str = "plugins/";
 
@@ -38,12 +41,34 @@ pub struct LoadedPlugin {
     pub version: String,
 }
 
+/// What became of a request whose files the server's agent had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoadPluginsResult {
+#[serde(rename_all = "snake_case")]
+pub enum LoadPluginsResult {
+    Loaded(Loaded),
+    NotLoaded(NotLoaded),
+}
+
+/// They run, and have for a tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loaded {
     /// In the order they were enabled in.
-    pub loaded: Vec<LoadedPlugin>,
+    pub plugins: Vec<LoadedPlugin>,
+    /// What may be otherwise than after a start with them, a line each: the errors they logged as they
+    /// loaded, and orders between plugins that came too late.
+    pub problems: Vec<String>,
     /// From the last byte received to the tick after the plugins were enabled.
     pub load_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotLoaded {
+    pub why: String,
+    /// The server may have a part of them, and is no use any more. Else it is as it was.
+    pub changed: bool,
+    /// The plugins' doing: such a server would do the same with the same files again. Never so when it
+    /// only took too long.
+    pub theirs: bool,
 }
 
 /// Whether `dest` is a plugin's jar rather than a file for one: Paper only looks for those directly

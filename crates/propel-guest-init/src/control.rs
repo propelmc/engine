@@ -13,7 +13,7 @@ use propel_proto::control::{
 };
 use propel_proto::guest::{FlushMechanism, GuestServer, LaunchConfig};
 use propel_proto::line::{Line, read_line};
-use propel_proto::plugins::{LoadPluginsResult, PluginFile};
+use propel_proto::plugins::{LOG_LINES, LoadPluginsResult, NotLoaded, PluginFile};
 use serde::Serialize;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -21,7 +21,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 /// `exec` captures at most this much of each stream; the rest is dropped with a marker.
@@ -174,7 +174,7 @@ pub struct Guest {
     pub shutdown: Arc<Shutdown>,
     /// The metadata service's state: `mds_set` writes it, the HTTP server reads it.
     pub mds: Arc<crate::mds::Mds>,
-    /// Held while plugins are loaded: one request at a time.
+    /// Held while plugins are loaded, until the reply is out: one request at a time.
     pub loading: Mutex<()>,
 }
 
@@ -322,6 +322,11 @@ pub fn run_captured(reaper: &'static Reaper, argv: &[String], timeout: Duration)
         stdout: captured_text(&out, REPLY_BUDGET / 2),
         stderr: captured_text(&errs, REPLY_BUDGET / 2),
     })
+}
+
+fn send(w: &mut UnixStream, frame: &str) -> io::Result<()> {
+    w.write_all(frame.as_bytes())?;
+    w.flush()
 }
 
 fn reply<T: Serialize>(id: u64, r: Result<T, Fail>) -> Reply {
@@ -748,8 +753,8 @@ impl Guest {
         }
     }
 
-    /// `load_plugins` ([`crate::load`]): `send`, the files, and the reply when the server has them.
-    /// `Err` when the host has gone.
+    /// `load_plugins` ([`crate::load`]): `send`, the files, and the reply when the server has them,
+    /// after what it logged if they failed in it. `Err` when the host has gone.
     fn load_plugins(
         &self,
         id: u64,
@@ -757,51 +762,75 @@ impl Guest {
         timeout: Duration,
         r: &mut impl Read,
         w: &mut UnixStream,
-    ) -> io::Result<Reply> {
-        let deadline = Instant::now() + timeout;
+    ) -> io::Result<()> {
         let ready = || {
             if !self.server().loads_plugins_late() {
                 let what = format!("a running {:?} server can't load plugins", self.server());
                 return Err((Code::Unsupported, what));
             }
             self.java_running()?;
-            let one = self.loading.try_lock().map_err(|_| {
-                let why = "the server is loading other plugins";
-                (Code::PluginsRefused, why.to_owned())
-            })?;
+            let one = self
+                .loading
+                .try_lock()
+                .map_err(|_| (Code::Internal, "the server is loading other plugins".to_owned()))?;
             crate::load::check(&self.paths.server_dir, files)?;
             Ok((one, crate::load::Staging::new(&self.paths.server_dir)?))
         };
-        let (_one, staging) = match ready() {
+        let (_until_answered, staging) = match ready() {
             Ok(r) => r,
-            Err(e) => return Ok(reply(id, Err::<(), _>(e))),
+            Err(e) => return send(w, &reply(id, Err::<(), _>(e)).encode()),
         };
-        let event = Event::Send {
-            log_offset: self.logs.end(),
-        };
-        w.write_all(GuestFrame::Event { id, event }.encode().as_bytes())?;
-        let received = staging.receive(r, files)?;
-        let t = Instant::now();
-        let loaded = received.and_then(|()| {
-            crate::load::load(&self.paths.load_socket, staging.dir(), deadline).map_err(|e| {
-                // A connection may break off because there is no JVM any more.
-                let broke_off = e.0 == Code::Internal;
-                match broke_off
-                    .then(|| self.java.wait_exit(Duration::from_millis(200)))
-                    .flatten()
-                {
-                    Some(code) => (Code::JavaNotRunning, format!("the server exited {code}: {}", e.1)),
-                    None => e,
-                }
+        let log_offset = self.logs.end();
+        let event = Event::Send { log_offset };
+        send(w, &GuestFrame::Event { id, event }.encode())?;
+        let result = staging.receive(r, files)?.and_then(|()| {
+            crate::load::load(&self.paths.load_socket, staging.dir(), timeout, |wait| {
+                self.java.wait_exit(wait)
             })
         });
-        Ok(reply(
-            id,
-            loaded.map(|loaded| LoadPluginsResult {
-                loaded,
-                load_ms: t.elapsed().as_millis() as u64,
-            }),
-        ))
+        drop(staging);
+        if let Ok(LoadPluginsResult::NotLoaded(NotLoaded { changed: true, .. })) = result {
+            self.send_last_words(id, log_offset, w)?;
+        }
+        send(w, &reply(id, result).encode())
+    }
+
+    /// The last of what the server logged from `since` on, as events of request `id`.
+    fn send_last_words(&self, id: u64, since: u64, w: &mut UnixStream) -> io::Result<()> {
+        /// How far back they reach: stack traces have long lines.
+        const BACK: u64 = 64 << 10;
+        if self.java.status().state == JavaState::Exited {
+            self.logs.wait_closed();
+        } else {
+            // What it has just logged may still be on its way through the pipe.
+            for _ in 0..10 {
+                if !self.logs.wait_beyond(self.logs.end(), Duration::from_millis(50)) {
+                    break;
+                }
+            }
+        }
+        let mut lines = self.logs.last(LOG_LINES, since, BACK).into_iter().peekable();
+        while let Some(l) = lines.next() {
+            let event = Event::Log {
+                offset: l.offset,
+                next: lines.peek().map_or_else(|| self.logs.end(), |n| n.offset),
+                text: l.text,
+            };
+            w.write_all(GuestFrame::Event { id, event }.encode().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Waits until a load that is under way has been answered, at most `timeout`; whether there was
+    /// one.
+    pub fn wait_loaded(&self, timeout: Duration) -> bool {
+        let until = Instant::now() + timeout;
+        let under_way = || matches!(self.loading.try_lock(), Err(TryLockError::WouldBlock));
+        let was = under_way();
+        while under_way() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        was
     }
 
     /// Serves one connection until the host closes it.
@@ -832,20 +861,22 @@ impl Guest {
                     continue;
                 }
             };
-            if let Op::LogsFollow { from } = req.op {
-                self.follow(req.id, from, &mut w)?;
-                continue;
+            match &req.op {
+                Op::LogsFollow { from } => {
+                    self.follow(req.id, *from, &mut w)?;
+                    continue;
+                }
+                Op::LoadPlugins { files, timeout_ms } => {
+                    let timeout = Duration::from_millis(*timeout_ms);
+                    self.load_plugins(req.id, files, timeout, &mut r, &mut w)?;
+                    continue;
+                }
+                _ => {}
             }
             let shutdown = matches!(req.op, Op::Shutdown { .. });
-            let reply = match &req.op {
-                Op::LoadPlugins { files, timeout_ms } => {
-                    self.load_plugins(req.id, files, Duration::from_millis(*timeout_ms), &mut r, &mut w)?
-                }
-                _ => self.answer(&req),
-            };
+            let reply = self.answer(&req);
             let ok = matches!(reply, Reply::Ok { .. });
-            w.write_all(reply.encode().as_bytes())?;
-            w.flush()?;
+            send(&mut w, &reply.encode())?;
             if shutdown && ok {
                 self.shutdown.mark_replied();
             }
@@ -937,6 +968,8 @@ mod tests {
     struct Host {
         w: UnixStream,
         r: BufReader<UnixStream>,
+        /// What came with the last reply to `load_plugins`.
+        log: Vec<String>,
         _t: std::thread::JoinHandle<io::Result<()>>,
     }
 
@@ -948,6 +981,7 @@ mod tests {
             Host {
                 r: BufReader::new(h.try_clone().unwrap()),
                 w: h,
+                log: Vec::new(),
                 _t: t,
             }
         }
@@ -1454,10 +1488,24 @@ mod tests {
                 }
             }
             self.w.write_all(bytes).unwrap();
-            match self.frame() {
-                GuestFrame::Reply(r) => r,
-                f => panic!("{f:?}"),
+            self.log.clear();
+            loop {
+                match self.frame() {
+                    GuestFrame::Reply(r) => return r,
+                    GuestFrame::Event {
+                        event: Event::Log { text, .. },
+                        ..
+                    } => self.log.push(text),
+                    f => panic!("{f:?}"),
+                }
             }
+        }
+    }
+
+    fn not_loaded(r: Reply) -> NotLoaded {
+        match r.into_result().unwrap() {
+            LoadPluginsResult::NotLoaded(n) => n,
+            l => panic!("{l:?}"),
         }
     }
 
@@ -1472,15 +1520,19 @@ mod tests {
         std::fs::create_dir(f.dir.join("server")).unwrap();
         let staging = f.dir.join("server").join(crate::load::STAGING);
         // Nobody listens in this JVM.
-        assert_eq!(code(h.load(one_plugin(b"jar", 5000), b"jar")), Code::Internal);
-        assert!(!staging.exists());
+        assert_eq!(code(h.load(one_plugin(b"jar", 5000), b"jar")), Code::Unsupported);
+        assert!(!staging.exists() && h.log.is_empty());
 
         let there = staging.clone();
+        let java = f.guest.java.clone();
         let asked = crate::testkit::load_agent(&f.guest.paths.load_socket, move |dir| {
             assert_eq!(dir, there);
             match std::fs::read(dir.join("plugins/A.jar")).unwrap().as_slice() {
                 b"good" => "loaded\tA\t1.0\nok\n".into(),
-                b"bad" => "failed\tA did not enable\n".into(),
+                b"bad" => {
+                    java.console("no database").unwrap();
+                    "failed\tA did not enable\n".into()
+                }
                 b"slow" => {
                     std::thread::sleep(Duration::from_millis(300));
                     String::new()
@@ -1488,26 +1540,28 @@ mod tests {
                 _ => "refused\tA.jar has no plugin.yml\n".into(),
             }
         });
+        f.guest.java.console("before").unwrap();
+        wait_for_line(&f.guest.logs, "> before");
         let r: LoadPluginsResult = h.load(one_plugin(b"good", 5000), b"good").into_result().unwrap();
+        let LoadPluginsResult::Loaded(l) = r else {
+            panic!("{r:?}")
+        };
         assert_eq!(
-            (r.loaded[0].name.as_str(), r.loaded[0].version.as_str()),
+            (l.plugins[0].name.as_str(), l.plugins[0].version.as_str()),
             ("A", "1.0")
         );
-        assert_eq!(
-            code(h.load(one_plugin(b"bad", 5000), b"bad")),
-            Code::PluginsFailed
-        );
-        assert_eq!(
-            code(h.load(one_plugin(b"else", 5000), b"else")),
-            Code::PluginsRefused
-        );
-        assert_eq!(code(h.load(one_plugin(b"slow", 50), b"slow")), Code::Timeout);
+        assert!(h.log.is_empty());
+        // With what the server logged since, and nothing older.
+        let n = not_loaded(h.load(one_plugin(b"bad", 5000), b"bad"));
+        assert!(n.changed && n.theirs, "{n:?}");
+        assert_eq!(h.log, ["> no database"]);
+        let n = not_loaded(h.load(one_plugin(b"else", 5000), b"else"));
+        assert!(!n.changed && n.theirs && h.log.is_empty(), "{n:?}");
+        let n = not_loaded(h.load(one_plugin(b"slow", 50), b"slow"));
+        assert!(n.changed && !n.theirs, "{n:?}");
         assert_eq!(asked.load(Ordering::SeqCst), 4);
         // Damaged on its way: the agent isn't asked, and the connection goes on.
-        assert_eq!(
-            code(h.load(one_plugin(b"good", 5000), b"goof")),
-            Code::PluginsRefused
-        );
+        assert_eq!(code(h.load(one_plugin(b"good", 5000), b"goof")), Code::Internal);
         assert_eq!(asked.load(Ordering::SeqCst), 4);
         assert!(!staging.exists());
         let _: HealthResult = h.ok(Op::Health);
@@ -1527,14 +1581,16 @@ mod tests {
             files: vec![],
             timeout_ms: 5000,
         };
-        assert_eq!(h.fail(none).code, Code::PluginsRefused);
+        assert_eq!(h.fail(none).code, Code::BadRequest);
+        assert!(!f.guest.wait_loaded(Duration::ZERO));
         {
             let _other = f.guest.loading.lock().unwrap();
             let e = h.fail(one_plugin(b"jar", 5000));
             assert_eq!(
                 (e.code, e.message.contains("other plugins")),
-                (Code::PluginsRefused, true)
+                (Code::Internal, true)
             );
+            assert!(f.guest.wait_loaded(Duration::from_millis(30)));
         }
         let stopped = fixture(true, false);
         let mut h = Host::connect(&stopped.guest);
@@ -1548,6 +1604,7 @@ mod tests {
         assert!(e.message.contains("Folia"), "{e}");
     }
 
+    /// PID 1 powers the VM off once the JVM has exited: not before the answer is out.
     #[test]
     fn load_plugins_reports_a_server_that_ended() {
         let f = fixture(true, true);
@@ -1555,12 +1612,25 @@ mod tests {
         let java = f.guest.java.clone();
         crate::testkit::load_agent(&f.guest.paths.load_socket, move |_| {
             java.console("stop").unwrap();
-            java.wait_exit(Duration::from_secs(10)).unwrap();
             "half an ans".into()
         });
+        let g = f.guest.clone();
+        let pid1 = std::thread::spawn(move || {
+            g.java.wait_exit(Duration::from_secs(10)).unwrap();
+            g.wait_loaded(Duration::from_secs(10));
+            assert!(!g.wait_loaded(Duration::ZERO), "still not answered");
+        });
         let mut h = Host::connect(&f.guest);
-        let r = h.load(one_plugin(b"jar", 5000), b"jar");
-        assert_eq!(code(r), Code::JavaNotRunning);
+        let n = not_loaded(h.load(one_plugin(b"jar", 5000), b"jar"));
+        assert_eq!(n.why, "the server exited with 3 as it loaded them");
+        assert!(n.changed && n.theirs);
+        assert_eq!(h.log, ["> stop"]);
+        pid1.join().unwrap();
+        // The next finds none.
+        assert_eq!(
+            code(h.load(one_plugin(b"jar", 5000), b"jar")),
+            Code::JavaNotRunning
+        );
     }
 
     #[test]

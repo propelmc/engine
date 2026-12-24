@@ -389,7 +389,7 @@ pub fn run() -> ! {
         mds: mds.clone(),
         loading: std::sync::Mutex::new(()),
     });
-    start_control_thread(g, gvisor);
+    start_control_thread(g.clone(), gvisor);
     // Before the JVM, so a plugin finds it at once (it answers 503 / version 0 until the host's
     // first `mds_set`). Never fatal: the server runs without it.
     let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, propel_proto::mds::PORT));
@@ -431,21 +431,21 @@ pub fn run() -> ! {
             continue;
         }
         log(&format!("the JVM exited with {}", st.exit_code.unwrap_or(-1)));
+        // The host may be waiting for a reply that this exit is about. That it was written only means
+        // that it left our socket: give the vsock device a moment to deliver it before the VM dies.
         let requested = shutdown.is_requested();
         if requested {
-            // The host is waiting for the shutdown reply. `wait_replied` only means it left
-            // our socket; give the vsock device a moment to deliver it before the VM dies.
-            shutdown.wait_replied(Duration::from_secs(5));
+            shutdown.wait_replied(REPLY_GRACE);
+        }
+        if g.wait_loaded(REPLY_GRACE) || requested {
             std::thread::sleep(Duration::from_millis(100));
-        } else if unexpected_exit(mode) {
+        }
+        if !requested && unexpected_exit(mode) {
             // Nothing serves players any more: the VM goes, so the host sees it end (`crashed`,
             // or a volume's `stopped`) instead of a `ready` instance with no server. The
             // console is what the host's crash report tails, so the server's last lines go there,
-            // once the pump has read them (it closes the store at the pipe's end, bounded).
-            let until = std::time::Instant::now() + PUMP_GRACE;
-            while !logs.is_closed() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            // once the pump has read them.
+            logs.wait_closed();
             let mut console = io::stderr();
             for line in logs.tail(EXIT_TAIL_LINES) {
                 let _ = writeln!(console, "[server] {line}");
@@ -455,11 +455,11 @@ pub fn run() -> ! {
     }
 }
 
+/// How long the VM stays up for a reply after its JVM has exited.
+const REPLY_GRACE: Duration = Duration::from_secs(5);
+
 /// How many of the server's last log lines go to the console when its JVM exits on its own.
 const EXIT_TAIL_LINES: usize = 40;
-
-/// How long an exited JVM's last output may take to reach the log store before it is tailed.
-const PUMP_GRACE: Duration = Duration::from_secs(2);
 
 /// Whether a JVM exit that the host did not ask for is a server gone wrong (a crash, an
 /// out-of-memory kill, an operator's `/stop`): every mode but a bake, whose server stops itself.

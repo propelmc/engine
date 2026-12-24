@@ -693,7 +693,7 @@ def commands(e):
 def plugins(e):
     """Plugins loaded into servers that run (late.py)."""
     for server in late.SERVERS:
-        measured.setdefault("load_plugins_ms", {})[server] = late.late(e, server, e.late_plugins)
+        measured.setdefault("load_plugins_ms", {})[server] = late.late(e, server, os.path.join(e.home, "recipes-it"), e.late_plugins)
 
 
 TESTS = [

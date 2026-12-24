@@ -5,44 +5,61 @@
 //! was never in place, and what it takes only gets another name. The agent is asked like the renew
 //! agent, by a connection to its Unix socket, with the directory's path as the one line. Its answer is
 //! [`parse`]d.
+//!
+//! A [`Fail`] here is an error reply: the server is as it was, and the plugins have nothing to do with
+//! it. Everything else is a [`LoadPluginsResult`].
 
 use propel_proto::control::ControlErrorCode as Code;
-use propel_proto::line::{Line, read_line};
-use propel_proto::plugins::{self, LoadedPlugin, PluginFile};
+use propel_proto::plugins::{self, LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, PluginFile};
 use sha2::{Digest, Sha256};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Where a request's files wait, relative to the server's directory.
 pub const STAGING: &str = ".propel/late-plugins";
-/// The longest answer read: a line per plugin, or an exception's message.
-const MAX_LINE: usize = 16 << 10;
+/// The longest answer read. The agent's are far shorter.
+const MAX_ANSWER: usize = 256 << 10;
 /// What the server keeps free for its own files when a request's are in place.
 const SPARE: u64 = 16 << 20;
+/// How long a JVM that has broken off its answer may take to exit.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// Why nothing came of a request, the server being as it was.
 type Fail = (Code, String);
-
-fn refused(why: impl Into<String>) -> Fail {
-    (Code::PluginsRefused, why.into())
-}
 
 /// Why `files` can't be taken into the server directory `server`, before any of them is sent.
 pub fn check(server: &Path, files: &[PluginFile]) -> Result<(), Fail> {
+    // The host has checked them too, and says what is wrong with them.
     if let Some(p) = plugins::request_problem(files) {
-        return Err(refused(p));
+        return Err((Code::BadRequest, p));
     }
-    let need = files.iter().map(|f| f.bytes).sum::<u64>() + SPARE;
+    let need = room(files);
     match free_bytes(server) {
-        Ok(free) if free < need => Err(refused(format!(
-            "{} MiB are free for the server's files, and these plugins need {} (vm.run_mib in the recipe)",
-            free >> 20,
-            need.div_ceil(1 << 20)
-        ))),
+        Ok(free) if free < need => Err((
+            Code::Unsupported,
+            format!(
+                "{} MiB are free for the server's files, and these plugins need {} (vm.run_mib in the recipe)",
+                free >> 20,
+                need.div_ceil(1 << 20)
+            ),
+        )),
         Ok(_) => Ok(()),
         Err(e) => Err((Code::Internal, format!("statvfs {}: {e}", server.display()))),
     }
+}
+
+/// What `files` take. A jar counts twice: Paper up to 1.21.11 writes a copy of each for its own names.
+fn room(files: &[PluginFile]) -> u64 {
+    let each = |f: &PluginFile| {
+        if plugins::is_jar(&f.dest) {
+            2 * f.bytes
+        } else {
+            f.bytes
+        }
+    };
+    files.iter().map(each).sum::<u64>() + SPARE
 }
 
 /// What root may still write to the filesystem of `dir`.
@@ -106,7 +123,7 @@ impl Staging {
 
     fn keep(&self, body: &mut impl Read, f: &PluginFile) -> io::Result<Result<(), Fail>> {
         let path = self.dir.join(&f.dest);
-        let failed = |e: io::Error| Ok(Err(refused(format!("{} can't be written: {e}", f.dest))));
+        let failed = |e: io::Error| Ok(Err((Code::Internal, format!("{} can't be written: {e}", f.dest))));
         let created = std::fs::create_dir_all(path.parent().expect("in plugins/"))
             .and_then(|()| std::fs::File::create(&path));
         let mut out = match created {
@@ -131,75 +148,122 @@ impl Staging {
         Ok(if got == f.sha256 {
             Ok(())
         } else {
-            Err(refused(format!("{} has sha256 {got}, not {}", f.dest, f.sha256)))
+            Err((
+                Code::Internal,
+                format!("{} has sha256 {got}, not {}", f.dest, f.sha256),
+            ))
         })
     }
 }
 
-/// Has the agent at `socket` load what is in `staging`, answered by `deadline`.
-pub fn load(socket: &Path, staging: &Path, deadline: Instant) -> Result<Vec<LoadedPlugin>, Fail> {
-    let gone = |e: io::Error| (Code::Internal, format!("the load agent: {e}"));
-    let mut s = UnixStream::connect(socket).map_err(|e| {
-        let why = format!("no load agent in the server ({}: {e})", socket.display());
-        (Code::Internal, why)
+/// Has the agent at `socket` load what is in `staging`, answered within `timeout`. `exit` waits as long
+/// as it is told for the JVM to end, and says with what code it did.
+pub fn load(
+    socket: &Path,
+    staging: &Path,
+    timeout: Duration,
+    exit: impl Fn(Duration) -> Option<i32>,
+) -> Result<LoadPluginsResult, Fail> {
+    let began = Instant::now();
+    let mut s = UnixStream::connect(socket).map_err(|e| match exit(Duration::ZERO) {
+        Some(code) => (Code::JavaNotRunning, format!("the JVM exited with {code}")),
+        None => {
+            let why = format!(
+                "this server has no agent that loads plugins ({}: {e})",
+                socket.display()
+            );
+            (Code::Unsupported, why)
+        }
     })?;
-    s.write_all(format!("{}\n", staging.display()).as_bytes())
-        .map_err(gone)?;
-    let mut lines = Vec::new();
-    let mut r = BufReader::new(s);
+    // From here on the agent may have begun.
+    let answer = s
+        .write_all(format!("{}\n", staging.display()).as_bytes())
+        .and_then(|()| read_answer(&mut s, began + timeout));
+    let not_loaded = |theirs, why: String| {
+        Ok(LoadPluginsResult::NotLoaded(NotLoaded {
+            why,
+            changed: true,
+            theirs,
+        }))
+    };
+    match answer {
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => not_loaded(
+            false,
+            format!("the server wasn't done with them after {timeout:?}"),
+        ),
+        Ok(text) if text.ends_with('\n') => parse(&text, began),
+        // It broke off, or never got to a word.
+        _ => match exit(EXIT_GRACE) {
+            Some(code) => not_loaded(true, format!("the server exited with {code} as it loaded them")),
+            None => not_loaded(false, "the load agent broke off its answer".into()),
+        },
+    }
+}
+
+/// All that the agent says until it closes `s`.
+fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
+    let mut said = Vec::new();
+    let mut buf = [0; 4096];
     loop {
         // Of at least a moment: a timeout of 0 would be none.
         let left = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
         // Best effort: macOS refuses one where the peer has gone, which the read then tells.
-        let _ = r.get_ref().set_read_timeout(Some(left));
-        let mut line = Vec::new();
-        match read_line(&mut r, MAX_LINE, &mut line) {
-            Ok(Line::Complete) => lines.push(String::from_utf8_lossy(&line).trim_end().to_owned()),
-            Ok(Line::Eof) => return parse(&lines),
-            Ok(Line::TooLong) => {
-                return Err((
-                    Code::Internal,
-                    format!("the load agent answered over {MAX_LINE} bytes"),
-                ));
+        let _ = s.set_read_timeout(Some(left));
+        match s.read(&mut buf) {
+            Ok(0) => return Ok(String::from_utf8_lossy(&said).into_owned()),
+            Ok(n) if said.len() + n > MAX_ANSWER => {
+                return Err(io::Error::other(format!("over {MAX_ANSWER} bytes")));
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                return Err((Code::Timeout, "the server isn't done with the plugins".into()));
-            }
-            Err(e) => return Err(gone(e)),
+            Ok(n) => said.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
 }
 
-/// The agent's answer: `loaded<TAB>name<TAB>version` for each plugin and then `ok`, or alone
-/// `refused<TAB>why` (nothing was in place yet) or `failed<TAB>why`.
-fn parse(lines: &[String]) -> Result<Vec<LoadedPlugin>, Fail> {
-    let strange = || (Code::Internal, format!("the load agent answered {lines:?}"));
-    let (last, plugins) = lines.split_last().ok_or_else(|| {
-        // The JVM ended, or its answer would be there.
-        (
-            Code::JavaNotRunning,
-            "the server ended as it loaded the plugins".to_owned(),
-        )
-    })?;
-    if let Some(why) = last.strip_prefix("refused\t") {
-        return Err(refused(why));
-    }
-    if let Some(why) = last.strip_prefix("failed\t") {
-        return Err((Code::PluginsFailed, why.to_owned()));
-    }
-    let loaded = |l: &String| {
-        let (name, version) = l.strip_prefix("loaded\t")?.split_once('\t')?;
-        Some(LoadedPlugin {
-            name: name.into(),
-            version: version.into(),
-        })
+/// The agent's answer, of lines that begin with a word and a tab. When the plugins run: `loaded`, name
+/// and version of each, `problem` and what it is, and at last `ok`. Else one line:
+///
+/// | word | the server | the plugins' doing |
+/// |---|---|---|
+/// | `unable` | as it was | no |
+/// | `refused` | as it was | yes |
+/// | `failed` | changed | yes |
+/// | `broken` | changed | no |
+fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
+    let not_loaded = |changed, theirs, why: &str| {
+        Ok(LoadPluginsResult::NotLoaded(NotLoaded {
+            why: why.into(),
+            changed,
+            theirs,
+        }))
     };
-    match plugins.iter().map(loaded).collect::<Option<Vec<_>>>() {
-        Some(p) if last == "ok" && !p.is_empty() => Ok(p),
-        _ => Err(strange()),
+    let mut all = Loaded {
+        plugins: Vec::new(),
+        problems: Vec::new(),
+        load_ms: began.elapsed().as_millis() as u64,
+    };
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        match line.split_once('\t') {
+            Some(("unable", why)) => return Err((Code::Unsupported, why.into())),
+            Some(("refused", why)) => return not_loaded(false, true, why),
+            Some(("failed", why)) => return not_loaded(true, true, why),
+            Some(("broken", why)) => return not_loaded(true, false, why),
+            Some(("problem", what)) => all.problems.push(what.into()),
+            Some(("loaded", plugin)) if let Some((name, version)) = plugin.split_once('\t') => {
+                all.plugins.push(LoadedPlugin {
+                    name: name.into(),
+                    version: version.into(),
+                });
+            }
+            None if line == "ok" && lines.next().is_none() => return Ok(LoadPluginsResult::Loaded(all)),
+            _ => break,
+        }
     }
+    not_loaded(true, false, &format!("the load agent answered {text:?}"))
 }
 
 #[cfg(test)]
@@ -215,8 +279,18 @@ mod tests {
         }
     }
 
-    fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(10)
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn runs_on(_: Duration) -> Option<i32> {
+        None
+    }
+
+    fn not_loaded(why: &str, changed: bool, theirs: bool) -> LoadPluginsResult {
+        LoadPluginsResult::NotLoaded(NotLoaded {
+            why: why.into(),
+            changed,
+            theirs,
+        })
     }
 
     #[test]
@@ -225,8 +299,22 @@ mod tests {
         let jar = file("plugins/A.jar", b"a");
         assert_eq!(check(d.path(), std::slice::from_ref(&jar)), Ok(()));
         let (code, why) = check(d.path(), &[jar.clone(), file("ops.json", b"")]).unwrap_err();
-        assert_eq!(code, Code::PluginsRefused);
+        assert_eq!(code, Code::BadRequest);
         assert!(why.contains("isn't in plugins/"), "{why}");
+        // Room for a jar and the copy of it that a server may make.
+        assert_eq!(
+            room(&[jar.clone(), file("plugins/A/x.yml", b"xyz")]),
+            2 + 3 + SPARE
+        );
+        let huge = PluginFile {
+            bytes: plugins::MAX_BYTES,
+            ..jar.clone()
+        };
+        let free = free_bytes(d.path()).unwrap();
+        match check(d.path(), &[huge]) {
+            Ok(()) => assert!(free >= 2 * plugins::MAX_BYTES + SPARE),
+            Err((code, why)) => assert_eq!((code, why.contains("vm.run_mib")), (Code::Unsupported, true)),
+        }
         let (code, why) = check(&d.path().join("gone"), &[jar]).unwrap_err();
         assert_eq!(code, Code::Internal);
         assert!(why.starts_with("statvfs "), "{why}");
@@ -259,12 +347,12 @@ mod tests {
         }
         assert!(!dir.exists(), "gone with the request");
 
-        // One changed byte: refused, and all of it is read.
+        // One changed byte: not taken, and all of it is read.
         sent[3] = 8;
         let s = Staging::new(d.path()).unwrap();
         let mut r = &sent[..];
         let (code, why) = s.receive(&mut r, &files).unwrap().unwrap_err();
-        assert_eq!(code, Code::PluginsRefused);
+        assert_eq!(code, Code::Internal);
         assert!(why.starts_with("plugins/A.jar has sha256 "), "{why}");
         assert_eq!(r, b"{\"id\":2}");
         // The host went away halfway.
@@ -292,36 +380,42 @@ mod tests {
 
     #[test]
     fn reads_the_agents_answers() {
-        let lines = |t: &str| t.lines().map(str::to_owned).collect::<Vec<_>>();
+        let parse = |t: &str| parse(t, Instant::now());
         // As the agent writes them (`guest/load/check` matches the same lines).
-        let p = parse(&lines(
-            "loaded\tLuckPerms\t5.5.71\nloaded\tMy_Plugin\t1.0 \"b\"\nok\n",
-        ))
-        .unwrap();
-        assert_eq!(p[0].name, "LuckPerms");
+        let all = parse(
+            "loaded\tLuckPerms\t5.5.71\nloaded\tMy_Plugin\t1.0 \"b\"\nproblem\t[LuckPerms] no database\nok\n",
+        );
+        let Ok(LoadPluginsResult::Loaded(l)) = all else {
+            panic!("{all:?}")
+        };
+        assert_eq!(l.plugins[0].name, "LuckPerms");
         assert_eq!(
-            (p[1].name.as_str(), p[1].version.as_str()),
+            (l.plugins[1].name.as_str(), l.plugins[1].version.as_str()),
             ("My_Plugin", "1.0 \"b\"")
         );
-        assert_eq!(
-            parse(&lines("refused\tA.jar needs B")).unwrap_err(),
-            (Code::PluginsRefused, "A.jar needs B".into())
-        );
-        assert_eq!(
-            parse(&lines("failed\tA did not enable")).unwrap_err(),
-            (Code::PluginsFailed, "A did not enable".into())
-        );
-        assert_eq!(parse(&[]).unwrap_err().0, Code::JavaNotRunning);
-        for bad in [
-            "ok",
-            "loaded\tA\t1",
-            "loaded\tA\nok",
-            "what\nok",
-            "loaded\tA\t1\nfine",
+        assert_eq!(l.problems, ["[LuckPerms] no database"]);
+
+        let unable = parse("unable\tthis server takes no plugins\n").unwrap_err();
+        assert_eq!(unable, (Code::Unsupported, "this server takes no plugins".into()));
+        for (word, changed, theirs) in [
+            ("refused", false, true),
+            ("failed", true, true),
+            ("broken", true, false),
         ] {
-            let (code, why) = parse(&lines(bad)).unwrap_err();
-            assert_eq!(code, Code::Internal, "{bad}");
-            assert!(why.starts_with("the load agent answered "), "{why}");
+            let got = parse(&format!("{word}\tA needs B\n")).unwrap();
+            assert_eq!(got, not_loaded("A needs B", changed, theirs));
+        }
+        for bad in [
+            "\n",
+            "loaded\tA\t1\n",
+            "loaded\tA\nok\n",
+            "what\nok\n",
+            "loaded\tA\t1\nfine\n",
+            "loaded\tA\t1\nok\nok\n",
+        ] {
+            let got = parse(bad).unwrap();
+            let why = format!("the load agent answered {bad:?}");
+            assert_eq!(got, not_loaded(&why, true, false));
         }
     }
 
@@ -330,34 +424,46 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let socket = d.path().join("load.sock");
         let staging = Path::new("/srv/server/.propel/late-plugins");
-        let (code, why) = load(&socket, staging, soon()).unwrap_err();
-        assert_eq!(code, Code::Internal);
-        assert!(why.starts_with("no load agent in the server"), "{why}");
+        // Nobody listens: the server is as it was, unless there is none any more.
+        let (code, why) = load(&socket, staging, TIMEOUT, runs_on).unwrap_err();
+        assert_eq!(code, Code::Unsupported);
+        assert!(why.starts_with("this server has no agent"), "{why}");
+        let (code, why) = load(&socket, staging, TIMEOUT, |_| Some(3)).unwrap_err();
+        assert_eq!(
+            (code, why.as_str()),
+            (Code::JavaNotRunning, "the JVM exited with 3")
+        );
 
         let asked = load_agent(&socket, |dir| {
             assert_eq!(dir, Path::new("/srv/server/.propel/late-plugins"));
             "loaded\tA\t1\nok\n".into()
         });
-        let p = load(&socket, staging, soon()).unwrap();
-        assert_eq!(p.len(), 1);
+        let l = load(&socket, staging, TIMEOUT, runs_on).unwrap();
+        assert!(matches!(l, LoadPluginsResult::Loaded(l) if l.plugins.len() == 1));
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        let at = |name: &str, answer: String| {
+        // One that breaks off has changed who knows what. If the JVM ended, that was the plugins.
+        let at = |name: &str, answer: String, exit: Option<i32>| {
             let socket = d.path().join(name);
             load_agent(&socket, move |_| answer.clone());
-            load(&socket, staging, soon()).unwrap_err()
+            load(&socket, staging, TIMEOUT, |_| exit).unwrap()
         };
-        assert_eq!(at("silent", String::new()).0, Code::JavaNotRunning);
-        assert!(
-            at("long", "x".repeat(MAX_LINE + 1))
-                .1
-                .contains("over 16384 bytes")
+        let broke_off = not_loaded("the load agent broke off its answer", true, false);
+        assert_eq!(at("silent", String::new(), None), broke_off);
+        assert_eq!(at("half", "loaded\tA".into(), None), broke_off);
+        assert_eq!(at("long", "x\n".repeat(MAX_ANSWER), None), broke_off);
+        assert_eq!(
+            at("exit", "loaded\tA".into(), Some(1)),
+            not_loaded("the server exited with 1 as it loaded them", true, true)
         );
 
         // Never accepted, so never answered.
         let wedged = d.path().join("wedged");
         let _l = std::os::unix::net::UnixListener::bind(&wedged).unwrap();
-        let t = Instant::now() + Duration::from_millis(50);
-        assert_eq!(load(&wedged, staging, t).unwrap_err().0, Code::Timeout);
+        let late = load(&wedged, staging, Duration::from_millis(50), runs_on).unwrap();
+        assert_eq!(
+            late,
+            not_loaded("the server wasn't done with them after 50ms", true, false)
+        );
     }
 }

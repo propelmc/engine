@@ -9,10 +9,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Callable;
 import java.util.logging.Level;
-import java.util.logging.Logger;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.command.Command;
@@ -39,61 +38,115 @@ import org.bukkit.plugin.RegisteredListener;
  *
  * <p>{@code README.md} says what stays different.
  */
-final class LateStart implements Callable<List<Plugin>> {
+final class LateStart {
     private final Internals paper;
     private final Staged request;
+    private final Errors errors;
     private final Server server;
     private final PluginManager manager;
     private final CommandMap commands;
     private final HelpMap help;
     /** The plugins from before. */
     private final Set<Plugin> earlier;
+    /** Those of them that ran. */
+    private final List<Plugin> running;
+    /** The request's plugins, in the order they were enabled in. */
+    private final List<Plugin> loaded = new ArrayList<>();
 
-    LateStart(Internals paper, Staged request) {
+    LateStart(Internals paper, Staged request, Errors errors) {
         this.paper = paper;
         this.request = request;
+        this.errors = errors;
         server = paper.bukkit;
         manager = server.getPluginManager();
         commands = server.getCommandMap();
         help = server.getHelpMap();
         earlier = new HashSet<>(List.of(manager.getPlugins()));
+        running = earlier.stream().filter(Plugin::isEnabled).toList();
     }
 
-    /** The request's plugins, enabled, in the order that happened in. */
-    @Override
-    public List<Plugin> call() throws Exception {
+    void run() throws Exception {
         String names = request.jars.stream().map(j -> j.yml.getFullName()).collect(Collectors.joining(", "));
-        Logger.getLogger("propel-load").info("Loading into the running server: " + names);
+        Loading.LOG.info("Loading into the running server: " + names);
         paper.watchdog(false);
-        try (Errors errors = Errors.listen()) {
+        errors.loadedBy(Thread.currentThread());
+        try {
             Map<String, HelpTopic> topics = clearHelp();
-            unregisterLateCommands();
+            Map<String, Command> aliases = unregisterLateCommands();
+            List<World> worlds = List.copyOf(server.getWorlds());
 
             List<PluginDescriptionFile> expected = request.expected();
-            load(expected, errors);
-            enable(PluginLoadOrder.STARTUP, errors);
-            worldsAreThere();
-            enable(PluginLoadOrder.POSTWORLD, errors);
+            load(expected);
+            enable(PluginLoadOrder.STARTUP);
+            worldsAreThere(worlds);
+            enable(PluginLoadOrder.POSTWORLD);
 
             paper.setFallbackCommands(commands);
+            if (paper.aliasesComeFirst) registerAliases(aliases);
             try {
                 paper.collectCommands(late()::contains);
             } catch (Exception e) {
+                // A start ends with it, and has it in the log.
+                Loading.LOG.log(Level.SEVERE, e.getMessage(), e);
                 throw new Failure(e.getMessage() + ": " + root(e));
             }
-            paper.registerServerAliases(commands);
+            if (!paper.aliasesComeFirst) registerAliases(aliases);
             fillHelp(topics);
             tell(new ServerLoadEvent(ServerLoadEvent.LoadType.STARTUP), late());
+            Event last = paper.newRegionsInitEvent();
+            if (last != null) tell(last, late());
             paper.syncCommands();
 
-            List<Plugin> loaded = new ArrayList<>();
             for (Plugin p : late()) {
                 if (expected.stream().anyMatch(yml -> yml.getName().equals(p.getName()))) loaded.add(p);
             }
-            return loaded;
         } finally {
+            errors.loadedBy(null);
             paper.watchdog(true);
         }
+    }
+
+    /** That all still run a tick later, and so do those from before. */
+    void check() throws Failure {
+        for (Plugin p : loaded) {
+            if (!p.isEnabled()) {
+                throw new Failure(p.getName() + " was disabled within a tick" + errors.about(p.getDescription(), null));
+            }
+        }
+        for (Plugin p : running) {
+            if (!p.isEnabled()) throw new Failure(p.getName() + ", which ran before, was disabled");
+        }
+    }
+
+    List<Plugin> loaded() {
+        return loaded;
+    }
+
+    /**
+     * What may be otherwise than after a start: orders that came too late, as the one of the two runs
+     * already, and the errors that the plugins logged.
+     */
+    List<String> problems() {
+        List<String> problems = new ArrayList<>();
+        for (Plugin e : earlier) {
+            PluginDescriptionFile old = e.getDescription();
+            for (Plugin p : late()) {
+                PluginDescriptionFile yml = p.getDescription();
+                if (names(yml.getLoadBefore(), old) || names(old.getSoftDepend(), yml)) {
+                    String order = yml.getName() + " comes before " + old.getName();
+                    problems.add("at a start " + order + ", which runs already");
+                }
+            }
+        }
+        problems.addAll(errors.of(late().stream().map(Plugin::getDescription).toList()));
+        return problems;
+    }
+
+    /** Whether one of {@code names} is the plugin {@code yml}, or what it provides. */
+    private static boolean names(List<String> names, PluginDescriptionFile yml) {
+        return Stream.concat(Stream.of(yml.getName()), yml.getProvides().stream())
+                .map(Staged::key)
+                .anyMatch(key -> names.stream().map(Staged::key).anyMatch(key::equals));
     }
 
     /** The plugins that weren't there before: the request's, and what these have loaded themselves. */
@@ -101,13 +154,13 @@ final class LateStart implements Callable<List<Plugin>> {
         return Arrays.stream(manager.getPlugins()).filter(p -> !earlier.contains(p)).toList();
     }
 
-    private void load(List<PluginDescriptionFile> expected, Errors errors) throws Failure {
+    private void load(List<PluginDescriptionFile> expected) throws Failure {
         paper.load(request.jars.stream().map(j -> j.file().toFile()).toArray(File[]::new));
         for (PluginJar jar : request.jars) {
             String name = jar.yml.getName();
             boolean isThere = late().stream().anyMatch(p -> p.getName().equals(name));
             if (expected.contains(jar.yml) && !isThere) {
-                throw new Failure(name + " didn't load" + errors.about(jar.fileName(), name));
+                throw new Failure(name + " didn't load" + errors.about(jar.yml, jar.fileName()));
             }
         }
         // Paper goes on to enable such a plugin. Whoever sees it do that should see it at a start.
@@ -115,21 +168,27 @@ final class LateStart implements Callable<List<Plugin>> {
         if (onLoad != null) throw new Failure(onLoad);
     }
 
-    private void enable(PluginLoadOrder when, Errors errors) throws Exception {
+    private void enable(PluginLoadOrder when) throws Exception {
         for (Plugin p : late()) {
             if (p.isEnabled() || p.getDescription().getLoad() != when) continue;
             paper.enable(p);
-            if (!p.isEnabled()) throw new Failure(p.getName() + " didn't enable" + errors.about(p.getName()));
+            if (!p.isEnabled()) {
+                throw new Failure(p.getName() + " didn't enable" + errors.about(p.getDescription(), null));
+            }
         }
     }
 
-    /** The worlds come after the plugins that load at {@code STARTUP}, which may wait for them. */
-    private void worldsAreThere() {
+    /**
+     * The {@code worlds} come after the plugins that load at {@code STARTUP}, which may wait for them. No
+     * plugin can make another before they are there.
+     */
+    private void worldsAreThere(List<World> worlds) throws Failure {
+        if (server.getWorlds().size() > worlds.size()) {
+            throw new Failure("one of the plugins made a world before those of a starting server are there");
+        }
         List<Plugin> waiting = late().stream()
                 .filter(p -> p.getDescription().getLoad() == PluginLoadOrder.STARTUP)
                 .toList();
-        if (waiting.isEmpty()) return;
-        List<World> worlds = List.copyOf(server.getWorlds());
         for (World w : worlds) tell(new WorldInitEvent(w), waiting);
         for (World w : worlds) tell(new WorldLoadEvent(w), waiting);
     }
@@ -142,8 +201,8 @@ final class LateStart implements Callable<List<Plugin>> {
             try {
                 listener.callEvent(event);
             } catch (Throwable e) {
-                String what = "Could not pass event " + event.getEventName() + " to " + p.getDescription().getFullName();
-                server.getLogger().log(Level.SEVERE, what, e);
+                String whom = p.getDescription().getFullName();
+                server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + whom, e);
             }
         }
     }
@@ -151,16 +210,40 @@ final class LateStart implements Callable<List<Plugin>> {
     /**
      * Unregisters what a start registers after the plugins' commands: Bukkit's {@code /help}, before
      * which a plugin's own has to come, and the aliases of {@code commands.yml}, which take the place of
-     * a plugin's command.
+     * a plugin's command. Returns the aliases there were.
      */
-    private void unregisterLateCommands() {
+    private Map<String, Command> unregisterLateCommands() {
         Map<String, Command> known = commands.getKnownCommands();
+        Map<String, Command> aliases = new LinkedHashMap<>();
         for (String alias : server.getCommandAliases().keySet()) {
             String name = alias.toLowerCase(Locale.ROOT);
-            if (known.get(name) instanceof FormattedCommandAlias) known.remove(name);
+            if (known.get(name) instanceof FormattedCommandAlias a) {
+                known.remove(name);
+                aliases.put(name, a);
+            }
         }
         for (String name : List.of("help", "?", "bukkit:help", "bukkit:?")) {
             if (known.get(name) instanceof HelpCommand) known.remove(name);
+        }
+        return aliases;
+    }
+
+    /**
+     * Registers the aliases of {@code commands.yml}. One is for commands that are there, and that may be
+     * another alias, or a command of the server's that such a one has taken the place of. So those from
+     * {@code before} are put back first.
+     */
+    private void registerAliases(Map<String, Command> before) throws Exception {
+        Map<String, Command> known = commands.getKnownCommands();
+        // Not `putIfAbsent`: Paper's map is a HashMap that stays empty, and passes on only the plain calls.
+        for (Map.Entry<String, Command> alias : before.entrySet()) {
+            if (known.get(alias.getKey()) == null) known.put(alias.getKey(), alias.getValue());
+        }
+        paper.registerServerAliases(commands);
+        for (String name : before.keySet()) {
+            if (!(known.get(name) instanceof FormattedCommandAlias)) {
+                throw new Failure("the alias /" + name + " of commands.yml is gone");
+            }
         }
     }
 

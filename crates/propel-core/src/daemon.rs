@@ -40,7 +40,8 @@ use std::sync::atomic::AtomicBool;
 /// `Health.features` for a daemon on `backend`, sorted: everything this build offers there
 /// ([`propel_proto::api::features`]). What only Firecracker offers is exactly what the
 /// supervisor refuses on gVisor (`env_unsupported`): checkpoints (`snap`), `--clock-offset`,
-/// `--clock-from snapshot`, remote tiers, and volumes with hibernate, wake and wake-on-join.
+/// `--clock-from snapshot`, plugins for a running server, remote tiers, and volumes with hibernate,
+/// wake and wake-on-join.
 pub fn features(backend: propel_proto::api::BackendId) -> Vec<String> {
     propel_proto::api::features::for_backend(backend)
 }

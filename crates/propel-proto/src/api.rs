@@ -1158,6 +1158,8 @@ pub struct MetadataVersion {
 /// Default `timeout_ms` of a request for plugins: some do much as they are enabled, LuckPerms downloads
 /// its libraries.
 pub const DEFAULT_LOAD_PLUGINS_TIMEOUT_MS: u64 = 60_000;
+/// The longest such `timeout_ms`.
+pub const MAX_LOAD_PLUGINS_TIMEOUT_MS: u64 = 600_000;
 
 fn sixty_s() -> u64 {
     DEFAULT_LOAD_PLUGINS_TIMEOUT_MS
@@ -1172,7 +1174,8 @@ pub struct LoadPluginsRequest {
     /// What the plugins find in `plugins/` as they load, their configuration above all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<PluginData>,
-    /// Bounds all of it.
+    /// How long the server may take with them, once it has the files: at least 1, at most
+    /// [`MAX_LOAD_PLUGINS_TIMEOUT_MS`].
     #[serde(default = "sixty_s")]
     pub timeout_ms: u64,
 }
@@ -1202,6 +1205,8 @@ pub struct PluginData {
 pub struct LoadPluginsResponse {
     /// In the order they were enabled in.
     pub loaded: Vec<crate::plugins::LoadedPlugin>,
+    /// What may be otherwise than after a start with them ([`crate::plugins::Loaded::problems`]).
+    pub problems: Vec<String>,
     /// How long the server took, without the files' way into the guest.
     pub duration_ms: u64,
 }
@@ -2463,7 +2468,7 @@ mod tests {
             assert!(serde_json::from_value::<LoadPluginsRequest>(bad).is_err());
         }
         let _: LoadPluginsResponse =
-            rt(json!({"loaded": [{"name": "Foo", "version": "1.2"}], "duration_ms": 840}));
+            rt(json!({"loaded": [{"name": "Foo", "version": "1.2"}], "problems": ["x"], "duration_ms": 840}));
     }
 
     #[test]

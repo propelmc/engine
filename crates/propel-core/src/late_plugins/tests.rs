@@ -8,6 +8,8 @@ use propel_proto::vsock::{encode_connect_reply, read_handshake_line};
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -22,16 +24,24 @@ fn vm() -> FakeVm {
     vm
 }
 
-/// `body` on the host's disk, bound for `dest`.
+/// `body`, bound for `dest`. Its file is gone already, as after a prune.
 fn file(dir: &Path, dest: &str, body: &[u8]) -> PluginFile {
     let sha256 = Sha256Hex::of(body);
     let path = dir.join(sha256.to_string());
     std::fs::write(&path, body).unwrap();
+    let file = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     PluginFile {
         dest: dest.into(),
         sha256,
-        path,
+        file,
+        bytes: body.len() as u64,
     }
+}
+
+/// What [`LoadError`] says of a load, and the API's code for it.
+fn facts(e: &LoadError) -> (bool, bool, ErrorCode) {
+    (e.changed, e.theirs, e.error.code())
 }
 
 #[test]
@@ -48,7 +58,7 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             b"x: 1\n"
         );
         assert_eq!(std::fs::read(dir.join("plugins/A/empty")).unwrap(), b"");
-        "loaded\tA\t1.0\nok\n".into()
+        "loaded\tA\t1.0\nproblem\t[A] no database\nok\n".into()
     });
     let files = [
         file(d.path(), "plugins/A.jar", &jar),
@@ -64,48 +74,57 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             version: "1.0".into()
         }]
     );
+    assert_eq!(l.problems, ["[A] no database"]);
     assert_eq!(l.log_offset, before);
 }
 
 #[test]
-fn a_refusal_leaves_the_server_as_it_was() {
+fn a_refusal_is_the_plugins_doing_and_leaves_the_server_as_it_was() {
     let vm = vm();
     let d = tempfile::tempdir().unwrap();
     let jar = file(d.path(), "plugins/A.jar", b"jar");
     load_agent(&vm.guest.paths.load_socket, |_| {
         "refused\tA needs B, which isn't there\n".into()
     });
-    let e = load(&vm.uds, std::slice::from_ref(&jar), TIMEOUT, go_on).unwrap_err();
-    assert_eq!(e, LoadError::Refused("A needs B, which isn't there".into()));
-    assert!(e.is_the_plugins() && !e.changed_the_server());
-    let e = PropelError::from(e);
-    assert_eq!(e.code(), ErrorCode::InvalidArgument);
-
-    // By the guest, which has another server at the time, and by the host alone.
-    let one = vm.guest.loading.lock().unwrap();
-    let e = load(&vm.uds, std::slice::from_ref(&jar), TIMEOUT, go_on).unwrap_err();
-    assert!(
-        matches!(&e, LoadError::Refused(why) if why.contains("other plugins")),
-        "{e:?}"
-    );
-    drop(one);
+    let e = load(&vm.uds, &[jar], TIMEOUT, go_on).unwrap_err();
+    assert_eq!(facts(&e), (false, true, ErrorCode::InvalidArgument));
+    assert!(e.error.to_string().contains("A needs B, which isn't there"));
+    // By the host alone.
     let yml = file(d.path(), "plugins/A/config.yml", b"");
     let e = load(Path::new("/nonexistent"), &[yml], TIMEOUT, go_on).unwrap_err();
-    assert!(
-        matches!(&e, LoadError::Refused(why) if why.contains("no plugin")),
-        "{e:?}"
-    );
+    assert_eq!(facts(&e), (false, true, ErrorCode::InvalidArgument));
+    assert!(e.error.to_string().contains("no plugin"));
+}
 
-    // A blob that isn't what its name says.
-    let damaged = PluginFile {
-        sha256: Sha256Hex::of(b"other"),
-        ..jar
-    };
-    let e = load(&vm.uds, &[damaged], TIMEOUT, go_on).unwrap_err();
-    assert!(
-        matches!(&e, LoadError::Refused(why) if why.contains("has sha256")),
-        "{e:?}"
-    );
+#[test]
+fn what_changes_nothing_and_isnt_the_plugins_doing() {
+    let vm = vm();
+    let d = tempfile::tempdir().unwrap();
+    let mut jar = [file(d.path(), "plugins/A.jar", b"jar")];
+    let run = |jar: &[PluginFile]| load(&vm.uds, jar, TIMEOUT, go_on).unwrap_err();
+    // A server without the agent.
+    let e = run(&jar);
+    assert_eq!(facts(&e), (false, false, ErrorCode::EnvUnsupported));
+    assert!(e.error.to_string().contains("no agent"), "{e:?}");
+    load_agent(&vm.guest.paths.load_socket, |_| "unable\tstill starting\n".into());
+    assert_eq!(facts(&run(&jar)), (false, false, ErrorCode::EnvUnsupported));
+    // One that loads others at the time.
+    let one = vm.guest.loading.lock().unwrap();
+    let e = run(&jar);
+    assert_eq!(facts(&e), (false, false, ErrorCode::Internal));
+    assert!(e.error.to_string().contains("other plugins"), "{e:?}");
+    drop(one);
+    // A blob that isn't what its name says, or shorter than it was.
+    let right = std::mem::replace(&mut jar[0].sha256, Sha256Hex::of(b"other"));
+    let e = run(&jar);
+    assert_eq!(facts(&e), (false, false, ErrorCode::Internal));
+    assert!(e.error.to_string().contains("has sha256"), "{e:?}");
+    (jar[0].sha256, jar[0].bytes) = (right, 9);
+    assert_eq!(facts(&run(&jar)), (false, false, ErrorCode::Internal));
+    // Nobody at all.
+    jar[0].bytes = 3;
+    let e = load(&d.path().join("v.sock"), &jar, TIMEOUT, go_on).unwrap_err();
+    assert_eq!(facts(&e), (false, false, ErrorCode::Timeout));
 }
 
 #[test]
@@ -116,27 +135,25 @@ fn a_failure_carries_what_the_server_logged() {
     let java = vm.guest.java.clone();
     let logs = vm.guest.logs.clone();
     load_agent(&vm.guest.paths.load_socket, move |_| {
-        for i in 0..LOG_TAIL {
+        for i in 0..LOG_LINES {
             java.console(&format!("line {i}")).unwrap();
         }
         propel_guest_init::testkit::wait_for_line(&logs, "> line 99");
         "failed\tA did not enable: java.lang.IllegalStateException: x\n".into()
     });
     let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
-    assert!(e.is_the_plugins() && e.changed_the_server());
-    let LoadError::Failed { message, log_tail } = &e else {
+    assert_eq!(facts(&e), (true, true, ErrorCode::PluginLoadFailed));
+    let PropelError::PluginLoadFailed { message, log_tail } = &e.error else {
         panic!("{e:?}")
     };
     assert_eq!(message, "A did not enable: java.lang.IllegalStateException: x");
-    assert_eq!(log_tail.len(), LOG_TAIL);
+    assert_eq!(log_tail.len(), LOG_LINES);
     assert!(log_tail.iter().any(|l| l.contains("> line 99")), "{log_tail:?}");
-    let e = PropelError::from(e);
-    assert_eq!(e.code(), ErrorCode::PluginLoadFailed);
-    assert!(e.details().unwrap()["log_tail"][0].is_string());
+    assert!(e.error.details().unwrap()["log_tail"][0].is_string());
 }
 
 #[test]
-fn a_server_that_hangs_or_ends_failed_too() {
+fn a_server_that_hangs_or_ends_is_changed() {
     let vm = vm();
     let d = tempfile::tempdir().unwrap();
     let jar = [file(d.path(), "plugins/A.jar", b"jar")];
@@ -151,20 +168,16 @@ fn a_server_that_hangs_or_ends_failed_too() {
         }
         String::new()
     });
+    // Too slow is not for good.
     let e = load(&vm.uds, &jar, Duration::from_millis(300), go_on).unwrap_err();
-    assert!(
-        matches!(&e, LoadError::Failed { message, .. } if message.contains("after 300 ms")),
-        "{e:?}"
-    );
+    assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed));
+    assert!(e.error.to_string().contains("after 300ms"), "{e:?}");
     let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
-    assert!(
-        matches!(&e, LoadError::Failed { message, .. } if message.contains("crashed")),
-        "{e:?}"
-    );
-    // Nothing runs any more: that isn't the plugins' doing.
+    assert_eq!(facts(&e), (true, true, ErrorCode::PluginLoadFailed));
+    assert!(e.error.to_string().contains("exited with 0"), "{e:?}");
+    // Nothing runs any more: there is nothing to change.
     let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
-    assert!(!e.is_the_plugins() && !e.changed_the_server(), "{e:?}");
-    assert_eq!(PropelError::from(e).code(), ErrorCode::GuestCrashed);
+    assert_eq!(facts(&e), (false, false, ErrorCode::GuestCrashed));
 }
 
 #[test]
@@ -172,53 +185,38 @@ fn an_abort_ends_the_wait() {
     let vm = vm();
     let d = tempfile::tempdir().unwrap();
     let jar = [file(d.path(), "plugins/A.jar", b"jar")];
-    let stop = || Err(PropelError::Internal("cancelled".into()));
+    let cancelled = || PropelError::Internal("cancelled".into());
     // Before there is a guest to ask.
-    let e = load(&d.path().join("v.sock"), &jar, TIMEOUT, stop).unwrap_err();
-    assert!(!e.is_the_plugins() && !e.changed_the_server());
+    let e = load(&d.path().join("v.sock"), &jar, TIMEOUT, || Err(cancelled())).unwrap_err();
+    assert_eq!((e.error, e.changed, e.theirs), (cancelled(), false, false));
 
     // While the server loads them.
-    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (end, ended) = std::sync::mpsc::channel::<()>();
+    let loading = stop.clone();
     load_agent(&vm.guest.paths.load_socket, move |_| {
-        tx.send(()).unwrap();
+        loading.store(true, SeqCst);
         let _ = ended.recv();
         String::new()
     });
     let t = Instant::now();
-    let abort = || match rx.try_recv() {
-        Ok(()) => stop(),
-        Err(_) => Ok(()),
+    let abort = || match stop.load(SeqCst) {
+        true => Err(cancelled()),
+        false => Ok(()),
     };
     let e = load(&vm.uds, &jar, TIMEOUT, abort).unwrap_err();
     assert!(t.elapsed() < Duration::from_secs(5));
-    assert!(!e.is_the_plugins() && e.changed_the_server(), "{e:?}");
-    assert!(PropelError::from(e).to_string().contains("cancelled"));
+    assert_eq!((e.error, e.changed, e.theirs), (cancelled(), true, false));
     drop(end);
 }
 
-#[test]
-fn what_isnt_the_plugins_doing_says_so() {
-    let vm = vm();
-    let d = tempfile::tempdir().unwrap();
-    let jar = [file(d.path(), "plugins/A.jar", b"jar")];
-    // A server without the agent.
-    let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
-    assert!(!e.is_the_plugins(), "{e:?}");
-    assert!(PropelError::from(e).to_string().contains("no load agent"));
-    // A blob that is gone.
-    std::fs::remove_file(&jar[0].path).unwrap();
-    let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
-    assert!(!e.is_the_plugins() && !e.changed_the_server(), "{e:?}");
-    // Nobody at all.
-    let jar = [file(d.path(), "plugins/A.jar", b"jar")];
-    let e = load(&d.path().join("v.sock"), &jar, Duration::from_millis(50), go_on).unwrap_err();
-    assert_eq!(PropelError::from(e).code(), ErrorCode::Timeout);
-}
+/// How big the one plugin for a [`scripted`] guest is.
+const JAR: usize = 300_000;
 
-/// A guest that greets as it should, then answers `load_plugins` with `answers`: one at once, the next
-/// after the first byte that follows.
-fn scripted(dir: &Path, answers: &'static [&'static str]) -> PathBuf {
+/// A guest that greets as it should, then answers `load_plugins` with `answers`: one at once, the others
+/// when it has the plugin. An empty one is its end.
+fn scripted(dir: &Path, answers: &[&'static str]) -> PathBuf {
+    let answers = answers.to_vec();
     let uds = dir.join(format!("{}.sock", crate::store::op_id()));
     let l = UnixListener::bind(&uds).unwrap();
     std::thread::spawn(move || {
@@ -231,8 +229,11 @@ fn scripted(dir: &Path, answers: &'static [&'static str]) -> PathBuf {
         s.write_all(format!("{hello}\n").as_bytes()).unwrap();
         r.read_line(&mut String::new()).unwrap();
         for (i, a) in answers.iter().enumerate() {
-            if i > 0 {
-                r.read_exact(&mut [0]).unwrap();
+            if i == 1 {
+                r.read_exact(&mut vec![0; JAR]).unwrap();
+            }
+            if a.is_empty() {
+                return;
             }
             s.write_all(format!("{a}\n").as_bytes()).unwrap();
         }
@@ -244,48 +245,45 @@ fn scripted(dir: &Path, answers: &'static [&'static str]) -> PathBuf {
 
 #[test]
 fn a_guest_that_answers_otherwise() {
-    let d = tempfile::tempdir().unwrap();
-    let jar = [file(d.path(), "plugins/A.jar", &[7; 300_000])];
-    let run = |answers| {
-        load(
-            &scripted(d.path(), answers),
-            &jar,
-            Duration::from_millis(600),
-            go_on,
-        )
-        .unwrap_err()
-    };
     const SEND: &str = r#"{"id":2,"event":"send","log_offset":5}"#;
-
-    let old = run(&[
-        r#"{"id":2,"ok":false,"error":{"code":"unsupported","message":"unknown op \"load_plugins\""}}"#,
-    ]);
-    assert!(!old.is_the_plugins());
-    let e = PropelError::from(old);
-    assert_eq!(e.code(), ErrorCode::EnvUnsupported);
-    assert!(e.to_string().contains("build its snapshot again"), "{e}");
-    let folia = run(&[
+    let d = tempfile::tempdir().unwrap();
+    let jar = [file(d.path(), "plugins/A.jar", &[7; JAR])];
+    let run = |answers: &[&'static str]| {
+        let uds = scripted(d.path(), answers);
+        load(&uds, &jar, Duration::from_millis(600), go_on).unwrap_err()
+    };
+    let e = run(&[
         r#"{"id":2,"ok":false,"error":{"code":"unsupported","message":"a running Folia server can't"}}"#,
     ]);
-    let e = PropelError::from(folia);
-    assert_eq!(
-        (e.code(), e.to_string().contains("Folia")),
-        (ErrorCode::EnvUnsupported, true)
-    );
-
+    assert_eq!(facts(&e), (false, false, ErrorCode::EnvUnsupported));
+    assert!(e.error.to_string().contains("Folia"));
     let e = run(&[r#"{"id":2,"event":"end"}"#]);
-    assert!(!e.changed_the_server(), "{e:?}");
-    let e = run(&[SEND, r#"{"id":2,"event":"end"}"#]);
-    assert!(e.changed_the_server() && !e.is_the_plugins(), "{e:?}");
-    let e = run(&[SEND, r#"{"id":2,"ok":true,"result":{"what":1}}"#]);
-    assert!(e.changed_the_server() && !e.is_the_plugins(), "{e:?}");
+    assert_eq!(facts(&e), (false, false, ErrorCode::Internal));
+    // It says nothing at all.
+    assert_eq!(facts(&run(&[])), (false, false, ErrorCode::Timeout));
+
+    // Once it has the files, nothing but its word means that the server is as it was.
+    for changed in [
+        r#"{"id":2,"event":"end"}"#,
+        r#"{"id":2,"ok":true,"result":{"what":1}}"#,
+        "no JSON",
+    ] {
+        let e = run(&[SEND, changed]);
+        assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed), "{e:?}");
+    }
+    for unchanged in [
+        r#"{"id":2,"ok":false,"error":{"code":"internal","message":"x"}}"#,
+        r#"{"id":2,"ok":true,"result":{"not_loaded":{"why":"x","changed":false,"theirs":false}}}"#,
+    ] {
+        let e = run(&[SEND, unchanged]);
+        assert_eq!(facts(&e), (false, false, ErrorCode::Internal), "{e:?}");
+    }
+    // The VM ends without a word but the log's.
     let e = run(&[
         SEND,
-        r#"{"id":2,"ok":false,"error":{"code":"internal","message":"x"}}"#,
+        r#"{"id":2,"event":"log","offset":5,"next":9,"text":"A halts"}"#,
+        "",
     ]);
-    assert!(e.changed_the_server() && !e.is_the_plugins(), "{e:?}");
-    // It says nothing at all.
-    let e = run(&[]);
-    assert!(!e.changed_the_server(), "{e:?}");
-    assert_eq!(PropelError::from(e).code(), ErrorCode::Timeout);
+    assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed));
+    assert_eq!(e.error.details().unwrap()["log_tail"][0], "A halts");
 }

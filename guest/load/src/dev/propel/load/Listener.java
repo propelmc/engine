@@ -71,16 +71,16 @@ final class Listener implements Runnable {
     private String answer(String staged) {
         try {
             ClassLoader server = serverLoader();
-            if (server == null) return "refused\tno Minecraft server has started in this JVM\n";
+            if (server == null) return "unable\tno Minecraft server has started in this JVM\n";
             URL jar = LoadAgent.class.getProtectionDomain().getCodeSource().getLocation();
             try (OneRequest own = new OneRequest(jar, server)) {
                 Class<?> loading = Class.forName("dev.propel.load.Loading", true, own);
                 return (String) loading.getMethod("load", Path.class).invoke(null, Path.of(staged));
             }
         } catch (Throwable e) {
-            // Loading answers whatever goes wrong with the plugins. This is a fault of the agent's.
+            // Loading answers whatever goes wrong once it has begun to change something.
             Throwable cause = e instanceof InvocationTargetException ? e.getCause() : e;
-            return "failed\tthe load agent: " + cause.toString().replaceAll("\\p{Cntrl}+", " ") + "\n";
+            return "unable\tthe load agent: " + cause.toString().replaceAll("\\p{Cntrl}+", " ") + "\n";
         }
     }
 

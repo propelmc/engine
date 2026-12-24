@@ -68,7 +68,7 @@ Crates (`crates/`); module docs hold the detail.
   Linux, a process per VM (`propel-core`'s `vmm::mac` starts them). All but `hv`, `cpu`, `machine`, `pages` and
   `program` is portable Unix code with unit tests; `crates/propel-cli/tests/vm_host.rs` runs real VMs, and
   `tests/it/mac.py` the whole of Propel on them (hosted CI Macs run none: run both on yours).
-- **`propel-guest-init`** — guest PID 1: std + libc + `propel-proto`, no async runtime.
+- **`propel-guest-init`** — guest PID 1: std + libc + `sha2` + `propel-proto`, no async runtime.
 - **`xtask`** — reproducible jars, `dist`, `lima-dev`, `it --lima`, a release's `engine-manifest`.
 
 Gotchas the code won't tell you up front:
@@ -98,6 +98,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **A snapshot is visible only once its `manifest.json` exists,** written last (temp + rename) and
   removed first; everything before the commit is owned by a guard. Remotely too: the manifest is
   uploaded last, objects are never rewritten, and a manifest under another snapshot's id is refused.
+- **A server that plugins failed to load into never becomes a snapshot:** once a load has changed it
+  and come to nothing (`late_plugins::LoadError::changed`), only a reset or its end is left.
 - **The bake key is the image content** (server, artifacts, properties, the files the bake writes,
   the whole `launch.json`, `assets_hash`, baked vs first-started). VM shape (but for the heap it
   defaults), extra ports and snapshot steps stay out: changing them re-snapshots, never re-bakes.

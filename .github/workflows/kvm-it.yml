@@ -52,10 +52,10 @@
 # (HTTPS, the IT CA in the JVM's truststore): an encrypting client reaches Play on a spawn, after
 # a zero-kick reset, through the gateway and on a +24h restore.
 #
-# It ends with IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3 and 1.21.11
-# (`POST …/plugins`), four from Modrinth and those of tests/fixtures/late: their commands, Brigadier
-# ones too, completion, permission, aliases, help and events, a snapshot and a reset of such a
-# server, and what is refused, breaks or hangs.
+# It ends with IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3, 1.21.11 and
+# 1.21.4 (`POST …/plugins`), four from Modrinth and those of tests/fixtures/late: their commands,
+# Brigadier ones too, completion, permission, aliases, help and events, a snapshot and a reset of such a
+# server, and what is refused, breaks, hangs or ends the server.
 #
 # The `remote` job is IT-19a and IT-19b (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
@@ -1237,7 +1237,7 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it18 ') }}
         run: tests/it/run.sh it18
 
-      - name: IT-23 plugins loaded into running servers (Paper 26.3 and 1.21.11)
+      - name: IT-23 plugins loaded into running servers (Paper 26.3, 1.21.11 and 1.21.4)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it23 ') }}
         run: tests/it/run.sh it23 inputs/late
 

@@ -1,15 +1,16 @@
 //! `POST /v1/instances/{id}/plugins`: [`late_plugins`] on a live instance.
 //!
 //! No server that is half done becomes a snapshot: a load and a checkpoint of one instance exclude each
-//! other ([`ServerUse`]), and an instance whose load failed once the server had the files takes neither
-//! any more. A reset or a kill doesn't wait for a load. It ends the VM, and the load with it.
+//! other ([`ServerUse`]), and an instance that a failed load has changed ([`LoadError::changed`]) takes
+//! neither any more. A reset or a kill doesn't wait for a load. It ends the VM, and the load with it.
 
 use super::{Inner, Table, guard, not_running};
+use crate::digest::Sha256Hex;
 use crate::instance::Listed;
 use crate::late_plugins::{self, LoadError, Loaded, PluginFile};
 use crate::store::Store;
 use crate::{PropelError, Result};
-use propel_proto::api::{InstanceState, LoadPluginsRequest, LoadPluginsResponse};
+use propel_proto::api::{InstanceState, LoadPluginsRequest, LoadPluginsResponse, features};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,8 +97,9 @@ impl Table {
     }
 }
 
-/// What the caller hears of a load, and what the server is after it. `ended`: the instance was killed or
-/// replaced meanwhile, so whatever went wrong is that.
+/// What the caller hears of a load, and what the server is after it: no use if a load that came to
+/// nothing changed it. `ended`: the instance was killed or replaced meanwhile, so whatever went wrong is
+/// that.
 fn outcome(
     id: &str,
     r: std::result::Result<Loaded, LoadError>,
@@ -108,6 +110,7 @@ fn outcome(
             ServerUse::Free,
             Ok(LoadPluginsResponse {
                 loaded: l.plugins,
+                problems: l.problems,
                 duration_ms: l.load_ms,
             }),
         ),
@@ -118,13 +121,17 @@ fn outcome(
                 id: format!("{id} (it ended while plugins were loaded into it)"),
             }),
         ),
-        Err(e) => {
-            let after = match &e {
-                LoadError::Failed { message, .. } => ServerUse::Broken(message.clone()),
-                LoadError::Other { error, loading: true } => ServerUse::Broken(error.to_string()),
-                LoadError::Refused(_) | LoadError::Other { loading: false, .. } => ServerUse::Free,
+        Err(LoadError { error, changed, .. }) => {
+            let why = match &error {
+                PropelError::PluginLoadFailed { message, .. } => message.clone(),
+                e => e.to_string(),
             };
-            (after, Err(e.into()))
+            let after = if changed {
+                ServerUse::Broken(why)
+            } else {
+                ServerUse::Free
+            };
+            (after, Err(error))
         }
     }
 }
@@ -145,20 +152,20 @@ fn load(
     if r.instance.state != InstanceState::Ready {
         return Err(not_running(l));
     }
-    // Shared until they are loaded: no prune takes a file before it was sent.
-    let _store = store.lock_shared()?;
-    let files = wanted
-        .into_iter()
-        .map(|(dest, sha256)| {
-            store.open_blob(&sha256)?;
+    let files = {
+        let _store = store.lock_shared()?;
+        let open = |(dest, sha256): (String, Sha256Hex)| {
+            let (file, bytes) = store.open_blob(&sha256)?;
             store.renew_blob(&sha256);
             Ok(PluginFile {
                 dest,
-                path: store.blob(&sha256),
                 sha256,
+                file,
+                bytes,
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
+        };
+        wanted.into_iter().map(open).collect::<Result<Vec<_>>>()?
+    };
     let mut server = ClaimedServer::new(table, l, ServerUse::Loading)?;
     let stop = server.stop.clone();
     let ended = || stop.load(Ordering::SeqCst);
@@ -190,6 +197,10 @@ fn load(
 impl Inner {
     pub(super) fn load_plugins(&self, arg: &str, req: &LoadPluginsRequest) -> Result<LoadPluginsResponse> {
         self.refuse_if_shut()?;
+        self.require(
+            features::INSTANCES_PLUGINS,
+            "loading plugins into a running server",
+        )?;
         load(&self.table, &self.cfg.store, &self.find_live(arg)?, req)
     }
 }
@@ -198,7 +209,6 @@ impl Inner {
 mod tests {
     use super::super::{Live, Recorder};
     use super::*;
-    use crate::digest::Sha256Hex;
     use propel_guest_init::testkit::load_agent;
     use propel_proto::ErrorCode;
     use propel_proto::plugins::LoadedPlugin;
@@ -252,9 +262,13 @@ mod tests {
     fn a_server_that_plugins_failed_in_is_no_use() {
         let d = tempfile::tempdir().unwrap();
         let (mut t, l) = table(d.path());
-        let failed = LoadError::Failed {
-            message: "A didn't enable".into(),
-            log_tail: vec!["at A".into()],
+        let failed = LoadError {
+            error: PropelError::PluginLoadFailed {
+                message: "A didn't enable".into(),
+                log_tail: vec!["at A".into()],
+            },
+            changed: true,
+            theirs: true,
         };
         let (after, answer) = outcome("ins_a", Err(failed), false);
         let o = answer.unwrap_err().to_object();
@@ -304,7 +318,16 @@ mod tests {
         i.volume = Some("vol_a".into());
         assert_eq!(code(&other), ErrorCode::DurableIneligible);
 
-        load_agent(socket, |_| "loaded\tA\t1\nok\n".into());
+        // A server without the agent is as good as before.
+        assert_eq!(code(&l), ErrorCode::EnvUnsupported);
+        assert_eq!(server(), ServerUse::Free);
+
+        // Nobody waits for the store while the server loads them.
+        let locked = store.clone();
+        load_agent(socket, move |_| {
+            drop(locked.lock_exclusive().unwrap());
+            "loaded\tA\t1\nok\n".into()
+        });
         assert_eq!(load(&t, &store, &l, &req).unwrap().loaded[0].name, "A");
         assert_eq!(server(), ServerUse::Free);
         std::fs::remove_file(socket).unwrap();
@@ -336,30 +359,36 @@ mod tests {
                 name: "A".into(),
                 version: "1".into(),
             }],
+            problems: vec!["[A] no database".into()],
             load_ms: 7,
             log_offset: 0,
         };
         let (after, answer) = outcome("ins_a", Ok(loaded), false);
         let a = answer.unwrap();
         assert_eq!((after, a.duration_ms, a.loaded.len()), (ServerUse::Free, 7, 1));
+        assert_eq!(a.problems, ["[A] no database"]);
 
-        let other = |loading| LoadError::Other {
-            error: PropelError::Internal("gone".into()),
-            loading,
-        };
+        // Of use as long as nothing was changed, whoever is to blame.
         let code = |r: Result<LoadPluginsResponse>| r.unwrap_err().code();
-        let (after, answer) = outcome("ins_a", Err(LoadError::Refused("no".into())), false);
+        let error = |error: PropelError, changed| {
+            let theirs = false;
+            Err(LoadError {
+                error,
+                changed,
+                theirs,
+            })
+        };
+        let refused = PropelError::InvalidArgument("no".into());
+        let (after, answer) = outcome("ins_a", error(refused, false), false);
         assert_eq!(
             (after, code(answer)),
             (ServerUse::Free, ErrorCode::InvalidArgument)
         );
-        let (after, answer) = outcome("ins_a", Err(other(false)), false);
-        assert_eq!((after, code(answer)), (ServerUse::Free, ErrorCode::Internal));
-        let (after, answer) = outcome("ins_a", Err(other(true)), false);
+        let gone = || PropelError::Internal("gone".into());
+        let (after, _) = outcome("ins_a", error(gone(), true), false);
         assert!(matches!(after, ServerUse::Broken(w) if w.contains("gone")));
-        assert_eq!(code(answer), ErrorCode::Internal);
         // Killed as it loaded: that is all there is to say.
-        let (_, answer) = outcome("ins_a", Err(other(true)), true);
+        let (_, answer) = outcome("ins_a", error(gone(), true), true);
         assert_eq!(code(answer), ErrorCode::NotFound);
     }
 }

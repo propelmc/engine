@@ -710,9 +710,9 @@ elsewhere).
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock)), `503 capacity_exhausted`, `500 restore_failed` |
-| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted`, `500 restore_failed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
-| `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (nothing was loaded), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest never took them), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `501 env_unsupported` (not Paper or Purpur, or a snapshot from before this route) |
+| `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true`, `?force=true` | `200` `{"id","state":"gone"}` | `404`, `500 flush_failed` (a world it could not save; still running) |
@@ -1602,7 +1602,7 @@ goes back to the instance's snapshot, without them.
 | `plugins[].sha256`, `files[].sha256` | string | | the blob: `sha256:<hex>` or the bare hex |
 | `plugins[].file_name` | string | | the jar's plain name in `plugins/`, ending in `.jar` |
 | `files[].dest` | string | | a path in `plugins/`, relative to the server directory. The files are there before the first plugin loads. One that the server has is replaced |
-| `timeout_ms` | integer | `60000` | bounds all of it but the wait for the [store](#the-store-lock) |
+| `timeout_ms` | integer | `60000` | how long the server may take, from when it has the files; at most `600000` |
 
 Plugins that need each other go into one request, in any order: they load in the order of their
 `depend` and `softdepend`. All of a request is at most 128 MiB, and stays in the guest's memory.
@@ -1612,18 +1612,24 @@ Plugins that need each other go into one request, in any order: they load in the
 | field | type | |
 |---|---|---|
 | `loaded` | `[{"name", "version"}]` | the plugins, in the order they were enabled in. Paper's own `spark` passes over another one, which isn't in here |
+| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), and each earlier plugin that would have come after one of these at a start. At most 50, a line each |
 | `duration_ms` | integer | how long the server took, without the files' way into the guest. Its main thread stands still for most of it: nobody can play meanwhile |
 
-**Errors.** What a running server can't load is refused before anything is changed, with
-`400 invalid_argument`: a plugin that only has a `paper-plugin.yml`, or a `bootstrapper` or `loader` in it
-(only a starting server takes these); one whose dependency isn't there; one that is loaded already, in
-any version (nothing is unloaded or replaced); a jar without a `plugin.yml`; too little room in the guest
-(`vm.run_mib`). A plugin that says `load: STARTUP` loads, and gets the worlds' events after them.
+**Errors.** Whatever isn't `422` has left the server as it was.
 
-After that, a plugin that doesn't load or enable, or a server that crashes, or isn't done in
-`timeout_ms`, is `422 plugin_load_failed`, with the end of the log in `details.log_tail`. The server may
-then have a part of the plugins. It runs on, for a look at it, but takes no more plugins and no checkpoint
-(`422 plugin_load_failed`): `reset` it, or start another.
+- `400 invalid_argument`: a running server can't load these, and would refuse them again. A plugin that
+  only has a `paper-plugin.yml`, or a `bootstrapper` or `loader` in it (only a starting server takes
+  these), or one whose `plugin.yml` beside it says something else; one whose dependency isn't there; one
+  that is loaded already, in any version (nothing is unloaded or replaced); one that defines a permission
+  the server has, or that `bukkit.yml` takes a world's generator from; a jar without a `plugin.yml`. A
+  plugin that says `load: STARTUP` loads, and gets the worlds' events after them.
+- `501 env_unsupported`: this server can't load any: it isn't Paper or Purpur, is still starting, or has
+  too little room left for the files (`vm.run_mib`; a jar counts twice, as Paper may write a second copy).
+- `408 timeout`: the guest didn't take the files within 30 s. `500 internal`: they didn't arrive whole.
+- `422 plugin_load_failed`, with the end of the log in `details.log_tail`: the server has changed, and
+  doesn't have all of the plugins. One didn't load or enable, or the server crashed or wasn't done within
+  `timeout_ms`. If it still runs, that is for a look at it: it takes no more plugins and no checkpoint
+  (`422 plugin_load_failed`). `reset` it, or start another.
 
 One request at a time: during a load, another one and a checkpoint are `409 in_use`. A `reset` and a `DELETE`
 don't wait: they end the load, which is `404` then. The client leaving doesn't end it.

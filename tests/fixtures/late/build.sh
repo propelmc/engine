@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the plugins that tests/it/late.py loads into running servers: First.jar, Second.jar, Breaks.jar
-# and Hangs.jar, each with a plugin.yml and the classes of src/.
+# Builds the plugins that tests/it/late.py loads into running servers: First.jar, Second.jar, Breaks.jar,
+# Halts.jar and Hangs.jar, each with a plugin.yml and the classes of src/.
 #
 # usage: build.sh <patched-paper-dir> <out-dir>
 #   <patched-paper-dir> holds Paper's libraries/ and versions/ (`java -Dpaperclip.patchonly=true
@@ -25,7 +25,11 @@ plugin() {
   } > "$work/classes/plugin.yml"
   "$jbin/jar" cf "$out/$1.jar" -C "$work/classes" .
 }
+# A Paper plugin as well, the same one.
+printf 'name: First\nversion: "1"\nmain: dev.propel.late.Late$First\napi-version: "1.21"\nload: STARTUP\n' \
+  > "$work/classes/paper-plugin.yml"
 plugin First 'load: STARTUP'
+rm "$work/classes/paper-plugin.yml"
 plugin Second 'depend: [First]
 commands:
   second: {description: a command of its own, permission: second.use}
@@ -33,5 +37,6 @@ commands:
 permissions:
   second.use: {default: op}'
 plugin Breaks
+plugin Halts
 plugin Hangs
-echo "built First, Second, Breaks and Hangs in $out"
+echo "built First, Second, Breaks, Halts and Hangs in $out"

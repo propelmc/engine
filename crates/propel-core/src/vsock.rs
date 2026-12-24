@@ -338,12 +338,6 @@ pub fn control_error(e: ControlError) -> PropelError {
             remedy: None,
         },
         ControlErrorCode::FlushFailed => PropelError::FlushFailed { message: e.message },
-        // Only `load_plugins` answers these, and its caller tells them apart (`crate::late_plugins`).
-        ControlErrorCode::PluginsRefused => PropelError::InvalidArgument(e.message),
-        ControlErrorCode::PluginsFailed => PropelError::PluginLoadFailed {
-            message: e.message,
-            log_tail: vec![],
-        },
         ControlErrorCode::Unsupported | ControlErrorCode::Internal => {
             PropelError::Internal(format!("guest: {e}"))
         }
@@ -352,6 +346,12 @@ pub fn control_error(e: ControlError) -> PropelError {
 
 /// The message of a closed control channel (a dead guest), so callers can tell it apart.
 pub const CHANNEL_CLOSED: &str = "guest closed the control channel";
+
+fn too_many_stale(request: &str) -> PropelError {
+    PropelError::Internal(format!(
+        "guest sent {MAX_STALE_FRAMES} frames that don't answer {request}"
+    ))
+}
 
 fn io_err(e: io::Error) -> PropelError {
     if is_timeout(&e) {
@@ -482,11 +482,7 @@ impl Control {
                 GuestFrame::Reply(Reply::Err { id: 0, error }) => return Err(control_error(error)),
                 // A stale frame from an abandoned request.
                 _ if stale < MAX_STALE_FRAMES => stale += 1,
-                _ => {
-                    return Err(PropelError::Internal(format!(
-                        "guest sent {MAX_STALE_FRAMES} frames that don't answer `{name}`"
-                    )));
-                }
+                _ => return Err(too_many_stale(&format!("`{name}`"))),
             }
         }
     }
@@ -499,14 +495,15 @@ impl Control {
         self.send(op)
     }
 
-    /// The next frame for request `id`: an event, or the reply. `abort` is asked every [`POLL`];
-    /// `None` at the deadline.
+    /// The next frame for request `id`: an event, or the reply, after at most [`MAX_STALE_FRAMES`]
+    /// others. `abort` is asked every [`POLL`]; `None` at the deadline.
     pub(crate) fn next_for(
         &mut self,
         id: u64,
         deadline: Instant,
         abort: &dyn Fn() -> Result<()>,
     ) -> Result<Option<GuestFrame>> {
+        let mut stale = 0;
         loop {
             abort()?;
             let now = Instant::now();
@@ -521,7 +518,9 @@ impl Control {
                 Ok(GuestFrame::Event { id: of, event }) if of == id => {
                     return Ok(Some(GuestFrame::Event { id, event }));
                 }
-                Ok(_) | Err(PropelError::Timeout { .. }) => {}
+                Ok(_) if stale == MAX_STALE_FRAMES => return Err(too_many_stale("the request")),
+                Ok(_) => stale += 1,
+                Err(PropelError::Timeout { .. }) => {}
                 Err(e) => return Err(e),
             }
         }

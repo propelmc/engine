@@ -73,9 +73,10 @@
 #                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
 #                                #   control, a zero-kick reset with a player, RB rollbacks, the
 #                                #   refusals, RAM admission N+1; no runsc, null-netns, propel-g left
-#   run.sh it23 DIR              # plugins loaded into running servers (late.py), Paper 26.3 and
-#                                #   1.21.11: four real ones and those that tests/fixtures/late/build.sh
-#                                #   made in DIR; refusals, a snap, a reset, failures
+#   run.sh it23 DIR              # plugins loaded into running servers (late.py), Paper 26.3,
+#                                #   1.21.11 and 1.21.4: four real ones and those that
+#                                #   tests/fixtures/late/build.sh made in DIR; refusals, a snap, a reset,
+#                                #   failures
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -2688,7 +2689,7 @@ cmd_mac_smoke() {
 # ---- IT-23: plugins loaded into running servers ---------------------------------------------------
 
 cmd_it23() {
-  sudo python3 -B "$here/late.py" "$P" "$@" | tee "$IT/it23.txt" >&2
+  sudo python3 -B "$here/late.py" "$P" "$IT/late" "$@" | tee "$IT/it23.txt" >&2
   tail -n 1 "$IT/it23.txt" | jq -c --arg runner "${RUNNER_LABEL:-local}" '. + {it: "it23", runner: $runner}' \
     >> "$IT/results.jsonl"
 }

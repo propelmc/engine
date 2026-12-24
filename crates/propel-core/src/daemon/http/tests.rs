@@ -1274,7 +1274,7 @@ async fn plugins_route_loads_uploaded_jars() {
     )
     .await;
     assert_eq!(g.status, StatusCode::OK);
-    let want = json!({"loaded": [{"name": "Foo", "version": "1"}], "duration_ms": 1});
+    let want = json!({"loaded": [{"name": "Foo", "version": "1"}], "problems": [], "duration_ms": 1});
     assert_eq!(g.json(), want);
 
     let foo = json!({"sha256": jar, "file_name": "Foo.jar"});
@@ -1291,6 +1291,11 @@ async fn plugins_route_loads_uploaded_jars() {
             "64 hex digits",
         ),
         (json!({"plugins": [foo], "unload": ["Bar"]}), "unload"),
+        (json!({"plugins": [foo], "timeout_ms": 0}), "between 1 and 600000"),
+        (
+            json!({"plugins": [foo], "timeout_ms": 600_001}),
+            "between 1 and 600000",
+        ),
     ] {
         let g = post("a", body).await;
         assert_eq!(

@@ -14,7 +14,15 @@ public final class PluginDescriptionFile {
 
     public native java.util.List<String> getDepend();
 
+    public native java.util.List<String> getLoadBefore();
+
+    public native java.util.List<org.bukkit.permissions.Permission> getPermissions();
+
+    public native String getPrefix();
+
     public native java.util.List<String> getProvides();
+
+    public native java.util.List<String> getSoftDepend();
 
     public native PluginLoadOrder getLoad();
 }

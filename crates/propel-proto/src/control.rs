@@ -142,7 +142,7 @@ pub enum Op {
     RenewRandom,
     /// Loads plugins into the server that runs ([`crate::plugins`]): the guest answers
     /// [`Event::Send`], the host then sends the bytes of `files`, and the guest its reply.
-    /// `timeout_ms` counts from the request.
+    /// `timeout_ms` is the server's, from the last of these bytes on.
     LoadPlugins {
         files: Vec<crate::plugins::PluginFile>,
         timeout_ms: u64,
@@ -188,7 +188,8 @@ impl Op {
 pub enum ControlErrorCode {
     /// Unparseable frame or invalid fields.
     BadRequest,
-    /// Unknown op, or one this guest's mode does not serve (`flush` outside durable mode).
+    /// Unknown op, or one this guest does not serve: `flush` outside durable mode, `load_plugins` in a
+    /// server that can't take plugins or has no room for them.
     Unsupported,
     /// `hello.protocol` is not one this guest speaks.
     ProtocolMismatch,
@@ -198,10 +199,6 @@ pub enum ControlErrorCode {
     ExecDisabled,
     /// `flush` failed: the plugin reported an error or never answered, or `syncfs(2)` reported a writeback error.
     FlushFailed,
-    /// `load_plugins` was refused before anything of it was in place: the server is as it was.
-    PluginsRefused,
-    /// A plugin of `load_plugins` didn't load or enable. The server has some of them now.
-    PluginsFailed,
     Timeout,
     Internal,
 }
@@ -221,8 +218,6 @@ impl ControlErrorCode {
             ControlErrorCode::JavaNotRunning => "java_not_running",
             ControlErrorCode::ExecDisabled => "exec_disabled",
             ControlErrorCode::FlushFailed => "flush_failed",
-            ControlErrorCode::PluginsRefused => "plugins_refused",
-            ControlErrorCode::PluginsFailed => "plugins_failed",
             ControlErrorCode::Timeout => "timeout",
             ControlErrorCode::Internal => "internal",
         }
@@ -872,8 +867,6 @@ mod tests {
             ControlErrorCode::JavaNotRunning,
             ControlErrorCode::ExecDisabled,
             ControlErrorCode::FlushFailed,
-            ControlErrorCode::PluginsRefused,
-            ControlErrorCode::PluginsFailed,
             ControlErrorCode::Timeout,
             ControlErrorCode::Internal,
         ] {
@@ -939,13 +932,20 @@ mod tests {
             sync_ms: 3,
             mechanism: "plugin".into(),
         });
-        rt(crate::plugins::LoadPluginsResult {
-            loaded: vec![crate::plugins::LoadedPlugin {
+        use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded};
+        rt(LoadPluginsResult::Loaded(Loaded {
+            plugins: vec![LoadedPlugin {
                 name: "LuckPerms".into(),
                 version: "5.5.71".into(),
             }],
+            problems: vec!["[LuckPerms] no database".into()],
             load_ms: 840,
-        });
+        }));
+        rt(LoadPluginsResult::NotLoaded(NotLoaded {
+            why: "A needs B, which isn't there".into(),
+            changed: false,
+            theirs: true,
+        }));
     }
 
     #[test]

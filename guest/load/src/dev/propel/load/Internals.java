@@ -5,7 +5,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.concurrent.Callable;
+import java.util.Arrays;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
@@ -13,6 +13,7 @@ import java.util.function.Predicate;
 import org.bukkit.Bukkit;
 import org.bukkit.Server;
 import org.bukkit.command.CommandMap;
+import org.bukkit.event.Event;
 import org.bukkit.help.HelpMap;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
@@ -20,8 +21,8 @@ import org.bukkit.plugin.PluginManager;
 
 /**
  * What Paper calls as it starts and doesn't offer to plugins. All of it is looked up before a request
- * changes anything, so a server that lacks a part refuses the request ({@link #find}), and no step is
- * ever left out.
+ * changes anything, so a server that lacks a part takes no request ({@link #find}), and no step is ever
+ * left out.
  */
 final class Internals {
     final Server bukkit = Bukkit.getServer();
@@ -44,11 +45,16 @@ final class Internals {
     private final Field watchdogHasStarted;
     private final Method watchdogTick;
 
-    static Internals find() throws Refusal {
+    /** Whether a start registers the aliases before Brigadier's commands: Paper up to 1.21.4 did. */
+    final boolean aliasesComeFirst;
+    /** Null on a Paper from before the event, 1.21.4 for one. */
+    private final Constructor<?> newRegionsInitEvent;
+
+    static Internals find() throws Unable {
         try {
             return new Internals();
         } catch (ReflectiveOperationException | LinkageError e) {
-            throw new Refusal("this server (" + Bukkit.getVersion() + ") takes no plugins once it runs: " + e);
+            throw new Unable("this server (" + Bukkit.getVersion() + ") takes no plugins once it runs: " + e);
         }
     }
 
@@ -88,22 +94,43 @@ final class Internals {
         Class<?> watchdog = type("org.spigotmc.WatchdogThread");
         watchdogHasStarted = watchdog.getField("hasStarted");
         watchdogTick = watchdog.getMethod("tick");
+
+        // The versions with that order have this method, which does nothing any more. The later lack it.
+        aliasesComeFirst = Arrays.stream(bukkit.getClass().getDeclaredMethods())
+                .anyMatch(m -> m.getName().equals("setVanillaCommands"));
+        newRegionsInitEvent = regionsInitEvent();
+    }
+
+    private static Constructor<?> regionsInitEvent() throws ReflectiveOperationException {
+        Class<?> event;
+        try {
+            event = type("io.papermc.paper.threadedregions.RegionizedServerInitEvent");
+        } catch (ClassNotFoundException e) {
+            return null;
+        }
+        return event.getConstructor();
     }
 
     private static Class<?> type(String name) throws ClassNotFoundException {
         return Class.forName(name, true, Internals.class.getClassLoader());
     }
 
-    /** What {@code work} returns or throws, done by the server's thread between two ticks. */
-    <T> T onItsThread(Callable<T> work) throws Throwable {
-        FutureTask<T> task = new FutureTask<>(() -> {
+    /** Something that only the server's thread may do. */
+    interface Work {
+        void run() throws Exception;
+    }
+
+    /** Has the server's thread do {@code work} between two ticks, and throws what it throws. */
+    void onItsThread(Work work) throws Throwable {
+        FutureTask<Void> task = new FutureTask<>(() -> {
             // A server that has stopped runs its tasks on whatever thread hands them in.
-            if (!Bukkit.isPrimaryThread()) throw new Failure("the server has stopped");
-            return work.call();
+            if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("the server has stopped");
+            work.run();
+            return null;
         });
         server.execute(task);
         try {
-            return task.get();
+            task.get();
         } catch (ExecutionException e) {
             throw e.getCause();
         }
@@ -151,7 +178,16 @@ final class Internals {
     /** Has the plugins that {@code of} takes register their Brigadier commands. */
     void collectCommands(Predicate<Object> of) throws Exception {
         call(setValid, paperCommands);
-        call(callEvent, lifecycle, commandsEvent, newCommandsEvent.newInstance(paperCommands, Plugin.class, initial), of);
+        Object event = newCommandsEvent.newInstance(paperCommands, Plugin.class, initial);
+        call(callEvent, lifecycle, commandsEvent, event, of);
+    }
+
+    /**
+     * The last event of a start, after {@code ServerLoadEvent}; null where there is none. Every newer
+     * Paper has it, not only Folia.
+     */
+    Event newRegionsInitEvent() throws ReflectiveOperationException {
+        return newRegionsInitEvent == null ? null : (Event) newRegionsInitEvent.newInstance();
     }
 
     /**

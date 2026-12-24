@@ -25,7 +25,7 @@ final class LoadCheck {
         ask(socket, ""); // Went away without a word.
         ask(socket, "x".repeat(5000) + "\n"); // Longer than any path.
         String answer = ask(socket, "/srv/late-plugins\n");
-        check(answer.equals("refused\tno Minecraft server has started in this JVM\n"), answer);
+        check(answer.equals("unable\tno Minecraft server has started in this JVM\n"), answer);
 
         // A socket that can't be had doesn't stop a server from starting.
         Class.forName("dev.propel.load.LoadAgent")

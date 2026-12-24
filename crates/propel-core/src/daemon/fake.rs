@@ -1155,6 +1155,7 @@ impl Backend for FakeBackend {
                 .filter(|f| plugins::is_jar(&f.dest))
                 .map(loaded)
                 .collect(),
+            problems: Vec::new(),
             duration_ms: 1,
         })
     }

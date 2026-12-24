@@ -8,9 +8,11 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 import org.bukkit.Bukkit;
+import org.bukkit.permissions.Permission;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
 
@@ -42,22 +44,34 @@ final class Staged {
      * Refuses what the server would refuse, or log and go on without, as far as that can be told before
      * it has the plugins.
      */
-    void check(Internals server) throws Refusal {
+    void check(Internals server) throws IOException, Refusal {
         if (jars.isEmpty()) throw new Refusal("no plugin is among the files");
         Set<String> names = new HashSet<>();
         for (PluginJar jar : jars) {
             String name = jar.yml.getName();
             Plugin loaded = plugin(server, name);
             if (loaded != null) {
-                String who = loaded.getName().equalsIgnoreCase(name) ? "is loaded" : "is provided by " + loaded.getName();
-                throw new Refusal(name + " " + who + " already, and a running server can't replace it");
+                boolean same = loaded.getName().equalsIgnoreCase(name);
+                String is = same ? " is loaded" : " is provided by " + loaded.getName();
+                throw new Refusal(name + is + " already, and a running server can't replace it");
             }
             if (!names.add(key(name))) throw new Refusal("two of the jars are " + name);
             if (Files.exists(to.resolve(jar.fileName()))) {
                 throw new Refusal("the server has a plugins/" + jar.fileName() + " already");
             }
+            // Of two with one name the first stays. A start has the plugins' before the server's own.
+            for (Permission p : jar.yml.getPermissions()) {
+                if (server.bukkit.getPluginManager().getPermission(p.getName()) != null) {
+                    throw new Refusal(name + " defines " + p.getName() + ", a permission the server has already");
+                }
+            }
         }
         for (PluginJar jar : jars) jar.yml.getProvides().forEach(n -> names.add(key(n)));
+        for (String generator : generators()) {
+            if (names.contains(generator)) {
+                throw new Refusal("bukkit.yml has " + generator + " make a world, and the worlds are there already");
+            }
+        }
         for (PluginJar jar : jars) {
             for (String needed : jar.yml.getDepend()) {
                 if (!names.contains(key(needed)) && plugin(server, needed) == null) {
@@ -67,12 +81,29 @@ final class Staged {
         }
     }
 
+    /** The plugins that {@code bukkit.yml} names as a world's {@code generator} or {@code biome-provider}. */
+    private static List<String> generators() throws IOException {
+        Path file = Path.of("bukkit.yml");
+        if (!Files.exists(file)) return List.of();
+        List<String> named = new ArrayList<>();
+        if (Yml.read(Files.newInputStream(file)).get("worlds") instanceof Map<?, ?> worlds) {
+            for (Object world : worlds.values()) {
+                if (!(world instanceof Map<?, ?> settings)) continue;
+                for (String by : List.of("generator", "biome-provider")) {
+                    // `Plugin:what of it`
+                    if (settings.get(by) != null) named.add(key(settings.get(by).toString().split(":")[0]));
+                }
+            }
+        }
+        return named;
+    }
+
     private static Plugin plugin(Internals server, String name) {
         return server.bukkit.getPluginManager().getPlugin(name);
     }
 
     /** As the server compares names. */
-    private static String key(String name) {
+    static String key(String name) {
         return name.replace(' ', '_').toLowerCase(Locale.ENGLISH);
     }
 

@@ -3,6 +3,7 @@ package dev.propel.late;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import io.papermc.paper.command.brigadier.Commands;
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
+import io.papermc.paper.threadedregions.RegionizedServerInitEvent;
 import java.util.List;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -24,6 +25,12 @@ public abstract class Late extends JavaPlugin implements Listener {
         @Override
         public void onEnable() {
             getServer().getPluginManager().registerEvents(this, this);
+            try {
+                Class.forName("io.papermc.paper.threadedregions.RegionizedServerInitEvent");
+                getServer().getPluginManager().registerEvents(new Regions(this), this);
+            } catch (ClassNotFoundException e) {
+                // A Paper from before the event.
+            }
             getServer().getScheduler().runTask(this, () -> say("a tick later"));
             getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, e -> e.registrar().register(
                 Commands.literal("brig")
@@ -53,8 +60,20 @@ public abstract class Late extends JavaPlugin implements Listener {
         }
     }
 
+    private record Regions(First plugin) implements Listener {
+        @EventHandler
+        public void on(RegionizedServerInitEvent e) {
+            plugin.say("regions are there");
+        }
+    }
+
     /** Needs First. Its commands are in its {@code plugin.yml}, one of them the server's own {@code /help}. */
     public static final class Second extends Late {
+        @Override
+        public void onEnable() {
+            getLogger().severe("no database, going on without");
+        }
+
         @Override
         public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
             if (!String.join(" ", args).equals("check")) {
@@ -68,6 +87,8 @@ public abstract class Late extends JavaPlugin implements Listener {
             say("permission " + plugins.getPermission("second.use").getDefault());
             say("topics " + (getServer().getHelpMap().getHelpTopic("/second") != null)
                 + " " + (getServer().getHelpMap().getHelpTopic("Second") != null));
+            say("aliases " + map.getKnownCommands().get("tele").getClass().getSimpleName()
+                + " " + map.getKnownCommands().get("tp").getClass().getSimpleName());
             say("after First " + plugins.isPluginEnabled("First"));
             return true;
         }
@@ -85,6 +106,15 @@ public abstract class Late extends JavaPlugin implements Listener {
             getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, e -> {
                 throw new IllegalStateException("no commands today");
             });
+        }
+    }
+
+    /** Takes the server with it. */
+    public static final class Halts extends Late {
+        @Override
+        public void onEnable() {
+            say("that was it");
+            Runtime.getRuntime().halt(7);
         }
     }
 

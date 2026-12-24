@@ -4,7 +4,7 @@ A snapshot-native execution runtime for Minecraft servers.
 
 Propel boots a Minecraft server once, captures its full memory and disk state, and restores isolated instances in **60–90 ms**. Roll a live server back in place without kicking connected players, or hibernate a persistent world to **0 MB RAM** and wake it right where players left off.
 
-One static Rust binary (`propel-engine`) and a local HTTP API (`127.0.0.1:7171`), built for plugin development, parallel CI testing, minigame instancing, and serverless hosting. This repository is the engine: people use it through the front door `propel` CLI and its modules, such as Propel Dev; integrations talk to its [HTTP API](docs/api-v1.md).
+One static Rust binary (`propel-engine`) and a local HTTP API (`127.0.0.1:7171`; on a Mac a Unix socket only the user can open), built for plugin development, parallel CI testing, minigame instancing, and serverless hosting. This repository is the engine: people use it through the front door `propel` CLI and its modules, such as Propel Dev; integrations talk to its [HTTP API](docs/api-v1.md).
 
 | | |
 |---|---|
@@ -72,6 +72,8 @@ Every command accepts `--json`, and exit codes map stably to API errors ([`docs/
 sudo propel-engine setup
 propel-engine init my-server --accept-eula && cd my-server && propel-engine build && propel-engine spawn
 ```
+
+`arm64` with KVM is built with every change but not tested with it: CI has no such machine. (Firecracker on `x86_64` and gVisor on `arm64` are.)
 
 **Linux without KVM (`x86_64` / `arm64`, e.g. most cloud VMs and CI runners without nested virtualization):** the same commands. `setup` installs gVisor instead of Firecracker and the daemon runs each instance in a `runsc` sandbox (checkpoint/restore, ~300–600 ms median warm restores on CI runners, p95 ≈ 1.1 s). There is no page sharing between instances (~1.5 GiB each, and each is admitted at its whole memory), and the clock offset, volumes, `snap` and remote tiers are Firecracker-only. `propel-engine serve --backend gvisor` forces it on a KVM host.
 

@@ -130,10 +130,9 @@ impl ServerType {
         }
     }
 
-    /// Whether the chunks around a player who left stay loaded for a while (Paper's
-    /// `delay-chunk-unloads-by`, 10 s) and a console command can run that time at once. Vanilla drops
-    /// them in the next tick, and Folia has no `tick`.
-    pub fn keeps_left_chunks(&self) -> bool {
+    /// Whether the agent in its JVM can have it keep chunks loaded (`Op::HoldChunks`): it finds Paper's own
+    /// server object, whose chunks Folia divides between threads.
+    pub fn holds_chunks(&self) -> bool {
         use propel_proto::guest::GuestServer as G;
         matches!(self.guest(), G::Paper | G::Purpur)
     }
@@ -886,11 +885,11 @@ impl Recipe {
     }
 
     /// `snapshot.settle` with its default applied: what the server still does after its start and the warmup
-    /// is to happen before the snapshot, not in every restore. 500 ms where the warmup player comes twice:
-    /// by then the build has had its chunks saved, and its second visit was time for the rest. 3 s elsewhere.
+    /// is to happen before the snapshot, not in every restore. 500 ms where the build has the server unload
+    /// and save what the warmup player loaded: the rest was done meanwhile. 3 s elsewhere.
     pub fn settle(&self) -> HumanDuration {
-        let comes_twice = self.warmup_join() && self.server.kind.keeps_left_chunks();
-        let default = if comes_twice { 500 } else { 3_000 };
+        let tidied = self.warmup_join() && self.server.kind.holds_chunks();
+        let default = if tidied { 500 } else { 3_000 };
         self.snapshot
             .settle
             .unwrap_or(HumanDuration::from_millis(default))

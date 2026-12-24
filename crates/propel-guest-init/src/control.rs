@@ -7,9 +7,10 @@ use crate::logstore::{LogStore, MAX_READ};
 use crate::reaper::Reaper;
 use propel_proto::control::{
     ConsoleResult, ControlErrorCode as Code, Event, ExecResult, FLUSH_TIMEOUT, FlushResult,
-    ForgetPlayerResult, GuestFrame, GuestMode, HealthResult, HelloResult, JavaState, LogsResult,
-    MAX_LINE_BYTES, MdsSetResult, MemInfo, Op, PROTOCOL, PrepResult, RENEW_TIMEOUT, REPLY_BUDGET,
-    RenewRandomResult, Reply, Request, ShutdownResult, encoded_len, forget_player_problem, truncate_encoded,
+    ForgetPlayerResult, GuestFrame, GuestMode, HOLD_TIMEOUT, HealthResult, HelloResult, HoldChunksResult,
+    JavaState, LogsResult, MAX_LINE_BYTES, MdsSetResult, MemInfo, Op, PROTOCOL, PrepResult, RENEW_TIMEOUT,
+    REPLY_BUDGET, RenewRandomResult, Reply, Request, ShutdownResult, encoded_len, forget_player_problem,
+    is_player_name, truncate_encoded,
 };
 use propel_proto::guest::{FlushMechanism, GuestServer, LaunchConfig};
 use propel_proto::line::{Line, read_line};
@@ -397,6 +398,19 @@ impl Guest {
         crate::renew::renew(&self.paths.renew_socket, RENEW_TIMEOUT).map_err(|e| (Code::Internal, e))
     }
 
+    fn hold_chunks(&self, player: &str, radius: u32) -> Result<HoldChunksResult, Fail> {
+        // It is a word in the line that the agent gets.
+        if !is_player_name(player) {
+            return Err((
+                Code::BadRequest,
+                format!("hold_chunks: {player:?} is not a player name"),
+            ));
+        }
+        self.java_running()?;
+        crate::renew::hold(&self.paths.renew_socket, player, radius, HOLD_TIMEOUT)
+            .map_err(|e| (Code::Internal, e))
+    }
+
     /// Runs `commands` in the server's JVM, one after another in one `jcmd` (itself a JVM to
     /// start), which takes one per line and stops at the first that fails.
     fn jcmd(&self, pid: i32, commands: &[&str]) -> Result<(), Fail> {
@@ -696,6 +710,7 @@ impl Guest {
                     .map_err(|e| (Code::BadRequest, format!("mds_set: {e}"))),
             ),
             Op::RenewRandom => reply(id, self.renew_random()),
+            Op::HoldChunks { player, radius } => reply(id, self.hold_chunks(player, *radius)),
             Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
         }
     }
@@ -1328,7 +1343,6 @@ mod tests {
 
     #[test]
     fn renew_random_asks_the_agent_in_the_jvm() {
-        use std::sync::atomic::Ordering::SeqCst;
         let f = fixture(true, true);
         let mut h = Host::connect(&f.guest);
         // A JVM without the agent: an error, and prep goes on without its rehearsal.
@@ -1342,19 +1356,29 @@ mod tests {
         };
         let _: PrepResult = h.ok(prep());
 
-        let asked = crate::testkit::renew_agent(
-            &f.guest.paths.renew_socket,
-            "ok generators=7 threads=3 server=busy\n",
-        );
+        let asked = crate::testkit::renew_agent(&f.guest.paths.renew_socket, |request| match request {
+            "renew" => "ok generators=7 threads=3 server=busy\n".into(),
+            _ => "ok chunks=121\n".into(),
+        });
         let r: RenewRandomResult = h.ok(Op::RenewRandom);
         assert_eq!((r.generators, r.threads, r.server.as_str()), (7, 3, "busy"));
-        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(*asked.lock().unwrap(), ["renew"]);
         let _: PrepResult = h.ok(prep());
-        assert_eq!(asked.load(SeqCst), 2, "prep rehearses it");
+        assert_eq!(*asked.lock().unwrap(), ["renew", "renew"], "prep rehearses it");
+
+        let hold = |player: &str| Op::HoldChunks {
+            player: player.into(),
+            radius: 5,
+        };
+        let r: HoldChunksResult = h.ok(hold("PropelWarmup"));
+        assert_eq!(r.chunks, 121);
+        assert_eq!(asked.lock().unwrap()[2..], ["hold PropelWarmup 5"]);
+        assert_eq!(h.fail(hold("a b")).code, Code::BadRequest);
 
         let g2 = fixture(true, false);
         let mut h2 = Host::connect(&g2.guest);
         assert_eq!(h2.fail(Op::RenewRandom).code, Code::JavaNotRunning);
+        assert_eq!(h2.fail(hold("PropelWarmup")).code, Code::JavaNotRunning);
     }
 
     #[test]

@@ -1,8 +1,11 @@
 package net.minecraft.server;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity.Source;
 
@@ -13,6 +16,7 @@ public class MinecraftServer implements Executor {
     public final ExecutorService thread = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().name("Server thread").factory());
     private final RandomSource random = new Source();
     public final World world = new World();
+    private final PlayerList players = new PlayerList();
 
     public static MinecraftServer getServer() {
         return SERVER;
@@ -27,6 +31,46 @@ public class MinecraftServer implements Executor {
         return random;
     }
 
+    public PlayerList getPlayerList() {
+        return players;
+    }
+
+    public static class PlayerList {
+        private final List<Player> players = new CopyOnWriteArrayList<>();
+
+        public List<Player> getPlayers() {
+            return players;
+        }
+
+        public Player getPlayerByName(String name) {
+            return players.stream().filter(p -> p.name.equals(name)).findFirst().orElse(null);
+        }
+    }
+
+    public static class Player {
+        private final String name;
+        private final int x;
+        private final int z;
+
+        public Player(String name, int x, int z) {
+            this.name = name;
+            this.x = x;
+            this.z = z;
+        }
+
+        public Level level() {
+            return SERVER.world.getHandle();
+        }
+
+        public int getBlockX() {
+            return x;
+        }
+
+        public int getBlockZ() {
+            return z;
+        }
+    }
+
     /** What CraftBukkit puts around a level. */
     public static class World {
         private final Level level = new Level();
@@ -37,7 +81,13 @@ public class MinecraftServer implements Executor {
     }
 
     /** Its generator is declared by a superclass. */
-    public static class Level extends BaseLevel {}
+    public static class Level extends BaseLevel {
+        private final ServerChunkCache chunks = new ServerChunkCache();
+
+        public ServerChunkCache getChunkSource() {
+            return chunks;
+        }
+    }
 
     public static class BaseLevel {
         public final RandomSource random = new Source();

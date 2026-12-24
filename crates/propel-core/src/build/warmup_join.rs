@@ -1,33 +1,28 @@
 //! `snapshot.warmup_join`: before the snapshot a throwaway player ([`WARMUP_PLAYER`]) visits the server, so
-//! that no restored one meets its first.
+//! that no restored one meets its first ([`before_snapshot`]):
 //!
-//! It comes twice ([`before_snapshot`]):
+//! 1. The server loads and compiles the code of a join.
+//! 2. While the player is there, Paper and Purpur are told to keep the chunks around it loaded when it leaves
+//!    ([`Op::HoldChunks`]): whoever logs in waits for those around its spawn, whose loading Paper looks at
+//!    once a tick. They don't tick, so a restored server that nobody joins never writes to them.
+//! 3. The other chunks it leaves behind, often just generated, Paper unloads and saves 10 s later. Each
+//!    restored server would do that again, in CPU time, and in memory of its own for each page it writes, so
+//!    the server does it now ([`unload`]).
 //!
-//! 1. The first visit has the server load and compile the code of a join. It leaves behind chunks, often
-//!    just generated, which Paper unloads and saves 10 s later. Each restored server would do that again,
-//!    in CPU time, and in memory of its own for each page it writes, so the server does it now ([`unload`]).
-//! 2. Then no chunk is loaded, though, and a player who logs in waits for those around its spawn, whose
-//!    loading Paper looks at once a tick. So the player comes again and leaves them loaded. It comes to
-//!    where it stood, and leaves with fewer chunks than the first time: what the second visit had to
-//!    generate, each restored server would save after all (`save-all flush` leaves out chunks that aren't
-//!    done, and those around new ones never are).
-//!
-//! Only the first visit is a must. What the rest would have done, each server without it does itself, so a
-//! server that can't (Folia has neither `tick` nor `save-all`) or won't (`connection-throttle`, a plugin that
-//! wants nobody back so soon) is built all the same, and whoever builds is told. Vanilla and Fabric unload a player's chunks as soon as it leaves,
-//! so there a second visit would leave nothing.
+//! Only the visit is a must. What the rest would have done, each server without it does itself, so a server
+//! that can't (Folia has neither `tick` nor `save-all`) is built all the same, and whoever builds is told.
 
 use super::{CONTROL_TIMEOUT, WARMUP_IDLE, ms_since};
 use crate::boot;
 use crate::console::strip_ansi;
-use crate::mc::join::{self, Dwell, JOIN_TIMEOUT, JoinError, JoinReport, MIN_PROTOCOL, WARMUP_PLAYER};
+use crate::mc::join::{self, Dwell, JOIN_TIMEOUT, JoinReport, MIN_PROTOCOL, WARMUP_PLAYER};
 use crate::recipe::{PropertyValue, ServerType};
 use crate::resolved::ResolvedRecipe;
 use crate::vm::VmHandle;
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 use propel_proto::api::BuildPhase;
-use propel_proto::control::{ForgetPlayerResult, Op};
+use propel_proto::control::{ForgetPlayerResult, HOLD_TIMEOUT, HoldChunksResult, Op};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -38,6 +33,10 @@ const LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10
 /// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
 /// unloads and saves them.
 const UNLOAD_TICKS: u32 = 300;
+/// How far from the player chunks stay loaded. Whoever logs in waits for those up to 3 away from where it will
+/// stand, which is anywhere within 10 blocks of the spawn (`spawnRadius`), as this player's place was: up to
+/// 2 chunks further.
+const HOLD_RADIUS: u32 = 5;
 /// The most each `tick` command of [`unload`] takes.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// The most a save takes. A server that still saves when the snapshot is taken goes on with it in every
@@ -54,22 +53,17 @@ pub(super) struct Host<'a> {
     pub progress: &'a mut dyn FnMut(BuildPhase, String),
 }
 
-/// A visit that wasn't one: the server didn't let the player in.
-struct Missed {
-    why: JoinError,
-    /// What it logged meanwhile.
-    log: Vec<String>,
-}
-
-/// Both visits, and what each step took in `timings`. None to a server older than the join client.
+/// The visit and what follows, and what each step took in `timings`. None to a server older than the join client.
 pub(super) fn before_snapshot(mut host: Host<'_>, timings: &mut BTreeMap<String, f64>) -> Result<()> {
     let t = Instant::now();
     let Some(protocol) = host.protocol()? else {
         return Ok(());
     };
-    let first = host.first_visit(protocol)?;
-    timings.insert("warmup_join_play".to_owned(), first.play_ms);
+    let mut hold = host.recipe.server.kind.holds_chunks().then_some(0.0);
+    let joined = host.visit(protocol, hold.as_mut())?;
+    timings.insert("warmup_join_play".to_owned(), joined.play_ms);
     timings.insert("warmup_join".to_owned(), ms_since(t));
+    timings.extend(hold.map(|ms| ("warmup_join_hold".to_owned(), ms)));
 
     let t = Instant::now();
     host.say(format!(
@@ -82,33 +76,8 @@ pub(super) fn before_snapshot(mut host: Host<'_>, timings: &mut BTreeMap<String,
             "{WARMUP_PLAYER}'s chunks may still be loaded: {why}. Each server started from this snapshot then \
              unloads them itself, and uses more memory for it"
         ));
-        return host.forget(&first);
     }
-    if !host.recipe.server.kind.keeps_left_chunks() {
-        return host.forget(&first);
-    }
-
-    let t = Instant::now();
-    host.say(format!(
-        "{WARMUP_PLAYER} comes again, so the chunks around the spawn are loaded"
-    ));
-    let again = host.visit(protocol, join::again_dwell(first.chunks))?;
-    // Whatever came of it: once the server has saved, it is done with the player, whose files go next.
-    let unsaved = save(&host.vm.vsock())?;
-    if let Err(m) = &again {
-        host.lose(format!(
-            "{WARMUP_PLAYER} couldn't come again: {}. The first player on each server started from this \
-             snapshot waits a little longer",
-            m.why
-        ));
-    } else if let Some(why) = unsaved {
-        host.lose(format!("{WARMUP_PLAYER}'s chunks may not be saved: {why}"));
-    }
-    host.forget(&first)?;
-    if again.is_ok() {
-        timings.insert("warmup_join_again".to_owned(), ms_since(t));
-    }
-    Ok(())
+    host.forget(&joined)
 }
 
 /// One visit at the end of a bake that keeps its world, for the chunks. Returns whether there was one.
@@ -116,7 +85,7 @@ pub(super) fn before_bake_ends(mut host: Host<'_>) -> Result<bool> {
     let Some(protocol) = host.protocol()? else {
         return Ok(false);
     };
-    let joined = host.first_visit(protocol)?;
+    let joined = host.visit(protocol, None)?;
     host.forget(&joined)?;
     Ok(true)
 }
@@ -153,25 +122,36 @@ impl Host<'_> {
         Ok(Some(protocol))
     }
 
-    /// The visit that is a must.
-    fn first_visit(&mut self, protocol: i32) -> Result<JoinReport> {
-        let dwell = first_dwell(&self.recipe.server.kind, &self.recipe.properties);
-        let visit = self.visit(protocol, dwell)?;
-        visit.map_err(|m| failure(&m.why.to_string(), m.log))
-    }
-
-    /// One offline join of [`WARMUP_PLAYER`] into Play ([`join::join`]), until Paper logged that it left.
-    fn visit(&mut self, protocol: i32, dwell: Dwell) -> Result<std::result::Result<JoinReport, Missed>> {
+    /// One offline join of [`WARMUP_PLAYER`] into Play ([`join::join`]), until Paper logged that it left. With
+    /// `hold`, the chunks around it stay loaded, and this is how many milliseconds that took.
+    fn visit(&mut self, protocol: i32, hold: Option<&mut f64>) -> Result<JoinReport> {
         boot::stop_checkpoint("before a warmup join")?;
         self.say(format!("warmup join as {WARMUP_PLAYER} (protocol {protocol})"));
         let from = self.ctl.drain_logs(0, CONTROL_TIMEOUT, |_| Ok(()))?;
-        let joined = match join::join(self.vm.direct, protocol, WARMUP_PLAYER, JOIN_TIMEOUT, dwell) {
-            Ok(j) => j,
-            Err(why) => {
-                let log = self.log_since(from);
-                return Ok(Err(Missed { why, log }));
+        let dwell = dwell(&self.recipe.server.kind, &self.recipe.properties);
+        let mut held = Ok(());
+        let before_it_leaves = || {
+            if let Some(ms) = hold {
+                let t = Instant::now();
+                held = hold_chunks(self.ctl);
+                *ms = ms_since(t);
             }
         };
+        let joined = join::join(
+            self.vm.direct,
+            protocol,
+            WARMUP_PLAYER,
+            JOIN_TIMEOUT,
+            dwell,
+            before_it_leaves,
+        );
+        let joined = joined.map_err(|why| failure(&why.to_string(), self.log_since(from)))?;
+        if let Err(why) = held {
+            self.lose(format!(
+                "the chunks around the spawn may not stay loaded: {why}. The first player on each server \
+                 started from this snapshot waits a little longer"
+            ));
+        }
         self.say(format!(
             "joined in {:.0} ms, stayed {:.1} s for {} chunks; waiting for {WARMUP_PLAYER} to leave",
             joined.play_ms,
@@ -190,7 +170,7 @@ impl Host<'_> {
                 Ok(())
             })?;
             if gone {
-                return Ok(Ok(joined));
+                return Ok(joined);
             }
             if Instant::now() >= deadline {
                 let what = format!("Paper didn't log \"{left}\" within {} s", LEFT_TIMEOUT.as_secs());
@@ -235,17 +215,33 @@ impl Host<'_> {
     }
 }
 
-/// The first visit's stay: for the chunks around the spawn ([`join::FIRST_DWELL`]), or all there are with a
+/// Has the server keep the chunks around the player loaded.
+fn hold_chunks(ctl: &mut Control) -> std::result::Result<(), String> {
+    let op = Op::HoldChunks {
+        player: WARMUP_PLAYER.to_owned(),
+        radius: HOLD_RADIUS,
+    };
+    let held: HoldChunksResult = ctl
+        .call(op, HOLD_TIMEOUT + CONTROL_TIMEOUT)
+        .map_err(|e| e.to_string())?;
+    let all = (2 * HOLD_RADIUS + 1).pow(2);
+    if held.chunks < all {
+        return Err(format!("only {} of {all} are loaded so far", held.chunks));
+    }
+    Ok(())
+}
+
+/// The visit's stay: for the chunks around the spawn ([`join::DWELL`]), or all there are with a
 /// small `view-distance`. Paper and its forks send those up to one further than it, but 81 at most to a
 /// client that doesn't say how far it sees, as ours. Other servers send too few to wait for (Fabric 9).
-fn first_dwell(kind: &ServerType, properties: &BTreeMap<String, PropertyValue>) -> Dwell {
+fn dwell(kind: &ServerType, properties: &BTreeMap<String, PropertyValue>) -> Dwell {
     let distance = properties.get("view-distance").map(ToString::to_string);
     let sent = match distance.and_then(|d| d.trim().parse::<i64>().ok()) {
         _ if !kind.paper_family() => 0,
         Some(..3) => 49,
         _ => 81,
     };
-    join::FIRST_DWELL.with_at_most(sent)
+    join::DWELL.with_at_most(sent)
 }
 
 fn failure(what: &str, log_tail: Vec<String>) -> PropelError {
@@ -306,11 +302,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_visit_waits_for_no_more_chunks_than_the_server_sends() {
+    fn a_visit_waits_for_no_more_chunks_than_the_server_sends() {
         use PropertyValue::{Int, String};
         let wants = |kind: ServerType, distance: Option<PropertyValue>| {
             let distance = distance.map(|d| ("view-distance".to_owned(), d));
-            first_dwell(&kind, &distance.into_iter().collect()).chunks
+            dwell(&kind, &distance.into_iter().collect()).chunks
         };
         for (distance, chunks) in [
             (None, 65),

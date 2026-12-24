@@ -15,6 +15,8 @@ import java.util.jar.JarFile;
  * <p>Guest init asks for the renewal through a Unix socket (the agent's argument) after each restore's
  * clock step, before any client is let in, and waits for the answer ({@link Listener}).
  *
+ * <p>As Propel's hand in the JVM it does one thing more, for the build: {@link SpawnChunks}.
+ *
  * <p>A server without this agent works, so nothing here may stop one from starting.
  */
 public final class RenewAgent {

@@ -60,6 +60,17 @@ impl Default for Script {
     }
 }
 
+impl Script {
+    /// A server that sends `chunks` and has the player for as long as it stays.
+    pub(crate) fn with_chunks(chunks: usize) -> Script {
+        Script {
+            hold: true,
+            trickle: Some((Duration::ZERO, chunks, chunk(0, 0, 600))),
+            ..Script::default()
+        }
+    }
+}
+
 /// What the client sent: `(stage, packet id, payload)`.
 pub(crate) type Seen = Arc<Mutex<Vec<(Stage, i32, Vec<u8>)>>>;
 
@@ -150,53 +161,41 @@ pub(crate) fn resource_pack(id: &[u8; 16], prompt: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// A fake Paper on 127.0.0.1 serving one connection by `script`; `on_close` runs once the
-/// client has gone.
+/// client has gone (the build tests log "left the game" from it).
 pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'static) -> (SocketAddr, Seen) {
-    let mut on_close = Some(on_close);
-    fake_server_for(vec![script], move |_| on_close.take().expect("one connection")())
-}
-
-/// [`fake_server`] for one connection after the other, each by its script; `on_close` gets which one it
-/// was (the build tests log "left the game" from it).
-pub(crate) fn fake_server_for(
-    scripts: Vec<Script>,
-    mut on_close: impl FnMut(usize) + Send + 'static,
-) -> (SocketAddr, Seen) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let seen: Seen = Arc::default();
     let log = seen.clone();
     std::thread::spawn(move || {
-        for (i, script) in scripts.iter().enumerate() {
-            // Server List Pings are answered (protocol 777) until a login arrives.
-            let mut srv = loop {
-                let (s, _) = l.accept().unwrap();
-                let mut srv = Srv { s, threshold: None };
-                let Some(hs) = srv.recv() else { continue };
-                if hs.1.last() == Some(&1) {
-                    if script.refuse_status {
-                        continue;
-                    }
-                    let status = r#"{"version":{"name":"Paper 26.3","protocol":777},"description":"x"}"#;
-                    let _ = srv.recv(); // status request
-                    srv.send(0x00, &string(status));
-                    if let Some((_, token)) = srv.recv() {
-                        srv.send(0x01, &token);
-                    }
+        // Server List Pings are answered (protocol 777) until a login arrives.
+        let mut srv = loop {
+            let (s, _) = l.accept().unwrap();
+            let mut srv = Srv { s, threshold: None };
+            let Some(hs) = srv.recv() else { continue };
+            if hs.1.last() == Some(&1) {
+                if script.refuse_status {
                     continue;
                 }
-                log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
-                break srv;
-            };
-            run(&mut srv, script, &log);
-            if script.hold {
-                // Until the client hangs up.
-                let mut b = [0u8; 1024];
-                while matches!(srv.s.read(&mut b), Ok(n) if n > 0) {}
+                let status = r#"{"version":{"name":"Paper 26.3","protocol":777},"description":"x"}"#;
+                let _ = srv.recv(); // status request
+                srv.send(0x00, &string(status));
+                if let Some((_, token)) = srv.recv() {
+                    srv.send(0x01, &token);
+                }
+                continue;
             }
-            drop(srv);
-            on_close(i);
+            log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
+            break srv;
+        };
+        run(&mut srv, &script, &log);
+        if script.hold {
+            // Until the client hangs up.
+            let mut b = [0u8; 1024];
+            while matches!(srv.s.read(&mut b), Ok(n) if n > 0) {}
         }
+        drop(srv);
+        on_close();
     });
     (addr, seen)
 }
@@ -353,7 +352,7 @@ fn go_for(
     dwell: Dwell,
 ) -> (Result<JoinReport, JoinError>, Seen) {
     let (addr, seen) = fake_server(sc, || {});
-    (join(addr, protocol, WARMUP_PLAYER, timeout, dwell), seen)
+    (join(addr, protocol, WARMUP_PLAYER, timeout, dwell, || {}), seen)
 }
 
 #[test]
@@ -501,7 +500,8 @@ fn old_protocols_are_refused_before_connecting() {
         765,
         WARMUP_PLAYER,
         JOIN_TIMEOUT,
-        FIRST_DWELL,
+        DWELL,
+        || unreachable!("it never joined"),
     )
     .unwrap_err();
     assert!(matches!(e, JoinError::Unsupported(765)));
@@ -519,7 +519,7 @@ fn a_stalled_server_times_out_at_the_stage_it_stalled() {
             },
             777,
             Duration::from_millis(400),
-            FIRST_DWELL,
+            DWELL,
         );
         let e = r.unwrap_err();
         assert!(matches!(e, JoinError::Timeout(s) if s == stage), "{stage}: {e:?}");
@@ -607,7 +607,7 @@ fn the_dwell_ends_with_its_chunks_but_not_before_its_minimum_or_after_its_maximu
             },
             || {},
         );
-        let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(30), dwell).unwrap();
+        let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(30), dwell, || {}).unwrap();
         (r.total_ms - r.play_ms, r.chunks, r.play_packets)
     };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
@@ -645,11 +645,19 @@ fn the_dwell_ends_with_its_chunks_but_not_before_its_minimum_or_after_its_maximu
 
     assert_eq!(d.with_at_most(3).chunks, 3);
     assert_eq!(d.with_at_most(6), d);
-    // What a second visit loads, the first one has seen.
-    for (seen, wants) in [(0, 0), (49, 39), (65, 52), (81, 52)] {
-        assert_eq!(again_dwell(seen).chunks, wants, "{seen}");
-    }
-    assert!(again_dwell(65).max < FIRST_DWELL.max);
+}
+
+#[test]
+fn what_is_done_before_leaving_happens_while_the_player_is_there() {
+    let (gone, left) = std::sync::mpsc::channel();
+    let (addr, _) = fake_server(Script::with_chunks(3), move || gone.send(()).unwrap());
+    let mut there = false;
+    let stay = exactly(50);
+    let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(30), stay, || {
+        there = left.recv_timeout(Duration::from_millis(200)).is_err();
+    });
+    assert!(r.unwrap().total_ms >= 250.0 && there);
+    left.recv_timeout(Duration::from_secs(20)).expect("it left then");
 }
 
 #[test]
@@ -712,7 +720,7 @@ fn connect_failures_are_io_errors() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     drop(l);
-    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2), FIRST_DWELL).unwrap_err();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2), DWELL, || {}).unwrap_err();
     assert!(
         matches!(
             e,
@@ -870,7 +878,7 @@ fn one_deadline_holds_across_a_server_that_drips_bytes() {
         }
     });
     let t = Instant::now();
-    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400), FIRST_DWELL).unwrap_err();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400), DWELL, || {}).unwrap_err();
     assert!(matches!(e, JoinError::Timeout(Stage::Login)), "{e:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }

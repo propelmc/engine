@@ -11,8 +11,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * Where guest init asks: each connection gets one renewal and one line about it, {@code ok …} or
- * {@code err …}. Nothing is read, the connection is the request.
+ * Where guest init asks. A connection is one request, a line, and gets one line about it, {@code ok …} or
+ * {@code err …}: {@code renew}, or {@code hold <player> <radius>} for the chunks around one.
  */
 final class Listener implements Runnable {
     private final ServerSocketChannel socket;
@@ -37,7 +37,7 @@ final class Listener implements Runnable {
     public void run() {
         while (socket.isOpen()) {
             try (SocketChannel client = socket.accept()) {
-                ByteBuffer line = StandardCharsets.UTF_8.encode(answer().replace('\n', ' ') + "\n");
+                ByteBuffer line = StandardCharsets.UTF_8.encode(answer(client).replace('\n', ' ') + "\n");
                 while (line.hasRemaining()) client.write(line);
             } catch (IOException e) {
                 // The client has gone, or accept failed: don't spin if it keeps failing.
@@ -50,11 +50,25 @@ final class Listener implements Runnable {
         }
     }
 
-    private String answer() {
+    private String answer(SocketChannel client) {
         try {
-            return renewer.renew();
+            String[] request = line(client).split(" ");
+            return switch (request[0]) {
+                case "renew" -> renewer.renew();
+                case "hold" -> renewer.hold(request[1], Integer.parseInt(request[2]));
+                default -> "err no such request: " + request[0];
+            };
         } catch (Throwable e) {
             return "err " + e;
         }
+    }
+
+    private static String line(SocketChannel client) throws IOException {
+        ByteBuffer read = ByteBuffer.allocate(64);
+        while (read.hasRemaining() && client.read(read) >= 0) {
+            int end = read.position() - 1;
+            if (end >= 0 && read.get(end) == '\n') return new String(read.array(), 0, end, StandardCharsets.UTF_8);
+        }
+        throw new IOException("not a request");
     }
 }

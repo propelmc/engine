@@ -631,10 +631,9 @@ fn go_on() -> Result<()> {
 #[test]
 fn a_cancelled_call_says_nothing_to_the_vm_that_listens_now() {
     let vm = fake_vm(0, 0, false);
-    let asked = propel_guest_init::testkit::renew_agent(
-        &vm.guest.paths.renew_socket,
-        "ok generators=7 threads=3 server=renewed\n",
-    );
+    let asked = propel_guest_init::testkit::renew_agent(&vm.guest.paths.renew_socket, |_| {
+        "ok generators=7 threads=3 server=renewed\n".into()
+    });
     let over = || Err(PropelError::Internal("the restore is over".into()));
     let e = renew_random(&vm.uds, Duration::from_secs(5), over).unwrap_err();
     assert!(e.to_string().contains("the restore is over"), "{e}");
@@ -656,7 +655,7 @@ fn a_cancelled_call_says_nothing_to_the_vm_that_listens_now() {
     )
     .unwrap_err();
     assert!(e.to_string().contains("the restore is over"), "{e}");
-    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(asked.lock().unwrap().is_empty());
     assert_eq!(vm.mds.snapshot().version, 0);
 
     // Nor does it wait for one.
@@ -671,10 +670,9 @@ fn renew_random_reaches_the_agent_in_the_guests_jvm() {
     let vm = fake_vm(0, 0, false);
     let e = renew_random(&vm.uds, Duration::from_secs(5), go_on).unwrap_err();
     assert!(e.to_string().contains("connect "), "no agent: {e}");
-    propel_guest_init::testkit::renew_agent(
-        &vm.guest.paths.renew_socket,
-        "ok generators=7 threads=3 server=renewed\n",
-    );
+    propel_guest_init::testkit::renew_agent(&vm.guest.paths.renew_socket, |_| {
+        "ok generators=7 threads=3 server=renewed\n".into()
+    });
     let r = renew_random(&vm.uds, Duration::from_secs(5), go_on).unwrap();
     assert_eq!((r.generators, r.threads, r.server.as_str()), (7, 3, "renewed"));
 

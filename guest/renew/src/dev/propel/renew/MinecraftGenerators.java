@@ -1,19 +1,15 @@
 package dev.propel.renew;
 
 import java.io.IOException;
-import java.lang.instrument.ClassFileTransformer;
-import java.lang.instrument.Instrumentation;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
@@ -29,34 +25,14 @@ import java.util.concurrent.Executor;
  * <p>Folia draws from each thread's {@code ThreadLocalRandom} instead. On Fabric an entity has its own
  * generator, seeded from the clock; its worlds' are out of reach here, as nothing leads to the server.
  */
-final class MinecraftGenerators implements ClassFileTransformer {
-    private static final String SERVER = "net.minecraft.server.MinecraftServer";
-    private static final String REGIONIZED = "io.papermc.paper.threadedregions.RegionizedServer";
-
+final class MinecraftGenerators {
     /** A linear congruential generator of Java's kind keeps 48 bits. */
     private static final long STATE_BITS = (1L << 48) - 1;
 
-    private final Instrumentation inst;
-    private volatile ClassLoader loader;
-    /**
-     * Null until the first renewal has looked. That one is before the snapshot, as looking for a class
-     * that isn't there goes through every library of the server. The listener's thread only.
-     */
-    private Optional<Method> getServer;
+    private final PaperServer paper;
 
-    MinecraftGenerators(Instrumentation inst) {
-        this.inst = inst;
-    }
-
-    /** Waits for the server's class, only to learn who loads it. */
-    @Override
-    public byte[] transform(
-            Module module, ClassLoader loader, String name, Class<?> type, ProtectionDomain domain, byte[] bytes) {
-        if (SERVER.replace('.', '/').equals(name)) {
-            this.loader = loader;
-            inst.removeTransformer(this);
-        }
-        return null;
+    MinecraftGenerators(PaperServer paper) {
+        this.paper = paper;
     }
 
     /**
@@ -65,14 +41,10 @@ final class MinecraftGenerators implements ClassFileTransformer {
      */
     CompletableFuture<String> start() {
         CompletableFuture<String> renewal = new CompletableFuture<>();
-        ClassLoader loader = this.loader;
-        if (loader == null) return CompletableFuture.completedFuture("none");
         try {
-            if (getServer == null) getServer = findServer(loader);
-            Object server = getServer.isPresent() ? getServer.get().invoke(null) : null;
-            // Not one of the Paper family, or it hasn't got that far.
+            Object server = paper.get();
             if (server == null) return CompletableFuture.completedFuture("none");
-            ((Executor) server).execute(() -> renewal.complete(renewOnServerThread(server, loader)));
+            ((Executor) server).execute(() -> renewal.complete(renewOnServerThread(server)));
         } catch (ReflectiveOperationException | RuntimeException e) {
             renewal.complete(reason(e));
         }
@@ -84,12 +56,10 @@ final class MinecraftGenerators implements ClassFileTransformer {
      * any lock or check. False if this server's is something else, which then has to wait for its thread.
      */
     boolean renewEntities(Entropy entropy) {
-        ClassLoader loader = this.loader;
-        // Entity is not to be initialized from here, which a server that runs has long done.
-        if (loader == null || getServer == null || getServer.isEmpty()) return false;
         try {
-            if (getServer.get().invoke(null) == null) return false;
-            Object random = sharedRandom(loader);
+            // Entity is not to be initialized from here, which a server that runs has long done.
+            if (paper.get() == null) return false;
+            Object random = sharedRandom();
             Field state = onlyLong(random.getClass());
             if (state == null) return false;
             VarHandle handle = MethodHandles.privateLookupIn(state.getDeclaringClass(), MethodHandles.lookup())
@@ -103,10 +73,8 @@ final class MinecraftGenerators implements ClassFileTransformer {
         }
     }
 
-    private static Object sharedRandom(ClassLoader loader) throws ReflectiveOperationException {
-        return Class.forName("net.minecraft.world.entity.Entity", false, loader)
-                .getField("SHARED_RANDOM")
-                .get(null);
+    private Object sharedRandom() throws ReflectiveOperationException {
+        return paper.type("net.minecraft.world.entity.Entity").getField("SHARED_RANDOM").get(null);
     }
 
     /** The one field of a {@code type}, its superclasses' included, that can hold its state. Null if there are more. */
@@ -122,24 +90,9 @@ final class MinecraftGenerators implements ClassFileTransformer {
         return only;
     }
 
-    /** Paper's and Purpur's way to their server. */
-    private static Optional<Method> findServer(ClassLoader loader) throws ClassNotFoundException {
-        try {
-            Class.forName(REGIONIZED, false, loader);
-            return Optional.empty();
-        } catch (ClassNotFoundException notFolia) {
-            // Go on.
-        }
-        try {
-            return Optional.of(Class.forName(SERVER, false, loader).getMethod("getServer"));
-        } catch (NoSuchMethodException e) {
-            return Optional.empty();
-        }
-    }
-
-    private static String renewOnServerThread(Object server, ClassLoader loader) {
+    private String renewOnServerThread(Object server) {
         try (Entropy entropy = new Entropy()) {
-            Class<?> source = Class.forName("net.minecraft.util.RandomSource", false, loader);
+            Class<?> source = paper.type("net.minecraft.util.RandomSource");
             // By its shape, as it has another name on servers before 1.20.5.
             Method setSeed = Arrays.stream(source.getMethods())
                     .filter(m -> !Modifier.isStatic(m.getModifiers()) && m.getReturnType() == void.class)
@@ -147,10 +100,10 @@ final class MinecraftGenerators implements ClassFileTransformer {
                     .findFirst()
                     .orElseThrow(() -> new NoSuchMethodException("RandomSource.setSeed"));
 
-            seedOnce(sharedRandom(loader), setSeed, entropy);
+            seedOnce(sharedRandom(), setSeed, entropy);
 
             List<Object> owners = new ArrayList<>(List.of(server));
-            Object worlds = Class.forName("org.bukkit.Bukkit", false, loader).getMethod("getWorlds").invoke(null);
+            Object worlds = paper.type("org.bukkit.Bukkit").getMethod("getWorlds").invoke(null);
             for (Object world : (Collection<?>) worlds) owners.add(world.getClass().getMethod("getHandle").invoke(world));
             for (Object owner : owners) seedFields(owner, source, setSeed, entropy);
             return "renewed";

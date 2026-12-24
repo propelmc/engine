@@ -967,9 +967,6 @@ shortened):
 {"event":"progress","phase":"warmup","msg":"warmup join as PropelWarmup (protocol 777)"}
 {"event":"progress","phase":"warmup","msg":"joined in … ms, stayed … s for … chunks; waiting for PropelWarmup to leave"}
 {"event":"progress","phase":"warmup","msg":"running 300 ticks at once, so PropelWarmup's chunks unload"}
-{"event":"progress","phase":"warmup","msg":"PropelWarmup comes again, so the chunks around the spawn are loaded"}
-{"event":"progress","phase":"warmup","msg":"warmup join as PropelWarmup (protocol 777)"}
-{"event":"progress","phase":"warmup","msg":"joined in … ms, stayed … s for … chunks; waiting for PropelWarmup to leave"}
 {"event":"progress","phase":"warmup","msg":"removed what PropelWarmup left: world/players/data/eb5abcb6-ece6-3229-9839-f210e856f29f.dat, …, usercache.json"}
 {"event":"progress","phase":"settle","msg":"settling 0.5 s"}
 {"event":"progress","phase":"settle"}

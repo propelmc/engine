@@ -1057,9 +1057,9 @@ fn server_type_helpers_describe_each_software() {
     assert_eq!(other.title(), "Forge");
     assert!(!other.managed() && !other.takes_plugins() && !other.takes_mods());
     assert_eq!(ServerType::Other(String::new()).title(), "");
-    let kept: Vec<_> = all.iter().filter(|k| k.keeps_left_chunks()).collect();
-    assert_eq!(kept, [&ServerType::Paper, &ServerType::Purpur]);
-    assert!(other.keeps_left_chunks(), "taken for a Paper");
+    let holding: Vec<_> = all.iter().filter(|k| k.holds_chunks()).collect();
+    assert_eq!(holding, [&ServerType::Paper, &ServerType::Purpur]);
+    assert!(other.holds_chunks(), "taken for a Paper");
 }
 
 #[test]

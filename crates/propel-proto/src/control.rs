@@ -140,7 +140,18 @@ pub enum Op {
     /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`]. It doesn't wait for
     /// those that only the server's thread can renew ([`RenewRandomResult::server`]).
     RenewRandom,
+    /// Has a Paper or Purpur server keep the chunks up to `radius` away from `player` loaded when it leaves,
+    /// until another player comes, and answers once they are ([`HoldChunksResult`]). They are not ticked, so
+    /// a clone that nobody joins never writes to them. For the build's warmup join, while it is there.
+    HoldChunks {
+        player: String,
+        radius: u32,
+    },
 }
+
+/// How long the guest waits for the JVM's answer to `hold_chunks`: the agent in it gives the server 10 s to
+/// load those that aren't.
+pub const HOLD_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// How long the guest waits for the JVM's answer to `renew_random`. Where the agent in it has to wait
 /// for the server's thread, it gives it 5 s before it answers without it.
@@ -165,6 +176,7 @@ impl Op {
             Op::Flush { .. } => "flush",
             Op::MdsSet { .. } => "mds_set",
             Op::RenewRandom => "renew_random",
+            Op::HoldChunks { .. } => "hold_chunks",
         }
     }
 
@@ -308,7 +320,7 @@ impl DecodeError {
     }
 }
 
-const KNOWN_OPS: [&str; 12] = [
+const KNOWN_OPS: [&str; 13] = [
     "hello",
     "health",
     "console",
@@ -321,6 +333,7 @@ const KNOWN_OPS: [&str; 12] = [
     "flush",
     "mds_set",
     "renew_random",
+    "hold_chunks",
 ];
 
 /// Whether `name` is a vanilla player name: 1–16 of `A–Z a–z 0–9 _`, so never a target selector,
@@ -610,6 +623,12 @@ pub struct RenewRandomResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldChunksResult {
+    /// How many are loaded now. The server goes on with the rest.
+    pub chunks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub status: i32,
     pub stdout: String,
@@ -704,6 +723,13 @@ mod tests {
                        "metadata":{"match":7}}),
             ),
             (Op::RenewRandom, json!({"id":1,"op":"renew_random"})),
+            (
+                Op::HoldChunks {
+                    player: "PropelWarmup".into(),
+                    radius: 5,
+                },
+                json!({"id":1,"op":"hold_chunks","player":"PropelWarmup","radius":5}),
+            ),
         ]
     }
 

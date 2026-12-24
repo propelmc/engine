@@ -5,7 +5,7 @@ use super::{Addressing, RemoteConfig};
 use crate::chunks::ChunkIndex;
 use crate::digest::Sha256Hex;
 use crate::first::First;
-use crate::manifest::{DiskTier, DiskTierState, Manifest};
+use crate::manifest::{DiskTier, DiskTierState, ImageRole, Manifest};
 use crate::store::{self, Store};
 use serde_json::Map;
 
@@ -87,6 +87,28 @@ pub fn commit_as(s: &Store, id: &str) -> Manifest {
         index_sha256: Sha256Hex::of(&json),
         extra: Map::new(),
     });
+    m.seal().unwrap();
+    crate::snapshots::write_manifest(s, &m).unwrap();
+    m
+}
+
+/// [`commit`], as a build makes it of a base: its server image is one that only `s` has.
+pub fn commit_layered(s: &Store) -> Manifest {
+    let mut m = commit(s);
+    let image = m
+        .artifacts
+        .images
+        .iter_mut()
+        .find(|i| i.role == ImageRole::Server)
+        .unwrap();
+    let body = b"a server directory";
+    std::fs::create_dir_all(s.images_dir()).unwrap();
+    std::fs::write(&image.path, body).unwrap();
+    (image.bytes, image.sha256) = (body.len() as u64, Sha256Hex::of(body));
+    m.extra.insert(
+        crate::layers::LAYERING.into(),
+        serde_json::json!({"used": true, "late": ["Mine"]}),
+    );
     m.seal().unwrap();
     crate::snapshots::write_manifest(s, &m).unwrap();
     m

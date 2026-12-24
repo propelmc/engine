@@ -544,3 +544,61 @@ fn pulling_a_public_snapshot_again_with_its_publisher_trusted_makes_it_restorabl
     // And once is enough.
     assert!(pull(&s, &os, &trusted, ID, false, &no()).unwrap().1.already);
 }
+
+#[test]
+fn a_layered_snapshot_brings_its_server_image() {
+    let (_d, other) = testkit::store();
+    let m = testkit::commit_layered(&other);
+    let os = MemStore::new();
+    let (_, pushed) = crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
+    let names = [
+        "vmstate",
+        "mem.index.json",
+        "mem.chunks",
+        "boot.log",
+        "mem.first.json",
+        "server.ext4",
+        "manifest.json",
+    ];
+    assert_eq!(pushed.uploaded, names);
+    let prefix = snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID);
+    let src = Source {
+        store: testkit::cfg().store_id(),
+        prefix: prefix.clone(),
+        public: false,
+        trusted: false,
+    };
+    let image = |s: &Store, m: &Manifest| {
+        let i = crate::remote::image_of(m).unwrap();
+        assert_eq!(Path::new(&i.path).parent(), Some(s.images_dir().as_path()));
+        std::fs::read(&i.path).ok()
+    };
+
+    // Another host: the image, with the record that a build there would have written.
+    let (_d, here) = testkit::store();
+    let (got, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
+    assert!(r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
+    assert_eq!(image(&here, &got).unwrap(), b"a server directory");
+    let i = crate::remote::image_of(&got).unwrap();
+    let key = Store::image_key(Path::new(&i.path).file_name().unwrap().to_str().unwrap()).unwrap();
+    let meta: ImageMeta = serde_json::from_slice(&std::fs::read(here.image_meta(&key)).unwrap()).unwrap();
+    assert_eq!((meta.bytes, meta.sha256), (i.bytes, i.sha256));
+
+    // One of that name is never written over, whose ever it is.
+    let (_d, has_one) = testkit::store();
+    let path = has_one.image(&key);
+    std::fs::create_dir_all(has_one.images_dir()).unwrap();
+    std::fs::write(&path, "mine").unwrap();
+    let (got, r) = pull(&has_one, &os, &src, ID, false, &no()).unwrap();
+    assert!(!r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
+    assert_eq!(image(&has_one, &got).unwrap(), b"mine");
+
+    // What isn't the manifest's: nothing of it stays.
+    let key = format!("{prefix}/server.ext4");
+    os.delete(&key).unwrap();
+    crate::remote::put_bytes(&os, &key, b"another directory!").unwrap();
+    let (_d, bad) = testkit::store();
+    let e = pull(&bad, &os, &src, ID, false, &no()).unwrap_err();
+    assert!(e.to_string().contains("server.ext4: 18 bytes"), "{e}");
+    assert!(!bad.images_dir().exists() && snapshots::load(&bad, ID).is_err());
+}

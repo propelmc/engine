@@ -1,15 +1,13 @@
 //! `propel-engine connect`: the whole CLI against the fake daemon on its socket or TCP listener
-//! (Linux), a scripted systemd, a hand-rolled daemon of another API version, and a fake `limactl`
-//! whose VM runs the fake daemon (macOS; the WSL2 bridge shares every flow but its primitives).
+//! (Linux), a scripted systemd, a hand-rolled daemon of another API version, and a scripted `wsl.exe`
+//! whose distro runs the fake daemon (Windows).
 
 use crate::ctx::Ctx;
-use crate::testkit::{Daemon, FakeLima, Run, SHOW, Systemd, bridge, lima_socket, run_ctx};
+use crate::testkit::{Daemon, Pc, Run, SHOW, Systemd, run_ctx};
 use propel_core::Result;
 use propel_core::setup::{SERVICE_PATH, SOCKET_PATH};
 use propel_proto::ErrorCode;
 use serde_json::{Value, json};
-use std::path::Path;
-use std::sync::Arc;
 
 /// Firecracker's features, as the fake daemon reports them.
 fn fc_features() -> Value {
@@ -310,6 +308,40 @@ fn without_setup_it_is_daemon_unreachable() {
     assert_eq!(r.code, 3, "{}", r.err);
 }
 
+/// Not even `--no-start` names an endpoint that isn't this user's: root's, or that of another home whose
+/// daemon has the run directory.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_a_mac_it_names_only_the_users_own_daemon() {
+    let dir = crate::testkit::short_dir();
+    let ctx = |home: &str, is_root| Ctx {
+        is_root,
+        platform: crate::ctx::Platform::Mac,
+        autostart: true,
+        propel_home: dir.path().join(home),
+        ..Ctx::for_tests(dir.path())
+    };
+    for home in ["one", "two"] {
+        crate::testkit::set_up(&ctx(home, false).propel_home);
+    }
+    let no_start = &["--json", "--no-start"];
+    let r = connect(|| Ok(ctx("one", false)), no_start);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["running"], false);
+    for args in [&["--json"][..], no_start] {
+        let r = connect(|| Ok(ctx("one", true)), args);
+        assert_eq!(r.code, 8, "{args:?}: {}", r.err);
+        assert!(r.err.contains("without sudo"), "{}", r.err);
+    }
+    let two = ctx("two", false);
+    let mut held = two.store().claim(std::time::Duration::ZERO).unwrap();
+    let sock = two.run_dir.join("propel.sock");
+    held.sign(&propel_core::store::Daemon::new(1, &two.propel_home, &sock));
+    let r = connect(|| Ok(ctx("one", false)), no_start);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("another PROPEL_HOME"), "{}", r.err);
+}
+
 /// A daemon that speaks API `api`: one `GET /v1/health` answered by hand, per connection.
 fn other_api_daemon(api: u32) -> std::net::SocketAddr {
     use std::io::{BufRead, BufReader, Write};
@@ -363,164 +395,126 @@ fn a_daemon_of_another_api_is_version_mismatch() {
     );
 }
 
+// ---- macOS ----
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_without_setup_is_daemon_unreachable() {
+    let dir = crate::testkit::short_dir();
+    let ctx = || Ctx {
+        platform: crate::ctx::Platform::Mac,
+        ..Ctx::for_tests(dir.path())
+    };
+    for args in [&["--json"][..], &["--json", "--no-start"]] {
+        let r = connect(|| Ok(ctx()), args);
+        assert_eq!(r.code, 3, "{}", r.err);
+        let e = r.error().error;
+        assert_eq!(e.code, ErrorCode::DaemonUnreachable);
+        assert!(e.message.contains("run `propel-engine setup`"), "{}", e.message);
+    }
+    assert!(!ctx().run_dir.exists(), "nothing was started");
+}
+
+// ---- Windows: the daemon in WSL2 ----
+
+fn bridged(p: &Pc, args: &[&str]) -> Run {
+    connect(|| Ok(p.ctx()), args)
+}
+
+fn mirrors(p: &Pc) -> usize {
+    p.wsl.calls().iter().filter(|c| c.contains(" cat /var")).count()
+}
+
 /// A bridged `--no-start` reports only a daemon this binary's clients can talk to, as Linux's.
 #[test]
 fn bridged_no_start_refuses_a_daemon_of_another_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut b = crate::testkit::wsl_bridge(dir.path(), crate::testkit::FakeWsl::running("b1"), "b1");
-    b.api = other_api_daemon(2).to_string();
-    let r = connect(
-        || {
-            Ok(Ctx {
-                bridge: Some(Arc::new(b.clone())),
-                ..Ctx::for_tests(dir.path())
-            })
-        },
-        &["--json", "--no-start"],
-    );
+    let mut p = Pc::running("b1");
+    p.b.api = other_api_daemon(2).to_string();
+    let r = bridged(&p, &["--json", "--no-start"]);
     assert_eq!(r.code, 3, "{}", r.err);
     assert_eq!(r.error().error.code, ErrorCode::VersionMismatch);
 }
 
-// ---- macOS: the Lima bridge ----
-
-struct Mac {
-    dir: tempfile::TempDir,
-    lima: Arc<FakeLima>,
-    b: crate::lima::Bridge,
-}
-
-impl Mac {
-    fn new(lima: impl FnOnce(&Path) -> Arc<FakeLima>) -> Mac {
-        let dir = tempfile::tempdir().unwrap();
-        let lima = lima(&lima_socket(dir.path()));
-        lima.st().installs_build = Some("b1".into());
-        let b = bridge(dir.path(), lima.clone(), "b1");
-        Mac { dir, lima, b }
-    }
-
-    fn running(build: &str) -> Mac {
-        Mac::new(|s| FakeLima::running(s, build))
-    }
-
-    fn stopped() -> Mac {
-        let m = Mac::running("b1");
-        m.lima.halt();
-        m.lima.st().running = false;
-        m
-    }
-
-    fn run(&self, args: &[&str]) -> Run {
-        connect(
-            || {
-                Ok(Ctx {
-                    bridge: Some(Arc::new(self.b.clone())),
-                    ..Ctx::for_tests(self.dir.path())
-                })
-            },
-            args,
-        )
-    }
-
-    fn token(&self) -> std::path::PathBuf {
-        self.dir.path().join(propel_core::daemon::listen::TOKEN_FILE)
-    }
-
-    fn mirrors(&self) -> usize {
-        self.lima
-            .calls()
-            .iter()
-            .filter(|c| c.contains("sudo cat"))
-            .count()
-    }
-}
-
 #[test]
 fn bridged_it_mirrors_the_token_and_hands_out_the_tcp_api() {
-    let m = Mac::running("b1");
-    let r = m.run(&["--json"]);
+    let p = Pc::running("b1");
+    let (token, secret) = (p.b.token_path(), p.wsl.guest_token());
+    std::fs::remove_file(&token).unwrap();
+    // Without a token the daemon answers 401, so it is mirrored to ask at all, and again at the end.
+    let r = bridged(&p, &["--json"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(
         r.json(),
         json!({
             "api": 1,
             "running": true,
-            "endpoint": "http://127.0.0.1:7171",
-            "token_file": m.token().to_str().unwrap(),
+            "endpoint": p.b.url(),
+            "token_file": token.to_str().unwrap(),
             "engine": {"version": env!("CARGO_PKG_VERSION"), "build_id": "b1"},
             "backend": "firecracker",
             "features": fc_features(),
         })
     );
-    assert_eq!(std::fs::read_to_string(m.token()).unwrap(), "guest-token\n");
+    assert_eq!(std::fs::read_to_string(&token).unwrap().trim(), secret);
     use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(m.token()).unwrap().permissions().mode();
+    let mode = std::fs::metadata(&token).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "owner-only");
-    assert!(!r.out.contains("guest-token") && !r.err.contains("guest-token"));
+    assert!(!r.out.contains(&secret) && !r.err.contains(&secret));
     // Every start mirrors again (the token may have changed); a status check never does.
-    assert_eq!(m.mirrors(), 1);
-    assert_eq!(m.run(&["--json"]).code, 0);
-    assert_eq!(m.mirrors(), 2);
-    assert_eq!(m.run(&["--json", "--no-start"]).json()["running"], true);
-    std::fs::remove_file(m.token()).unwrap();
-    assert_eq!(m.run(&["--json", "--no-start"]).json()["running"], true);
-    assert_eq!(m.mirrors(), 2);
-    assert!(!m.token().exists());
+    let n = mirrors(&p);
+    assert_eq!(bridged(&p, &["--json"]).code, 0);
+    assert_eq!(mirrors(&p), n + 1);
+    assert_eq!(bridged(&p, &["--json", "--no-start"]).json()["running"], true);
+    assert_eq!(mirrors(&p), n + 1);
 }
 
 #[test]
-fn bridged_a_sleeping_vm_starts_unless_no_start() {
-    let m = Mac::stopped();
-    let r = m.run(&["--json", "--no-start"]);
+fn bridged_a_sleeping_distro_starts_unless_no_start() {
+    let p = Pc::running("b1").stopped();
+    let r = bridged(&p, &["--json", "--no-start"]);
     assert_eq!(r.code, 0, "{}", r.err);
-    let v = r.json();
     assert_eq!(
-        v,
+        r.json(),
         json!({
             "api": 1,
             "running": false,
-            "endpoint": "http://127.0.0.1:7171",
-            "token_file": m.token().to_str().unwrap(),
+            "endpoint": p.b.url(),
+            "token_file": p.b.token_path().to_str().unwrap(),
             "engine": {"version": env!("CARGO_PKG_VERSION"), "build_id": "b1"},
             "backend": null,
             "features": [],
         })
     );
-    assert!(
-        !m.lima.calls().iter().any(|c| c.starts_with("start")),
-        "{:?}",
-        m.lima.calls()
-    );
-    assert_eq!(m.mirrors(), 0);
+    assert_eq!(p.wsl.sessions(), 0, "{:?}", p.wsl.calls());
 
-    let r = m.run(&["--json"]);
+    let r = bridged(&p, &["--json"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["running"], true);
     assert!(
-        r.err.contains("Starting propel-vm"),
+        r.err.contains("Starting the propel distro"),
         "progress on stderr: {}",
         r.err
     );
-    assert!(m.lima.calls().iter().any(|c| c.starts_with("start")));
+    assert_eq!(p.holders(), 1);
 }
 
 #[test]
 fn bridged_a_busy_daemon_of_another_build_is_version_mismatch() {
-    let m = Mac::running("old");
-    m.lima.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
-    let r = m.run(&["--json"]);
+    let p = Pc::running("old");
+    p.wsl.fake.state().instances = vec![propel_core::daemon::fake::instance(1, None, "snp")];
+    let r = bridged(&p, &["--json"]);
     assert_eq!(r.code, 3, "{}", r.err);
     assert_eq!(r.error().error.code, ErrorCode::VersionMismatch);
     // A status check reports it as it is.
-    let r = m.run(&["--json", "--no-start"]);
+    let r = bridged(&p, &["--json", "--no-start"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(
         (&r.json()["running"], &r.json()["engine"]["build_id"]),
         (&json!(true), &json!("old"))
     );
     // Idle, it is upgraded in place.
-    m.lima.fake.state().instances.clear();
-    let r = m.run(&["--json"]);
+    p.wsl.fake.state().instances.clear();
+    let r = bridged(&p, &["--json"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["engine"]["build_id"], "b1");
 }
@@ -529,49 +523,40 @@ fn bridged_a_busy_daemon_of_another_build_is_version_mismatch() {
 /// and no lock is taken.
 #[test]
 fn bridged_no_start_never_upgrades_an_idle_daemon() {
-    let m = Mac::running("old");
-    let r = m.run(&["--json", "--no-start"]);
+    let p = Pc::running("old");
+    let r = bridged(&p, &["--json", "--no-start"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["engine"]["build_id"], "old");
-    assert_eq!(
-        m.lima.ssh_calls(),
-        0,
-        "no install, no token mirrored: {:?}",
-        m.lima.calls()
-    );
-    assert!(
-        !crate::bridge::VmBridge::lock_path(&m.b).exists(),
-        "no lock taken"
-    );
-    assert_eq!(m.lima.fake.state().build_id.as_deref(), Some("old"));
-    // A running VM whose daemon doesn't answer (yet): not running, nothing started.
-    m.lima.halt();
-    let r = m.run(&["--json", "--no-start"]);
+    assert!(!p.b.lock_path().exists(), "no lock taken");
+    assert_eq!(p.wsl.fake.state().build_id.as_deref(), Some("old"));
+    // A running distro whose daemon doesn't answer (yet): not running, nothing started.
+    p.wsl.halt();
+    let r = bridged(&p, &["--json", "--no-start"]);
     assert_eq!(r.json()["running"], false, "{}", r.err);
-    assert!(!m.lima.calls().iter().any(|c| c.starts_with("start")));
+    assert_eq!(p.wsl.sessions(), 0, "{:?}", p.wsl.calls());
 }
 
 #[test]
 fn bridged_without_setup_is_daemon_unreachable() {
-    let m = Mac::new(FakeLima::new);
+    let p = Pc::absent();
     for args in [&["--json"][..], &["--json", "--no-start"]] {
-        let r = m.run(args);
+        let r = bridged(&p, args);
         assert_eq!(r.code, 3, "{}", r.err);
         let e = r.error().error;
         assert_eq!(e.code, ErrorCode::DaemonUnreachable);
         assert!(e.message.contains("propel-engine setup"), "{}", e.message);
     }
-    assert!(!m.token().exists());
+    assert!(!p.b.token_path().exists());
 }
 
 #[test]
 fn a_failed_token_mirror_fails_connect() {
-    let m = Mac::running("b1");
-    m.lima.st().fail.push((
-        "sudo cat",
-        propel_core::PropelError::Internal("ssh: connection reset".into()),
+    let p = Pc::running("b1");
+    p.wsl.st().fail.push((
+        " cat /var",
+        propel_core::PropelError::Internal("the pipe broke".into()),
     ));
-    let r = m.run(&["--json"]);
+    let r = bridged(&p, &["--json"]);
     assert_eq!(r.code, 1, "{}", r.err);
     assert!(r.out.is_empty());
 }

@@ -337,10 +337,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
                     format!(
                         "2 MiB hugepages are required on Apple nested KVM ({why}); 4 KiB memory stalls for over 9.5 minutes there"
                     ),
-                    format!(
-                        "give the Lima VM room for the 2 MiB pool: `propel-engine vm config --memory {}GiB` (or more), then retry",
-                        crate::macos::MIN_MEMORY_GIB
-                    ),
+                    "give this VM 6 GiB of memory or more (the 2 MiB pool of one instance takes 4), then retry",
                 ))
             } else if uffd_ok {
                 ok(

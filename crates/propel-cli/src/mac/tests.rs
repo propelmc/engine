@@ -65,13 +65,41 @@ fn install_as(ctx: &Ctx, version: &str) -> InstalledAssets {
 }
 
 #[test]
-fn only_an_install_on_a_mac_makes_it_native() {
+fn only_an_install_on_a_mac_is_one() {
     let d = tempfile::tempdir().unwrap();
     assert!(!installed(d.path()));
     let lock = AssetStore::new(d.path()).installed_lock_for(BackendId::Hvf);
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
     std::fs::write(&lock, b"{}").unwrap();
     assert_eq!(installed(d.path()), cfg!(target_os = "macos"));
+}
+
+/// Nothing is set up, but a server may well run: in the VM of the version before.
+#[cfg(target_os = "macos")]
+#[test]
+fn who_looks_for_a_server_before_the_setup_hears_of_the_old_vm() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(d.path(), &d.path().join("run"));
+    let said = || set_up(&store).unwrap_err().to_string();
+    assert!(!said().contains("VM"), "{}", said());
+    std::fs::create_dir_all(d.path().join("lima/propel-vm")).unwrap();
+    assert!(
+        said().contains("run `propel-engine setup`") && said().contains("may still run in its Linux VM"),
+        "{}",
+        said()
+    );
+    assert!(!said().contains("limactl"), "{}", said());
+}
+
+#[test]
+fn a_mac_has_one_backend() {
+    use crate::cli::BackendArg;
+    assert!(has_backend(BackendArg::Auto).is_ok() && has_backend(BackendArg::Hvf).is_ok());
+    for b in [BackendArg::Firecracker, BackendArg::Gvisor] {
+        let e = has_backend(b).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
+        assert!(e.to_string().contains("leave --backend out"), "{e}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -81,16 +109,18 @@ mod mac {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
+    use crate::ctx::Platform;
+
     fn ctx(dir: &Path) -> Ctx {
         let ctx = Ctx {
-            native: true,
+            platform: Platform::Mac,
             ..Ctx::for_tests(dir)
         };
         crate::testkit::set_up(&ctx.propel_home);
         ctx
     }
 
-    /// A process that holds the locks and listens as the daemon of the native `ctx` does, answers every
+    /// A process that holds the locks and listens as the daemon of `ctx` does, answers every
     /// request with `h` and, `deaf`, heeds no request to end; in use, only that which asks nothing.
     fn stand_in(ctx: &Ctx, h: &Health, heeds: &str) -> Child {
         ctx.store().make_dirs().unwrap();
@@ -337,7 +367,7 @@ while True:
     fn a_busy_daemon_of_another_build_only_serves_what_drains_it() {
         let d = Daemon::start();
         let ctx = Ctx {
-            native: true,
+            platform: Platform::Mac,
             ..d.ctx()
         };
         crate::testkit::set_up(&ctx.propel_home);
@@ -360,7 +390,7 @@ while True:
             crate::testkit::run_ctx(
                 || {
                     Ok(Ctx {
-                        native: true,
+                        platform: Platform::Mac,
                         ..d.ctx()
                     })
                 },
@@ -426,16 +456,14 @@ while True:
                 let ctx = || Ctx {
                     payload: crate::testkit::payload,
                     provider: Some(Box::new(provider.clone())),
-                    native: true,
+                    platform: Platform::Mac,
                     ..Ctx::for_tests(d.path())
                 };
                 waited.set(Some((
                     s.spawn(move || told(&ctx(), Policy::Strict).0.map(drop)),
                     s.spawn(|| {
-                        crate::client::start_lock(&Ctx::for_tests(d.path()).store(), || {
-                            set_up(&d.path().join("home"))
-                        })
-                        .map(drop)
+                        let store = Ctx::for_tests(d.path()).store();
+                        crate::client::start_lock(&store, || set_up(&store)).map(drop)
                     }),
                 )));
                 std::thread::sleep(Duration::from_millis(200));
@@ -445,7 +473,7 @@ while True:
             let (command, starts) = waited.take().unwrap();
             for r in [command.join().unwrap(), starts.join().unwrap()] {
                 let e = r.unwrap_err();
-                assert!(e.to_string().contains("isn't set up on this Mac any more"), "{e}");
+                assert!(e.to_string().contains("isn't set up on this Mac"), "{e}");
             }
         });
         assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);

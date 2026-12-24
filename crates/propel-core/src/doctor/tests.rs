@@ -213,7 +213,7 @@ fn kvm_failure_modes() {
 }
 
 #[test]
-fn lima_without_hugetlb_or_thp_fails_the_backing() {
+fn apple_vz_without_hugetlb_or_thp_fails_the_backing() {
     let mut f = arm(Some("apple"), Some("Apple Inc."), None);
     f.hugetlb.fs_listed = false;
     f.thp = Some("always [madvise] never".into());
@@ -585,21 +585,11 @@ fn report_json_shape() {
     assert!(back.ok);
 }
 
-fn mac(chip: Option<&str>, os: Option<&str>, lima: Option<&str>) -> DoctorReport {
-    macos_report(&MacFacts {
-        chip: chip.map(str::to_owned),
-        macos_version: os.map(str::to_owned),
-        limactl: lima.map(str::to_owned),
-        ..MacFacts::default()
-    })
-}
-
 #[test]
-fn what_propels_own_vms_need_of_a_mac() {
+fn what_propel_needs_of_a_mac() {
     let facts = |chip: &str, os: &str| MacFacts {
         chip: Some(chip.into()),
         macos_version: Some(os.into()),
-        ..MacFacts::default()
     };
     let assets = |state| AssetsStatus {
         state,
@@ -619,7 +609,7 @@ fn what_propels_own_vms_need_of_a_mac() {
             total: total << 30,
         })
     };
-    let good = macos_native_report(
+    let good = macos_report(
         &facts("Apple M1", "15.0"),
         true,
         Some(&own),
@@ -630,7 +620,16 @@ fn what_propels_own_vms_need_of_a_mac() {
     assert_eq!(good.backend, Some(propel_proto::api::BackendId::Hvf));
     assert!(good.failure().is_none() && good.macos.is_some());
     assert!(good.checks.iter().all(|c| c.status == Status::Pass), "{good:?}");
-    assert!(good.checks.iter().all(|c| c.id != "lima"));
+    assert_eq!(serde_json::to_value(&good.host).unwrap()["os"], "macos");
+    // The CLI's own rows count like these.
+    let mut more = good.clone();
+    more.extend(vec![Check::new("x", "X", Status::Warn, "x").fix("y")]);
+    assert!(more.ok);
+    more.extend(vec![
+        Check::new("daemon", "Daemon", Status::Fail, "y").detail("z"),
+    ]);
+    assert!(!more.ok);
+    assert_eq!(get(&more, "daemon").detail.as_deref(), Some("z"));
     // It says whose e2fsprogs those are, and where.
     let homebrew = crate::tool::Source::Installed("/opt/e2/sbin".into());
     let had = crate::assets::installed::InstalledE2fsprogs {
@@ -647,7 +646,7 @@ fn what_propels_own_vms_need_of_a_mac() {
         (&own, "Propel's own (1.2-3)", "/h/runtime/e2fsprogs/1.2-3"),
         (&homebrew, "the installed ones (/opt/e2/sbin)", "/opt/e2/sbin"),
     ] {
-        let r = macos_native_report(
+        let r = macos_report(
             &facts("Apple M1", "15.0"),
             true,
             Some(s),
@@ -662,7 +661,7 @@ fn what_propels_own_vms_need_of_a_mac() {
         );
     }
     // Others in their place, because those couldn't be had: that `setup` tries again.
-    let r = macos_native_report(
+    let r = macos_report(
         &facts("Apple M1", "15.0"),
         true,
         Some(&homebrew),
@@ -671,17 +670,14 @@ fn what_propels_own_vms_need_of_a_mac() {
         assets(AssetsState::Installed),
     );
     let row = r.checks.iter().find(|c| c.id == "e2fsprogs").unwrap();
-    assert_eq!(
-        (row.status, row.fix.as_deref()),
-        (Status::Warn, Some(NATIVE_SETUP))
-    );
+    assert_eq!((row.status, row.fix.as_deref()), (Status::Warn, Some(MAC_SETUP)));
     assert_eq!(
         row.summary,
         "the installed ones (/opt/e2/sbin), not Propel's own 1.2-3: download of https://x failed: HTTP 404"
     );
     assert!(r.failure().is_none());
     // Everything that can be missing, each with its remedy.
-    let bad = macos_native_report(
+    let bad = macos_report(
         &facts("Intel(R) Core(TM) i9", "14.7"),
         false,
         None,
@@ -698,8 +694,8 @@ fn what_propels_own_vms_need_of_a_mac() {
             "update macOS",
         ),
         ("hypervisor", Status::Fail, "runs no virtual machines", "hosts it"),
-        ("e2fsprogs", Status::Fail, "none", NATIVE_SETUP),
-        ("assets", Status::Fail, "not installed", NATIVE_SETUP),
+        ("e2fsprogs", Status::Fail, "none", MAC_SETUP),
+        ("assets", Status::Fail, "not installed", MAC_SETUP),
     ] {
         let c = bad.checks.iter().find(|c| c.id == id).unwrap();
         assert_eq!(c.status, status, "{id}");
@@ -710,7 +706,7 @@ fn what_propels_own_vms_need_of_a_mac() {
     assert_eq!(disk.status, Status::Warn);
     assert!(disk.summary.starts_with("13 GiB free"), "{}", disk.summary);
     assert!(bad.failure().is_some());
-    let unknown = macos_native_report(
+    let unknown = macos_report(
         &MacFacts::default(),
         true,
         None,
@@ -721,83 +717,20 @@ fn what_propels_own_vms_need_of_a_mac() {
     assert!(unknown.checks.iter().all(|c| c.id != "disk"));
     assert!(unknown.checks[1].summary.contains("unknown version"));
     // What fails there is what `serve` refuses, in the same words.
-    require_native(&facts("Apple M1", "15.0"), true).unwrap();
+    require_mac(&facts("Apple M1", "15.0"), true).unwrap();
     for (m, vms, id) in [
         (facts("Intel(R) Core(TM) i9", "15.0"), true, "apple_silicon"),
         (facts("Apple M1", "14.7"), true, "macos"),
         (facts("Apple M1", "15.0"), false, "hypervisor"),
     ] {
-        let e = require_native(&m, vms).unwrap_err();
-        let row = macos_native_report(&m, vms, Some(&own), None, None, assets(AssetsState::Installed));
+        let e = require_mac(&m, vms).unwrap_err();
+        let row = macos_report(&m, vms, Some(&own), None, None, assets(AssetsState::Installed));
         let row = row.checks.iter().find(|c| c.id == id).unwrap();
         let crate::PropelError::EnvUnsupported { message, remedy } = e else {
             panic!("{e}");
         };
         assert_eq!((message, remedy), (row.summary.clone(), row.fix.clone()));
     }
-}
-
-#[test]
-fn macos_requirements() {
-    let r = mac(
-        Some("Apple M3 Pro"),
-        Some("15.3.1"),
-        Some("limactl version 2.3.1"),
-    );
-    assert!(r.ok);
-    assert_eq!(r.host.os, Os::Macos);
-    assert_eq!(serde_json::to_value(&r.host).unwrap()["os"], "macos");
-    assert_eq!(r.checks.len(), 3, "the bridge's checks come from the CLI");
-    let mut r2 = r.clone();
-    r2.extend([Check::new("bridge", "Lima bridge", Status::Warn, "x").fix("propel-engine setup")]);
-    assert!(r2.ok);
-    r2.extend([Check::new("daemon", "Daemon", Status::Fail, "y").detail("z")]);
-    assert!(!r2.ok);
-    assert_eq!(get(&r2, "daemon").detail.as_deref(), Some("z"));
-
-    // An 8 GiB Mac: the VM still gets its 6 GiB, with a warning.
-    let r = macos_report(&MacFacts {
-        chip: Some("Apple M3".into()),
-        macos_version: Some("15.3".into()),
-        limactl: Some("limactl version 2.3.1".into()),
-        memory_bytes: Some(8 << 30),
-        ..MacFacts::default()
-    });
-    assert!(r.ok);
-    let c = get(&r, "mac_memory");
-    assert_eq!(c.status, Status::Warn);
-    assert_eq!(
-        c.summary,
-        "8 GiB: the Propel VM needs 6 GiB for one instance, leaving macOS 2 GiB"
-    );
-    assert!(c.detail.as_deref().unwrap().contains("4224 MiB"), "{c:?}");
-
-    // M1/M2: no nested virtualization, so the Lima VM runs gVisor (a warning, not a refusal).
-    let r = mac(Some("Apple M2 Max"), Some("15.0"), Some("limactl version 2.0.0"));
-    assert!(r.ok);
-    let c = get(&r, "apple_silicon");
-    assert_eq!(c.status, Status::Warn);
-    assert_eq!(
-        c.summary,
-        "Apple M2 Max: no nested virtualization; the Lima VM runs gVisor (unmeasured on M1/M2)"
-    );
-    assert!(c.detail.as_deref().unwrap().contains("Apple M3 or later"));
-    assert_eq!(c.fix, None);
-
-    let r = mac(
-        Some("Intel(R) Core(TM) i9"),
-        Some("15.0"),
-        Some("limactl version 2.0.0"),
-    );
-    assert!(get(&r, "apple_silicon").summary.contains("needs Apple silicon"));
-    let r = mac(None, Some("14.7"), Some("limactl version 2.0.0"));
-    assert_eq!(status_of(&r, "macos"), Status::Fail);
-    assert!(get(&r, "apple_silicon").summary.starts_with("unknown CPU"));
-    let r = mac(Some("Apple M4"), None, None);
-    assert!(get(&r, "macos").summary.starts_with("unknown version"));
-    assert_eq!(get(&r, "lima").fix.as_deref(), Some("brew install lima"));
-    let r = mac(Some("Apple M4"), Some("26.1"), Some("limactl version 1.2.1"));
-    assert_eq!(get(&r, "lima").fix.as_deref(), Some("brew upgrade lima"));
 }
 
 #[test]
@@ -852,7 +785,6 @@ fn win(version: Option<&str>, arch: &str, wsl_exe: bool, wsl: Option<&str>) -> D
         native_arch: None,
         wsl_exe,
         wsl: wsl.map(str::to_owned),
-        cpus: Some(8),
     })
 }
 
@@ -898,7 +830,6 @@ fn windows_requirements() {
         native_arch: Some("aarch64".into()),
         wsl_exe: true,
         wsl: Some("WSL version: 2.3.26.0".into()),
-        cpus: None,
     };
     let r = windows_report(&f);
     assert_eq!(status_of(&r, "x86_64"), Status::Fail);

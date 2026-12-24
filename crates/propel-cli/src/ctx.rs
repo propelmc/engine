@@ -2,6 +2,7 @@
 //! fake host: the probe, `$PROPEL_HOME`, the system root, the runtime and instance dirs, the
 //! command runner, the HTTP transport and the asset provider.
 
+use crate::wsl::WslBridge;
 use propel_core::assets::download::{Transport, UreqTransport};
 use propel_core::assets::{AssetProvider, GuestPayload};
 use propel_core::macos::MacFacts;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What the host probe returns: Linux facts, or the macOS or Windows client's requirements.
+/// What the host probe returns.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostSnapshot {
@@ -22,9 +23,16 @@ pub enum HostSnapshot {
     Windows(WinFacts),
 }
 
-/// Where the Windows client reaches its daemon: WSL2 forwards the distro's loopback listener
-/// (`propel-engine serve --http 127.0.0.1:7171`) to Windows' own loopback.
-pub const WSL_API: &str = crate::cli::DEFAULT_HTTP;
+/// Where this computer's daemon runs, and so how a command without `--host` reaches it.
+#[derive(Debug, Clone)]
+pub enum Platform {
+    /// Here, as root: the systemd unit's, or a session daemon where there is no systemd.
+    Linux,
+    /// Here, as the Mac's user ([`crate::mac`]).
+    Mac,
+    /// In a WSL2 distro on Windows ([`crate::wsl`]).
+    Wsl(Arc<WslBridge>),
+}
 
 /// `PROPEL_FAKE_PROBE=<file>`: a JSON [`HostSnapshot`] replacing the real probe — the "fake
 /// probe" of spec §7.2 IT-12, for exercising refusal paths on hosts that don't have them.
@@ -50,18 +58,12 @@ pub struct Ctx {
     pub run_dir: PathBuf,
     /// `$PROPEL_API_TOKEN`: the bearer token for `--host` (otherwise read from the token file).
     pub api_token: Option<String>,
-    /// Start a session daemon when none answers on the default socket (root on Linux, and
-    /// [`Ctx::native`]).
+    pub platform: Platform,
+    /// Start a session daemon when none answers on the default socket (root on Linux, and a Mac
+    /// that is set up).
     pub autostart: bool,
-    /// The bridge to the daemon's VM: `Some` on macOS (Lima, `propel-vm`, spec §5.5) and Windows
-    /// (WSL2, the `propel` distro, spec §5.6); `None` on Linux, where it runs natively.
-    pub bridge: Option<Arc<dyn crate::bridge::VmBridge>>,
-    /// This Mac runs the daemon itself ([`crate::native`]): commands pass the bridge by, which is
-    /// then only there for a VM an earlier setup left ([`Ctx::daemon_bridge`]).
-    pub native: bool,
-    /// Where a command without `--host` reaches the daemon when there is no bridge: `None` is
-    /// the Unix socket in the run dir; an `ADDR` is its token-authenticated TCP listener (Windows
-    /// has no Unix socket to the daemon: the CLI's tests serve their fake daemon there on TCP).
+    /// The daemon's TCP address instead of the Unix socket in the run dir: only for this crate's
+    /// tests on Windows, which serve their fake daemon there.
     pub local_http: Option<String>,
 }
 
@@ -72,12 +74,12 @@ impl std::fmt::Debug for Ctx {
             .field("propel_home", &self.propel_home)
             .field("system", &self.system)
             .field("is_root", &self.is_root)
-            .field("bridge", &self.bridge)
+            .field("platform", &self.platform)
             .finish_non_exhaustive()
     }
 }
 
-/// `$PROPEL_HOME`: `/var/lib/propel` for the Linux daemon (T2), `~/.propel` on macOS,
+/// `$PROPEL_HOME`: `/var/lib/propel` on Linux (T2), `~/.propel` on macOS,
 /// `%LOCALAPPDATA%\propel` on Windows (`user_home` is `%LOCALAPPDATA%` there, [`user_home`]).
 /// A relative override is made absolute: the path ends up in systemd units and the installed
 /// record. With no `user_home` either, Windows' is absolute too (the current directory's
@@ -142,19 +144,19 @@ pub fn user_home(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
     }
 }
 
-/// The bridge this build uses, if any: Lima on macOS, WSL2 on Windows.
-fn platform_bridge(propel_home: &Path) -> Option<Arc<dyn crate::bridge::VmBridge>> {
-    let build = env!("PROPEL_BUILD_ID_RESOLVED");
+/// The platform this build is for.
+fn platform(propel_home: &Path) -> Platform {
     if cfg!(target_os = "macos") {
-        Some(Arc::new(crate::lima::Bridge::real(propel_home, build)))
+        Platform::Mac
     } else if cfg!(windows) {
-        Some(Arc::new(crate::wsl::WslBridge::real(propel_home, build)))
+        let build = env!("PROPEL_BUILD_ID_RESOLVED");
+        Platform::Wsl(Arc::new(WslBridge::real(propel_home, build)))
     } else {
-        None
+        Platform::Linux
     }
 }
 
-/// How much a command needs to know about the host.
+/// How much a command needs to know about a Linux host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeDepth {
     /// Facts only (setup).
@@ -173,11 +175,12 @@ impl Ctx {
             None => None,
         };
         let (propel_home, run_dir) = dirs(|k| std::env::var_os(k));
-        let native = crate::native::installed(&propel_home);
         Ok(Ctx {
             fake_probe,
-            bridge: platform_bridge(&propel_home),
-            local_http: cfg!(windows).then(|| WSL_API.to_owned()),
+            platform: platform(&propel_home),
+            autostart: crate::mac::installed(&propel_home)
+                || (cfg!(target_os = "linux") && propel_core::is_root()),
+            local_http: None,
             propel_home,
             system: SystemPaths::default(),
             runner: Box::new(RealRunner),
@@ -193,8 +196,6 @@ impl Ctx {
             api_token: std::env::var("PROPEL_API_TOKEN")
                 .ok()
                 .and_then(|t| clean_token(&t)),
-            autostart: native || (cfg!(target_os = "linux") && propel_core::is_root()),
-            native,
         })
     }
 
@@ -217,22 +218,10 @@ impl Ctx {
             provider: None,
             run_dir: dir.join("run"),
             api_token: None,
+            platform: Platform::Linux,
             autostart: false,
-            native: false,
-            bridge: None,
             local_http: None,
         }
-    }
-
-    /// The bridge the daemon is reached through, if it is reached through one.
-    pub fn daemon_bridge(&self) -> Option<&Arc<dyn crate::bridge::VmBridge>> {
-        self.bridge.as_ref().filter(|_| !self.native)
-    }
-
-    /// The bridge's own directory, which its first setup makes.
-    pub fn bridge_home(&self) -> Option<PathBuf> {
-        let lock = self.bridge.as_ref()?.lock_path();
-        lock.parent().map(Path::to_path_buf)
     }
 
     /// The snapshot store.
@@ -276,8 +265,8 @@ fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn real_probe(depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
-    HostSnapshot::Macos(propel_core::macos::collect(depth == ProbeDepth::Full))
+fn real_probe(_depth: ProbeDepth, _run_dir: &Path) -> HostSnapshot {
+    HostSnapshot::Macos(propel_core::macos::collect())
 }
 
 pub fn load_fake_probe(p: &std::path::Path) -> Result<HostSnapshot> {

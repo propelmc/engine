@@ -2,7 +2,7 @@
 //! golden `PROPEL_FAKE_PROBE` files, a temp `$PROPEL_HOME` and sysroot, a recording runner, a
 //! transport that refuses the network, and a provider that installs stand-in assets.
 
-use crate::ctx::{Ctx, HostSnapshot, ProbeDepth, load_fake_probe};
+use crate::ctx::{Ctx, HostSnapshot, Platform, ProbeDepth, load_fake_probe};
 use crate::testkit::{FakeProvider, payload};
 use propel_core::assets::download::{HttpResponse, Transport};
 use propel_core::assets::{AssetStore, GuestPayload};
@@ -34,13 +34,10 @@ fn linux(name: &str) -> HostFacts {
     }
 }
 
-fn mac(chip: &str, os: &str, lima: Option<&str>) -> HostSnapshot {
+fn mac(chip: &str, os: &str) -> HostSnapshot {
     HostSnapshot::Macos(MacFacts {
         chip: Some(chip.into()),
         macos_version: Some(os.into()),
-        limactl: lima.map(str::to_owned),
-        perf_cores: Some(6),
-        memory_bytes: Some(36 << 30),
     })
 }
 
@@ -133,7 +130,11 @@ impl Host {
             sudo_user: Some("dev".into()),
             payload: self.payload,
             provider: Some(Box::new(self.provider.clone())),
-            native: crate::native::installed(&self.home()),
+            platform: match self.probe {
+                HostSnapshot::Macos(_) => Platform::Mac,
+                HostSnapshot::Linux(_) | HostSnapshot::Windows(_) => Platform::Linux,
+            },
+            autostart: crate::mac::installed(&self.home()),
             ..Ctx::for_tests(self.dir.path())
         }
     }
@@ -264,7 +265,7 @@ fn doctor_json_is_the_report() {
 }
 
 #[test]
-fn doctor_on_kvm_and_lima_hosts() {
+fn doctor_on_kvm_and_apple_vz_hosts() {
     let mut aws = Host::new(golden("aws-kvm-nested.json"));
     aws.payload = stub_payload;
     let r = aws.run(&["doctor"]);
@@ -276,7 +277,7 @@ fn doctor_on_kvm_and_lima_hosts() {
 
     assert!(r.out.contains("! KVM MSR reports"), "{}", r.out);
 
-    let r = Host::new(golden("lima-apple-vz.json")).run(&["doctor"]);
+    let r = Host::new(golden("apple-vz-nested.json")).run(&["doctor"]);
     assert!(r.out.contains("Linux aarch64 · apple-vz-nested"), "{}", r.out);
     assert!(r.out.contains("✓ Transparent hugepages  always"), "{}", r.out);
     assert!(
@@ -324,38 +325,61 @@ fn doctor_unprivileged_and_without_kvm() {
 
 #[test]
 fn doctor_on_macs() {
-    let r = Host::new(mac("Apple M3 Pro", "15.3.1", Some("limactl version 2.0.3"))).run(&["doctor"]);
-    assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(
-        r.out,
-        "\
-propel-engine VERSION · macOS ARCH · Apple M3 Pro
-
-✓ Apple silicon  Apple M3 Pro
-✓ macOS          15.3.1
-✓ Lima           limactl version 2.0.3
-
-Ready: this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sleeps when unused).
-"
-        .replace("VERSION", env!("CARGO_PKG_VERSION"))
-        .replace(
-            "ARCH",
-            match std::env::consts::ARCH {
-                "aarch64" => "arm64",
-                a => a,
-            }
-        )
-    );
-    let r = Host::new(mac("Apple M1", "14.6", None)).run(&["doctor"]);
-    assert_eq!(r.code, 8);
+    // Not set up yet, wherever these tests run (a Mac that is a VM itself has no Hypervisor.framework).
+    let r = Host::new(mac("Apple M3 Pro", "15.3.1")).run(&["doctor"]);
+    assert_eq!(r.code, 8, "{}", r.err);
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        a => a,
+    };
     assert!(
-        r.out
-            .ends_with("2 problems: run the hints above, then propel-engine doctor again.\n"),
+        r.out.starts_with(&format!(
+            "propel-engine {} · macOS {arch} · Apple M3 Pro\n\n",
+            env!("CARGO_PKG_VERSION")
+        )) && r.out.contains("✗ Runtime assets")
+            && r.out.contains("hint: propel-engine setup"),
         "{}",
         r.out
     );
-    assert!(r.out.contains("hint: brew install lima"));
+    for (chip, os, says) in UNFIT {
+        let r = Host::new(mac(chip, os)).run(&["doctor"]);
+        assert_eq!(r.code, 8);
+        assert!(r.out.contains(says), "{chip} {os}: {}", r.out);
+    }
 }
+
+/// A `PROPEL_BACKEND` left over from another system is one failed check, not the end of the report.
+#[test]
+fn doctor_reports_a_backend_this_system_hasnt_got() {
+    for (host, backend, says) in [
+        (mac("Apple M3 Pro", "15.3.1"), "gvisor", "need Linux"),
+        (mac("Apple M3 Pro", "15.3.1"), "firecracker", "need Linux"),
+        (golden("azure-hyperv-nested.json"), "hvf", "needs macOS"),
+    ] {
+        let h = Host::new(host);
+        let r = h.run(&["doctor", "--json", "--backend", backend]);
+        assert_eq!(r.code, 8, "{backend}: {}", r.err);
+        let v = json(&r.out);
+        let checks = v["checks"].as_array().unwrap();
+        assert!(checks.len() > 3 && v["ok"] == false, "{}", r.out);
+        let asked = checks.iter().find(|c| c["id"] == "backend_asked").unwrap();
+        assert_eq!(asked["status"], "fail");
+        assert!(asked["summary"].as_str().unwrap().contains(says), "{asked}");
+        assert!(
+            asked["fix"].as_str().unwrap().starts_with("leave --backend out"),
+            "{asked}"
+        );
+        let without = json(&h.run(&["doctor", "--json"]).out);
+        assert_eq!(without["checks"].as_array().unwrap().len(), checks.len() - 1);
+    }
+}
+
+/// Macs that can't run Propel, and what they are told that it needs.
+const UNFIT: [(&str, &str, &str); 3] = [
+    ("Intel(R) Core(TM) i9", "15.0", "needs Apple silicon"),
+    ("Apple M1", "14.7", "needs macOS 15"),
+    ("Apple M1", "?", "needs macOS 15"),
+];
 
 // ---- setup ----
 
@@ -680,7 +704,7 @@ fn setup_refusals() {
         "{}",
         r.err
     );
-    let mut arm = linux("lima-apple-vz.json");
+    let mut arm = linux("apple-vz-nested.json");
     arm.kvm = KvmFacts::missing();
     let r = Host::new(HostSnapshot::Linux(Box::new(arm))).run(&["setup", "--backend", "firecracker"]);
     assert!(r.err.contains("gVisor backend"), "{}", r.err);
@@ -708,32 +732,35 @@ fn setup_with_a_custom_lock_and_the_real_provider() {
     assert!(err.contains("404"), "{err}");
 }
 
+/// A Mac that can't run Propel, or is asked for what only Linux has, is told so before anything is made
+/// or downloaded.
 #[test]
-fn setup_on_macs_checks_then_needs_the_bridge() {
-    let r = Host::new(mac("Apple M4 Max", "26.1", Some("limactl version 2.1.0"))).run(&["setup"]);
-    assert_eq!(r.code, 8);
-    assert!(
-        r.out
-            .starts_with(&format!("propel-engine {} · macOS", env!("CARGO_PKG_VERSION")))
-            && r.out.contains("\n\n✓ Apple silicon"),
-        "{}",
-        r.out
-    );
-    // A context without the bridge (a fake macOS probe on Linux) can't set it up.
-    assert_eq!(
-        r.err,
-        "error[env_unsupported]: the Lima bridge is part of the macOS build of propel-engine; run `propel-engine setup` on the Mac itself\n"
-    );
-    let r = Host::new(mac("Apple M2", "15.1", Some("limactl version 2.1.0"))).run(&["setup", "--json"]);
-    assert_eq!(r.out, "");
-    assert_eq!(err_body(&r).error.code, ErrorCode::EnvUnsupported);
+fn setup_refuses_a_mac_that_cant_run_it() {
+    let refused = |host: HostSnapshot, args: &[&str], says: &str| {
+        let mut h = Host::new(host);
+        h.root = false;
+        let r = h.run(&[&["setup"], args].concat());
+        assert_eq!((r.code, h.installs()), (8, 0), "{args:?}: {}", r.err);
+        assert!(r.err.contains(says), "{args:?}: {}", r.err);
+        assert!(!h.home().exists(), "{args:?}");
+    };
+    for (chip, os, says) in UNFIT {
+        refused(mac(chip, os), &["--json"], says);
+    }
+    for backend in ["firecracker", "gvisor"] {
+        refused(
+            mac("Apple M4", "26.1"),
+            &["--backend", backend],
+            "leave --backend out",
+        );
+    }
 }
 
 // ---- serve's backing guard (spec §6.2, IT-12) ----
 
 #[test]
 fn serve_refuses_file_4k_where_it_stalls() {
-    for name in ["azure-hyperv-nested.json", "lima-apple-vz.json"] {
+    for name in ["azure-hyperv-nested.json", "apple-vz-nested.json"] {
         let r = Host::new(golden(name)).run(&["serve", "--memory-backing", "file-4k"]);
         assert_eq!(r.code, 8, "{name}");
         assert!(r.err.starts_with("error[env_unsupported]: "), "{}", r.err);
@@ -744,7 +771,7 @@ fn serve_refuses_file_4k_where_it_stalls() {
         );
         assert!(r.err.contains("use --memory-backing auto"), "{}", r.err);
     }
-    let r = Host::new(golden("lima-apple-vz.json")).run(&["serve", "--memory-backing", "uffd"]);
+    let r = Host::new(golden("apple-vz-nested.json")).run(&["serve", "--memory-backing", "uffd"]);
     assert_eq!(r.code, 8);
     // Where it is safe, the guard passes and serve moves on to the runtime assets.
     for (name, b) in [
@@ -781,25 +808,21 @@ fn serve_on_a_mac_runs_its_own_vms_or_says_what_is_missing() {
             "always maps its snapshot's file",
         ),
     ] {
-        let r = serve(mac("Apple M3", "15.0", None), &args);
+        let r = serve(mac("Apple M3", "15.0"), &args);
         // The host may be a Mac that is itself a VM, which is said first.
         if !r.err.contains("runs no virtual machines") {
             assert_eq!(r.code, code, "{args:?}: {}", r.err);
             assert!(r.err.contains(says), "{args:?}: {}", r.err);
         }
     }
-    for (chip, os, says) in [
-        ("Intel(R) Core(TM) i9", "15.0", "needs Apple silicon"),
-        ("Apple M1", "14.7", "needs macOS 15"),
-        ("Apple M1", "?", "needs macOS 15"),
-    ] {
-        let r = serve(mac(chip, os, None), &[]);
+    for (chip, os, says) in UNFIT {
+        let r = serve(mac(chip, os), &[]);
         assert_eq!(r.code, 8, "{chip} {os}");
         assert!(r.err.contains(says), "{chip} {os}: {}", r.err);
     }
     // An M1 will do: it goes on to the runtime assets, `--backend hvf` named or not.
     for args in [&[][..], &["--backend", "hvf"]] {
-        let r = serve(mac("Apple M1", "15.0", None), args);
+        let r = serve(mac("Apple M1", "15.0"), args);
         assert!(
             r.err.contains("no runtime assets under") || r.err.contains("runs no virtual machines"),
             "{}",
@@ -812,14 +835,15 @@ fn serve_on_a_mac_runs_its_own_vms_or_says_what_is_missing() {
     assert!(r.err.contains("macOS"), "{}", r.err);
 }
 
-/// The whole of it on a Mac: Propel's own VMs set up, looked over and removed again.
+/// The whole of it on a Mac: set up, looked over and removed again, beside the VM that an earlier version
+/// left.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_mac_runs_propel_by_itself_once_set_up_so() {
-    let mut h = Host::new(mac("Apple M1", "15.0", None));
+fn a_mac_is_set_up_looked_over_and_cleared() {
+    let mut h = Host::new(mac("Apple M1", "15.0"));
     h.root = false;
     let set_up = || h.home().join("runtime/hvf.lock.json").is_file();
-    let r = h.run(&["setup", "--backend", "hvf", "--json"]);
+    let r = h.run(&["setup", "--json"]);
     if !propel_core::macos::hypervisor() {
         // Said before anything is downloaded.
         assert_eq!((r.code, h.installs(), set_up()), (8, 0, false), "{}", r.err);
@@ -831,19 +855,19 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
         (&v["schema"], &v["backend"]),
         (&"propel.setup/v1".into(), &"hvf".into())
     );
-    assert_eq!((&v["fresh"], v.get("system")), (&true.into(), None));
+    assert_eq!(
+        (&v["fresh"], v.get("system"), v.get("old_vm")),
+        (&true.into(), None, None)
+    );
     assert!(set_up());
-    // `auto` is it from now on, and what is there stays.
-    let r = h.run(&["setup"]);
+    // What is there stays, `--backend hvf` named or not.
+    let r = h.run(&["setup", "--backend", "hvf"]);
     assert_eq!((r.code, h.installs()), (0, 1), "{}", r.err);
     assert!(
         r.out.contains("already installed") && r.out.contains("starts with the next command"),
         "{}",
         r.out
     );
-    let r = h.run(&["setup", "--backend", "gvisor"]);
-    assert_eq!(r.code, 8);
-    assert!(r.err.contains("in the Lima VM instead"), "{}", r.err);
     // `version` says which e2fsprogs it uses. (The pretended setup brings none.)
     let own = propel_core::tool::Source::find();
     let r = h.run(&["version"]);
@@ -872,6 +896,28 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
         "{}",
         r.out
     );
+    let old = h.home().join("lima/propel-vm");
+    std::fs::create_dir_all(&old).unwrap();
+    for cmd in ["setup", "doctor"] {
+        let r = h.run(&[cmd]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        // Each line of it under the first.
+        let at = |what: &str| {
+            let l = r.out.lines().find(|l| l.contains(what));
+            let l = l.unwrap_or_else(|| panic!("{what}: {}", r.out));
+            l[..l.find(what).unwrap()].chars().count()
+        };
+        let first = at("not used any more");
+        for what in [
+            "to stop it: ",
+            "to save a world ",
+            "to delete it, with every world ",
+        ] {
+            assert_eq!(at(what), first, "{}", r.out);
+        }
+    }
+    let v = json(&h.run(&["setup", "--json"]).out);
+    assert_eq!(v["old_vm"]["path"], old.display().to_string());
     assert_eq!(h.runner.take(), [""; 0], "nothing of the system is touched");
 
     // Uninstalled, its data stays until it is to go too; what isn't Propel's always does.
@@ -886,26 +932,19 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
         r.out
     );
     assert!(!set_up() && volume.is_dir());
-    // The client is one of a Lima VM again, yet the data left is this Mac's own.
-    let lima = tempfile::tempdir().unwrap();
-    let b = crate::testkit::bridge(
-        lima.path(),
-        crate::testkit::FakeLima::new(&crate::testkit::lima_socket(lima.path())),
-        "b1",
+    let r = h.run(&["uninstall", "--purge"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.contains("The Lima VM of earlier versions is still there") && old.is_dir(),
+        "{}",
+        r.out
     );
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let ctx = Ctx {
-        bridge: Some(Arc::new(b)),
-        ..h.ctx()
-    };
-    let args = ["propel-engine", "uninstall", "--purge"];
-    let code = crate::run_with(args, || Ok(ctx), &mut out, &mut err);
-    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-    let left: Vec<_> = std::fs::read_dir(h.home())
+    let mut left: Vec<_> = std::fs::read_dir(h.home())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, ["mine"]);
+    left.sort();
+    assert_eq!(left, ["lima", "mine"]);
 }
 
 /// What couldn't work is said before anything is made for it: root, whose files its user couldn't use,
@@ -913,7 +952,7 @@ fn a_mac_runs_propel_by_itself_once_set_up_so() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_refuses_root_and_too_deep_a_run_directory_at_once() {
-    let mut h = Host::new(mac("Apple M1", "15.0", None));
+    let mut h = Host::new(mac("Apple M1", "15.0"));
     let too_deep = |h: &Host| Ctx {
         run_dir: h.dir.path().join("r".repeat(90)),
         ..h.ctx()
@@ -924,7 +963,7 @@ fn a_mac_refuses_root_and_too_deep_a_run_directory_at_once() {
         (false, "set PROPEL_RUN_DIR to a shorter one"),
     ] {
         h.root = root;
-        let r = run(too_deep(&h), &["setup", "--backend", "hvf"]);
+        let r = run(too_deep(&h), &["setup"]);
         assert_eq!((r.code, h.installs()), (8, 0), "{}", r.err);
         assert!(r.err.contains(says), "{}", r.err);
     }
@@ -957,14 +996,10 @@ fn a_mac_refuses_root_and_too_deep_a_run_directory_at_once() {
 
 #[test]
 fn fake_probe_files_load_and_bad_ones_are_invalid_arguments() {
-    assert!(matches!(golden("lima-apple-vz.json"), HostSnapshot::Linux(_)));
+    assert!(matches!(golden("apple-vz-nested.json"), HostSnapshot::Linux(_)));
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("mac.json");
-    std::fs::write(
-        &p,
-        r#"{"macos":{"chip":"Apple M3","macos_version":"15.0","limactl":null}}"#,
-    )
-    .unwrap();
+    std::fs::write(&p, r#"{"macos":{"chip":"Apple M3","macos_version":"15.0"}}"#).unwrap();
     assert!(matches!(load_fake_probe(&p).unwrap(), HostSnapshot::Macos(_)));
     std::fs::write(&p, "{").unwrap();
     let e = load_fake_probe(&p).unwrap_err();

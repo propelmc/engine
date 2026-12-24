@@ -130,7 +130,7 @@ struct Running {
     addr: SocketAddr,
     token: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<Result<ExitReason>>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
     _d: tempfile::TempDir,
 }
 
@@ -172,13 +172,13 @@ fn start(fake: Arc<FakeBackend>, idle_exit: Option<Duration>) -> Running {
 }
 
 impl Running {
-    fn stop(mut self) -> Result<ExitReason> {
+    fn stop(mut self) -> Result<()> {
         let _ = self.stop.take().unwrap().send(());
         self.thread.take().unwrap().join().unwrap()
     }
 
     /// Waits (up to 10 s) for the daemon to end by itself.
-    fn exited(mut self) -> Result<ExitReason> {
+    fn exited(mut self) -> Result<()> {
         let t = std::time::Instant::now();
         while !self.thread.as_ref().unwrap().is_finished() {
             assert!(t.elapsed() < Duration::from_secs(10), "never exited");
@@ -243,7 +243,7 @@ fn curl_talks_to_the_unix_socket_and_the_token_guards_tcp() {
     assert_eq!(code, 200);
     // Stopping shuts the backend down and removes the socket.
     let sock_path = d.sock.clone();
-    assert_eq!(d.stop().unwrap(), ExitReason::Signal);
+    d.stop().unwrap();
     assert!(fake.state().calls.contains(&"shutdown".to_owned()));
     assert!(!sock_path.exists());
 }
@@ -261,7 +261,7 @@ fn an_idle_daemon_exits_by_itself_but_not_while_busy() {
     std::thread::sleep(Duration::from_millis(2500));
     assert!(d.running());
     fake.state().instances.clear();
-    assert_eq!(d.exited().unwrap(), ExitReason::Idle);
+    d.exited().unwrap();
     assert_eq!(
         fake.state().calls,
         ["shutdown"],
@@ -339,11 +339,7 @@ fn a_daemon_that_is_asked_to_ends_if_it_is_unused() {
         let (_, code) = curl(&["--unix-socket", sock.to_str().unwrap(), "http://p/v1/health"]);
         assert_eq!(code, 200);
         asked.notify_one();
-        assert_eq!(
-            thread.join().unwrap().unwrap(),
-            ExitReason::Signal,
-            "no power-off"
-        );
+        thread.join().unwrap().unwrap();
         assert!(!sock.exists());
         assert_eq!(fake.state().calls.last().unwrap(), "shutdown");
     }
@@ -368,7 +364,7 @@ fn a_daemon_takes_its_socket_away_before_it_stops_listening() {
     early.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(!fake.state().calls.contains(&"shutdown".to_owned()));
-    assert_eq!(ended.join().unwrap().unwrap(), ExitReason::Signal);
+    ended.join().unwrap().unwrap();
 }
 
 #[test]
@@ -392,13 +388,13 @@ fn a_server_that_wakes_as_an_unused_daemon_ends_keeps_it() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let sock = d.sock.clone();
-    let _ = d.stop().unwrap();
+    d.stop().unwrap();
     assert!(!sock.exists() && !away.exists());
 }
 
 #[test]
 fn a_background_disk_tier_or_a_build_alone_keeps_an_idle_daemon_up() {
-    // Nothing but a disk tier being compressed: idle exit (and so --idle-poweroff) waits.
+    // Nothing but a disk tier being compressed: idle exit waits.
     let fake = FakeBackend::new();
     fake.state().disk_tiers_pending = 1;
     let d = start(fake.clone(), Some(Duration::from_millis(1)));
@@ -414,16 +410,14 @@ fn a_background_disk_tier_or_a_build_alone_keeps_an_idle_daemon_up() {
     std::thread::sleep(Duration::from_millis(2500));
     assert!(d.running(), "a build in flight blocks idle exit");
     fake.state().prepares_in_flight = 0;
-    assert_eq!(d.exited().unwrap(), ExitReason::Idle);
+    d.exited().unwrap();
 }
 
 #[test]
-fn a_signal_before_idle_exit_is_a_signal_and_a_shutdown_that_panics_is_an_error() {
-    // A stop that comes first is a signal, even with idle exit armed.
+fn a_signal_ends_a_daemon_with_an_idle_exit_and_a_shutdown_that_panics_is_an_error() {
     let d = start(FakeBackend::new(), Some(Duration::from_secs(3600)));
-    assert_eq!(d.stop().unwrap(), ExitReason::Signal);
-    // A shutdown that panics never reports an exit reason (nothing powers off after it), and
-    // isn't run a second time.
+    d.stop().unwrap();
+    // It isn't run a second time.
     let fake = FakeBackend::new();
     fake.state().shutdown_panics = true;
     let d = start(fake.clone(), Some(Duration::from_millis(1)));

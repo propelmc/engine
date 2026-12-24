@@ -1,6 +1,6 @@
 [package]
 name = "propel-cli"
-description = "The `propel-engine` command: CLI client, `serve` entry point, macOS Lima bridge"
+description = "The `propel-engine` command: CLI client, `serve` entry point, Windows WSL2 bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

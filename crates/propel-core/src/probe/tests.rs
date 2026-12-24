@@ -269,7 +269,7 @@ fn arm_classification_table() {
         (Some("microsoft"), Some("Microsoft Corporation"), None, ArmNested),
         (Some("kvm"), Some("Amazon EC2"), Some("c7g.large"), ArmNested),
         (None, Some("Apple Inc."), None, AppleVzNested),
-        // Lima vz: the DMI product alone is enough, even if systemd says something else.
+        // Apple vz: the DMI product alone is enough, even if systemd says something else.
         (
             Some("vm-other"),
             None,
@@ -467,14 +467,14 @@ fn kernel_bool_reads_sysfs_booleans() {
 #[test]
 fn fake_probe_files_match_the_fixtures() {
     let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/fake-probe"));
-    let mut lima = arm(Some("apple"), Some("Apple Inc."), None);
-    lima.kernel_release = "6.8.0-60-generic".into();
-    lima.cpu_model = None;
-    lima.thp = Some("[always] madvise never".into());
+    let mut vz = arm(Some("apple"), Some("Apple Inc."), None);
+    vz.kernel_release = "6.8.0-60-generic".into();
+    vz.cpu_model = None;
+    vz.thp = Some("[always] madvise never".into());
     let cases = [
         ("azure-hyperv-nested.json", azure_amd()),
         ("aws-kvm-nested.json", aws_intel()),
-        ("lima-apple-vz.json", lima),
+        ("apple-vz-nested.json", vz),
     ];
     for (name, f) in cases {
         let want = format!(

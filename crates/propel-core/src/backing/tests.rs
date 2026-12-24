@@ -77,7 +77,7 @@ fn pool_arithmetic() {
     assert_eq!(trial_pages(100, 0, 1088), 100, "the floor never exceeds the need");
 }
 
-/// The 6 GiB Apple M3 `propel-vm` upgrade: a 2 GiB hot snapshot (1024 pages) sat in
+/// An upgrade in a 6 GiB Linux VM on an Apple M3: a 2 GiB hot snapshot (1024 pages) sat in
 /// `/run/propel/hugetlbfs` and the trial could free only 1111 more. Before, the daemon refused
 /// to start (exit 8, five times, then `start-limit-hit`); the hot pages are Propel's own.
 #[test]
@@ -234,7 +234,7 @@ fn spec_rows_with_their_messages() {
         e.details().unwrap()["remedy"]
             .as_str()
             .unwrap()
-            .contains("propel-engine vm config --memory 6GiB")
+            .contains("give this VM 6 GiB of memory or more")
     );
 
     // hyperv + file-4k explicit → refused (spec §7.1, IT-12).
@@ -378,11 +378,8 @@ fn inputs_come_from_the_probe() {
     f.hugetlb.trial_error = Some("EINVAL".into());
     let i = BackingInput::from_facts(&f, &classify(&f));
     assert_eq!(i.pool, PoolMeasure::Failed("EINVAL".into()));
-    let lima = arm(Some("apple"), None, None);
-    assert_eq!(
-        BackingInput::from_facts(&lima, &classify(&lima)).env,
-        AppleVzNested
-    );
+    let vz = arm(Some("apple"), None, None);
+    assert_eq!(BackingInput::from_facts(&vz, &classify(&vz)).env, AppleVzNested);
 }
 
 /// A failed trial never passes for an unmeasured pool, and a root-only userfaultfd still serves.

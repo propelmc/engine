@@ -12,7 +12,6 @@ on:
     paths:
       - "crates/**"
       - "wsl/**"
-      - "lima/**"
       - "xtask/**"
       - "assets/**"
       - "guest/**"
@@ -111,14 +110,13 @@ jobs:
           "$d/propel-engine.exe" version --json | tee version.json
           jq -e --arg s "$(sha256sum "$linux" | awk '{print $1}')" \
                 --arg a "$(awk '{print $1}' guest/agent/SHA256)" \
-                '.linux_x86_64_sha256 == $s and .agent_sha256 == $a and .api == 1 and .linux_aarch64_sha256 == null' version.json
+                '.linux_x86_64_sha256 == $s and .agent_sha256 == $a and .api == 1' version.json
           # Same build id in both: the client's handshake would otherwise upgrade forever.
           id=$(jq -r .build_id version.json)
           test "$id" = "$PROPEL_BUILD_ID"
           grep -aF "$id" "$linux" > /dev/null
           "$d/propel-engine.exe" version | tee version.txt
           grep -E '^  wsl-vm      [0-9a-f]{64} \(linux-x86_64 daemon\)\r?$' version.txt
-          if grep -q lima-vm version.txt; then echo "a Windows build embeds no Lima daemon" >&2; exit 1; fi
       - name: what this runner's wsl.exe prints (raw bytes, for the parsers' golden files)
         continue-on-error: true
         run: |

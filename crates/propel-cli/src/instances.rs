@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-/// How long a spawn or reset may take before a spinner appears (a restore is ~70 ms; a Lima
-/// wake, a disk-tier rehydration or a `--rebuild-stale` takes seconds).
+/// How long a spawn or reset may take before a spinner appears (a restore is ~70 ms; a wake of
+/// the WSL2 distro, a disk-tier rehydration or a `--rebuild-stale` takes seconds).
 pub const SLOW: Duration = Duration::from_millis(400);
 
 fn ms(v: Option<f64>) -> String {
@@ -274,8 +274,8 @@ pub fn hint(v: &[Instance], sole: bool, s: Style) -> Option<String> {
     }
 }
 
-/// Instances as this client may use them: through the macOS bridge, `direct` addresses are
-/// inside the Lima VM, so they are dropped (spec §5.5); `host` works unchanged.
+/// Instances as this client may use them: `direct` addresses inside the WSL2 distro are dropped
+/// (spec §5.6); `host` works unchanged.
 pub fn for_client(c: &Client, mut v: Vec<Instance>) -> Vec<Instance> {
     if c.bridged {
         for p in v.iter_mut().flat_map(|i| i.ports.iter_mut()) {
@@ -434,7 +434,7 @@ fn bad_answer(e: serde_json::Error) -> PropelError {
     PropelError::Internal(format!("the daemon's answer: {e}"))
 }
 
-/// What `spawn` checks before the daemon is reached (on macOS, reaching it may start a VM): the
+/// What `spawn` checks before the daemon is reached (on Windows, reaching it may start the distro): the
 /// name, and the snapshot — the argument, else `<dir>/propel.toml`'s; `None` asks the daemon.
 pub fn spawn_plan(a: &SpawnArgs, dir: &Path) -> Result<Option<String>> {
     if let Some(n) = &a.name {
@@ -615,7 +615,7 @@ pub fn ls(c: &Client, a: &LsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     emit_ls(&v, o, out)
 }
 
-/// What `ls` prints for `v` (also with the macOS VM asleep, where `v` is empty).
+/// What `ls` prints for `v` (also with the WSL2 distro asleep, where `v` is empty).
 pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
     if o.json {
         return emit_json(out, &v);
@@ -629,21 +629,21 @@ pub fn emit_ls(v: &[Instance], o: Out, out: &mut dyn Write) -> Result<()> {
         .try_for_each(|l| line(out, l))
 }
 
-/// `name` can't be found because the bridge's VM `vm` sleeps: no instance runs in a stopped VM.
-pub fn asleep_not_found(kind: &str, name: &str, vm: &str) -> PropelError {
+/// `name` can't be found because the WSL2 distro sleeps: no instance runs in a stopped one.
+pub fn asleep_not_found(kind: &str, name: &str) -> PropelError {
     PropelError::NotFound {
         kind: kind.into(),
-        id: format!("{name} ({vm} is asleep, so no instance runs)"),
+        id: format!("{name} ({} is asleep, so no instance runs)", crate::wsl::DISTRO),
     }
 }
 
-/// `kill` with the bridge's VM `vm` asleep, answered without waking it: nothing runs, so
+/// `kill` with the WSL2 distro asleep, answered without waking it: nothing runs, so
 /// nothing to kill; a named instance is `not_found` unless `--ignore-missing`.
-pub fn kill_asleep(a: &KillArgs, vm: &str, o: Out, out: &mut dyn Write) -> Result<()> {
+pub fn kill_asleep(a: &KillArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     if !a.ignore_missing
         && let Some(name) = a.instances.first()
     {
-        return Err(asleep_not_found("instance", name, vm));
+        return Err(asleep_not_found("instance", name));
     }
     if o.json {
         emit_json(out, &Vec::<DeleteInstanceResponse>::new())

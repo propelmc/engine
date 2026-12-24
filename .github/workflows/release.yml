@@ -3,8 +3,8 @@
 # action download):
 #
 #   propel-engine-x86_64-unknown-linux-musl    static daemon + CLI (GitHub runners, Linux KVM hosts)
-#   propel-engine-aarch64-unknown-linux-musl   static daemon + CLI (arm64 Linux with KVM, inside Lima)
-#   propel-engine-aarch64-apple-darwin         macOS client with the linux-aarch64 daemon embedded
+#   propel-engine-aarch64-unknown-linux-musl   static daemon + CLI (arm64 Linux with KVM)
+#   propel-engine-aarch64-apple-darwin         daemon + CLI for macOS on Apple silicon
 #   propel-engine-x86_64-pc-windows-msvc.exe   Windows client with the linux-x86_64 daemon embedded
 #                                              (the very propel-engine-x86_64-unknown-linux-musl above)
 #   engine.json                                the release manifest: version, build id, API version,

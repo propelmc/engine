@@ -97,7 +97,7 @@ pub struct FakeState {
     pub remote_unset: bool,
     /// Background pushes `health` reports.
     pub pushes_pending: u32,
-    /// What `health` reports runs instances (a bridged VM's daemon picks gVisor without KVM).
+    /// What `health` reports runs instances (the daemon in WSL2 picks gVisor without KVM).
     pub backend: propel_proto::api::BackendId,
 }
 

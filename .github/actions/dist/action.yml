@@ -1,5 +1,5 @@
 name: propel dist
-description: Build the static guest init and `propel-engine` with it embedded (`cargo xtask dist`; a darwin target also embeds the linux-aarch64 propel-engine).
+description: Build the static guest init and `propel-engine` with it embedded (`cargo xtask dist`).
 inputs:
   target:
     description: Target triple.
@@ -13,7 +13,7 @@ runs:
         # No other run may read what a tag's run kept, and it pushes out what the others need.
         save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     # Zig, pinned and checksum-verified (no setup action runs on Node 24 yet). macOS hosts need it
-    # too: a darwin dist first cross-builds the linux-aarch64 propel it embeds.
+    # too: the guest init in a Mac's servers is a Linux program.
     - id: zig
       shell: bash
       run: |

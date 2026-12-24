@@ -4,7 +4,7 @@
 //!   `mmap` — hugetlbfs has no `write(2)` — with the pool grown first and read back, never
 //!   overcommitted ([`crate::hugepool`]).
 //! - **tmpfs** (UFFD backing): `/run/propel/shm/hot/<id>.mem`; staged in RAM, the dump is renamed into it.
-//! - **disk** (macOS itself): `hot/<id>.mem` in the home, a sparse file; staged beside it, the dump is
+//! - **disk** (macOS): `hot/<id>.mem` in the home, a sparse file; staged beside it, the dump is
 //!   renamed into it. It takes disk space rather than RAM: what of it is in the file cache the
 //!   system can have back.
 //!
@@ -27,8 +27,8 @@
 //!
 //! The 2 MiB pool is grown when the hot file is created, after the snapshot VM is gone — never
 //! ahead of (or overlapping) the boot: the snapshot VM's own memory, its staging file and the
-//! pool would then all be resident at once (a third more peak memory, which a small host or the
-//! macOS VM doesn't have), and pages grown before their file maps them are free pages that a
+//! pool would then all be resident at once (a third more peak memory, which a small host doesn't
+//! have), and pages grown before their file maps them are free pages that a
 //! concurrent spawn's admission may take (holding `hot.lock` from boot to install instead would
 //! stall every spawn for the whole build).
 
@@ -572,7 +572,7 @@ pub fn nonzero_runs(off: u64, data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// The new file `f` at `path` with its `len` bytes taken ([`ahead::take_room`]). If it can't be, it is gone,
-/// and a full filesystem is the refusal [`no_dump_space`].
+/// and a full filesystem is a refusal ([`no_dump_room`]).
 fn allocated(f: std::fs::File, path: &Path, len: u64) -> Result<(std::fs::File, bool)> {
     match ahead::take_room(&f, len) {
         Ok(taken) => Ok((f, taken)),
@@ -583,7 +583,8 @@ fn allocated(f: std::fs::File, path: &Path, len: u64) -> Result<(std::fs::File, 
                 return Err(PropelError::io("allocate", path, e));
             }
             let dir = path.parent().unwrap_or(path);
-            Err(no_dump_space(
+            Err(no_dump_room(
+                if in_ram(dir) { DUMP_RAM } else { DUMP_SPACE },
                 &dir.display().to_string(),
                 ahead::room_wanted(len),
                 fs_space(dir).map_or(0, |s| s.free),
@@ -621,14 +622,45 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
     Ok(taken)
 }
 
-/// What a refusal of [`no_dump_space`] is short of.
+/// What a dump is short of on a disk. Clients tell the disk from RAM by it (docs/api-v1.md).
 pub const DUMP_SPACE: &str = "space for a memory dump in ";
+/// The same on a tmpfs.
+const DUMP_RAM: &str = "RAM for a memory dump in ";
 
-/// The refusal of a memory dump of `need` bytes in `dir`, which has `available` free.
+/// Whether files in `dir` are in RAM: it is on a tmpfs.
+#[cfg(target_os = "linux")]
+fn in_ram(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    /// `<linux/magic.h>`.
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: statfs fills the struct it is given, for a NUL-terminated path.
+    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: initialised by the successful call above.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)] // another type on some targets: each holds the magic
+    let magic = st.f_type as i64;
+    magic == TMPFS_MAGIC
+}
+#[cfg(not(target_os = "linux"))]
+fn in_ram(_: &Path) -> bool {
+    false
+}
+
+/// The refusal of a memory dump of `need` bytes in `dir` on the disk, which has `available` free.
 pub(crate) fn no_dump_space(dir: &str, need: u64, available: u64) -> PropelError {
+    no_dump_room(DUMP_SPACE, dir, need, available)
+}
+
+fn no_dump_room(what: &str, dir: &str, need: u64, available: u64) -> PropelError {
     PropelError::CapacityExhausted {
         unit: "MiB".into(),
-        resource: format!("{DUMP_SPACE}{dir}"),
+        resource: format!("{what}{dir}"),
         need: need.div_ceil(1 << 20),
         available: available >> 20,
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
@@ -2168,6 +2200,9 @@ mod tests {
             let s = e.to_string();
             assert!(s.contains(DUMP_SPACE) && s.contains("MiB"), "{s}");
         }
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api-v1.md");
+        let docs = std::fs::read_to_string(docs).unwrap();
+        assert!(docs.contains(&format!("`{DUMP_SPACE}`")), "what clients go by");
         // Where it can't tell, it is admitted: the allocation decides.
         dump_space(&d.path().join("missing"), u64::MAX).unwrap();
     }
@@ -2969,6 +3004,19 @@ garbage
         assert!(std::fs::read(&p).unwrap().iter().all(|&b| b == 0));
         assert!(!preallocate(&d.path().join("empty"), 0).unwrap());
         assert!(preallocate(&d.path().join("no/such/dir/mem"), PAGE).is_err());
+    }
+
+    /// Who reads the refusal is to make room where it is short.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dump_that_a_tmpfs_has_no_room_for_is_short_of_ram() {
+        let Ok(d) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        assert!(in_ram(d.path()) && !in_ram(Path::new("/proc")));
+        let e = preallocate(&d.path().join("mem"), 1 << 50).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
+        assert!(e.to_string().contains(DUMP_RAM), "{e}");
     }
 
     /// Where the dump goes to the store's disk, its space is what admits it.

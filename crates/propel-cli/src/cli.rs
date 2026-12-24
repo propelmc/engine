@@ -937,8 +937,13 @@ pub struct ServeArgs {
     /// else gVisor when `propel-engine setup` installed it; on macOS it is Propel's own microVMs.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
+    /// What a server's memory is made of, decided once at start: `auto` has the servers of a snapshot
+    /// share its memory and copy what they change where the host does that well (`file-4k`: on bare
+    /// metal), else gives each its own in 2 MiB pages (`hugetlb`), or in 4 KiB ones (`uffd`).
     #[arg(long, value_enum, default_value_t = MemoryBackingArg::Auto)]
     pub memory_backing: MemoryBackingArg,
+    /// Whose the pool of 2 MiB pages is that `hugetlb` takes from: grown and handed back as servers need
+    /// it, or set aside for Propel by you (`static`), which `auto` then uses.
     #[arg(long, value_enum, default_value_t = HugepagesArg::Dynamic)]
     pub hugepages: HugepagesArg,
     /// Instances (and pre-built slots) at once [default: min(--slots, 8)].

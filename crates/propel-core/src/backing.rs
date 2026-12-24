@@ -2,20 +2,26 @@
 //! fixed for the daemon's lifetime. Pure, so every row of the decision table is a unit test.
 //!
 //! ```text
-//! auto: hugetlb usable and the pool holds 1 hot snapshot + 1 instance → hugetlb-2m
+//! auto: bare metal, tmpfs files can be in 2 MiB pages, no static pool → file-4k
+//!       else hugetlb usable and the pool holds 1 hot snapshot + 1 instance → hugetlb-2m
 //!       else apple-vz-nested                                          → env_unsupported
 //!       else userfaultfd usable                                       → uffd-4k
 //!       else                                                          → env_unsupported
-//! file-4k is never chosen by auto; asked for explicitly it is allowed only on bare-metal and
-//! kvm-nested hosts that don't advertise Hyper-V remote TLB flush (spec §6.2).
+//! file-4k asked for explicitly is allowed only on bare-metal and kvm-nested hosts that don't
+//! advertise Hyper-V remote TLB flush (spec §6.2).
 //! ```
+//!
+//! With `file-4k` a server copies the 4 KiB it writes to, with `hugetlb-2m` the 2 MiB around it: an idle
+//! server then has a fraction of the memory to itself. The file they share still has to be in 2 MiB pages,
+//! or each server maps all of it 4 KiB at a time. In a VM each small copy is work for both hypervisors,
+//! which makes a start take seconds: `auto` never takes it there.
 //!
 //! It is about the snapshots' memory that many instances share. Memory of a guest's own (a boot's, a
 //! wake's, and uffd-4k's) is ordinary memory, and gets its 2 MiB pages from the kernel one by one
 //! ([`GuestPages`]).
 
 use crate::PropelError;
-use crate::probe::{Classification, EnvClass, HostFacts, UffdFacts, sysfs_choice};
+use crate::probe::{Classification, EnvClass, HostFacts, THP_SHMEM_SYSFS, UffdFacts, sysfs_choice};
 use serde::{Deserialize, Serialize};
 
 pub use propel_proto::api::MemoryBacking;
@@ -145,11 +151,26 @@ impl GuestPages {
     }
 }
 
+/// Whether the kernel can put a tmpfs file into 2 MiB pages: its huge pages are 2 MiB, and its setting
+/// for those of tmpfs is there and isn't `deny`. Which files get them, the mount says
+/// ([`crate::snapshots::hot::SHM_MAPPED`]).
+pub fn tmpfs_huge(f: &HostFacts) -> bool {
+    f.thp_size.is_none_or(|s| s == HUGEPAGE_MIB << 20)
+        && f.thp_shmem
+            .as_deref()
+            .and_then(sysfs_choice)
+            .is_some_and(|c| c != "deny")
+}
+
 /// The facts the decision reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackingInput {
     pub env: EnvClass,
     pub hyperv_remote_tlb_flush: bool,
+    /// [`tmpfs_huge`].
+    pub tmpfs_huge: bool,
+    /// The 2 MiB pool was set aside for Propel (`--hugepages static`).
+    pub static_pool: bool,
     /// hugetlbfs is registered and the 2 MiB pool exists.
     pub hugetlb_available: bool,
     pub pool: PoolMeasure,
@@ -177,12 +198,35 @@ impl BackingInput {
         BackingInput {
             env: c.env,
             hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush == Some(true),
+            tmpfs_huge: tmpfs_huge(f),
+            static_pool: false,
             hugetlb_available: h.fs_listed && h.sysfs_2m,
             pool,
             need_pages: min_pool_pages(),
             hot_pages: h.propel_hot_pages.unwrap_or(0),
             uffd,
             guest_pages: GuestPages::of(f, c.env),
+        }
+    }
+
+    /// Whether `auto` takes `file-4k`: on bare metal, once the file that servers share can be in 2 MiB
+    /// pages. Not beside a pool set aside for Propel: that memory would lie idle, and servers be refused
+    /// for want of it. Asks for nothing the pool's trial finds out, so nobody has to run it first.
+    pub fn auto_takes_file_4k(&self) -> bool {
+        self.env == EnvClass::BareMetal
+            && self.tmpfs_huge
+            && !self.static_pool
+            && file_4k_refusal(self).is_none()
+    }
+
+    /// Why `auto` doesn't take `file-4k` where it otherwise would: on bare metal.
+    fn why_not_file_4k(&self) -> Option<&'static str> {
+        if self.env != EnvClass::BareMetal || self.auto_takes_file_4k() {
+            None
+        } else if self.static_pool {
+            Some("not file-4k: --hugepages static set this memory aside")
+        } else {
+            Some("not file-4k: this kernel puts no tmpfs file into 2 MiB pages")
         }
     }
 
@@ -239,7 +283,7 @@ fn unsupported(message: impl Into<String>, remedy: impl Into<String>) -> PropelE
 }
 
 /// Why file-4k is refused here, if it is: only bare metal and KVM nesting without the Hyper-V
-/// enlightenment are measured safe.
+/// enlightenment are measured safe (on the latter it is slow all the same: [`file_4k_warning`]).
 fn file_4k_refusal(i: &BackingInput) -> Option<String> {
     if matches!(i.env, EnvClass::HypervNested | EnvClass::AppleVzNested) {
         Some(format!("{}: {STALL}", i.env))
@@ -252,6 +296,24 @@ fn file_4k_refusal(i: &BackingInput) -> Option<String> {
             "{}: 4 KiB copy-on-write memory is measured safe only on bare-metal and kvm-nested hosts",
             i.env
         ))
+    }
+}
+
+/// What whoever asks for file-4k should know of this host, where it is allowed but does badly.
+fn file_4k_warning(i: &BackingInput) -> Option<String> {
+    if i.env != EnvClass::BareMetal {
+        Some(format!(
+            "file-4k is slow where KVM is nested: each 4 KiB a server copies is work for both hypervisors, and a \
+             start takes seconds; prefer --memory-backing auto on {}",
+            i.env
+        ))
+    } else if !i.tmpfs_huge {
+        Some(format!(
+            "this kernel puts no tmpfs file into 2 MiB pages ({THP_SHMEM_SYSFS} is missing or says deny): \
+             servers map the snapshot's memory 4 KiB at a time, which is slower"
+        ))
+    } else {
+        None
     }
 }
 
@@ -327,9 +389,20 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
     let uffd_ok = i.uffd != UffdUse::Unavailable;
     let verdict = hugetlb_verdict(i);
     match req {
+        BackingRequest::Auto if i.auto_takes_file_4k() => ok(
+            MemoryBacking::File4k,
+            "bare metal, and tmpfs files can be in 2 MiB pages: servers share the snapshot's file and copy 4 KiB \
+             at a time"
+                .into(),
+            vec![],
+        ),
         BackingRequest::Auto => {
+            let noting = |reason: String| match i.why_not_file_4k() {
+                Some(note) => format!("{reason}; {note}"),
+                None => reason,
+            };
             let why = match verdict {
-                HugetlbVerdict::Ok(reason) => return ok(MemoryBacking::Hugetlb2m, reason, vec![]),
+                HugetlbVerdict::Ok(reason) => return ok(MemoryBacking::Hugetlb2m, noting(reason), vec![]),
                 HugetlbVerdict::Unavailable(why) | HugetlbVerdict::Short { reason: why, .. } => why,
             };
             if hugetlb_required(i.env) {
@@ -342,7 +415,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             } else if uffd_ok {
                 ok(
                     MemoryBacking::Uffd4k,
-                    format!("{why}; falling back to {uffd_pages}{uffd_note}"),
+                    noting(format!("{why}; falling back to {uffd_pages}{uffd_note}")),
                     vec![],
                 )
             } else {
@@ -392,11 +465,8 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             )),
             None => ok(
                 MemoryBacking::File4k,
-                "page-cache file with 4 KiB pages (requested)".into(),
-                vec![format!(
-                    "file-4k is measured only on AWS nested KVM (n=1); prefer --memory-backing auto on {}",
-                    i.env
-                )],
+                "servers share the snapshot's file and copy 4 KiB at a time (requested)".into(),
+                file_4k_warning(i).into_iter().collect(),
             ),
         },
     }

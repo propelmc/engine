@@ -148,7 +148,12 @@ pub fn assets_status(ctx: &Ctx, arch: Arch, backend: BackendId) -> AssetsStatus 
 
 pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     use crate::cli::BackendArg;
-    let report = match ctx.probe(ProbeDepth::Full) {
+    let host = match ctx.probe(ProbeDepth::Quick) {
+        // Trying how far the pool grows would push gigabytes around to size what servers don't take.
+        HostSnapshot::Linux(f) if !doctor::shares_snapshots(&f) => ctx.probe(ProbeDepth::Full),
+        host => host,
+    };
+    let report = match host {
         HostSnapshot::Linux(f) => {
             // Doctor reports on the backend asked for, even where it can't run.
             let (backend, asked) = match a.backend {
@@ -159,6 +164,7 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
             };
             let mut r = doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend);
             r.extend(no_such_backend(asked));
+            r.extend(doctor::hot_files_check(&ctx.pools_run()));
             r
         }
         HostSnapshot::Macos(m) => {

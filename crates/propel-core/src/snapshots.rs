@@ -821,6 +821,7 @@ pub fn warm(
         let mut file = env.create(kind, &tmp, bytes, &mut None)?;
         let n = file.fill_chunks(&index, &src, cancel)?;
         file.finish()?;
+        env.settle(kind, &tmp, &m.id);
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
         guard.disarm();
         Ok(n)
@@ -1081,6 +1082,7 @@ fn convert_hot(
         let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes, &mut None)?;
         file.fill_from(Path::new(&old.path))?;
         file.finish()?;
+        env.settle(kind, &tmp, &m.id);
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
         guard.disarm();
         Ok(())
@@ -1347,6 +1349,23 @@ pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dy
         Err(e) => {
             crate::logln!("propel-engine serve: {id}: its idle hot tier stays: {e}");
             None
+        }
+    }
+}
+
+/// Drops the hot tiers in RAM that are on another filesystem than `kind`, the one this daemon's servers
+/// restore from: an older engine's, or those of another `--memory-backing`. Nothing maps them, and a
+/// restore warms them onto `kind` from the disk tier. One whose disk tier isn't written yet stays until
+/// it is (call it again then); a memory-only one until a restore moves it there ([`convert_hot`]), as
+/// that file is all there is of its memory. The caller holds the store lock (shared).
+pub fn evict_other_kinds(store: &Store, kind: &HotKind, env: &dyn HotEnv) {
+    for other in HotKind::ALL.iter().filter(|k| *k != kind && k.takes_ram()) {
+        // Without one, no manifest is read.
+        if children(&store.hot_dir(other)).is_empty() {
+            continue;
+        }
+        for t in evictable_as(store, Some(other)) {
+            evict_idle(store, &t.id, format_args!("servers restore from {kind} now"), env);
         }
     }
 }

@@ -111,8 +111,13 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
             lock: lock()?,
         });
     }
+    let input = |f: &HostFacts| BackingInput {
+        static_pool: a.hugepages == crate::cli::HugepagesArg::Static,
+        ..BackingInput::from_facts(f, &probe::classify(f))
+    };
     // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
     let depth = match req {
+        BackingRequest::Auto if input(&quick).auto_takes_file_4k() => ProbeDepth::Quick,
         BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
@@ -128,8 +133,7 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
     {
         f = again;
     }
-    let c = probe::classify(&f);
-    let d = backing::decide(req, &BackingInput::from_facts(&f, &c))?;
+    let d = backing::decide(req, &input(&f))?;
     Ok(Decided {
         facts: f,
         backing: d,
@@ -400,6 +404,13 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
         propel_core::logln!("propel-engine serve: warning: {w}");
+    }
+    if ctx.fake_probe.is_some() {
+        propel_core::logln!(
+            "propel-engine serve: warning: what this host can do is read from {} instead of the host: that is \
+             for tests only",
+            crate::ctx::FAKE_PROBE_ENV
+        );
     }
     run(ctx, a, p)
 }

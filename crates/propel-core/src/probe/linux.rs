@@ -84,6 +84,7 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         thp_size: crate::thp::size(),
         thp_aligned: crate::thp::aligns(),
         thp_collapse: crate::thp::collapses(),
+        thp_shmem: read_trim(THP_SHMEM_SYSFS),
         dmesg_remote_tlb_flush,
         kvm_report_ignored_msrs: kvm_report_ignored_msrs(),
     }

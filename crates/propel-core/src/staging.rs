@@ -103,10 +103,17 @@ pub fn keep(from: &Path, to: &Path) -> Result<FileDigest> {
     FileDigest::of(to)
 }
 
-/// Whether a dump that becomes a hot tier of `kind` may be staged on disk. Only on hugetlbfs: a
-/// tmpfs hot tier is the RAM dump renamed, so the disk would save it nothing for good.
-pub fn disk_for(kind: &HotKind) -> bool {
-    *kind == HotKind::Hugetlbfs
+/// Whether a build's dump, which becomes a hot tier of `kind`, may be staged on disk. On hugetlbfs that
+/// saves the copy in RAM. On tmpfs the copy in RAM is the hot tier, renamed: there the disk only spares
+/// the host both the VM's memory and the copy at once, which is done where servers map that file
+/// (`mapped`, [`crate::snapshots::hot::mapped`]): a host too small for both then builds as it does on
+/// hugetlbfs.
+pub fn disk_for(kind: &HotKind, mapped: bool) -> bool {
+    match kind {
+        HotKind::Hugetlbfs => true,
+        HotKind::Tmpfs => mapped,
+        _ => false,
+    }
 }
 
 /// What is dumped, and so what it needs. `mem` is the guest's memory throughout.

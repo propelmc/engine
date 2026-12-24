@@ -278,6 +278,35 @@ fn env_label(env: EnvClass) -> &'static str {
     }
 }
 
+/// Whether the servers of a snapshot share its memory on this host as `auto` has it: they then take
+/// nothing from the 2 MiB pool, and nobody has to try how far it grows.
+pub fn shares_snapshots(f: &HostFacts) -> bool {
+    BackingInput::from_facts(f, &probe::classify(f)).auto_takes_file_4k()
+}
+
+/// How much of the snapshots in RAM is in 2 MiB pages, for the daemon whose run directory is `run`.
+/// `None` when none is, or when its servers don't map them.
+pub fn hot_files_check(run: &std::path::Path) -> Option<Check> {
+    let store = crate::store::Store::new(std::path::Path::new(""), run);
+    hot_files_row(crate::snapshots::hot::mapped_share(&store).transpose()?)
+}
+
+fn hot_files_row(share: std::io::Result<crate::snapshots::hot::Share>) -> Option<Check> {
+    let row = |status, summary: String| check("hot_files", "Snapshots in RAM", status, summary);
+    Some(match share {
+        Ok(s) if s.blocks == 0 => return None,
+        // A few that aren't make no difference.
+        Ok(s) if s.huge * 10 >= s.blocks * 9 => row(Status::Pass, s.to_string()),
+        Ok(s) => row(Status::Warn, format!("{s}: servers start slower from the rest")).detail(
+            "too little of the host's free memory was in pieces of 2 MiB when the snapshot was loaded; Propel \
+             asks for them again each time it loads one",
+        ),
+        Err(e) => row(Status::Skip, "readable by root only".into())
+            .detail(e.to_string())
+            .fix("sudo propel-engine doctor"),
+    })
+}
+
 fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
     let h = &f.hugetlb;
     let input = BackingInput::from_facts(f, c);
@@ -325,6 +354,13 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
             probe::HUGEPAGES_2M_SYSFS
         ))
         .detail(detail);
+    }
+    if input.auto_takes_file_4k() {
+        return ch(
+            Status::Pass,
+            "not needed: the servers of a snapshot share its memory (file-4k)".into(),
+        )
+        .detail(format!("for --memory-backing hugetlb alone: {detail}"));
     }
     match backing::hugetlb_verdict(&input) {
         HugetlbVerdict::Unavailable(why) if !input.hugetlb_available => ch(short, why)
@@ -429,7 +465,11 @@ fn uffd_check(f: &HostFacts) -> Check {
             "userfaultfd",
             T,
             Status::Warn,
-            "unavailable (only needed without hugepages)",
+            if shares_snapshots(f) {
+                "unavailable (a server asleep boots when it wakes, instead of going on where it was)"
+            } else {
+                "unavailable (only needed without hugepages)"
+            },
         )
         .detail(message.clone()),
     }

@@ -1078,7 +1078,7 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<(Option<snapshots::hot::Hold>, Option<snapshots::hot::Hold>, Staged)> {
         let of = DumpOf::Build {
-            disk: crate::staging::disk_for(&self.hot_kind),
+            disk: crate::staging::disk_for(&self.hot_kind, snapshots::hot::mapped()),
         };
         // The holds pass through the admission (which wraps them); the place stays here.
         let mut staged = None;

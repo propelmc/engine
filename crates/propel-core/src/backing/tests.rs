@@ -1,5 +1,5 @@
 use super::*;
-use crate::probe::tests::{arm, aws_intel, azure_amd};
+use crate::probe::tests::{arm, aws_intel, azure_amd, bare_metal};
 use crate::probe::{EnvClass, classify};
 use EnvClass::*;
 
@@ -47,6 +47,8 @@ fn input_with(env: EnvClass, tlb: bool, pool: Pool, uffd: UffdUse) -> BackingInp
     BackingInput {
         env,
         hyperv_remote_tlb_flush: tlb,
+        tmpfs_huge: false,
+        static_pool: false,
         hugetlb_available: pool != Pool::Unavailable,
         pool: match pool {
             Pool::Short => PoolMeasure::Free(100),
@@ -141,8 +143,8 @@ fn a_restart_with_a_hot_snapshot_counts_its_pages() {
     }
 }
 
-/// Every combination of env × TLB-flush bit × pool × uffd × request, against the rules of
-/// spec §6.2 stated independently of `decide`'s control flow.
+/// Every combination of env × TLB-flush bit × tmpfs in 2 MiB pages × static pool × pool × uffd ×
+/// request, against the rules of spec §6.2 stated independently of `decide`'s control flow.
 #[test]
 fn exhaustive_decision_table() {
     let reqs = [
@@ -152,50 +154,63 @@ fn exhaustive_decision_table() {
         BackingRequest::File4k,
     ];
     let mut rows = 0;
-    for env in ENVS {
-        for tlb in [false, true] {
-            for pool in POOLS {
-                for uffd in [false, true] {
-                    for req in reqs {
-                        rows += 1;
-                        let i = input(env, tlb, pool, uffd);
-                        let got = decide(req, &i);
-                        let hugetlb_ok = matches!(pool, Pool::Unmeasured | Pool::Enough);
-                        let ctx = format!("{env} tlb={tlb} {pool:?} uffd={uffd} {req:?}: {got:?}");
-                        match req {
-                            BackingRequest::Auto => {
-                                if hugetlb_ok {
-                                    assert_eq!(got.unwrap().mode, MemoryBacking::Hugetlb2m, "{ctx}");
-                                } else if env == AppleVzNested || !uffd {
-                                    assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}");
-                                } else {
-                                    assert_eq!(got.unwrap().mode, MemoryBacking::Uffd4k, "{ctx}");
-                                }
+    // The three yes-or-no facts of a host, as bits.
+    let hosts = ENVS.iter().flat_map(|env| (0..8u8).map(move |bits| (*env, bits)));
+    for (env, bits) in hosts {
+        let (tlb, tmpfs_huge, static_pool) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        for pool in POOLS {
+            for uffd in [false, true] {
+                for req in reqs {
+                    rows += 1;
+                    let i = BackingInput {
+                        tmpfs_huge,
+                        static_pool,
+                        ..input(env, tlb, pool, uffd)
+                    };
+                    let got = decide(req, &i);
+                    let hugetlb_ok = matches!(pool, Pool::Unmeasured | Pool::Enough);
+                    let ctx = format!(
+                        "{env} tlb={tlb} huge={tmpfs_huge} static={static_pool} {pool:?} uffd={uffd} {req:?}: {got:?}"
+                    );
+                    match req {
+                        BackingRequest::Auto => {
+                            if env == BareMetal && !tlb && tmpfs_huge && !static_pool {
+                                let d = got.unwrap();
+                                assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
+                                assert!(d.warnings.is_empty(), "{ctx}");
+                            } else if hugetlb_ok {
+                                assert_eq!(got.unwrap().mode, MemoryBacking::Hugetlb2m, "{ctx}");
+                            } else if env == AppleVzNested || !uffd {
+                                assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}");
+                            } else {
+                                assert_eq!(got.unwrap().mode, MemoryBacking::Uffd4k, "{ctx}");
                             }
-                            BackingRequest::Hugetlb => match pool {
-                                Pool::Unavailable | Pool::TrialFailed => {
-                                    assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}")
-                                }
-                                Pool::Short => assert_eq!(got.unwrap_err().exit_code(), 7, "{ctx}"),
-                                _ => assert_eq!(got.unwrap().mode, MemoryBacking::Hugetlb2m, "{ctx}"),
-                            },
-                            BackingRequest::Uffd => {
-                                if env == AppleVzNested || !uffd {
-                                    assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}");
-                                } else {
-                                    assert_eq!(got.unwrap().mode, MemoryBacking::Uffd4k, "{ctx}");
-                                }
+                        }
+                        BackingRequest::Hugetlb => match pool {
+                            Pool::Unavailable | Pool::TrialFailed => {
+                                assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}")
                             }
-                            BackingRequest::File4k => {
-                                if !matches!(env, BareMetal | KvmNested) || tlb {
-                                    let e = got.unwrap_err();
-                                    assert_eq!(e.exit_code(), 8, "{ctx}");
-                                    assert!(e.to_string().contains("file-4k is refused"), "{ctx}");
-                                } else {
-                                    let d = got.unwrap();
-                                    assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
-                                    assert_eq!(d.warnings.len(), 1, "{ctx}");
-                                }
+                            Pool::Short => assert_eq!(got.unwrap_err().exit_code(), 7, "{ctx}"),
+                            _ => assert_eq!(got.unwrap().mode, MemoryBacking::Hugetlb2m, "{ctx}"),
+                        },
+                        BackingRequest::Uffd => {
+                            if env == AppleVzNested || !uffd {
+                                assert_eq!(got.unwrap_err().exit_code(), 8, "{ctx}");
+                            } else {
+                                assert_eq!(got.unwrap().mode, MemoryBacking::Uffd4k, "{ctx}");
+                            }
+                        }
+                        BackingRequest::File4k => {
+                            if !matches!(env, BareMetal | KvmNested) || tlb {
+                                let e = got.unwrap_err();
+                                assert_eq!(e.exit_code(), 8, "{ctx}");
+                                assert!(e.to_string().contains("file-4k is refused"), "{ctx}");
+                            } else {
+                                let d = got.unwrap();
+                                assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
+                                // Only where it does well is there nothing to say.
+                                let well = env == BareMetal && tmpfs_huge;
+                                assert_eq!(d.warnings.is_empty(), well, "{ctx}");
                             }
                         }
                     }
@@ -203,15 +218,88 @@ fn exhaustive_decision_table() {
             }
         }
     }
-    assert_eq!(rows, 6 * 2 * 5 * 2 * 4);
+    assert_eq!(rows, 6 * 8 * 5 * 2 * 4);
 }
 
+/// A machine of its own takes file-4k, whatever its 2 MiB pool would hold: the pool isn't even tried.
 #[test]
-fn auto_never_picks_file_4k() {
-    for env in ENVS {
+fn auto_takes_file_4k_on_bare_metal() {
+    let f = bare_metal();
+    let i = BackingInput::from_facts(&f, &classify(&f));
+    assert!(i.tmpfs_huge && i.auto_takes_file_4k());
+    let d = decide(BackingRequest::Auto, &i).unwrap();
+    assert_eq!((d.mode, d.warnings.len()), (MemoryBacking::File4k, 0));
+    assert_eq!(
+        d.reason,
+        "bare metal, and tmpfs files can be in 2 MiB pages: servers share the snapshot's file and copy 4 KiB at \
+         a time"
+    );
+    for pool in POOLS {
+        let i = BackingInput {
+            tmpfs_huge: true,
+            ..input(BareMetal, false, pool, false)
+        };
+        assert_eq!(
+            decide(BackingRequest::Auto, &i).unwrap().mode,
+            MemoryBacking::File4k,
+            "{pool:?}"
+        );
+    }
+}
+
+/// Bare metal that keeps big copies says why.
+#[test]
+fn bare_metal_without_file_4k_says_why() {
+    let decided = |shmem: Option<&str>, size, static_pool| {
+        let mut f = bare_metal();
+        (f.thp_shmem, f.thp_size) = (shmem.map(str::to_owned), size);
+        let i = BackingInput {
+            static_pool,
+            ..BackingInput::from_facts(&f, &classify(&f))
+        };
+        decide(BackingRequest::Auto, &i).unwrap()
+    };
+    const ON: &str = "always within_size advise [never] deny force";
+    const M2: Option<u64> = Some(2 << 20);
+    for (shmem, size, static_pool, why) in [
+        (
+            Some("always within_size advise never [deny] force"),
+            M2,
+            false,
+            "puts no tmpfs file into",
+        ),
+        (None, M2, false, "puts no tmpfs file into"),
+        // A huge page of 512 MiB (a kernel with 64 KiB pages) is no use.
+        (Some(ON), Some(512 << 20), false, "puts no tmpfs file into"),
+        (Some(ON), M2, true, "--hugepages static"),
+    ] {
+        let d = decided(shmem, size, static_pool);
+        assert_eq!(
+            d.mode,
+            MemoryBacking::Hugetlb2m,
+            "{shmem:?} {size:?} {static_pool}"
+        );
+        assert!(d.reason.contains(why), "{}", d.reason);
+    }
+    // Every other choice of the setting will do: the mount decides. So will a probe that doesn't know the size.
+    for choice in ["always", "within_size", "advise", "never", "force"] {
+        let d = decided(Some(&format!("[{choice}] deny")), None, false);
+        assert_eq!(d.mode, MemoryBacking::File4k, "{choice}");
+    }
+}
+
+/// In a VM `auto` stays with what it took before, whatever the kernel can do.
+#[test]
+fn auto_never_picks_file_4k_in_a_vm() {
+    for env in ENVS.into_iter().filter(|e| *e != BareMetal) {
         for pool in POOLS {
-            if let Ok(d) = decide(BackingRequest::Auto, &input(env, false, pool, true)) {
+            let i = BackingInput {
+                tmpfs_huge: true,
+                ..input(env, false, pool, true)
+            };
+            if let Ok(d) = decide(BackingRequest::Auto, &i) {
                 assert_ne!(d.mode, MemoryBacking::File4k);
+                assert!(!d.reason.contains("file-4k"), "{}", d.reason);
             }
         }
     }
@@ -333,6 +421,12 @@ fn spec_rows_with_their_messages() {
     .unwrap();
     assert!(d.warnings[0].contains("prefer --memory-backing auto on kvm-nested"));
     let d = decide(
+        BackingRequest::File4k,
+        &input(BareMetal, false, Pool::Enough, true),
+    )
+    .unwrap();
+    assert!(d.warnings[0].contains("shmem_enabled is missing or says deny"));
+    let d = decide(
         BackingRequest::Hugetlb,
         &input(KvmNested, false, Pool::Enough, true),
     )
@@ -349,6 +443,8 @@ fn inputs_come_from_the_probe() {
         BackingInput {
             env: HypervNested,
             hyperv_remote_tlb_flush: true,
+            tmpfs_huge: false,
+            static_pool: false,
             hugetlb_available: true,
             pool: PoolMeasure::Free(2112),
             need_pages: 2048,

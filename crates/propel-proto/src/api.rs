@@ -72,7 +72,9 @@ pub enum MemoryBacking {
     /// Firecracker `Uffd` backend: anonymous 4 KiB memory, faults served by the daemon.
     #[serde(rename = "uffd-4k")]
     Uffd4k,
-    /// Firecracker `File` backend on the page cache (`MAP_PRIVATE`). Explicit opt-in only.
+    /// Firecracker `File` backend on a tmpfs mem file (`MAP_PRIVATE`), or on macOS a file on the disk:
+    /// instances share it and copy what they change, 4 KiB at a time. On Linux `auto` takes it on bare
+    /// metal.
     #[serde(rename = "file-4k")]
     File4k,
     /// gVisor: `runsc restore` copies the checkpoint's pages into the sandbox's own memory file,

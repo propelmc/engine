@@ -1779,6 +1779,48 @@ fn a_running_daemon_evicts_one_idle_hot_tier_of_either_kind_never_its_own_or_a_l
     assert_eq!(*env.released.borrow(), [HotKind::Tmpfs, HotKind::Hugetlbfs]);
 }
 
+/// The daemon starts with another backing than the last one, or an upgrade chose another: what is on the
+/// other filesystem goes, and nothing that is the only copy.
+#[test]
+fn hot_tiers_of_the_other_kind_go_once_the_disk_has_them() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let hot = |m: &Manifest| load(s, &m.id).unwrap().artifacts.mem.tiers.hot.map(|h| h.kind);
+    let mut huge = fx.with_disk(Some("huge"), 1, 1);
+    let mut pending = fx.with_disk(Some("pending"), 2, 2);
+    let mut only = fx.snapshot(Some("only"), 3, 3);
+    let files = [&mut huge, &mut pending, &mut only].map(|m| on_hugetlbfs(&fx, m));
+    let small = fx.with_disk(Some("small"), 4, 4);
+    mark_disk_pending(&mut pending);
+    write_manifest(s, &pending).unwrap();
+
+    // To file-4k: no server maps one on hugetlbfs.
+    let env = Counting::default();
+    evict_other_kinds(s, &HotKind::Tmpfs, &env);
+    assert_eq!(hot(&huge), None, "it is warmed from the disk tier, on tmpfs");
+    assert!(!files[0].exists());
+    assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs], "its pages go back");
+    assert_eq!(
+        hot(&pending),
+        Some(HotKind::Hugetlbfs),
+        "its disk tier isn't written"
+    );
+    assert_eq!(hot(&only), Some(HotKind::Hugetlbfs), "all there is of it");
+    assert_eq!(hot(&small), Some(HotKind::Tmpfs), "the kind servers map");
+
+    // Once it is written, that one goes too.
+    let mut written = fx.with_disk(Some("pending"), 2, 2);
+    on_hugetlbfs(&fx, &mut written);
+    evict_other_kinds(s, &HotKind::Tmpfs, &env);
+    assert_eq!(hot(&written), None);
+    assert!(files[2].exists());
+
+    // And back to hugetlb.
+    evict_other_kinds(s, &HotKind::Hugetlbfs, &env);
+    assert_eq!(hot(&small), None);
+    assert_eq!(hot(&only), Some(HotKind::Hugetlbfs));
+}
+
 #[test]
 fn a_cooled_snapshot_leaves_ram_only_when_nothing_needs_it_there() {
     let fx = Fx::new();

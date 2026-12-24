@@ -29,16 +29,16 @@ fn hot(m: &Model, id: &str) -> bool {
     Model::hot_ready(&crate::snapshots::load(&m.store, id).unwrap())
 }
 
-/// A host for `seed`: mostly tight (a 6 or 8 GiB VM), sometimes roomy; either backing.
+/// A host for `seed`: mostly tight (a 6 or 8 GiB VM), sometimes roomy; any backing.
 fn host_for(seed: u64) -> (Model, Rng) {
     let mut rng = Rng::new(seed);
     let ram = [6 * GIB, 6 * GIB, 8 * GIB, 16 * GIB][rng.below(4) as usize];
     let os = (300 + rng.below(600)) * MIB;
     let baseline = if rng.chance(25) { rng.below(64) } else { 0 };
-    let backing = if rng.chance(60) {
-        MemoryBacking::Hugetlb2m
-    } else {
-        MemoryBacking::Uffd4k
+    let backing = match rng.below(100) {
+        0..50 => MemoryBacking::Hugetlb2m,
+        50..75 => MemoryBacking::Uffd4k,
+        _ => MemoryBacking::File4k,
     };
     let mem = if rng.chance(75) { 2 * GIB } else { GIB };
     (Model::new(ram, os, baseline, backing, mem), rng)
@@ -184,8 +184,8 @@ fn the_rng_is_seeded_and_spread() {
 #[test]
 fn a_refused_build_or_hibernate_holds_nothing() {
     // 2 GiB of RAM: even with its memory staged on disk, a 2 GiB build needs its VM's and the
-    // headroom. With 3 GiB that fits, where the hot tier is hugetlbfs: a tmpfs one is the copy in
-    // RAM itself.
+    // headroom. With 3 GiB that fits, where servers map the hot tier: the one the UFFD handler reads is
+    // the copy in RAM itself.
     let refused = |m: &mut Model, need: &str| {
         let e = m.build(true).unwrap_err().to_string();
         assert!(
@@ -202,9 +202,11 @@ fn a_refused_build_or_hibernate_holds_nothing() {
         &mut Model::new(3 * GIB, 0, 0, MemoryBacking::Uffd4k, 2 * GIB),
         "4624",
     );
-    let mut m = Model::new(3 * GIB, 0, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
-    m.build(true).unwrap();
-    m.teardown();
+    for backing in [MemoryBacking::Hugetlb2m, MemoryBacking::File4k] {
+        let mut m = Model::new(3 * GIB, 0, 0, backing, 2 * GIB);
+        m.build(true).unwrap();
+        m.teardown();
+    }
     let mut m = Model::new(16 * GIB, 0, 0, MemoryBacking::Uffd4k, 2 * GIB);
     let id = m.build(true).unwrap();
     m.spawn(&id).unwrap();
@@ -246,7 +248,11 @@ fn a_prewarm_after_a_reboot_takes_only_free_room() {
 /// nothing); the second waits, and is admitted, its tier re-warmed, once the first is killed.
 #[test]
 fn two_queued_spawns_never_wait_on_each_other() {
-    for backing in [MemoryBacking::Hugetlb2m, MemoryBacking::Uffd4k] {
+    for backing in [
+        MemoryBacking::Hugetlb2m,
+        MemoryBacking::Uffd4k,
+        MemoryBacking::File4k,
+    ] {
         let mut m = Model::new(6 * GIB, 410 * MIB, 0, backing, 2 * GIB);
         let a = m.build(true).unwrap();
         let b = m.build(true).unwrap();
@@ -288,7 +294,11 @@ fn two_queued_spawns_never_wait_on_each_other() {
 /// build blocked at the head goes on, evicting the queued spawn's idle tier if it must.
 #[test]
 fn queued_builds_take_their_turn_with_spawns() {
-    for backing in [MemoryBacking::Hugetlb2m, MemoryBacking::Uffd4k] {
+    for backing in [
+        MemoryBacking::Hugetlb2m,
+        MemoryBacking::Uffd4k,
+        MemoryBacking::File4k,
+    ] {
         let mut m = Model::new(6 * GIB, 410 * MIB, 0, backing, 2 * GIB);
         for _ in 0..3 {
             m.enqueue_build(true, true);

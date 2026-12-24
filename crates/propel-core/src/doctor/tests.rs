@@ -1,5 +1,5 @@
 use super::*;
-use crate::probe::tests::{arm, aws_intel, azure_amd};
+use crate::probe::tests::{arm, aws_intel, azure_amd, bare_metal};
 use crate::probe::{HugepageTrial, KvmAccess, KvmFacts};
 
 fn installed() -> AssetsStatus {
@@ -67,6 +67,63 @@ fn azure_runner_as_root_is_ready_on_hugetlb() {
     assert_eq!(
         get(&r, "hugepages").summary,
         "2112 pages (4.1 GiB) free at peak; restored to 0"
+    );
+}
+
+/// The servers of a snapshot share its memory there: a pool without a page is no problem, and nobody
+/// has tried how far it grows.
+#[test]
+fn bare_metal_is_ready_without_huge_pages_in_the_pool() {
+    let mut f = bare_metal();
+    f.hugetlb.trial = None;
+    assert!(shares_snapshots(&f) && !shares_snapshots(&azure_amd()));
+    let r = linux_report(&f, installed());
+    assert!(r.ok, "{:#?}", r.checks);
+    assert_eq!(
+        r.memory_backing.as_ref().unwrap().mode,
+        backing::MemoryBacking::File4k
+    );
+    let h = get(&r, "hugepages");
+    assert_eq!(h.status, Status::Pass);
+    assert!(h.summary.starts_with("not needed"), "{}", h.summary);
+    let mut no_uffd = f.clone();
+    no_uffd.uffd = UffdFacts::Unavailable { message: "no".into() };
+    let r = linux_report(&no_uffd, installed());
+    let u = get(&r, "userfaultfd");
+    assert_eq!(u.status, Status::Warn);
+    assert!(u.summary.contains("asleep") && r.ok, "{}", u.summary);
+    // A pool that a trial left grown is still said.
+    f.hugetlb.trial = Some(HugepageTrial {
+        restored: false,
+        ..azure_amd().hugetlb.trial.unwrap()
+    });
+    assert_eq!(
+        status_of(&linux_report(&f, installed()), "hugepages"),
+        Status::Fail
+    );
+}
+
+#[test]
+fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
+    use crate::snapshots::hot::Share;
+    let row = |huge, blocks| hot_files_row(Ok(Share { huge, blocks }));
+    assert!(row(0, 0).is_none(), "none there");
+    let c = row(9, 10).unwrap();
+    assert_eq!((c.id.as_str(), c.status), ("hot_files", Status::Pass));
+    assert_eq!(c.summary, "18 of 20 MiB in 2 MiB pages");
+    let c = row(8, 10).unwrap();
+    assert_eq!(c.status, Status::Warn);
+    assert!(c.detail.unwrap().contains("each time it loads one"));
+    let c = hot_files_row(Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+    assert_eq!(c.status, Status::Skip);
+    assert_eq!(c.fix.as_deref(), Some("sudo propel-engine doctor"));
+    // No daemon's directory: nothing to say.
+    let d = tempfile::tempdir().unwrap();
+    assert!(hot_files_check(d.path()).is_none());
+    assert_eq!(
+        std::fs::read_dir(d.path()).unwrap().count(),
+        0,
+        "and nothing made"
     );
 }
 

@@ -310,7 +310,7 @@ pub fn jvm_args(server: GuestServer, heap_mib: u32, extra: &[String]) -> Vec<Str
 /// one that it touches after its snapshot is the server's own from then on. On macOS, where a server only
 /// costs the memory it uses, in pages of 16 KiB, it also starts with a small heap and gives back what it no
 /// longer needs. (With 2 MiB pages, or behind gVisor, that saves nothing: a heap of one size is quicker
-/// there.)
+/// there. A Firecracker snapshot runs on any backing, so it has that heap on `file-4k` too.)
 pub fn jvm_args_on(
     server: GuestServer,
     backend: BackendId,

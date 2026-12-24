@@ -65,7 +65,7 @@ use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
 use crate::instance::host::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
 use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
-use crate::manifest::Manifest;
+use crate::manifest::{HotKind, Manifest};
 use crate::net::groups::Groups;
 use crate::net::slots::{SlotNet, lock_dir};
 use crate::snapshots::{self, HotReady, hot::SystemHot};
@@ -78,9 +78,9 @@ use propel_proto::api::{
     CooledHot, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
     DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
     HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LoadPluginsRequest,
-    LoadPluginsResponse, LogEvent, MemoryBackingInfo, MetadataVersion, Network, PruneRequest, PruneResponse,
-    PullRequest, PushRequest, ReconcileReport, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse,
-    SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest, features,
+    LoadPluginsResponse, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, Network, PruneRequest,
+    PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest, ResolvePluginsRequest,
+    ResolvePluginsResponse, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest, features,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -381,15 +381,15 @@ impl Drop for Plan {
 struct EvictingHot<'a>(&'a Inner);
 
 impl snapshots::hot::HotEnv for EvictingHot<'_> {
-    fn mount(&self, kind: &crate::manifest::HotKind) -> Result<()> {
+    fn mount(&self, kind: &HotKind) -> Result<()> {
         self.0.hot_env().mount(kind)
     }
-    fn check(&self, kind: &crate::manifest::HotKind) -> Result<()> {
+    fn check(&self, kind: &HotKind) -> Result<()> {
         self.0.hot_env().check(kind)
     }
     fn create(
         &self,
-        kind: &crate::manifest::HotKind,
+        kind: &HotKind,
         path: &Path,
         bytes: u64,
         over: &mut Option<snapshots::hot::Hold>,
@@ -398,7 +398,10 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
             .hot_env()
             .create_evicting(kind, path, bytes, over, &mut |e| self.0.evict_idle_hot(&[], e))
     }
-    fn release(&self, kind: &crate::manifest::HotKind, bytes: u64) {
+    fn settle(&self, kind: &HotKind, path: &Path, id: &str) {
+        self.0.hot_env().settle(kind, path, id);
+    }
+    fn release(&self, kind: &HotKind, bytes: u64) {
         self.0.hot_env().release(kind, bytes);
     }
     fn stage(&self, to: &StagingDir, bytes: u64) -> Result<bool> {
@@ -501,6 +504,10 @@ impl Supervisor {
     /// they are its own by then: `daemon_lock` says so.
     pub fn start(mut cfg: DaemonConfig, daemon_lock: crate::store::DaemonLock) -> Result<Supervisor> {
         crate::hugepool::set_static(cfg.static_hugepages);
+        let hot_kind = cfg.backing.hot_kind();
+        // On macOS servers map a file on disk, which needs none of what one in RAM does.
+        let maps_tmpfs = cfg.backing.mode == MemoryBacking::File4k && hot_kind == HotKind::Tmpfs;
+        snapshots::hot::set_mapped(maps_tmpfs);
         cfg.vmm = crate::vmm::settle(&cfg.vmm, &cfg.store.run)?;
         #[cfg(target_os = "macos")]
         leave_out_of_backups(&cfg.store);
@@ -517,24 +524,44 @@ impl Supervisor {
             crate::gvisor::host::guard_control(&cfg.net.cidr(), true)?;
         }
         let mut report = reconcile::run(&cfg.store, cfg.net);
+        let hot_env = SystemHot {
+            store: cfg.store.clone(),
+            admit_ram: true,
+            evict: false,
+            lingering: false,
+        };
+        // What servers of this daemon can't map goes, and its 2 MiB pages with it: nothing runs yet, so
+        // nothing maps it. The UFFD handler reads either kind.
+        let only = crate::backing::hot_need(cfg.backing.mode).filter(HotKind::takes_ram);
+        let env = hot_env.clone();
+        let evict_others = move || {
+            if let Some(kind) = &only
+                && let Ok(_store) = env.store.try_lock_shared()
+            {
+                snapshots::evict_other_kinds(&env.store, kind, &env);
+            }
+        };
+        evict_others();
         // After the sweep (a mount would hide a previous daemon's leftovers under it): a daemon
         // started over an older one's mounts (an upgrade) has its dump tmpfs before any
-        // checkpoint stages a dump there.
-        if cfg.gvisor.is_none() && cfg.backing.hot_kind() == crate::manifest::HotKind::Hugetlbfs {
+        // checkpoint stages a dump there, and 2 MiB pages before any hot file is written.
+        if cfg.gvisor.is_none() && (hot_kind == HotKind::Hugetlbfs || maps_tmpfs) {
             use crate::snapshots::hot::HotEnv;
-            let env = SystemHot {
-                store: cfg.store.clone(),
-                admit_ram: true,
-                evict: false,
-                lingering: false,
-            };
-            if let Err(e) = env.mount(&crate::manifest::HotKind::Hugetlbfs) {
+            if let Err(e) = hot_env.mount(&hot_kind) {
                 crate::logln!("propel-engine serve: the hot tier's filesystems: {e}");
             }
         }
         let (sleeping, released, stopped) = durable::reconcile(&cfg.store);
         report.leases_released = released;
         report.instances_stopped = stopped;
+        let gate = Gate::new();
+        // A disk tier written lets its idle hot tier go: at once when it is of the kind nothing here
+        // maps, else a request waiting for room tries again.
+        let g = gate.clone();
+        disk.on_written(Box::new(move || {
+            evict_others();
+            g.released();
+        }));
         report.disk_tiers_resumed = disk.resume();
         let baseline = crate::hugepool::Pool::host(&cfg.store.run)
             .persistent()
@@ -544,10 +571,6 @@ impl Supervisor {
         // netns are rebuilt by the pool).
         let groups = Arc::new(Groups::new(cfg.net, runner.clone()));
         groups.clear();
-        let gate = Gate::new();
-        // A disk tier written lets its idle hot tier go: a request waiting for room tries again.
-        let g = gate.clone();
-        disk.on_written(Box::new(move || g.released()));
         let g = gate.clone();
         let pool = SlotPool::open(
             PoolConfig {
@@ -682,7 +705,7 @@ fn leave_out_of_backups(store: &Store) {
 /// What hot tiers of `kind` take up, as the host has it now, and what its size allows Propel's cache
 /// ([`super::keeper`]): its memory, or the space on `store`'s disk for those on it. `None` when the
 /// system doesn't say.
-fn cache_room(kind: &crate::manifest::HotKind, store: &Store) -> Option<(Limits, Memory)> {
+fn cache_room(kind: &HotKind, store: &Store) -> Option<(Limits, Memory)> {
     if !kind.takes_ram() {
         let s = snapshots::hot::fs_space(&store.home)?;
         let free = Memory {
@@ -744,10 +767,10 @@ impl Inner {
     }
 
     /// [`Inner::hot_env`] for the daemon's own cleanup: the pages nothing holds stay in the pool as a
-    /// hot file goes, for the next instance.
+    /// hot file goes, for the next instance, where instances take any.
     fn lingering_env(&self) -> SystemHot {
         SystemHot {
-            lingering: true,
+            lingering: self.cfg.backing.hot_kind() == HotKind::Hugetlbfs,
             ..self.hot_env()
         }
     }
@@ -789,7 +812,7 @@ impl Inner {
             let _store = store.try_lock_shared()?;
             let m = snapshots::load(store, id)?;
             let kind = self.hot_want(&m).unwrap_or_else(|| self.cfg.backing.hot_kind());
-            if self.cfg.gvisor.is_some() && kind != crate::manifest::HotKind::Tmpfs {
+            if self.cfg.gvisor.is_some() && kind != HotKind::Tmpfs {
                 return Ok(None);
             }
             let takes = if kind.takes_ram() {
@@ -863,7 +886,7 @@ impl Inner {
     /// Whether the memory keeper has nothing to give back on this host: the pool is static, and
     /// the hot tiers are on it.
     fn keeps_all(&self) -> bool {
-        self.cfg.static_hugepages && self.cfg.backing.hot_kind() == crate::manifest::HotKind::Hugetlbfs
+        self.cfg.static_hugepages && self.cfg.backing.hot_kind() == HotKind::Hugetlbfs
     }
 
     /// Starts the memory keeper ([`super::keeper`]), until the shutdown.
@@ -1113,7 +1136,7 @@ impl Inner {
 
     /// The hot tier a restore needs for the daemon's backing: the backing's own filesystem, or
     /// (uffd, which reads either) whichever is there — rehydrated onto the decision's.
-    fn hot_want(&self, m: &Manifest) -> Option<crate::manifest::HotKind> {
+    fn hot_want(&self, m: &Manifest) -> Option<HotKind> {
         match crate::backing::hot_need(self.cfg.backing.mode) {
             Some(k) => Some(k),
             None if snapshots::hot_state(m) == snapshots::HotState::Present => None,
@@ -1224,9 +1247,9 @@ impl Inner {
     /// Whether `count` instances of `m` fit beside the hot tier their restore makes first
     /// (warmed as `want`, or the backing's kind): checked, the pool grown for both, nothing
     /// reserved.
-    fn precheck(&self, m: &Manifest, want: Option<&crate::manifest::HotKind>, count: u32) -> Result<()> {
+    fn precheck(&self, m: &Manifest, want: Option<&HotKind>, count: u32) -> Result<()> {
         let mem = m.artifacts.mem.bytes;
-        let kind = want.cloned().unwrap_or_else(crate::manifest::HotKind::file);
+        let kind = want.cloned().unwrap_or_else(HotKind::file);
         let (hot_pages, hot_ram) = snapshots::hot::hot_room(&kind, mem);
         let mem_mib = match &self.cfg.gvisor {
             Some(_) => m.fingerprint.memory_mib,

@@ -75,6 +75,10 @@ pub struct DmiFacts {
 /// The 2 MiB pool's sysfs directory.
 pub const HUGEPAGES_2M_SYSFS: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB";
 
+/// The kernel's setting for tmpfs files in 2 MiB pages. What a tmpfs is mounted with decides, unless
+/// this says `deny` (none at all) or `force`.
+pub const THP_SHMEM_SYSFS: &str = "/sys/kernel/mm/transparent_hugepage/shmem_enabled";
+
 /// One trial grow of the 2 MiB pool, restored afterwards. Pages someone else already holds
 /// (`baseline − free_before`) stay theirs: the pool is grown to `in use + need`, and what counts
 /// is how many pages are free at the peak.
@@ -179,6 +183,10 @@ pub struct HostFacts {
     /// It makes 2 MiB pages when asked to, whatever its setting (`MADV_COLLAPSE`, Linux 6.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thp_collapse: Option<bool>,
+    /// [`THP_SHMEM_SYSFS`], raw (`always within_size advise [never] deny force`): whether files on a
+    /// tmpfs can be in 2 MiB pages. `None`: the kernel has none for them (or an older probe's facts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thp_shmem: Option<String>,
     /// `dmesg` has "Using hypercall for remote TLB flush"; `None` when dmesg isn't readable.
     pub dmesg_remote_tlb_flush: Option<bool>,
     /// `kvm.report_ignored_msrs` (x86 KVM logs every ignored guest MSR access at KERN_ERR);

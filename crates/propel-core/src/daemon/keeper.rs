@@ -1,7 +1,7 @@
 //! The memory keeper: what the daemon's hot tiers may hold of the host's RAM while nothing uses
-//! them. A hot tier is a cache (a restore re-warms an evicted one from its disk tier), and on
-//! 2 MiB pages the kernel can neither reclaim nor swap it: what it holds for nothing, the host's
-//! other programs go without. So the daemon looks every few seconds, and drops idle hot tiers
+//! them. A hot tier is a cache (a restore re-warms an evicted one from its disk tier), but the kernel
+//! doesn't know that: it can't reclaim one, nor even swap out one in the pool of 2 MiB pages. What it
+//! holds for nothing, the host's other programs go without. So the daemon looks every few seconds, and drops idle hot tiers
 //! whose disk tier is ready, the longest unused first:
 //!
 //! - one unused for [`IDLE_FOR`];

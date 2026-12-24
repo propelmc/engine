@@ -779,10 +779,43 @@ fn serve_refuses_file_4k_where_it_stalls() {
         ("azure-hyperv-nested.json", "hugetlb"),
         ("azure-hyperv-nested.json", "uffd"),
         ("azure-hyperv-nested.json", "auto"),
+        ("bare-metal.json", "auto"),
+        ("bare-metal.json", "uffd"),
     ] {
         let r = Host::new(golden(name)).run(&["serve", "--memory-backing", b]);
         assert!(r.err.contains("no runtime assets under"), "{name} {b}: {}", r.err);
     }
+}
+
+#[test]
+fn serve_shares_snapshots_on_bare_metal_unless_a_pool_is_set_aside() {
+    use propel_proto::api::MemoryBacking;
+    let mode = |host: HostFacts, args: &[&str]| {
+        let h = Host::new(HostSnapshot::Linux(Box::new(host)));
+        decided(&h, args).1
+    };
+    let metal = || linux("bare-metal.json");
+    assert_eq!(mode(metal(), &[]).mode, MemoryBacking::File4k);
+    let set_aside = mode(metal(), &["--hugepages", "static"]);
+    assert_ne!(set_aside.mode, MemoryBacking::File4k, "{}", set_aside.reason);
+    assert!(
+        set_aside.reason.contains("--hugepages static"),
+        "{}",
+        set_aside.reason
+    );
+    // Asked for, it is taken beside a pool too.
+    let asked = ["--hugepages", "static", "--memory-backing", "file-4k"];
+    assert_eq!(mode(metal(), &asked).mode, MemoryBacking::File4k);
+    let old = HostFacts {
+        thp_shmem: None,
+        ..metal()
+    };
+    assert_ne!(mode(old, &[]).mode, MemoryBacking::File4k);
+    // Where KVM is nested nothing changed.
+    assert_ne!(
+        mode(linux("aws-kvm-nested.json"), &[]).mode,
+        MemoryBacking::File4k
+    );
 }
 
 #[test]

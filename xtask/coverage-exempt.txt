@@ -11,6 +11,7 @@ crates/propel-core/src/daemon/supervisor/slept.rs  macOS only: its own tests run
 crates/propel-core/src/vmm.rs        what isn't tested here needs a VM: the KVM integration run, and tests/it/mac.py on a Mac
 crates/propel-core/src/vmm/linux.rs  root + KVM only: every boot and restore of the KVM integration run goes through it
 crates/propel-core/src/vmm/mac.rs    macOS only: tests/it/mac.py drives it on a Mac that runs VMs
+crates/propel-vmhost/src/class.rs    macOS only: its own test runs in macos.yml
 crates/propel-vmhost/src/cpu.rs      Apple silicon only: crates/propel-cli/tests/vm_host.rs drives it on a Mac that runs VMs
 crates/propel-vmhost/src/hv.rs       Apple silicon only: crates/propel-cli/tests/vm_host.rs drives it on a Mac that runs VMs
 crates/propel-vmhost/src/machine.rs  Apple silicon only: crates/propel-cli/tests/vm_host.rs drives it on a Mac that runs VMs

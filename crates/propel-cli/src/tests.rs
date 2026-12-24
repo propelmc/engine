@@ -490,10 +490,9 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     };
     let elsewhere = crate::serve::decide(&other, &args()).unwrap();
     let e = in_use();
-    assert!(
-        e.contains(&format!("{} that listens on", other.propel_home.display())),
-        "{e}"
-    );
+    // (Nobody can read a file that is locked on Windows, where no daemon runs.)
+    let named = e.contains(&format!("{} that listens on", other.propel_home.display()));
+    assert!(named || cfg!(windows), "{e}");
     drop(elsewhere);
     let dec = crate::serve::decide(&tight, &args()).unwrap();
     assert_eq!(dec.backing.mode, propel_proto::api::MemoryBacking::Hugetlb2m);

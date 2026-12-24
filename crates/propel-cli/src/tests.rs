@@ -17,10 +17,14 @@ fn propel(args: &[&str]) -> Run {
 
 /// `propel-engine ARGS` against a test machine under `d` ([`Ctx::for_tests`]).
 fn run_in(d: &std::path::Path, args: &[&str]) -> Run {
+    run_on(crate::ctx::Ctx::for_tests(d), args)
+}
+
+fn run_on(ctx: crate::ctx::Ctx, args: &[&str]) -> Run {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_with(
         std::iter::once("propel-engine").chain(args.iter().copied()),
-        || Ok(crate::ctx::Ctx::for_tests(d)),
+        || Ok(ctx),
         &mut out,
         &mut err,
     );
@@ -87,12 +91,15 @@ fn version_human_lists_every_digest() {
     if propel_core::embedded::GUEST_INIT_SHA256.is_none() {
         assert!(r.out.contains("guest-init  stub"));
     }
-    assert_eq!(
-        r.out.contains("\n  e2fsprogs   "),
-        cfg!(target_os = "macos"),
-        "{}",
-        r.out
-    );
+    use crate::ctx::Platform;
+    let d = tempfile::tempdir().unwrap();
+    let mac = crate::ctx::Ctx {
+        platform: Platform::Mac,
+        ..crate::ctx::Ctx::for_tests(d.path())
+    };
+    let on_a_mac = run_on(mac, &["version"]);
+    assert!(on_a_mac.out.contains("\n  e2fsprogs   "), "{}", on_a_mac.out);
+    assert!(!r.out.contains("e2fsprogs"), "{}", r.out);
     match (crate::wsl::Payload::embedded().sha256, cfg!(windows)) {
         (Some(s), _) => assert!(
             r.out
@@ -101,7 +108,6 @@ fn version_human_lists_every_digest() {
         (None, true) => assert!(r.out.contains("  wsl-vm      stub (dev build;"), "{}", r.out),
         (None, false) => assert!(!r.out.contains("wsl-vm"), "{}", r.out),
     }
-    use crate::ctx::Platform;
     let ctx = crate::ctx::Ctx::from_env().unwrap();
     let os = match &ctx.platform {
         Platform::Mac => "macos",

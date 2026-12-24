@@ -414,6 +414,7 @@ mod unix {
             assert!(!m.home().exists());
             let (runtime, token) = (AssetStore::new(&m.home()).runtime, m.home().join("api-token"));
             std::fs::create_dir_all(runtime.join("dl")).unwrap();
+            std::fs::write(runtime.join(".lock"), "").unwrap();
             std::fs::write(&token, "t").unwrap();
             let r = m.run(&["--json"]);
             assert_eq!(r.code, 0, "{}", r.err);

@@ -116,7 +116,7 @@ pub struct Left {
 
 pub fn left(ctx: &Ctx) -> Left {
     Left {
-        set_up: AssetStore::new(&ctx.propel_home).runtime.is_dir(),
+        set_up: AssetStore::new(&ctx.propel_home).has_any(),
         data: ctx.store().has_data(),
         kept: ctx.store().has_kept(),
     }
@@ -504,7 +504,12 @@ fn remove_within(
         dependents: vec![IN_USE.to_owned()],
     })?;
     let store = ctx.store();
-    let purged = if purge { store.remove_data()? } else { Vec::new() };
+    let purged = if purge {
+        store.remove_data()?
+    } else {
+        store.remove_empty();
+        Vec::new()
+    };
     store.remove_run()?;
     // The record last: until then this Mac is set up, and a run after one that was cut short goes on.
     let assets = AssetStore::new(&ctx.propel_home);

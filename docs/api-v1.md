@@ -1284,8 +1284,10 @@ A snapshot already here gains what it lacks.
 **Response:** `201` and the [Snapshot](#snapshot) when it is new here, `200` when it was here
 already.
 
-**Trust.** A pull verifies that every object matches its manifest, and every chunk its index —
-which proves the objects are the publisher's, not that the publisher is trustworthy. A snapshot is
+**Trust.** A pull verifies that every object a restore needs matches its manifest, and every chunk its
+index — which proves the objects are the publisher's, not that the publisher is trustworthy. The two
+it can do without are not covered: `boot.log` is only shown, and `mem.first.json` only says in which
+order the chunks are loaded, each still checked against the index. A snapshot is
 a whole machine: its `vmstate` names the drive files Firecracker reopens on load, and its memory
 runs as the guest. Pull only from a store or URL whose publisher you would let run a VM on this
 host; a public URL is a trust decision, the same as running its image. Until Propel runs

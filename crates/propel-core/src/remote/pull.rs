@@ -9,11 +9,11 @@
 //! checksum: whoever reads them expects anything in them. The commit is the local rule: a staging
 //! dir renamed into place, the manifest written last.
 
-use super::{ObjectStore, RemoteConfig, StoreError, list_snapshots};
+use super::chunks::{FetchPolicy, with_retries};
+use super::{ObjectStore, RemoteConfig, SMALL_OBJECT_LIMIT, StoreError, list_snapshots};
 use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::digest::Sha256Hex;
-use crate::first;
 use crate::fsx::RemoveOnDrop;
 use crate::manifest::{DiskTier, DiskTierState, Manifest, RemoteTier};
 use crate::snapshots;
@@ -198,9 +198,6 @@ pub fn fetch_manifest(os: &dyn ObjectStore, src: &Source, id: &str) -> Result<(M
     Ok((m, tier))
 }
 
-/// What a small object (`mem.index.json`, `boot.log`) may take on disk.
-const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
-
 /// A writer that refuses to grow past `left` bytes: a store (or a public URL) that serves more
 /// than the manifest says never fills the disk.
 struct Limited<W> {
@@ -247,6 +244,42 @@ fn download(
     report.downloaded.push(name.to_owned());
     report.bytes += n;
     Ok((sha, n))
+}
+
+/// Downloads `name`, one of [`super::OPTIONAL`], into `dir` if it is there. If it can't be had the snapshot
+/// goes without it, and the log says so.
+fn download_optional(
+    os: &dyn ObjectStore,
+    src: &Source,
+    dir: &Path,
+    name: &str,
+    limit: u64,
+    report: &mut PullReport,
+) {
+    let key = format!("{}/{name}", src.prefix);
+    let twice = FetchPolicy {
+        attempts: 2,
+        ..FetchPolicy::default()
+    };
+    let path = dir.join(name);
+    let saved = match with_retries(&twice, || os.get(&key)) {
+        Err(StoreError::NotFound(_)) => return,
+        Err(e) => Err(e.to_string()),
+        Ok(b) if b.len() as u64 > limit => Err(format!("{key}: {} bytes, more than {limit}", b.len())),
+        Ok(b) => std::fs::write(&path, &b)
+            .map(|()| b.len() as u64)
+            .map_err(|e| format!("write {}: {e}", path.display())),
+    };
+    match saved {
+        Ok(n) => {
+            report.downloaded.push(name.to_owned());
+            report.bytes += n;
+        }
+        Err(why) => {
+            crate::logln!("snapshots pull: without {name}: {why}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// The index at `path`, checked against `tier` and the snapshot's memory size.
@@ -499,14 +532,8 @@ pub fn pull(
     )?;
     let index = read_index(&staging.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
         .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;
-    // Best effort: `snapshots inspect` shows the one, a wake is faster with the other.
-    for (name, limit) in [
-        (store::BOOT_LOG, SMALL_OBJECT_LIMIT),
-        (first::FILE, first::MAX_BYTES),
-    ] {
-        if download(os, src, &staging, name, limit, &mut report).is_err() {
-            let _ = std::fs::remove_file(staging.join(name));
-        }
+    for (name, limit) in super::OPTIONAL {
+        download_optional(os, src, &staging, name, limit, &mut report);
     }
     if let Some(e) = cancelled() {
         return Err(e);

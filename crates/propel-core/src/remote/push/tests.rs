@@ -209,7 +209,7 @@ fn only_a_ready_disk_tier_is_pushed() {
 fn a_snapshot_pushes_without_the_optional_files_it_lacks() {
     let (_d, s) = testkit::store();
     testkit::commit(&s);
-    for name in crate::remote::OPTIONAL {
+    for (name, _) in crate::remote::OPTIONAL {
         std::fs::remove_file(s.snapshot_dir(ID).join(name)).unwrap();
     }
     let (_, r) = push(&s, &testkit::cfg(), &MemStore::new(), ID, &no()).unwrap();

@@ -5,7 +5,7 @@
 //! timeout (an upload of `mem.chunks` takes as long as the link needs).
 
 use super::sigv4::{self, EMPTY_SHA256};
-use super::{ObjectInfo, ObjectStore, RangeGet, RemoteConfig, StoreError};
+use super::{ObjectInfo, ObjectStore, RangeGet, RemoteConfig, SMALL_OBJECT_LIMIT, StoreError};
 use crate::digest::Sha256Hex;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -17,8 +17,6 @@ const CONNECT: Duration = Duration::from_secs(5);
 const IO: Duration = Duration::from_secs(30);
 /// Error bodies kept for a message.
 const ERROR_BODY: u64 = 4 << 10;
-/// Objects read whole (`get`): manifests, indexes, leases.
-const SMALL_LIMIT: u64 = 64 << 20;
 
 /// An [`ObjectStore`] over HTTP.
 #[derive(Clone)]
@@ -305,7 +303,7 @@ impl RangeGet for HttpStore {
 impl ObjectStore for HttpStore {
     fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         let mut out = Vec::new();
-        self.get_limited(key, &mut out, SMALL_LIMIT)?;
+        self.get_limited(key, &mut out, SMALL_OBJECT_LIMIT)?;
         Ok(out)
     }
 
@@ -388,7 +386,7 @@ impl ObjectStore for HttpStore {
             let body = resp
                 .body_mut()
                 .with_config()
-                .limit(SMALL_LIMIT)
+                .limit(SMALL_OBJECT_LIMIT)
                 .read_to_vec()
                 .map_err(|e| Self::transport(prefix, e))?;
             let (page, next) =

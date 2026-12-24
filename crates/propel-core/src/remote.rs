@@ -360,10 +360,16 @@ pub const OBJECTS: [&str; 6] = [
     crate::first::FILE,
     crate::store::MANIFEST,
 ];
-/// Those a snapshot may be without: no restore needs them, and one that is missing or isn't what it
-/// should be never fails a push or a pull. So a new one can be added here: a daemon that doesn't know
-/// it doesn't fetch it, and its GC removes whatever is under a snapshot's prefix.
-pub const OPTIONAL: [&str; 2] = [crate::store::BOOT_LOG, crate::first::FILE];
+/// Those a snapshot may be without, and what each may take on disk: `snapshots inspect` shows the boot log,
+/// and a wake is faster with the list of what its server asks for first. No restore needs them, and one that
+/// is missing or isn't what it should be never fails a push or a pull. So a new one can be added here: a
+/// daemon that doesn't know it doesn't fetch it, and its GC removes whatever is under a snapshot's prefix.
+pub const OPTIONAL: [(&str, u64); 2] = [
+    (crate::store::BOOT_LOG, SMALL_OBJECT_LIMIT),
+    (crate::first::FILE, crate::first::MAX_BYTES),
+];
+/// What an object that is read whole may take (a manifest, `mem.index.json`, a lease).
+pub const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
 
 /// A snapshot's key prefix: `<prefix>/snapshots/sha256-<fingerprint hash>/<id>`.
 pub fn snapshot_prefix(cfg: &RemoteConfig, fingerprint_hash: &crate::digest::Digest, id: &str) -> String {

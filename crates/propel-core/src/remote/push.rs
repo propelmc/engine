@@ -244,7 +244,7 @@ fn upload(
     cancel: &AtomicBool,
     report: &mut PushReport,
 ) -> Result<Option<u64>> {
-    let optional = super::OPTIONAL.contains(&name);
+    let optional = super::OPTIONAL.iter().any(|(n, _)| *n == name);
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && optional => return Ok(None),

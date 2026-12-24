@@ -104,7 +104,7 @@ class Engine:
             out = open(f"{self.home}.log", "ab")
             self.server = subprocess.Popen(sudo("env", *self.root_env(), self.exe, "serve", "--listen", listen), stdout=out, stderr=out)
             end = time.monotonic() + 60
-            while subprocess.run(sudo(self.exe, "ls", "--json"), env=self.env, capture_output=True).returncode:
+            while subprocess.run(self.argv("ls"), env=self.env, capture_output=True).returncode:
                 if self.server.poll() is not None or time.monotonic() > end:
                     raise SystemExit(f"the {self.side} daemon did not start: see {self.home}.log")
                 time.sleep(0.2)
@@ -118,13 +118,15 @@ class Engine:
             self.server.wait(120)
             self.server = None
 
+    def argv(self, *args):
+        argv = [self.exe, "--json", *args]
+        # sudo drops the environment.
+        return sudo("env", f"PROPEL_HOST={self.env['PROPEL_HOST']}", *argv) if self.as_root else argv
+
     def call(self, *args, code=0, timeout=600):
         """Runs a command: what it printed as JSON, and how many seconds it took."""
-        argv = [self.exe, "--json", *args]
-        if self.as_root:
-            argv = sudo("env", f"PROPEL_HOST={self.env['PROPEL_HOST']}", *argv)
         started = time.monotonic()
-        r = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(self.argv(*args), env=self.env, capture_output=True, text=True, timeout=timeout)
         took = time.monotonic() - started
         if code is not None and r.returncode != code:
             raise SystemExit(f"{self.side}: {' '.join(args)}: exit {r.returncode}\n{r.stdout[-800:]}\n{r.stderr[-1500:]}")

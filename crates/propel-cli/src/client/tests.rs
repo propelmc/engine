@@ -329,7 +329,7 @@ fn a_command_starts_no_daemon_beside_one_that_listens_elsewhere() {
     let store = &c.autostart.as_ref().unwrap().store;
     let mut held = store.claim(Duration::ZERO).unwrap();
     let other = d.path().join("other.sock");
-    held.sign(&propel_core::store::Daemon::new(1, d.path(), &other));
+    held.sign(&propel_core::store::Daemon::new(1, store, &other));
     let _listens = std::os::unix::net::UnixListener::bind(&other).unwrap();
     let t = std::time::Instant::now();
     let e = c.get::<Value>("/v1/health").unwrap_err();

@@ -287,7 +287,7 @@ while True:
         let mut held = theirs.store().claim(Duration::ZERO).unwrap();
         held.sign(&propel_core::store::Daemon::new(
             1,
-            &theirs.propel_home,
+            &theirs.store(),
             &socket(&theirs),
         ));
         assert!(usable(&theirs).is_ok());
@@ -392,7 +392,7 @@ while True:
         deaf.join().unwrap();
         // One that is stuck as it ends listens no more, but its lock says who it is.
         let stuck = stand_in(&ctx, &health(BUILD, 1, 0), "nothing");
-        let who = propel_core::store::Daemon::new(stuck.id(), &ctx.propel_home, &socket(&ctx));
+        let who = propel_core::store::Daemon::new(stuck.id(), &ctx.store(), &socket(&ctx));
         for dir in [&ctx.propel_home, &ctx.run_dir] {
             std::fs::write(dir.join("daemon.lock"), serde_json::to_string(&who).unwrap()).unwrap();
         }

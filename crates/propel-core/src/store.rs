@@ -24,8 +24,8 @@
 //!             store.lock                        requests share it (waiting up to [`STORE_WAIT`]);
 //!                                               removals, prune and warm take it alone
 //!                                               ([`Store::lock_exclusive`])
-//!             daemon.lock                       held by the home's one daemon ([`Store::try_claim`]);
-//!                                               the run dir has one too
+//!             daemon.lock                       macOS: held by the home's one daemon
+//!                                               ([`Store::try_claim`]), as the run dir's
 //! /run/propel/shm/staging/<op>/{mem,vmstate}     snapshot/create target (tmpfs)
 //!             dump/<op>/{mem,vmstate}           the same for a dump copied into hugetlbfs: its
 //!                                               own tmpfs, `huge=always`, the mem preallocated
@@ -35,6 +35,8 @@
 //!             warm/<id>.lock                    preparing (warming, converting) a hot tier
 //!             instances/<id>/                   one restored instance: spawn.json, state.json,
 //!                                               holder.lock, reserved.json, sockets, logs
+//!             daemon.lock                       held by the one daemon of the run dir, and on Linux
+//!                                               of the host ([`Store::claim_host`])
 //!             locks/bake-<key>.lock             one bake per bake key at a time
 //!             locks/patch-<key>.lock            one patch of a Paperclip at a time
 //!             propel.sock                       the daemon's socket
@@ -57,9 +59,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use claim::{Daemon, DaemonLock, HOST_RUN, Holder};
+pub use claim::{CLAIM_WAIT, Daemon, DaemonLock, Holder};
 pub use data::{OLD_LOG, SESSION_LOG, START_LOCK};
 
+/// The run directory of a Linux host's daemon, unless it was given another; the host's lock is in it.
 pub const RUN_DIR: &str = "/run/propel";
 
 /// How long a request waits for the store an `rm`, `prune` or `warm` holds alone

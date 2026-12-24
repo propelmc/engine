@@ -1323,7 +1323,10 @@ cmd_it6() {
   # Another daemon that is started by hand, with a run directory of its own, is refused before it takes
   # these for what an earlier one left.
   refused_code "IT-6d a second daemon" 2 in_use "$IT/it6d-second" \
-    sudo env PROPEL_RUN_DIR="$IT/second-run" "$P" --json serve --listen "unix:$IT/second-run/propel.sock" --http off
+    sudo timeout 60 env PROPEL_RUN_DIR="$IT/second-run" "$P" --json serve \
+    --listen "unix:$IT/second-run/propel.sock" --http off
+  jq -e '.error.message | contains("/run/propel/propel.sock")' "$IT/it6d-second.err" > /dev/null \
+    || die "IT-6d: the refusal doesn't say which daemon runs"
   sudo rm -rf "$IT/second-run"
   alive "IT-6d beside a second daemon" "$f".{1,2,3} "$IT/it6d-new.json"
   sp kill --all > /dev/null

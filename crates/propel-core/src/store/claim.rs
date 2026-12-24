@@ -1,12 +1,12 @@
 //! The locks one running daemon (`propel-engine serve`) holds for its lifetime, so that its run directory,
 //! and on macOS its home, are its alone: a daemon ends what it finds running there as an earlier one's.
 //!
-//! On Linux there is one daemon to a host, systemd's: its VMs' cgroups and networks are the host's, and a
-//! daemon ends and removes what it finds there too. So one that was given other directories also takes the lock
-//! of the usual run directory ([`HOST_RUN`], [`Store::claim_host`]). On a Mac a daemon is started for each home
-//! a command names, in a run directory that may be named too (`PROPEL_RUN_DIR`), so it takes both, and says in
-//! them who it is: another command can tell one that is ending, whose place it is to take, from one that goes
-//! on elsewhere.
+//! On Linux there is one daemon to a host, systemd's: its VMs' cgroups and networks and its huge pages are the
+//! host's, and a daemon ends, removes and resizes what it finds there too. So one that was given other
+//! directories also takes the lock of the usual run directory ([`super::RUN_DIR`], [`Store::claim_host`]), and
+//! before it does anything else. On a Mac a daemon is started for each home a command names, in a run directory
+//! that may be named too (`PROPEL_RUN_DIR`), so it takes both. Either says in them who it is: another command
+//! can tell one that is ending, whose place it is to take, from one that goes on elsewhere.
 
 use super::Store;
 use crate::fsx::{FileLock, real_path};
@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const LOCK: &str = "daemon.lock";
-/// The run directory of a Linux host's daemon, unless it was given another.
-pub const HOST_RUN: &str = "/run/propel";
+/// How long a daemon that starts tries for its directories ([`Store::claim`]): a command that looks whether
+/// one runs has them for a moment.
+pub const CLAIM_WAIT: Duration = Duration::from_secs(1);
 /// How often a lock that is held is tried again: a command waits for it.
 const POLL: Duration = Duration::from_millis(5);
 
@@ -25,6 +26,7 @@ const POLL: Duration = Duration::from_millis(5);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Daemon {
     pub home: PathBuf,
+    pub run: PathBuf,
     /// Where it listens, or is about to.
     pub socket: PathBuf,
     pid: u32,
@@ -33,12 +35,13 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Process `pid`, the daemon of `home` that listens at `socket`.
-    pub fn new(pid: u32, home: &Path, socket: &Path) -> Daemon {
+    /// Process `pid`, the daemon of `store` that listens at `socket`.
+    pub fn new(pid: u32, store: &Store, socket: &Path) -> Daemon {
         // Whoever reads it is in another directory.
         let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         Daemon {
-            home: whole(home),
+            home: whole(&store.home),
+            run: whole(&store.run),
             socket: whole(socket),
             pid,
             began: began(pid),
@@ -136,14 +139,14 @@ impl Holder {
     /// The refusal (`in_use`) of whoever needs the lock; `more`: what else there is to say of its holder.
     pub fn in_use(&self, more: Option<&str>) -> PropelError {
         let who = match &self.daemon {
-            Some(d) if cfg!(target_os = "macos") => format!(
+            Some(d) => format!(
                 "the daemon of {} that listens on {}{}",
                 d.home.display(),
                 d.socket.display(),
                 self.pid().map_or(String::new(), |pid| format!(" (pid {pid})"))
             ),
-            _ if cfg!(target_os = "macos") => "another `propel-engine serve`".to_owned(),
-            _ => "another `propel-engine serve` (systemctl status propel)".to_owned(),
+            None if cfg!(target_os = "macos") => "another `propel-engine serve`".to_owned(),
+            None => "another `propel-engine serve` (systemctl status propel)".to_owned(),
         };
         PropelError::InUse {
             kind: "daemon".into(),
@@ -169,11 +172,25 @@ impl Store {
 
     /// Takes this store's directories for a daemon, unless another has one of them: that one.
     pub fn try_claim(&self) -> Result<std::result::Result<DaemonLock, Holder>> {
-        self.try_locks(self.daemon_locks())
+        self.try_hold(None)
     }
 
-    fn try_locks(&self, paths: Vec<PathBuf>) -> Result<std::result::Result<DaemonLock, Holder>> {
-        self.make_dirs()?;
+    /// [`Store::try_claim`], and the lock in `host`.
+    fn try_hold(&self, host: Option<&Path>) -> Result<std::result::Result<DaemonLock, Holder>> {
+        let make = || {
+            self.make_dirs()?;
+            let Some(dir) = host else { return Ok(()) };
+            crate::fsx::past_an_uninstall(|| {
+                std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))
+            })
+        };
+        make()?;
+        let mut paths = self.daemon_locks();
+        // Compared now that they are there.
+        paths.extend(
+            host.filter(|h| real_path(h) != real_path(&self.run))
+                .map(|h| h.join(LOCK)),
+        );
         let mut held = Vec::new();
         for path in paths {
             loop {
@@ -183,7 +200,7 @@ impl Store {
                         break;
                     }
                     // An uninstall has removed it since it was opened.
-                    Some(_) => self.make_dirs()?,
+                    Some(_) => make()?,
                     None => return Ok(Err(Holder::of(&path))),
                 }
             }
@@ -194,23 +211,18 @@ impl Store {
     /// [`Store::try_claim`], tried until `within` has passed: whoever holds them may be about to end, or
     /// have only looked whether anybody does. `Err` as [`Holder::in_use`] says it.
     pub fn claim(&self, within: Duration) -> Result<DaemonLock> {
-        self.claim_locks(self.daemon_locks(), within)
+        self.hold(None, within)
     }
 
     /// [`Store::claim`] for the one daemon of a host, whose lock is in `host`.
     pub fn claim_host(&self, host: &Path, within: Duration) -> Result<DaemonLock> {
-        let mut locks = self.daemon_locks();
-        if real_path(host) != real_path(&self.run) {
-            std::fs::create_dir_all(host).map_err(|e| PropelError::io("create", host, e))?;
-            locks.push(host.join(LOCK));
-        }
-        self.claim_locks(locks, within)
+        self.hold(Some(host), within)
     }
 
-    fn claim_locks(&self, paths: Vec<PathBuf>, within: Duration) -> Result<DaemonLock> {
+    fn hold(&self, host: Option<&Path>, within: Duration) -> Result<DaemonLock> {
         let t = Instant::now();
         loop {
-            match self.try_locks(paths.clone())? {
+            match self.try_hold(host)? {
                 Ok(lock) => return Ok(lock),
                 Err(h) if t.elapsed() >= within => return Err(h.in_use(None)),
                 Err(_) => std::thread::sleep(POLL),
@@ -255,7 +267,7 @@ mod tests {
 
     #[cfg(unix)]
     fn daemon(s: &Store) -> Daemon {
-        Daemon::new(std::process::id(), &s.home, &s.run.join("propel.sock"))
+        Daemon::new(std::process::id(), s, &s.run.join("propel.sock"))
     }
 
     /// (No daemon runs on Windows, where nobody can read a file that is locked.)
@@ -280,16 +292,19 @@ mod tests {
         let taken = same_run.run_dir_taken().unwrap().unwrap();
         assert_eq!(taken.daemon, Some(daemon(&s)));
         assert_eq!(same_home.try_claim().unwrap().is_err(), cfg!(target_os = "macos"));
-        if cfg!(target_os = "macos") {
-            let e = taken.in_use(Some("so there")).to_string();
-            let who = daemon(&s);
-            for part in [
-                who.home.to_str().unwrap(),
-                who.socket.to_str().unwrap(),
-                &format!(" (pid {}), so there", std::process::id()),
-            ] {
-                assert!(e.contains(part), "{e}");
-            }
+        let e = taken.in_use(Some("so there")).to_string();
+        let who = daemon(&s);
+        let pid = if cfg!(target_os = "macos") {
+            format!(" (pid {})", std::process::id())
+        } else {
+            String::new()
+        };
+        for part in [
+            who.home.to_str().unwrap(),
+            who.socket.to_str().unwrap(),
+            &format!("{pid}, so there"),
+        ] {
+            assert!(e.contains(part), "{e}");
         }
         // The home of one that holds its run directory only by a link to it.
         #[cfg(target_os = "macos")]
@@ -315,11 +330,20 @@ mod tests {
         let (usual, other) = (store(d.path(), "home", "run"), store(d.path(), "home2", "run2"));
         let claim = |s: &Store| s.claim_host(&usual.run, Duration::ZERO);
         // The usual one has a single lock for both.
-        let held = claim(&usual).unwrap();
+        let mut held = claim(&usual).unwrap();
+        held.sign(&daemon(&usual));
         let e = claim(&other).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+        assert!(
+            e.to_string().contains(daemon(&usual).home.to_str().unwrap()),
+            "{e}"
+        );
         drop(held);
-        let _held = claim(&other).unwrap();
+        let mut held = claim(&other).unwrap();
+        held.sign(&daemon(&other));
+        // Whoever looks at the host's own directory learns whose it is.
+        let h = usual.holder().unwrap().unwrap();
+        assert_eq!(h.daemon.unwrap().run, daemon(&other).run);
         assert!(claim(&usual).is_err() && claim(&store(d.path(), "home3", "run3")).is_err());
         assert!(claim(&other).is_err());
     }
@@ -349,8 +373,9 @@ mod tests {
         let h = s.holder().unwrap().unwrap();
         assert_eq!((h.pid(), h.daemon), (None, Some(gone)));
         // A daemon is told where to listen in its own directory's terms.
-        let d = Daemon::new(1, Path::new("home"), Path::new("x.sock"));
-        assert!(d.home.is_absolute() && d.socket.is_absolute());
+        let here = Store::new(Path::new("home"), Path::new("run"));
+        let d = Daemon::new(1, &here, Path::new("x.sock"));
+        assert!(d.home.is_absolute() && d.run.is_absolute() && d.socket.is_absolute());
     }
 
     #[test]

@@ -240,6 +240,12 @@ impl Ctx {
         propel_core::store::Store::new(&self.propel_home, &self.run_dir)
     }
 
+    /// The run directory of a Linux host's daemon, whatever this process was given: the host's lock is in it
+    /// ([`propel_core::store::Store::claim_host`]).
+    pub fn host_run(&self) -> PathBuf {
+        self.system.path(propel_core::setup::RUNTIME_DIR)
+    }
+
     /// Where VM instance directories live (spawned instances, builds and debug boots): the one
     /// directory the hugepage accounting reads.
     pub fn instances_dir(&self) -> PathBuf {
@@ -250,7 +256,19 @@ impl Ctx {
         if let Some(f) = &self.fake_probe {
             return f.clone();
         }
-        real_probe(depth, &self.run_dir)
+        real_probe(depth, &self.pools_run())
+    }
+
+    /// The run directory that says who has the host's huge pages: that of the daemon that runs, which may
+    /// have been given another than this process.
+    fn pools_run(&self) -> PathBuf {
+        let host = self.host_run();
+        propel_core::store::Store::new(&host, &host)
+            .holder()
+            .ok()
+            .flatten()
+            .and_then(|h| h.daemon)
+            .map_or_else(|| self.run_dir.clone(), |d| d.run)
     }
 }
 

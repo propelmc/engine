@@ -96,9 +96,6 @@ use std::time::{Duration, Instant};
 
 /// Exited instances kept for `ls --all` (spec §3.2).
 pub const EXITED_KEPT: usize = 100;
-/// How long a daemon that starts tries for its directories ([`Store::claim`]): a command that looks whether
-/// one runs has them for a moment.
-const CLAIM_WAIT: Duration = Duration::from_secs(1);
 /// How long a shutdown waits for cancelled builds to stop.
 const BUILD_STOP_WAIT: Duration = Duration::from_secs(10);
 /// A control connection's timeout (exec, logs).
@@ -107,8 +104,6 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// What `propel-engine serve` decided before the daemon starts.
 pub struct DaemonConfig {
     pub store: Store,
-    /// Where it is going to listen.
-    pub socket: PathBuf,
     /// What runs instances (§5.1 of v0.2: decided once, at startup).
     pub backend: propel_proto::api::BackendId,
     pub assets: InstalledAssets,
@@ -499,21 +494,10 @@ fn not_running(l: &Listed) -> PropelError {
 
 impl Supervisor {
     /// Reconciles what a previous daemon left (spec §3.2), opens the slot pool and starts
-    /// building its slots, and resumes pending disk tiers.
-    pub fn start(mut cfg: DaemonConfig) -> Result<Supervisor> {
+    /// building its slots, and resumes pending disk tiers. What runs in its directories is ended, so
+    /// they are its own by then: `daemon_lock` says so.
+    pub fn start(mut cfg: DaemonConfig, daemon_lock: crate::store::DaemonLock) -> Result<Supervisor> {
         crate::hugepool::set_static(cfg.static_hugepages);
-        // Before anything there is touched: what runs in these directories is another's until then.
-        let mut daemon_lock = if cfg!(target_os = "linux") {
-            cfg.store
-                .claim_host(Path::new(crate::store::HOST_RUN), CLAIM_WAIT)?
-        } else {
-            cfg.store.claim(CLAIM_WAIT)?
-        };
-        daemon_lock.sign(&crate::store::Daemon::new(
-            std::process::id(),
-            &cfg.store.home,
-            &cfg.socket,
-        ));
         cfg.vmm = crate::vmm::settle(&cfg.vmm, &cfg.store.run)?;
         #[cfg(target_os = "macos")]
         leave_out_of_backups(&cfg.store);

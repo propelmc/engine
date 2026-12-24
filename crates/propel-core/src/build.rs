@@ -119,16 +119,7 @@ impl ImageOps for E2fs {
 
     fn extract(&self, img: &Path, dir: &str, out: &Path) -> Result<()> {
         std::fs::create_dir_all(out).map_err(|e| PropelError::io("create", out, e))?;
-        crate::tool::e2fs(
-            "debugfs",
-            &[
-                "-R".into(),
-                format!("rdump /{dir} {}", out.display()),
-                img.display().to_string(),
-            ],
-            &[0],
-        )
-        .map(drop)
+        crate::tool::rdump(img, &format!("/{dir}"), out)
     }
 }
 

@@ -371,7 +371,7 @@ mod tests {
             a.rootfs(&key),
             a.runtime.join("rootfs/.tmp-1-2.ext4"),
             a.build_dir().join("x/y"),
-            a.e2fsprogs("1.47.4-1").join("mke2fs"),
+            a.runtime.join("e2fsprogs/1.47.4-1-0123456789ab/mke2fs"),
             a.runtime.join(".lock"),
             crate::fsx::temp_sibling(&a.installed_lock_for(propel_proto::api::BackendId::Hvf)),
             a.installed_lock_for(propel_proto::api::BackendId::Hvf),
@@ -384,7 +384,7 @@ mod tests {
             a.current_e2fsprogs(),
             crate::fsx::temp_sibling(&a.current_e2fsprogs()),
         ] {
-            crate::fsx::symlink("1.47.4-1", &link).unwrap();
+            crate::fsx::symlink("1.47.4-1-0123456789ab", &link).unwrap();
         }
         assert_eq!(s.remove_run().unwrap().len(), 7);
         assert_eq!(std::fs::read_dir(&s.run).unwrap().count(), 0);

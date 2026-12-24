@@ -164,28 +164,6 @@ pub fn restore_image(dir: &Path, vmstate: &Path, pages_meta: &Path, hot: &Path) 
     Ok(dir.to_path_buf())
 }
 
-/// `debugfs rdump` of image `img`'s root into the existing directory `out`.
-fn rdump(img: &Path, out: &Path) -> Result<()> {
-    let o = crate::tool::e2fs(
-        "debugfs",
-        &[
-            "-R".into(),
-            format!("rdump / {}", out.display()),
-            img.display().to_string(),
-        ],
-        &[0],
-    )?;
-    // debugfs reports a failed rdump on stderr and still exits 0.
-    let err = String::from_utf8_lossy(&o.stderr);
-    match err.lines().find(|l| l.starts_with("rdump:")) {
-        Some(l) => Err(PropelError::Internal(format!(
-            "debugfs rdump {}: {l}",
-            img.display()
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// Unpacks `img` into the new directory `dst` (built beside it, then renamed: present means
 /// complete), dropping `lost+found`.
 pub fn unpack(img: &Path, dst: &Path) -> Result<()> {
@@ -193,7 +171,7 @@ pub fn unpack(img: &Path, dst: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| PropelError::io("create", &tmp, e))?;
     let guard = crate::fsx::RemoveOnDrop::new(&tmp);
-    rdump(img, &tmp)?;
+    crate::tool::rdump(img, "/", &tmp)?;
     let _ = std::fs::remove_dir(tmp.join("lost+found"));
     std::fs::rename(&tmp, dst).map_err(|e| PropelError::io("rename", dst, e))?;
     guard.disarm();
@@ -273,7 +251,7 @@ pub fn ensure_root(rt: &Runtime, image: &Path) -> Result<PathBuf> {
     let srv = tmp.join(propel_proto::guest::SERVER_DIR.trim_start_matches('/'));
     let _ = std::fs::remove_dir_all(&srv);
     std::fs::create_dir_all(&srv).map_err(|e| PropelError::io("create", &srv, e))?;
-    rdump(image, &srv)?;
+    crate::tool::rdump(image, "/", &srv)?;
     let _ = std::fs::remove_dir(srv.join("lost+found"));
     crate::fsx::write_atomic(&root_record(&dir), &record_bytes(image, &ident), 0o644)?;
     std::fs::rename(&tmp, &dir).map_err(|e| PropelError::io("rename", &dir, e))?;

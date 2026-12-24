@@ -226,10 +226,12 @@ pub fn refresh(ctx: &Ctx) -> Result<String> {
 /// `doctor`'s report where the daemon runs on the Mac itself.
 pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
     let home = std::iter::successors(Some(ctx.propel_home.as_path()), |p| p.parent()).find(|p| p.exists());
+    let record = InstalledAssets::read_for(&AssetStore::new(&ctx.propel_home), BackendId::Hvf);
     let mut r = propel_core::doctor::macos_native_report(
         m,
         propel_core::macos::hypervisor(),
         propel_core::tool::Source::find().as_ref(),
+        record.and_then(|i| i.e2fsprogs).as_ref(),
         home.and_then(propel_core::snapshots::hot::fs_space),
         crate::host::assets_status(ctx, Arch::Aarch64, BackendId::Hvf),
     );

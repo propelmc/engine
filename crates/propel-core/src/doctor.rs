@@ -841,16 +841,27 @@ pub fn require_native(m: &MacFacts, vms: bool) -> crate::Result<()> {
 const SERVERS_DISK: u64 = 4 << 30;
 
 /// What Propel's own VMs need of a Mac ([`native_requirements`]), and what they have here: the
-/// e2fsprogs, the disk of the daemon's home, its runtime assets. The CLI adds the daemon's own row.
+/// e2fsprogs (and what became of Propel's own, `installed`), the disk of the daemon's home, its runtime
+/// assets. The CLI adds the daemon's own row.
 pub fn macos_native_report(
     m: &MacFacts,
     vms: bool,
     e2fsprogs: Option<&crate::tool::Source>,
+    installed: Option<&crate::assets::installed::InstalledE2fsprogs>,
     disk: Option<crate::snapshots::hot::FsSpace>,
     assets: AssetsStatus,
 ) -> DoctorReport {
     let mut checks = Vec::from(native_requirements(m, vms));
+    let missing = installed.and_then(|e| Some((&e.version, e.missing.as_ref()?)));
     checks.push(match e2fsprogs {
+        Some(s) if let Some((version, why)) = missing => check(
+            "e2fsprogs",
+            "e2fsprogs",
+            Status::Warn,
+            format!("{s}, not Propel's own {version}: {why}"),
+        )
+        .detail(s.dir().display().to_string())
+        .fix(NATIVE_SETUP),
         Some(s) => {
             check("e2fsprogs", "e2fsprogs", Status::Pass, s.to_string()).detail(s.dir().display().to_string())
         }

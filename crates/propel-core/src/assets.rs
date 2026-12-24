@@ -249,6 +249,22 @@ impl AssetLock {
                 Some(&lock.fonts.url),
                 Some(&lock.e2fsprogs.url),
             ];
+            // Each is a part of a path, and `uninstall` knows an e2fsprogs directory by its first digit.
+            let versions = [
+                Some(&lock.firecracker.version),
+                Some(&lock.kernel.version),
+                lock.gvisor.as_ref().map(|g| &g.version),
+                Some(&lock.e2fsprogs.version),
+            ];
+            let plain = |v: &str| {
+                v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+            };
+            let bad = versions.into_iter().flatten().find(|v| !plain(v));
+            let digit = lock.e2fsprogs.version.starts_with(|c: char| c.is_ascii_digit());
+            if let Some(v) = bad.or((!digit).then_some(&lock.e2fsprogs.version)) {
+                return Err(invalid(format!("{v:?} is not a version")));
+            }
             if let Some(u) = urls.into_iter().flatten().find(|u| !u.starts_with("https://")) {
                 return Err(invalid(format!("{u:?} is not an https:// URL")));
             }
@@ -544,15 +560,19 @@ impl AssetStore {
         self.runtime.join("gvisor").join("roots")
     }
 
-    /// `e2fsprogs/<version>/`: the programs and their notice.
-    pub fn e2fsprogs(&self, version: &str) -> PathBuf {
-        self.runtime.join("e2fsprogs").join(version)
+    /// `e2fsprogs/<version>-<of the archive's sha256>/`: the programs, their sums and their notice.
+    pub fn e2fsprogs(&self, pin: &E2fsprogsAsset) -> PathBuf {
+        let sha256 = pin.sha256.to_string();
+        let name = format!("{}-{}", pin.version, &sha256[..12]);
+        self.runtime.join("e2fsprogs").join(name)
     }
 
-    /// `e2fsprogs/current`: a link to the version in use, by which they are run ([`crate::tool`]). It
-    /// is switched at once, under whoever runs them.
+    /// `e2fsprogs/current`: a link to those in use, by which they are run ([`crate::tool`]). A program
+    /// can't tell them from the pin of its own build: `setup --assets-lock` may have named others, which
+    /// pack the rootfs before any record of them is written, and where the pinned ones couldn't be had
+    /// the ones before them go on.
     pub fn current_e2fsprogs(&self) -> PathBuf {
-        self.e2fsprogs(CURRENT)
+        self.runtime.join("e2fsprogs").join(CURRENT)
     }
 
     pub fn build_dir(&self) -> PathBuf {
@@ -614,6 +634,9 @@ impl Progress for NoProgress {}
 
 /// Installs a plan's runtime assets into a store (spec §2.4). Synchronous: callers with an
 /// async runtime run it on a blocking task.
+///
+/// `ensure` also writes the record ([`installed::InstalledAssets`]), before it lets another install in the
+/// same store go on.
 pub trait AssetProvider: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> ProviderKind;
     fn ensure(

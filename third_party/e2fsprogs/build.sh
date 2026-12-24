@@ -19,12 +19,14 @@
 # - No library is looked for at run time (dlopen: libarchive, libmagic, readline).
 # - Nothing of Homebrew's or of the user's gets in: the environment is emptied, and the compiler is
 #   Xcode's own rather than /usr/bin/clang, which looks in /usr/local/include first.
-# - The same compiler makes the same bytes, wherever this runs: no path and no time gets in.
+# - The same macOS with the same Xcode makes the same bytes: no path, no time and no umask gets in.
+#   (Others may not: compiler, codesign, tar and gzip are theirs.)
 #
 # This file and pin.env control how programs under the GNU General Public License, version 2, are
 # compiled. Besides Propel's own licence you may use, copy, change and distribute both files under
 # that licence, version 2.
 set -euo pipefail
+umask 022
 
 exec 3>&1 1>&2 # what configure, make and the checks print goes to stderr
 

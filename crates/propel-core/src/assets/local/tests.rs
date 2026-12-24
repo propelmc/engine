@@ -505,8 +505,6 @@ fn a_gvisor_install_brings_runsc_its_sidecars_and_the_rootfs_only() {
             .exists()
     );
     // Recorded under its own lock, beside a Firecracker install's.
-    let rec = InstalledAssets::new(&fx.plan, ProviderKind::LocalBuild, &rt);
-    rec.write(&store).unwrap();
     assert!(store.installed_lock_for(BackendId::Gvisor).is_file());
     assert_eq!(InstalledAssets::read(&store), None);
     let back = InstalledAssets::read_for(&store, BackendId::Gvisor).unwrap();
@@ -640,10 +638,15 @@ impl Progress for Steps {
     }
 }
 
-fn record(fx: &Fixture, store: &AssetStore, rt: &RuntimeAssets) -> InstalledAssets {
-    let r = InstalledAssets::new(&fx.plan, ProviderKind::LocalBuild, rt);
-    r.write(store).unwrap();
-    r
+/// What the provider recorded.
+fn record(store: &AssetStore) -> InstalledAssets {
+    InstalledAssets::read_for(store, BackendId::Hvf).unwrap()
+}
+
+/// What `current` is a link to.
+fn current_of(store: &AssetStore) -> PathBuf {
+    let current = store.current_e2fsprogs();
+    current.with_file_name(fs::read_link(&current).unwrap())
 }
 
 #[test]
@@ -666,9 +669,16 @@ fn a_mac_gets_its_own_e2fsprogs_and_newer_ones_in_their_place() {
     assert_eq!(fs::read(current.join("e2fsck")).unwrap(), b"old e2fsck");
     let mode = fs::metadata(current.join("e2fsck")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o755);
-    assert!(store.e2fsprogs("1.0-1").join("NOTICE").is_file(), "their licence");
+    let dir = store.e2fsprogs(fx.plan.e2fsprogs.as_ref().unwrap());
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.starts_with("1.0-1-") && name.len() == "1.0-1-".len() + 12,
+        "{name}"
+    );
+    assert!(dir.join("NOTICE").is_file(), "their licence");
+    assert_eq!(current_of(&store), dir);
     assert!(!store.build_dir().exists(), "scratch is removed");
-    let rec = record(&fx, &store, &rt);
+    let rec = record(&store);
     assert_eq!((rec.mismatch(&fx.plan), rec.outdated(&fx.plan)), (None, false));
     assert_eq!(rec.runtime(), rt);
     // Again: nothing to do.
@@ -696,6 +706,15 @@ fn a_mac_gets_its_own_e2fsprogs_and_newer_ones_in_their_place() {
     let (_, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!((stats.downloads, stats.cached), (0, 1));
     assert_eq!(fs::read(current.join("e2fsck")).unwrap(), b"old e2fsck");
+    // Whole ones are never replaced, whatever is recorded: another daemon may run them.
+    use std::os::unix::fs::MetadataExt;
+    let ino = || fs::metadata(&dir).unwrap().ino();
+    let before = ino();
+    fs::remove_file(store.installed_lock_for(BackendId::Hvf)).unwrap();
+    fs::remove_file(&current).unwrap();
+    let (_, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    assert_eq!((stats.downloads, stats.cached, ino()), (0, 0, before));
+    assert_eq!((record(&store), current_of(&store)), (rec.clone(), dir.clone()));
     fs::remove_file(current.join("debugfs")).unwrap();
     assert!(rec.mismatch(&fx.plan).unwrap().contains("debugfs is missing"));
     assert!(rec.outdated(&fx.plan));
@@ -715,11 +734,77 @@ fn a_mac_gets_its_own_e2fsprogs_and_newer_ones_in_their_place() {
         ..rec
     };
     assert!(earlier.outdated(&fx.plan));
+    let newer = fx.plan.clone();
     let p = provider(Fake::with([(E2FSPROGS_URL.to_owned(), vec![ok(&tar)])].into()));
-    let (rt, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
+    let (_, stats) = p.ensure(&fx.plan, &store, &NoProgress).unwrap();
     assert_eq!((stats.downloads, stats.cached), (1, 0));
     assert_eq!(fs::read(&paths[0]).unwrap(), b"new mke2fs");
-    assert_eq!(record(&fx, &store, &rt).mismatch(&fx.plan), None);
+    assert_eq!(
+        fs::read(dir.join("mke2fs")).unwrap(),
+        b"old mke2fs",
+        "beside them"
+    );
+    // The earlier build again: its own are still there.
+    let before = ino();
+    let fx = hvf_fixture(Some(status(404)));
+    let (back, stats) = provider(Fake::with(fx.routes.clone()))
+        .ensure(&fx.plan, &store, &NoProgress)
+        .unwrap();
+    assert_eq!((stats.downloads, ino()), (0, before));
+    assert_eq!((back.e2fsprogs.unwrap().missing, current_of(&store)), (None, dir));
+    let (rt, _) = p.ensure(&newer, &store, &NoProgress).unwrap();
+    assert_eq!(rt.e2fsprogs.as_ref().unwrap().version, "1.1-1");
+    assert_eq!(record(&store).mismatch(&newer), None);
+}
+
+/// Those of an earlier pin stand in for ones that can't be had, but never damaged ones.
+#[test]
+fn damaged_e2fsprogs_are_no_substitute() {
+    // As `Source::find` looks, at the link of this test's own home.
+    thread_local! {
+        static LINK: RefCell<PathBuf> = RefCell::default();
+    }
+    fn there() -> Option<crate::tool::Source> {
+        let link = LINK.with_borrow(Clone::clone);
+        link.join("mke2fs").is_file().then(|| crate::tool::Source::Own {
+            version: "1.0-1".into(),
+            dir: link,
+        })
+    }
+    let d = tempfile::tempdir().unwrap();
+    let store = AssetStore::new(d.path());
+    let current = store.current_e2fsprogs();
+    LINK.set(current.clone());
+    let fx = hvf_fixture(None);
+    provider(Fake::with(fx.routes.clone()))
+        .ensure(&fx.plan, &store, &NoProgress)
+        .unwrap();
+    let old = current_of(&store);
+    let mut newer = hvf_fixture(Some(status(404)));
+    newer.plan.e2fsprogs.as_mut().unwrap().sha256 = Sha256Hex::of(b"not published yet");
+    let ensure = |fx: &Fixture| {
+        let p = LocalBuildProvider {
+            e2fsprogs: there,
+            ..provider(Fake::with(fx.routes.clone()))
+        };
+        p.ensure(&fx.plan, &store, &NoProgress)
+    };
+    let (rt, _) = ensure(&newer).unwrap();
+    assert!(rt.e2fsprogs.unwrap().missing.is_some());
+    assert_eq!(current_of(&store), old, "whole ones go on");
+    // Damaged since, of the same size.
+    fs::write(old.join("e2fsck"), "bad e2fsck").unwrap();
+    let e = ensure(&newer).unwrap_err();
+    assert!(e.to_string().contains("no other e2fsprogs"), "{e}");
+    assert!(!old.exists() && !current.exists(), "nobody runs them any more");
+    // The pinned ones themselves, damaged, with no archive to put them right.
+    provider(Fake::with(fx.routes.clone()))
+        .ensure(&fx.plan, &store, &NoProgress)
+        .unwrap();
+    fs::write(old.join("e2fsck"), "bad e2fsck").unwrap();
+    fs::remove_dir_all(store.dl_dir()).unwrap();
+    assert!(ensure(&hvf_fixture(Some(status(404)))).is_err());
+    assert!(!old.exists());
 }
 
 #[test]
@@ -760,7 +845,7 @@ fn e2fsprogs_that_cant_be_had_are_done_without_only_where_there_are_others() {
         "{said}"
     );
     // Not tried again with every command; the next `ensure` (`setup`, another build) does.
-    let rec = record(&fx, &store, &rt);
+    let rec = record(&store);
     assert_eq!((rec.mismatch(&fx.plan), rec.outdated(&fx.plan)), (None, false));
     let earlier = InstalledAssets {
         propel_version: "0.0.1".into(),

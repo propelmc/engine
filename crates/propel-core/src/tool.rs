@@ -49,11 +49,10 @@ impl Source {
     fn find_in(own: Option<&Path>) -> Option<Source> {
         let whole = own.filter(|d| E2FSPROGS.iter().all(|t| d.join(t).is_file()));
         if let Some(dir) = whole.and_then(|link| std::fs::canonicalize(link).ok()) {
-            let version = dir.file_name().unwrap_or_default().to_string_lossy();
-            return Some(Source::Own {
-                version: version.into_owned(),
-                dir,
-            });
+            // Named after the version and the archive's sum ([`crate::assets::AssetStore::e2fsprogs`]).
+            let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            let version = name.rsplit_once('-').map_or(&*name, |(v, _)| v).to_owned();
+            return Some(Source::Own { version, dir });
         }
         let mke2fs = installed("mke2fs")?;
         Some(Source::Installed(crate::fsx::parent_dir(&mke2fs).to_owned()))
@@ -116,6 +115,46 @@ pub fn e2fs(name: &str, args: &[String], ok: &[i32]) -> crate::Result<Output> {
         cmd.env("PATH", path);
     }
     output(&mut cmd, &bin, args, ok)
+}
+
+/// Copies the file or directory `from` (absolute) of the image `img` into the directory `to`, by
+/// `debugfs`' `rdump`: without mounting it, or root. One the image lacks is left absent. Whoever isn't
+/// root owns the copies.
+pub fn rdump(img: &Path, from: &str, to: &Path) -> crate::Result<()> {
+    // It knows no other escape than quotes.
+    let quoted = |p: Option<&str>| {
+        p.filter(|p| !p.contains(['"', '\n', '\r']))
+            .map(|p| format!("\"{p}\""))
+            .ok_or_else(|| {
+                PropelError::InvalidArgument(format!(
+                    "debugfs can't copy {from} to {}: the path has a quote, a line break or no UTF-8",
+                    to.display()
+                ))
+            })
+    };
+    let command = format!("rdump {} {}", quoted(Some(from))?, quoted(to.to_str())?);
+    let out = e2fs(
+        "debugfs",
+        &["-R".into(), command, img.display().to_string()],
+        &[0],
+    )?;
+    match rdump_failed(&String::from_utf8_lossy(&out.stderr), crate::is_root()) {
+        Some(l) => Err(PropelError::Internal(format!(
+            "debugfs, {from} of {}: {l}",
+            img.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The first failure in what `rdump` said: it reports each as `rdump: …` (a file's owner, mode and times
+/// as `dump_file: …`) and still exits 0. That only root may give files away is none.
+fn rdump_failed(stderr: &str, root: bool) -> Option<&str> {
+    let of_root = [" while changing ownership of ", " while setting permissions of "];
+    stderr
+        .lines()
+        .filter(|l| l.starts_with("rdump: ") || l.starts_with("dump_file: "))
+        .find(|l| root || !of_root.iter().any(|w| l.contains(w)))
 }
 
 /// An installed e2fsprogs binary, from `PATH` or from where it is known to be otherwise.
@@ -299,12 +338,13 @@ mod tests {
     fn propels_own_e2fsprogs_go_before_installed_ones() {
         let d = tempfile::tempdir().unwrap();
         let store = crate::assets::AssetStore::new(d.path());
-        let (dir, link) = (store.e2fsprogs("1.2-3"), store.current_e2fsprogs());
+        let link = store.current_e2fsprogs();
+        let dir = link.with_file_name("1.2-3-0123456789ab");
         let elsewhere = Source::find_in(None);
         assert!(!matches!(elsewhere, Some(Source::Own { .. })));
         assert_eq!(Source::find_in(Some(&link)), elsewhere, "not there");
         std::fs::create_dir_all(&dir).unwrap();
-        crate::fsx::symlink("1.2-3", &link).unwrap();
+        crate::fsx::symlink("1.2-3-0123456789ab", &link).unwrap();
         for t in E2FSPROGS {
             assert_eq!(Source::find_in(Some(&link)), elsewhere, "not whole");
             std::fs::write(dir.join(t), b"").unwrap();
@@ -316,6 +356,57 @@ mod tests {
             assert!(s.to_string().starts_with("the installed ones (/"), "{s}");
             assert!(s.dir().join("mke2fs").is_file());
         }
+    }
+
+    /// A path with a space copied nothing, and `debugfs` was content.
+    #[cfg(unix)]
+    #[test]
+    fn rdump_copies_to_any_directory_or_says_why_not() {
+        let d = tempfile::tempdir().unwrap();
+        let (tree, img) = (d.path().join("tree"), d.path().join("the image.ext4"));
+        std::fs::create_dir_all(tree.join("a world/region")).unwrap();
+        std::fs::write(tree.join("a world/region/r.mca"), b"chunks").unwrap();
+        for bad in ["qu\"ote", "line\nbreak"] {
+            let e = rdump(&img, "/a world", &d.path().join(bad)).unwrap_err();
+            assert_eq!(e.code(), propel_proto::ErrorCode::InvalidArgument, "{e}");
+        }
+        assert!(rdump(&img, "/a\"b", d.path()).is_err());
+        if e2fsprogs("mke2fs").is_err() || e2fsprogs("debugfs").is_err() {
+            return;
+        }
+        // With a directory that is root's, which others can't make so.
+        mke2fs(&["-q", "-F", "-t", "ext4"].map(str::to_owned), &tree, &img, 8).unwrap();
+        let out = d.path().join("Application Support/out");
+        std::fs::create_dir_all(&out).unwrap();
+        rdump(&img, "/a world", &out).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("a world/region/r.mca")).unwrap(),
+            b"chunks"
+        );
+        rdump(&img, "/absent", &out).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        let e = rdump(&img, "/a world", &d.path().join("no such dir")).unwrap_err();
+        assert!(e.to_string().contains("while statting"), "{e}");
+        // What is in the way of a copy is a failure too.
+        let e = rdump(&img, "/a world", &out).unwrap_err();
+        assert!(e.to_string().contains("while making directory"), "{e}");
+    }
+
+    #[test]
+    fn what_rdump_reports_is_a_failure_unless_it_is_roots_to_do() {
+        let owner = "debugfs 1.47.4\nrdump: Operation not permitted while changing ownership of /o/d\n\
+                     dump_file: Operation not permitted while setting permissions of /o/d/f";
+        assert_eq!(rdump_failed(owner, false), None);
+        assert!(rdump_failed(owner, true).unwrap().ends_with("ownership of /o/d"));
+        let full = format!("{owner}\nrdump: No space left on device while writing file\n");
+        assert_eq!(
+            rdump_failed(&full, false),
+            Some("rdump: No space left on device while writing file")
+        );
+        assert_eq!(
+            rdump_failed("/nope: File not found by ext2_lookup \n", true),
+            None
+        );
     }
 
     /// `mke2fs` makes other disks by a configuration file, and all of them go by the time they are told.

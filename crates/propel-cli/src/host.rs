@@ -456,7 +456,6 @@ impl Assets {
             }
         };
         let (runtime, downloads) = provider.ensure(plan, store, progress)?;
-        InstalledAssets::new(plan, provider.kind(), &runtime).write(store)?;
         Ok(Ensured {
             runtime,
             downloads,

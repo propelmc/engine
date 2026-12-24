@@ -101,6 +101,10 @@ fn the_e2fsprogs_are_the_ones_third_party_builds() {
         )
     );
     let notice = include_str!("../../../../third_party/e2fsprogs/NOTICE");
+    // `build.sh` packs the programs that Propel looks for.
+    let build = include_str!("../../../../third_party/e2fsprogs/build.sh");
+    let programs = build.lines().find_map(|l| l.strip_prefix("programs=(")).unwrap();
+    assert_eq!(programs, format!("{})", crate::tool::E2FSPROGS.join(" ")));
     for name in crate::tool::E2FSPROGS.into_iter().chain([release.as_str()]) {
         assert!(notice.contains(name), "{name}");
     }
@@ -148,6 +152,18 @@ fn lock_validation_errors_name_the_problem() {
                 "http://github.com/dejavu-fonts",
             ),
             "is not an https:// URL",
+        ),
+        (
+            base.replace("version = \"1.47.4-1\"", "version = \"../../../x\""),
+            "\"../../../x\" is not a version",
+        ),
+        (
+            base.replace("version = \"1.47.4-1\"", "version = \"current\""),
+            "\"current\" is not a version",
+        ),
+        (
+            base.replace("version = \"6.1.155\"", "version = \"6/1\""),
+            "\"6/1\" is not a version",
         ),
         (
             base.replace("https://github.com/propelmc", "http://github.com/propelmc"),

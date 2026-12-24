@@ -73,7 +73,10 @@ where
 {
     let ctx = || {
         let ctx = Ctx::from_env()?;
-        propel_core::tool::look_in(&propel_core::assets::AssetStore::new(&ctx.propel_home));
+        // Elsewhere they are the system's.
+        if cfg!(target_os = "macos") {
+            propel_core::tool::look_in(&propel_core::assets::AssetStore::new(&ctx.propel_home));
+        }
         Ok(ctx)
     };
     run_term(args, ui::Term::detect(), ctx, out, err)

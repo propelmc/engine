@@ -237,6 +237,45 @@ while True:
         assert_eq!(installs(), 3);
     }
 
+    /// An older home, set up when a Mac needed Homebrew's e2fsprogs, and one that had to do without.
+    #[test]
+    fn a_command_brings_an_older_home_its_e2fsprogs() {
+        let d = crate::testkit::short_dir();
+        let provider = crate::testkit::FakeProvider::default();
+        let ctx = Ctx {
+            payload: crate::testkit::payload,
+            provider: Some(Box::new(provider.clone())),
+            ..ctx(d.path())
+        };
+        let installs = || provider.0.load(std::sync::atomic::Ordering::SeqCst);
+        let store = AssetStore::new(&ctx.propel_home);
+        install_as(&ctx, "0.0.0");
+        told(&ctx, Policy::Strict).0.unwrap();
+        let whole = InstalledAssets::read_for(&store, BackendId::Hvf).unwrap();
+        let program = whole.e2fsprogs.clone().unwrap().programs.remove(0).path;
+        assert_eq!(installs(), 1);
+        // All but the e2fsprogs is this build's.
+        std::fs::remove_dir_all(store.runtime.join("e2fsprogs")).unwrap();
+        let mut old = whole.clone();
+        old.e2fsprogs = None;
+        old.write(&store).unwrap();
+        told(&ctx, Policy::Strict).0.unwrap();
+        assert!(installs() == 2 && program.is_file());
+        assert_eq!(InstalledAssets::read_for(&store, BackendId::Hvf).unwrap(), whole);
+        // They couldn't be had: left at that by this version, tried again by the next.
+        let mut without = whole.clone();
+        let e = without.e2fsprogs.as_mut().unwrap();
+        (e.programs, e.missing) = (Vec::new(), Some("HTTP 404".into()));
+        without.write(&store).unwrap();
+        told(&ctx, Policy::Strict).0.unwrap();
+        assert_eq!(installs(), 2);
+        without.propel_version = "0.0.0".into();
+        without.write(&store).unwrap();
+        told(&ctx, Policy::Strict).0.unwrap();
+        assert_eq!(installs(), 3);
+        assert_eq!(InstalledAssets::read_for(&store, BackendId::Hvf).unwrap(), whole);
+    }
+
     #[test]
     fn a_run_directory_serves_one_home() {
         let d = crate::testkit::short_dir();

@@ -73,6 +73,7 @@ def footprint_mib(pid):
 class Engine:
     def __init__(self, exe, home):
         self.exe, self.home = exe, home
+        self.archive = None  # the sha256 of --e2fsprogs
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("PROPEL_")}
         self.env["PROPEL_HOME"] = home
         self.env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -179,11 +180,13 @@ class Player:
 
 def setup(e):
     """Doctor, setup and the snapshots everything else starts from."""
-    e.json("setup", "--backend", "hvf")
+    own = e.json("setup", "--backend", "hvf")["runtime"].get("e2fsprogs", {})
+    ok(own and "missing" not in own, "setup brings e2fsprogs (--e2fsprogs, if the pin isn't published)", own)
+    ok(e.archive in (None, own["sha256"]), "--e2fsprogs isn't the archive that is pinned", e.archive, own)
     report = e.json("doctor")
     ok(report["ok"], "doctor", [c for c in report["checks"] if c["status"] == "fail"])
     disks = next(c for c in report["checks"] if c["id"] == "e2fsprogs")
-    ok(disks["summary"].startswith("Propel's own"), "setup brings e2fsprogs", disks)
+    ok(disks["summary"].startswith("Propel's own"), "those are in use", disks)
     for name, net in ((PLAIN, ""), (ONLINE, 'egress = "nat"')):
         d = os.path.join(e.home, "recipes-it", name)
         os.makedirs(d, exist_ok=True)
@@ -589,12 +592,12 @@ def main():
         ap.error("no such test: " + " ".join(sorted(unknown)))
     home = os.path.realpath(a.home)
     os.makedirs(home, exist_ok=True)
+    e = Engine(os.path.realpath(a.engine), home)
     if a.e2fsprogs:
         with open(a.e2fsprogs, "rb") as f:
-            sha = hashlib.sha256(f.read()).hexdigest()
+            e.archive = hashlib.sha256(f.read()).hexdigest()
         os.makedirs(os.path.join(home, "runtime/dl"), exist_ok=True)
-        shutil.copyfile(a.e2fsprogs, os.path.join(home, "runtime/dl", sha))
-    e = Engine(os.path.realpath(a.engine), home)
+        shutil.copyfile(a.e2fsprogs, os.path.join(home, "runtime/dl", e.archive))
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     failed = []
     for t in [setup, *(t for t in TESTS if not a.tests or t.__name__ in a.tests)]:

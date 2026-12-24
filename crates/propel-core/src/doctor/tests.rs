@@ -600,6 +600,7 @@ fn what_propels_own_vms_need_of_a_mac() {
         &facts("Apple M1", "15.0"),
         true,
         Some(&own),
+        None,
         disk(100, 1000),
         assets(AssetsState::Installed),
     );
@@ -609,6 +610,16 @@ fn what_propels_own_vms_need_of_a_mac() {
     assert!(good.checks.iter().all(|c| c.id != "lima"));
     // It says whose e2fsprogs those are, and where.
     let homebrew = crate::tool::Source::Installed("/opt/e2/sbin".into());
+    let had = crate::assets::installed::InstalledE2fsprogs {
+        version: "1.2-3".into(),
+        sha256: crate::digest::Sha256Hex([1; 32]),
+        programs: Vec::new(),
+        missing: None,
+    };
+    let unhad = crate::assets::installed::InstalledE2fsprogs {
+        missing: Some("download of https://x failed: HTTP 404".into()),
+        ..had.clone()
+    };
     for (s, summary, dir) in [
         (&own, "Propel's own (1.2-3)", "/h/runtime/e2fsprogs/1.2-3"),
         (&homebrew, "the installed ones (/opt/e2/sbin)", "/opt/e2/sbin"),
@@ -617,6 +628,7 @@ fn what_propels_own_vms_need_of_a_mac() {
             &facts("Apple M1", "15.0"),
             true,
             Some(s),
+            Some(&had),
             None,
             assets(AssetsState::Installed),
         );
@@ -626,11 +638,31 @@ fn what_propels_own_vms_need_of_a_mac() {
             (Status::Pass, summary, Some(dir))
         );
     }
+    // Others in their place, because those couldn't be had: that `setup` tries again.
+    let r = macos_native_report(
+        &facts("Apple M1", "15.0"),
+        true,
+        Some(&homebrew),
+        Some(&unhad),
+        None,
+        assets(AssetsState::Installed),
+    );
+    let row = r.checks.iter().find(|c| c.id == "e2fsprogs").unwrap();
+    assert_eq!(
+        (row.status, row.fix.as_deref()),
+        (Status::Warn, Some(NATIVE_SETUP))
+    );
+    assert_eq!(
+        row.summary,
+        "the installed ones (/opt/e2/sbin), not Propel's own 1.2-3: download of https://x failed: HTTP 404"
+    );
+    assert!(r.failure().is_none());
     // Everything that can be missing, each with its remedy.
     let bad = macos_native_report(
         &facts("Intel(R) Core(TM) i9", "14.7"),
         false,
         None,
+        Some(&unhad),
         disk(13, 1000),
         assets(AssetsState::Missing),
     );
@@ -660,6 +692,7 @@ fn what_propels_own_vms_need_of_a_mac() {
         true,
         None,
         None,
+        None,
         assets(AssetsState::Missing),
     );
     assert!(unknown.checks.iter().all(|c| c.id != "disk"));
@@ -672,7 +705,7 @@ fn what_propels_own_vms_need_of_a_mac() {
         (facts("Apple M1", "15.0"), false, "hypervisor"),
     ] {
         let e = require_native(&m, vms).unwrap_err();
-        let row = macos_native_report(&m, vms, Some(&own), None, assets(AssetsState::Installed));
+        let row = macos_native_report(&m, vms, Some(&own), None, None, assets(AssetsState::Installed));
         let row = row.checks.iter().find(|c| c.id == id).unwrap();
         let crate::PropelError::EnvUnsupported { message, remedy } = e else {
             panic!("{e}");

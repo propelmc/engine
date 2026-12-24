@@ -7,7 +7,7 @@
 #   build.sh, pin.env, NOTICE                                    what builds the one from the other
 #   SHA256SUMS                                                   of all of these
 #
-# The archive's sha256 goes into `[e2fsprogs]` of assets/assets.lock.toml. Run by hand with `draft`,
+# The archive's sha256 goes into `[e2fsprogs]` of assets/assets.lock.toml. Run by hand on main with `draft`,
 # this makes a DRAFT release of the same files, tagged e2fsprogs-<version>-<revision>, if the archive is
 # the one pinned there. A maintainer reviews and publishes it. All the files stay together: the
 # programs are under the GPL, version 2, which wants their source and what builds them beside them.
@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       draft:
-        description: Make a draft release of the files
+        description: Make a draft release of the files (from main only)
         type: boolean
         default: false
 
@@ -49,6 +49,12 @@ jobs:
       release: ${{ steps.build.outputs.release }}
       pinned: ${{ steps.build.outputs.pinned }}
     steps:
+      # What is published is what was reviewed.
+      - name: a draft is made from main
+        if: inputs.draft && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::a draft release is made from main, not from $GITHUB_REF_NAME: merge first, then run this on main (without \`draft\` it builds any branch)"
+          exit 1
       - uses: actions/checkout@v5
       - id: build
         run: |
@@ -73,7 +79,7 @@ jobs:
 
   draft:
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.draft
+    if: github.event_name == 'workflow_dispatch' && inputs.draft && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

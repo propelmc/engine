@@ -878,12 +878,20 @@ fn a_mac_is_set_up_looked_over_and_cleared() {
     for cmd in ["setup", "doctor"] {
         let r = h.run(&[cmd]);
         assert_eq!(r.code, 0, "{}", r.err);
-        let said: Vec<_> = r.out.lines().filter(|l| l.contains("Lima")).collect();
-        assert!(
-            said.len() == 1 && said[0].contains("limactl delete --force propel-vm"),
-            "{}",
-            r.out
-        );
+        // Each line of it under the first.
+        let at = |what: &str| {
+            let l = r.out.lines().find(|l| l.contains(what));
+            let l = l.unwrap_or_else(|| panic!("{what}: {}", r.out));
+            l[..l.find(what).unwrap()].chars().count()
+        };
+        let first = at("not used any more");
+        for what in [
+            "to stop it: ",
+            "to save a world ",
+            "to delete it, with every world ",
+        ] {
+            assert_eq!(at(what), first, "{}", r.out);
+        }
     }
     let v = json(&h.run(&["setup", "--json"]).out);
     assert_eq!(v["old_vm"]["path"], old.display().to_string());

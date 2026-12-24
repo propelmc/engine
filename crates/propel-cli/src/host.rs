@@ -66,6 +66,7 @@ pub fn render_checks(out: &mut dyn Write, checks: &[Check], s: Style, verbose: b
     let width = checks.iter().map(|c| c.title.chars().count()).max().unwrap_or(0);
     // Under the summary column: mark, space, title, two spaces.
     let pad = " ".repeat(width + 4);
+    let under = format!("\n{pad}");
     for c in checks {
         w(
             out,
@@ -73,7 +74,7 @@ pub fn render_checks(out: &mut dyn Write, checks: &[Check], s: Style, verbose: b
                 "{} {}  {}",
                 mark(c.status, s),
                 s.pad(crate::ui::Paint::Plain, &c.title, width),
-                c.summary
+                c.summary.replace('\n', &under)
             ),
         )?;
         if let Some(f) = &c.fix
@@ -212,7 +213,7 @@ pub struct SetupResult {
     pub system: Option<SystemReport>,
     /// The Lima VM of earlier versions, if this Mac still has it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub old_vm: Option<crate::mac::OldVm>,
+    pub old_vm: Option<crate::mac::old_vm::OldVm>,
 }
 
 /// A Mac's or a PC's checks, as `doctor` shows them; fails if one of them did.
@@ -440,7 +441,7 @@ fn mac_setup(
     let daemon = crate::mac::refresh(ctx)?;
     let elapsed = t0.elapsed();
     result.elapsed_ms = elapsed.as_millis() as u64;
-    result.old_vm = crate::mac::OldVm::find(&ctx.propel_home);
+    result.old_vm = crate::mac::old_vm::OldVm::find(&ctx.propel_home);
     if o.json {
         return crate::emit_json(out, &result);
     }

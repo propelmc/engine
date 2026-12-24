@@ -648,7 +648,8 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
   worlds and is gone, the runtime and the run directory go (not one that `PROPEL_RUN_DIR` names), and
   with `--purge` the snapshots, images and volumes too. Without it they stay, and a later
   `propel-engine uninstall --purge` still removes them. The Lima VM of version 0.3 and earlier stays
-  either way: while it is there, `old_vm` says where, and which command removes it.
+  either way, with its worlds: while it is there, `old_vm` says so. A home that `setup` never ran in
+  stays as it is.
 - **Windows**: the `propel` distro holds every snapshot, image and volume, so an existing one is
   deleted only with `--purge`: without it, `invalid_argument` (exit 2, hint `propel-engine uninstall
   --purge`). It is refused with `in_use` (exit 2) while its daemon is busy (asked even when the distro
@@ -671,10 +672,13 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
 ```
 
 `vm` is `{name, deleted}` on Windows (`deleted: false` when there was no distro) and `null` elsewhere,
-`old_vm` (only on a Mac that has the Lima VM of an earlier version, which stays) `{path, remove}` with
-the shell command that removes it, `units` the systemd units stopped and removed (Linux), `removed`
-every file and directory removed, and `purged` what `--purge` removed (the daemon's data on Linux and
-macOS, the bridge's state on Windows).
+`units` the systemd units stopped and removed (Linux), `removed` every file and directory removed, and
+`purged` what `--purge` removed (the daemon's data on Linux and macOS, the bridge's state on Windows).
+
+`old_vm` is only there on a Mac that has the Lima VM of an earlier version, which nothing uses any more:
+`{path, stop, delete, docs}`. `stop` is the shell command that stops it (servers may still run in it),
+`docs` says how to save a world from it. `delete` is the shell command that deletes it **with every
+world and snapshot in it**: show it with those words, and never run it unasked.
 
 ## Routes
 

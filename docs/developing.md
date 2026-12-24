@@ -101,22 +101,32 @@ The daemon runs on the Mac as you, and each server is a VM of its own on Hypervi
 
 ### The Lima VM of earlier versions
 
-Up to version 0.3 the daemon ran in a Linux VM that Propel made with Lima (`propel-vm`, under `~/.propel/lima`). Nothing uses it any more, and nothing is taken over from it: snapshots are made again by a build, but a world in one of its volumes is only there. `propel-engine setup` and `doctor` say so while the VM is there, with the command that removes it:
+Up to version 0.3 the daemon ran in a Linux VM that Propel made with Lima (`propel-vm`, under `~/.propel/lima`). Nothing uses it any more, and nothing is taken over from it: snapshots are made again by a build, but a world in one of its volumes is only there. While the VM is there, `propel-engine setup`, `doctor` and `uninstall` say so, with the commands below. None of them changes it, not even `uninstall --purge`.
+
+Its servers may still run, and nothing of this version sees or ends them. This does, and saves their worlds:
 
 ```bash
-LIMA_HOME=~/.propel/lima limactl delete --force propel-vm; rm -rf ~/.propel/lima ~/.propel/bin/propel-linux-aarch64
+LIMA_HOME=~/.propel/lima limactl stop propel-vm
 ```
 
-`propel-engine uninstall` leaves it, also with `--purge`, and says the same. To keep a world, copy it out first:
+To keep a world, copy it out:
 
 ```bash
 export LIMA_HOME=~/.propel/lima
 limactl start propel-vm
-limactl shell propel-vm sudo sh -c 'grep "\"name\"" /var/lib/propel/volumes/*/volume.json'   # which vol_… it is
+limactl shell propel-vm sudo sh -c 'grep -H "\"name\"" /var/lib/propel/volumes/*/volume.json'   # which vol_… it is
 limactl shell propel-vm sudo sh -c 'mount -o loop /var/lib/propel/volumes/vol_…/disk.ext4 /mnt && tar -C /mnt -c world; umount /mnt' > world.tar
 ```
 
 The volume's disk is the server's directory, so other files come out the same way. A recipe whose `[world]` names the unpacked directory builds a snapshot with that world, and `propel-engine spawn --volume NAME` starts a new volume from it.
+
+This deletes the VM **with every world and snapshot in it**, and what Propel 0.3 kept beside it:
+
+```bash
+sh -ec 'cd "$0"; ! command -v limactl >/dev/null || LIMA_HOME=$0 limactl delete --force propel-vm; rm -rf propel-vm propel-vm.yaml .propel-bridge.lock ../bin/propel-linux-aarch64; ls | grep -qv "^_" || rm -rf _*; cd ..; rmdir lima 2>/dev/null || :' ~/.propel/lima
+```
+
+If `limactl` can't delete the VM, all of it stays. Another VM in the same directory stays too, with the `_config` that Lima keeps there for all of them.
 
 ## Windows distro tuning (`propel-engine vm`)
 

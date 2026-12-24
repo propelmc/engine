@@ -74,41 +74,21 @@ fn only_an_install_on_a_mac_is_one() {
     assert_eq!(installed(d.path()), cfg!(target_os = "macos"));
 }
 
-/// What removes the VM of earlier versions touches nothing else, whatever the home is called.
+/// Nothing is set up, but a server may well run: in the VM of the version before.
+#[cfg(target_os = "macos")]
 #[test]
-fn the_vm_of_earlier_versions_is_told_by_its_directory() {
+fn who_looks_for_a_server_before_the_setup_hears_of_the_old_vm() {
     let d = tempfile::tempdir().unwrap();
-    for (name, quoted) in [("home", false), ("my home", true), ("it's", true)] {
-        let home = d.path().join(name);
-        assert_eq!(OldVm::find(&home), None);
-        let vm = home.join("lima/propel-vm");
-        std::fs::create_dir_all(&vm).unwrap();
-        let old = OldVm::find(&home).unwrap();
-        assert_eq!(old.path, vm);
-        assert_eq!(old.remove.contains('\''), quoted, "{}", old.remove);
-        for f in ["bin/propel-linux-aarch64", "bin/propel", "volumes/v"] {
-            let p = home.join(f);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, "").unwrap();
-        }
-        // `limactl` records what it was asked, and for which home.
-        let sh = format!(
-            "limactl() {{ printf '%s\\n' \"$LIMA_HOME\" \"$*\"; }}; {}",
-            old.remove
-        );
-        let out = std::process::Command::new("sh")
-            .args(["-c", &sh])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{sh}: {out:?}");
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            format!("{}\ndelete --force propel-vm\n", home.join("lima").display())
-        );
-        assert!(!home.join("lima").exists() && !home.join("bin/propel-linux-aarch64").exists());
-        assert!(home.join("bin/propel").exists() && home.join("volumes/v").exists());
-        assert_eq!(OldVm::find(&home), None);
-    }
+    let store = Store::new(d.path(), &d.path().join("run"));
+    let said = || set_up(&store).unwrap_err().to_string();
+    assert!(!said().contains("VM"), "{}", said());
+    std::fs::create_dir_all(d.path().join("lima/propel-vm")).unwrap();
+    assert!(
+        said().contains("run `propel-engine setup`") && said().contains("may still run in its Linux VM"),
+        "{}",
+        said()
+    );
+    assert!(!said().contains("limactl"), "{}", said());
 }
 
 #[test]

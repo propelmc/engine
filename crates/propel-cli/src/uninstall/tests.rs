@@ -344,15 +344,20 @@ mod unix {
                 let r = m.run(args);
                 assert_eq!((r.code, m.left()), (0, left), "{}", r.err);
                 assert!(
-                    r.out.contains(says) && r.out.contains("limactl delete --force propel-vm"),
+                    r.out.contains(says)
+                        && r.out
+                            .contains("to delete it, with every world and snapshot in it: "),
                     "{}",
                     r.out
                 );
                 assert_eq!(r.out.contains("Kept the daemon's data"), left.1, "{}", r.out);
             }
             let v = m.run(&["--json"]).json();
-            let old = crate::mac::OldVm::find(&m.home()).unwrap();
-            assert_eq!(v["old_vm"], json!({"path": old.path, "remove": old.remove}));
+            let old = crate::mac::old_vm::OldVm::find(&m.home()).unwrap();
+            assert_eq!(
+                v["old_vm"],
+                json!({"path": old.path, "stop": old.stop, "delete": old.delete, "docs": old.docs})
+            );
             // Without one, not a word of it.
             let m = Mac::new(true, false);
             let r = m.run(&["--json"]);
@@ -360,6 +365,46 @@ mod unix {
             assert_eq!(r.json().get("old_vm"), None);
             assert_eq!(r.json()["vm"], Value::Null);
             assert!(!m.run(&["--purge"]).out.contains("Lima"));
+        }
+
+        /// With the VM gone, what those versions kept beside it goes with the first uninstall, set up or not.
+        #[test]
+        fn what_the_vm_of_earlier_versions_leaves_behind_goes() {
+            let m = Mac::new(false, false);
+            let lima = m.home().join("lima");
+            std::fs::create_dir_all(&lima).unwrap();
+            std::fs::write(lima.join(".propel-bridge.lock"), "").unwrap();
+            let r = m.run(&["--json"]);
+            assert_eq!(
+                (r.code, r.json()["removed"].clone()),
+                (0, json!([lima])),
+                "{}",
+                r.err
+            );
+            assert!(!lima.exists());
+        }
+
+        /// A home that Propel was never set up in may have directories of the same names.
+        #[test]
+        fn nothing_goes_from_a_home_that_isnt_propels() {
+            let m = Mac::new(false, false);
+            let theirs = ["hot", "images", "volumes", "worlds", "runtime", "lima"].map(|d| m.home().join(d));
+            for d in &theirs {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let r = m.run(&["--purge"]);
+            assert_eq!(
+                r.out, "Nothing to remove: propel isn't set up here.\n",
+                "{}",
+                r.err
+            );
+            assert!(theirs.iter().all(|d| d.is_dir()));
+            // Set up there, an uninstall takes them along, and leaves nothing for a later one.
+            m.set_up();
+            let r = m.run(&[]);
+            assert_eq!(r.code, 0, "{}", r.err);
+            let left: Vec<_> = theirs.iter().filter(|d| d.exists()).collect();
+            assert_eq!(left, [&theirs[5]]);
         }
 
         #[test]

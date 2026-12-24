@@ -377,11 +377,7 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
         Cmd::Vm(c) => {
             let ctx::Platform::Wsl(b) = &ctx.platform else {
-                return Err(PropelError::EnvUnsupported {
-                    message: "`propel-engine vm` manages the WSL2 distro the daemon runs in on Windows; here it runs on the computer itself".into(),
-                    remedy: mac::OldVm::find(&ctx.propel_home)
-                        .map(|old| format!("to remove the Lima VM of earlier versions: {}", old.remove)),
-                });
+                return Err(vm::not_here(ctx, c));
             };
             vm::run(b, c, o, out, err)
         }

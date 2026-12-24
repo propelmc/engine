@@ -514,11 +514,32 @@ fn vm_is_windows_only() {
             r.err
         );
     }
-    // Who used it for the VM of an earlier version on a Mac learns how that goes.
+    // Who used it for the VM of an earlier version on a Mac learns what has become of that. What deletes it
+    // is said only to who wanted that, with what goes, and never as the remedy, which scripts follow.
     std::fs::create_dir_all(d.path().join("home/lima/propel-vm")).unwrap();
-    let r = run_in(d.path(), &["vm", "destroy", "--force"]);
-    assert_eq!(r.code, 8);
-    assert!(r.err.contains("limactl delete --force propel-vm"), "{}", r.err);
+    for (sub, deletes) in [("stop", false), ("start", false), ("destroy", true)] {
+        let r = run_in(d.path(), &["vm", sub, "--json"]);
+        assert_eq!(r.code, 8);
+        let e = json_err(&r).error;
+        for says in [
+            "still holds its worlds and snapshots",
+            "`propel-engine doctor` says how",
+        ] {
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        let old = crate::mac::old_vm::OldVm::find(&d.path().join("home")).unwrap();
+        let delete = format!(
+            "This deletes it, with every world and snapshot in it: {}",
+            old.delete
+        );
+        assert_eq!(e.message.ends_with(&delete), deletes, "{}", e.message);
+        assert_eq!(
+            r.err.matches("limactl").count(),
+            if deletes { 2 } else { 0 },
+            "{}",
+            r.err
+        );
+    }
 }
 
 #[test]

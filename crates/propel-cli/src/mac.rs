@@ -17,6 +17,7 @@ use crate::client::{Client, STOP_WAIT};
 use crate::ctx::Ctx;
 use crate::handshake::{Policy, Verdict, busy_of};
 use crate::host::Assets;
+use old_vm::OldVm;
 use propel_core::assets::AssetStore;
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::daemon::listen::SOCKET_FILE;
@@ -26,9 +27,10 @@ use propel_core::manifest::Arch;
 use propel_core::store::{DaemonLock, Store};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{BackendId, Health};
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub mod old_vm;
 
 /// The build a daemon must be of.
 const BUILD: &str = env!("PROPEL_BUILD_ID_RESOLVED");
@@ -54,7 +56,14 @@ pub fn set_up(store: &Store) -> Result<()> {
     }
     Err(PropelError::DaemonUnreachable {
         host: format!("unix:{}", store.run.join(SOCKET_FILE).display()),
-        message: "Propel isn't set up on this Mac: run `propel-engine setup`".into(),
+        message: match OldVm::find(&store.home) {
+            None => "Propel isn't set up on this Mac: run `propel-engine setup`",
+            // What somebody looks for may be there.
+            Some(_) => {
+                "Propel isn't set up on this Mac: run `propel-engine setup`. Servers of an earlier version may still run in its Linux VM, which this one doesn't use: `propel-engine doctor` says how to stop it"
+            }
+        }
+        .into(),
     })
 }
 
@@ -66,40 +75,6 @@ pub fn has_backend(arg: BackendArg) -> Result<()> {
             message: "Firecracker and gVisor need Linux; on macOS Propel runs its own microVMs".into(),
             remedy: Some("leave --backend out, or use hvf".into()),
         }),
-    }
-}
-
-/// The Linux VM that earlier versions ran the daemon in, with Lima. Nothing uses or removes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OldVm {
-    pub path: PathBuf,
-    /// The command that removes it, and all else of those versions.
-    pub remove: String,
-}
-
-impl OldVm {
-    /// The one under `home`, if its directory is there. (Lima may be gone, so it isn't asked.)
-    pub fn find(home: &Path) -> Option<OldVm> {
-        const NAME: &str = "propel-vm";
-        let lima = home.join("lima");
-        let path = lima.join(NAME);
-        let word = |p: &Path| {
-            let p = p.display().to_string();
-            let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
-            if p.chars().all(plain) {
-                p
-            } else {
-                format!("'{}'", p.replace('\'', r"'\''"))
-            }
-        };
-        path.is_dir().then(|| OldVm {
-            path,
-            remove: format!(
-                "LIMA_HOME={0} limactl delete --force {NAME}; rm -rf {0} {1}",
-                word(&lima),
-                word(&home.join("bin/propel-linux-aarch64"))
-            ),
-        })
     }
 }
 
@@ -282,10 +257,7 @@ pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
         crate::host::assets_status(ctx, Arch::Aarch64, BackendId::Hvf),
     );
     if let Some(old) = OldVm::find(&ctx.propel_home) {
-        let what = format!(
-            "not used any more, but its snapshots and volumes are still in it; to remove it: {}",
-            old.remove
-        );
+        let what = old.says().join("\n");
         r.extend(vec![Check::new("old_vm", "Earlier Lima VM", Status::Warn, what)]);
     }
     let row = |status, summary: String| Check::new("daemon", "Daemon", status, summary);

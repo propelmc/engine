@@ -4,6 +4,7 @@
 
 use crate::cli::VmCmd;
 use crate::handshake::{Policy, busy_of};
+use crate::mac::old_vm::OldVm;
 use crate::ui::Spinner;
 use crate::wsl::guest::IdleTimeout;
 use crate::wsl::{DIST_TARGET, DISTRO, Distro, SetupReport, VmStatus, WslBridge};
@@ -13,6 +14,35 @@ use propel_core::{PropelError, Result};
 use propel_proto::api::Health;
 use std::io::Write;
 use std::time::Duration;
+
+/// The refusal of `c` where the daemon runs on the computer itself.
+pub fn not_here(ctx: &crate::ctx::Ctx, c: &VmCmd) -> PropelError {
+    let what = "`propel-engine vm` manages the WSL2 distro the daemon runs in on Windows; here it runs on the computer itself";
+    let Some(old) = OldVm::find(&ctx.propel_home) else {
+        return PropelError::EnvUnsupported {
+            message: what.into(),
+            remedy: None,
+        };
+    };
+    let what = format!(
+        "{what}. The Lima VM of earlier versions is not used any more, but still holds its worlds and snapshots"
+    );
+    let doctor = "`propel-engine doctor` says how to stop it and how to save a world";
+    match c {
+        // The command last, so that nothing is copied along with it.
+        VmCmd::Destroy { .. } => PropelError::EnvUnsupported {
+            message: format!(
+                "{what}; {doctor}. This deletes it, with every world and snapshot in it: {}",
+                old.delete
+            ),
+            remedy: None,
+        },
+        _ => PropelError::EnvUnsupported {
+            message: what,
+            remedy: Some(doctor.into()),
+        },
+    }
+}
 
 pub fn run(b: &WslBridge, c: &VmCmd, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     // On a terminal, what takes a while (starting the distro, an upgrade's `propel-engine --quiet

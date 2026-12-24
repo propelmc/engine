@@ -15,8 +15,8 @@
 //! - **macOS** ([`crate::mac`]): refused while the daemon is busy, as on Linux. It is ended, its worlds
 //!   saved, and its runtime assets and what it keeps in its run directory removed; its data in
 //!   `~/.propel` stays unless `--purge`. Everything goes by name: what somebody else has put in the
-//!   same directories stays, and so does the Lima VM of earlier versions, with the command that removes
-//!   it ([`OldVm`]).
+//!   same directories stays, and so does the Lima VM of earlier versions, which it says ([`OldVm`]). What
+//!   they left beside it goes once it is gone.
 //! - **Windows** ([`WslBridge`]): the distro holds every snapshot, image and volume, so an
 //!   existing one is deleted only with `--purge` (`invalid_argument` without it), and while its
 //!   daemon is busy, or can't be asked whether it is (`daemon_unreachable`: a daemon timing out
@@ -35,7 +35,8 @@
 use crate::cli::{Host, UninstallArgs};
 use crate::ctx::{Ctx, Platform};
 use crate::handshake::busy_of;
-use crate::mac::{Left, OldVm};
+use crate::mac::Left;
+use crate::mac::old_vm::{self, OldVm};
 use crate::wsl::{DISTRO, WslBridge};
 use crate::{Out, emit_json, line};
 use propel_core::setup::{DAEMON_SOCKET, RemoveOptions, RemoveReport, STATE_DIR};
@@ -177,6 +178,7 @@ fn mac(ctx: &Ctx, left: Left, a: &UninstallArgs) -> Result<Uninstalled> {
     if left.set_up || (left.kept && a.purge) {
         (r.removed, r.purged) = crate::mac::remove(ctx, a.force, a.purge, &|| idle(ctx, a))?;
     }
+    r.removed.extend(old_vm::tidy(&ctx.propel_home)?);
     Ok(r)
 }
 
@@ -294,8 +296,8 @@ fn show(r: &Uninstalled, kept: Option<&(PathBuf, String)>, o: Out, out: &mut dyn
         line(
             out,
             format!(
-                "The Lima VM of earlier versions is still there, with its own snapshots and volumes; to remove it: {}",
-                old.remove
+                "The Lima VM of earlier versions is still there: {}",
+                old.says().join("\n  ")
             ),
         )?;
     }

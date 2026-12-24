@@ -67,10 +67,13 @@
 #   run.sh it14fabric [N]        # IT-14 on Fabric (save-all flush) (variants.sh)
 #   run.sh it19a [N]             # remote paging (tests/it/remote.sh): wake → Play from a local disk
 #                                #   tier, lazily from an S3 store (4 Gbit, 1.5 ms) and after a whole
-#                                #   download, N rounds; lazy's median beats the download's
+#                                #   download, N rounds; lazy's median ≤ 0.9 × the download's
 #   run.sh it19b                 # remote failures: a corrupt chunk crashes (ephemeral) or stops (a
-#                                #   volume, then a cold boot), an outage mid-session, a pre-fork
-#                                #   failure keeps it asleep; leases; prune --remote
+#                                #   volume, then a cold boot), an outage mid-session or while its
+#                                #   memory is saved, a pre-fork failure keeps it asleep; leases;
+#                                #   prune --remote
+#   run.sh it19c [N]             # wakes from a far store (50 and 120 ms per request, and 120 ms away)
+#                                #   and over a slow link (100 Mbit), N of each
 #   run.sh it21 [N] [RB]         # the gVisor backend (tests/it/gvisor.sh): N restores with the
 #                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
 #                                #   control, a zero-kick reset with a player, RB rollbacks, the
@@ -2876,9 +2879,9 @@ cmd_summary() {
     echo "  wake load→SLP ms  $(jq -r 'select(.it == "it14") | .timings_ms.load_to_slp' "$r" | stats)"
     echo "  asleep guest RAM MiB $(jq -r 'select(.it == "it14") | .asleep_guest_ram_mib' "$r" | stats)"
   fi
+  local arm
   if grep -q '"it":"it19a"' "$r"; then
     echo "it19a remote paging: wake → Play (4 Gbit, 1.5 ms each way)"
-    local arm
     for arm in local lazy dtr; do
       echo "  $arm wall ms $(jq -r --arg a "$arm" 'select(.it == "it19a" and .arm == $a) | .wall_ms // empty' "$r" | stats)"
     done
@@ -2888,6 +2891,11 @@ cmd_summary() {
     echo "  chunk file bytes        $(jq -r 'select(.it == "it19a" and .arm == "lazy") | .chunks_bytes // empty' "$r" | stats)"
     echo "  lazy fault wait p50 ms  $(jq -r 'select(.it == "it19a" and .arm == "lazy") | .uffd.remote.fault_wait_ms_p50 // empty' "$r" | stats)"
     echo "  local fault wait p50 ms $(jq -r 'select(.it == "it19a" and .arm == "local") | .uffd.disk.fault_wait_ms_p50 // empty' "$r" | stats)"
+  fi
+  if grep -q '"it":"it19c"' "$r"; then
+    for arm in 50ms 120ms 120ms-unknown 120ms-away 100mbit; do
+      echo "it19c store at $arm: wake → Play ms $(jq -r --arg a "$arm" 'select(.it == "it19c" and .arm == $a) | .wall_ms // empty' "$r" | stats)"
+    done
   fi
   jq -r 'select(.it == "it19b") | "it19b: corrupt chunk \(.corrupt_chunk) → \(.crash_error); prune --remote removed \(.gc_removed | map("\(.id) (\(.reason))") | join(", ")), kept \(.gc_kept | map("\(.id) (\(.reason))") | join(", "))"' "$r"
   jq -r 'select(.it == "it15") | "it15: \(.concurrent_wakes) concurrent wakes → \(.restores) restore; reconcile \(.reconcile | tostring); cold boot after snapshot rm \(.cold_boot_after_snapshot_rm_ms) ms, after SIGKILL \(.cold_boot_after_kill9_ms) ms"' "$r"
@@ -2994,6 +3002,7 @@ deadline() {
     it14fabric) echo $((900 + ${n:-10} * 120)) ;;
     it19a) echo $((600 + ${n:-${IT19_RUNS:-10}} * 3 * 90)) ;;
     it19b) echo 1800 ;;
+    it19c) echo $((600 + ${n:-3} * 5 * 150)) ;;
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
     it6) echo 2400 ;;
@@ -3022,7 +3031,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | it23 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

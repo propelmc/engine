@@ -46,6 +46,8 @@ import macusage  # noqa: E402
 MAC = platform.system() == "Darwin"
 SNAPSHOT = "perf"
 WORSE = 3
+LATE = 4  # what the engine exits with when something didn't come in time
+CHUNKS_WITHIN = 180  # seconds
 RECIPE = """\
 [server]
 type = "paper@26.3#273"
@@ -146,12 +148,12 @@ class Engine:
         # sudo drops the environment.
         return argv if MAC else sudo("env", f"PROPEL_HOST={self.address()}", *argv)
 
-    def call(self, *args, code=0, timeout=600):
-        """Runs a command: what it printed as JSON, and how many seconds it took."""
+    def call(self, *args, code=0, late=False, timeout=600):
+        """Runs a command: what it printed as JSON (None if it came too `late` and may), and how many seconds it took."""
         started = time.monotonic()
         r = subprocess.run(self.argv(*args), env=self.env, capture_output=True, text=True, timeout=timeout)
         took = time.monotonic() - started
-        if code is not None and r.returncode != code:
+        if code is not None and r.returncode != code and not (late and r.returncode == LATE):
             give_up(f"{self.side}: {' '.join(args)}: exit {r.returncode}\n{r.stdout[-800:]}\n{r.stderr[-1500:]}")
         got = json.loads(r.stdout) if code is not None and r.stdout.strip() else None
         return got, took
@@ -225,10 +227,15 @@ def chunks(engine, server):
     waiting = [(x, z) for x in (first, last) for z in (first, last)]
     while waiting:
         x, z = waiting[0]
-        if "passed" in json.dumps(engine.call("exec", server["name"], f"execute if loaded {x} 0 {z}", "--expect", "Test (passed|failed)")[0]):
+        # The server answers only once its main thread is done with the chunks: on a slow machine that is
+        # later than exec's own 10 s.
+        answer, _ = engine.call(
+            "exec", server["name"], f"execute if loaded {x} 0 {z}", "--expect", "Test (passed|failed)",
+            "--timeout", f"{CHUNKS_WITHIN}s", late=True)
+        if "passed" in json.dumps(answer):
             waiting.pop(0)
-        elif time.monotonic() - started > 180:
-            give_up(f"{engine.side}: 256 chunks were not there after 180 s")
+        elif time.monotonic() - started > CHUNKS_WITHIN:
+            give_up(f"{engine.side}: 256 chunks were not there after {CHUNKS_WITHIN} s")
         else:
             time.sleep(0.05)
     return time.monotonic() - started

@@ -15,10 +15,11 @@
 //! its memory ([`crate::staging`]), and its players are gone or kicked. Then, `hibernating`, new
 //! connections wait for a few seconds: the world is flushed, what that left in the page cache dropped,
 //! and the server answers once more. Until here it is refused as if nothing had been, and a kill or a
-//! shutdown calls it off and flushes the world itself ([`Inner::flush_before_kill`]). From the pause on
-//! the VM is gone either way: its memory is dumped and compressed into a disk-tier-only snapshot, which
-//! is committed, then the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in
-//! `instances.d`).
+//! shutdown calls it off and flushes the world itself ([`Inner::flush_before_kill`]). Only a server whose
+//! memory can't be served any more ([`Vm::lost`]) answers nothing: that ends each of these steps, and then
+//! the VM. From the pause on the VM is gone either way: its memory is dumped and compressed into a
+//! disk-tier-only snapshot, which is committed, then the volume (`committed_snapshot`, no lease), then the
+//! instance (`asleep`, in `instances.d`).
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
@@ -52,7 +53,7 @@ use propel_proto::api::{
     Volume, WaitMode, WakePolicy, WakeRequest, features,
 };
 
-use propel_proto::control::{FLUSH_TIMEOUT, FlushResult, Op, PREP_TIMEOUT};
+use propel_proto::control::{ConsoleResult, FLUSH_TIMEOUT, FlushResult, Op, PREP_TIMEOUT};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -224,6 +225,14 @@ impl Ctl {
         }
     }
 
+    /// The hibernate that was asked for as the VM ended, which nobody got to, and its answer: why that ended
+    /// (`None`: it was killed).
+    fn late(&self, id: &str, why: Option<PropelError>) -> Option<(Job, Result<Instance>)> {
+        let job = guard(&self.job).take()?;
+        let why = why.unwrap_or_else(|| volume::not_ready(id, InstanceState::Killing));
+        Some((job, Err(self.hibernate_ended(id, why))))
+    }
+
     /// The hibernate pauses the VM now, unless it was called off or a stop came first.
     fn pausing(&self) -> Result<()> {
         let mut h = guard(&self.hibernate);
@@ -310,6 +319,19 @@ fn caught<T>(id: &str, f: impl FnOnce() -> T) -> Result<T> {
 struct Outcome {
     keep: Option<Record>,
     answer: Option<(Job, Result<Instance>)>,
+    /// Why its VM is gone, for a hibernate it never came to (none: it was killed).
+    why: Option<PropelError>,
+}
+
+impl Outcome {
+    /// Ended without a hibernate.
+    fn ended(keep: Option<Record>, why: Option<PropelError>) -> Outcome {
+        Outcome {
+            keep,
+            answer: None,
+            why,
+        }
+    }
 }
 
 fn state_str(s: InstanceState) -> String {
@@ -603,7 +625,10 @@ impl Inner {
         let dir = recorder.dir().to_path_buf();
         let mut mem_backing = MemoryBacking::File4k;
         let mut mem_mib = 0;
-        let up = caught(&id, || self.bring_up(&boot, &recorder, &ctl));
+        // Its lease goes with a request to the object store, which takes its time when that is what
+        // failed: after everybody has their answer.
+        let mut pin = None;
+        let up = caught(&id, || self.bring_up(&boot, &recorder, &ctl, &mut pin));
         let out = match up.and_then(|up| up) {
             Err(e) => {
                 let killed = stop_requested() && !self.shut.load(Ordering::SeqCst);
@@ -614,10 +639,7 @@ impl Inner {
                 let untouched = boot.prior.clone().filter(|_| !boot.lease.advanced());
                 if boot.forget_on_failure || killed {
                     let _ = instance::forget(&self.cfg.store, &id);
-                    Outcome {
-                        keep: None,
-                        answer: None,
-                    }
+                    Outcome::ended(None, Some(e))
                 } else if let Some(p) = untouched {
                     // No VM wrote the volume (refused before the fork): nothing changed — but a
                     // slot this wake leased instead of its own (and kept) goes again.
@@ -630,19 +652,13 @@ impl Inner {
                     );
                     recorder.put(&p);
                     self.persist(&p);
-                    Outcome {
-                        keep: Some(p),
-                        answer: None,
-                    }
+                    Outcome::ended(Some(p), Some(e))
                 } else {
                     crate::logln!("propel-engine serve: {id}: {e}; stopped");
                     let r = stopped(recorder.get(), Some(&e));
                     recorder.put(&r);
                     self.persist(&r);
-                    Outcome {
-                        keep: Some(r),
-                        answer: None,
-                    }
+                    Outcome::ended(Some(r), Some(e))
                 }
             }
             Ok((live, spec, restored)) => {
@@ -658,7 +674,7 @@ impl Inner {
                     self.hold_durable(live, &boot, &recorder, &ctl, spec.mem_mib)
                 });
                 // Its VM went with the panic, and a hibernate in it with its answer.
-                held.unwrap_or_else(|e| self.lost(stopped(recorder.get(), Some(&e)), &boot, &recorder))
+                held.unwrap_or_else(|e| self.lost(stopped(recorder.get(), Some(&e)), e, &boot, &recorder))
             }
         };
         drop(boot.lease);
@@ -671,7 +687,8 @@ impl Inner {
         let answer = {
             let mut t = guard(&self.table);
             t.live.remove(&id);
-            let mut answer = out.answer;
+            // Not in the table any more, so no other hibernate comes.
+            let mut answer = out.answer.or_else(|| ctl.late(&id, out.why));
             if let Some(mut r) = out.keep {
                 ctl.overlay(&mut r);
                 // Listed asleep first: a login its gateway holds already may wake it at once.
@@ -693,12 +710,19 @@ impl Inner {
             self.linger(mem_mib);
         }
         self.gate.released();
+        drop(pin);
     }
 
     /// Admits and starts the VM: the committed snapshot restored from its chunks, or (none
     /// eligible, or its restore failed) the volume cold-booted — and which (`true`: restored).
-    /// The generation advances before each fork.
-    fn bring_up(&self, b: &Boot, recorder: &Recorder, ctl: &Ctl) -> Result<(Vm, SpawnSpec, bool)> {
+    /// The generation advances before each fork. `pin` gets what keeps its memory in the object store.
+    fn bring_up(
+        &self,
+        b: &Boot,
+        recorder: &Recorder,
+        ctl: &Ctl,
+        pin: &mut Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<(Vm, SpawnSpec, bool)> {
         let id = &b.record.instance.id;
         let dir = recorder.dir().to_path_buf();
         let mut path = b.path.clone();
@@ -718,6 +742,7 @@ impl Inner {
             {
                 spec.pages = Some(self.remote_pages(m)?);
             }
+            *pin = spec.pages.as_ref().and_then(|p| p.pin.clone());
             let mut r = recorder.get();
             // Again its first state, without the error of a restore that failed.
             r.instance.state = b.record.instance.state;
@@ -837,23 +862,16 @@ impl Inner {
                         let r = stopped(recorder.get(), None);
                         recorder.put(&r);
                         self.persist(&r);
-                        return Outcome {
-                            keep: Some(r),
-                            answer: None,
-                        };
+                        return Outcome::ended(Some(r), None);
                     }
                     let _ = instance::forget(&self.cfg.store, &id);
-                    return Outcome {
-                        keep: None,
-                        answer: None,
-                    };
+                    return Outcome::ended(None, None);
                 }
-                Ended::Crashed(r) => {
-                    crate::logln!(
-                        "propel-engine serve: {id} crashed: {}",
-                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
-                    );
-                    return self.lost(stopped(*r, None), b, recorder);
+                Ended::Crashed(crash) => {
+                    let e = crash.error.clone();
+                    let r = crash.end();
+                    crate::logln!("propel-engine serve: {id} crashed: {e}");
+                    return self.lost(stopped(r, None), e, b, recorder);
                 }
                 Ended::Interrupted(l) => {
                     let Some(job) = guard(&ctl.job).take() else {
@@ -869,10 +887,11 @@ impl Inner {
                             return Outcome {
                                 keep: Some(r),
                                 answer: Some((job, Ok(i))),
+                                why: None,
                             };
                         }
                         Err((Some(l), e)) => {
-                            let e = ctl.hibernate_ended(&id, e);
+                            let e = ctl.hibernate_ended(&id, l.memory_failure().unwrap_or(e));
                             // Players are no news: an idle server's keeper asks again and again.
                             if e.code() != propel_proto::ErrorCode::InUse {
                                 crate::logln!("propel-engine serve: hibernate {id}: refused: {e}");
@@ -886,7 +905,7 @@ impl Inner {
                             );
                             return Outcome {
                                 answer: Some((job, Err(e.clone()))),
-                                ..self.lost(stopped(recorder.get(), Some(&e)), b, recorder)
+                                ..self.lost(stopped(recorder.get(), Some(&e)), e, b, recorder)
                             };
                         }
                     }
@@ -895,19 +914,17 @@ impl Inner {
         }
     }
 
-    /// The VM ended without a snapshot: `r` (`stopped`) is what stays of its instance.
-    fn lost(&self, r: Record, b: &Boot, recorder: &Recorder) -> Outcome {
+    /// The VM ended without a snapshot, for `why`: `r` (`stopped`) is what stays of its instance.
+    fn lost(&self, r: Record, why: PropelError, b: &Boot, recorder: &Recorder) -> Outcome {
         let _ = b.lease.release();
         let r = recorder.put(&r);
         self.persist(&r);
-        Outcome {
-            keep: Some(r),
-            answer: None,
-        }
+        Outcome::ended(Some(r), Some(why))
     }
 
     /// Hibernates `live` (spec §2.4). An error with the VM handed back left it `ready` (refused, its
-    /// flush failed, its server is busy, or it was called off); one without came after the pause.
+    /// flush failed, its server is busy, or it was called off), or its memory is lost
+    /// ([`Vm::memory_failure`]), and its own loop ends it; one without came after the pause.
     fn hibernate_live(
         &self,
         mut live: Vm,
@@ -923,11 +940,16 @@ impl Inner {
         let deadline = t0 + Duration::from_millis(job.req.timeout_ms.max(1));
         let phase = |p, m| job.phase(p, m);
         let mut timings = Timings::default();
-        let room = match self.while_ready(&live, job, mem_mib, deadline, &mut timings) {
+        // Up to the pause all of this waits for the guest, in vain once its memory is lost.
+        let lost = live.lost();
+        let room = with_cancel(lost.clone(), || {
+            self.while_ready(&live, job, mem_mib, deadline, &mut timings)
+        });
+        let room = match room {
             Ok(r) => r,
             Err(e) => return Err((Some(Box::new(live)), e)),
         };
-        let last = self.to_the_pause(&mut live, job, deadline, &mut timings);
+        let last = with_cancel(lost, || self.to_the_pause(&mut live, job, deadline, &mut timings));
         let last = match last.and_then(|l| ctl.pausing().map(|()| l)) {
             Ok(l) => l,
             Err(e) => return Err((Some(self.back_to_ready(live)), e)),
@@ -1076,7 +1098,7 @@ impl Inner {
         // 1. Prep: fewer live pages to compress, and a server too busy for it stays up.
         job.phase(HibernatePhase::Prep, None);
         let t = Instant::now();
-        let (mut c, _) = Control::connect(&live.vsock(), CONTROL_TIMEOUT)?;
+        let (mut c, _) = Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested)?;
         let within = deadline.saturating_duration_since(t).clamp(LEAST, PREP_TIMEOUT);
         crate::vm::settle(id, &mut c, self.cfg.backend, within)?;
         live.answer(ANSWER)?;
@@ -1111,9 +1133,11 @@ impl Inner {
             let n = online.map_or_else(String::new, |n| format!("{n} "));
             job.phase(HibernatePhase::Drain, Some(format!("kicking {n}player(s)")));
             // Kicked by the server, so they see why (the gate is held only after the wait).
-            if let Err(e) =
-                crate::vsock::console_lines(&live.vsock(), &[KICK.into()], Instant::now() + CONTROL_TIMEOUT)
-            {
+            let line = Op::Console { line: KICK.into() };
+            let kicked = Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested).and_then(
+                |(mut c, _)| c.call_unless::<ConsoleResult>(line, CONTROL_TIMEOUT, Some(&stop_requested)),
+            );
+            if let Err(e) = kicked {
                 crate::logln!("propel-engine serve: hibernate {id}: kick: {e}");
             }
             // Past the wait, the flush still saves what anyone left behind.
@@ -1165,7 +1189,7 @@ impl Inner {
         // 3. Flush: the world saved and synced to the volume, or nothing happens.
         job.phase(HibernatePhase::Flush, None);
         let t = Instant::now();
-        let (mut c, _) = Control::connect(&live.vsock(), CONTROL_TIMEOUT)?;
+        let (mut c, _) = Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested)?;
         let flush = Op::Flush {
             timeout_ms: u64::try_from(FLUSH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
         };
@@ -1186,7 +1210,7 @@ impl Inner {
         // One who came through a network group's proxy meanwhile.
         nobody(&status)?;
         *timings.prep.get_or_insert_default() += ms(t.elapsed());
-        let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
+        let log_offset = crate::vm::log_end(&mut c, CONTROL_TIMEOUT);
         Ok(Last {
             status,
             log_offset: log_offset.or(live.record().instance.log_offset),

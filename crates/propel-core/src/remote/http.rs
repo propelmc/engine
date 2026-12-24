@@ -5,11 +5,11 @@
 //! timeout (an upload of `mem.chunks` takes as long as the link needs).
 
 use super::sigv4::{self, EMPTY_SHA256};
-use super::{ObjectInfo, ObjectStore, RangeGet, RemoteConfig, StoreError};
+use super::{ObjectInfo, ObjectStore, RangeGet, RemoteConfig, SMALL_OBJECT_LIMIT, StoreError};
 use crate::digest::Sha256Hex;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a connect may take.
 const CONNECT: Duration = Duration::from_secs(5);
@@ -17,8 +17,10 @@ const CONNECT: Duration = Duration::from_secs(5);
 const IO: Duration = Duration::from_secs(30);
 /// Error bodies kept for a message.
 const ERROR_BODY: u64 = 4 << 10;
-/// Objects read whole (`get`): manifests, indexes, leases.
-const SMALL_LIMIT: u64 = 64 << 20;
+/// Each connection's two buffers. ureq's own are 128 KiB each, and it drops an idle connection only while it
+/// answers a later request: the 18 a wake leaves behind would hold 4.7 MiB of the daemon's memory, with these
+/// 0.7 (a full pool: 16.6 and 2.6).
+const BUFFER: usize = 16 << 10;
 
 /// An [`ObjectStore`] over HTTP.
 #[derive(Clone)]
@@ -65,6 +67,8 @@ impl HttpStore {
             .max_redirects(0)
             .max_idle_connections_per_host(super::POOL)
             .max_idle_connections(super::POOL * 4)
+            .input_buffer_size(BUFFER)
+            .output_buffer_size(BUFFER)
             .timeout_connect(Some(CONNECT))
             .timeout_per_read(Some(IO))
             .timeout_per_write(Some(IO))
@@ -257,8 +261,12 @@ pub fn parse_list(xml: &str) -> Result<(Vec<ObjectInfo>, Option<String>), String
 
 impl RangeGet for HttpStore {
     fn get_range(&self, key: &str, off: u64, len: u64) -> Result<Vec<u8>, StoreError> {
+        self.get_range_timed(key, off, len).map(|(b, _)| b)
+    }
+
+    fn get_range_timed(&self, key: &str, off: u64, len: u64) -> Result<(Vec<u8>, Duration), StoreError> {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let range = vec![("range".to_owned(), format!("bytes={off}-{}", off + len - 1))];
         let (url, headers) = self.prepare("GET", Some(key), &[], &range, EMPTY_SHA256);
@@ -271,7 +279,9 @@ impl RangeGet for HttpStore {
         for (k, v) in &headers {
             req = req.header(k, v);
         }
+        let sent = Instant::now();
         let mut resp = req.call().map_err(|e| Self::transport(key, e))?;
+        let begun = sent.elapsed();
         // A server that ignores Range sends the whole object: usable from 0 only, its first
         // `len` bytes. A 206 must carry exactly the range (one byte more is read to tell).
         let cap = match resp.status().as_u16() {
@@ -292,14 +302,14 @@ impl RangeGet for HttpStore {
                 format!("{} bytes for the {len} asked for at {off}", body.len()),
             ));
         }
-        Ok(body)
+        Ok((body, begun))
     }
 }
 
 impl ObjectStore for HttpStore {
     fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         let mut out = Vec::new();
-        self.get_limited(key, &mut out, SMALL_LIMIT)?;
+        self.get_limited(key, &mut out, SMALL_OBJECT_LIMIT)?;
         Ok(out)
     }
 
@@ -382,7 +392,7 @@ impl ObjectStore for HttpStore {
             let body = resp
                 .body_mut()
                 .with_config()
-                .limit(SMALL_LIMIT)
+                .limit(SMALL_OBJECT_LIMIT)
                 .read_to_vec()
                 .map_err(|e| Self::transport(prefix, e))?;
             let (page, next) =

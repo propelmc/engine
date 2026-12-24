@@ -1,4 +1,5 @@
 use super::*;
+use crate::first::{self, First};
 use crate::remote::mem::MemStore;
 use crate::remote::snapshot_prefix;
 use crate::remote::testkit::{self, ID};
@@ -64,7 +65,13 @@ fn pulls_manifest_vmstate_and_index_never_the_chunks() {
     let (m, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
     assert_eq!(
         r.downloaded,
-        ["manifest.json", "vmstate", "mem.index.json", "boot.log"]
+        [
+            "manifest.json",
+            "vmstate",
+            "mem.index.json",
+            "boot.log",
+            "mem.first.json"
+        ]
     );
     assert!(!r.already);
     assert!(
@@ -74,6 +81,7 @@ fn pulls_manifest_vmstate_and_index_never_the_chunks() {
     let dir = s.snapshot_dir(ID);
     assert!(dir.join("vmstate").exists() && dir.join("mem.index.json").exists());
     assert!(!dir.join("mem.chunks").exists());
+    assert_eq!(First::read(&dir, testkit::PAGE), testkit::first());
     let tiers = &m.artifacts.mem.tiers;
     assert_eq!(
         (tiers.hot.as_ref(), tiers.disk.as_ref()),
@@ -207,12 +215,55 @@ fn the_manifest_must_be_this_snapshot_with_a_ready_remote_tier() {
 }
 
 #[test]
-fn a_missing_boot_log_is_no_failure() {
+fn a_missing_optional_object_is_no_failure() {
     let (_d, s, os, src) = remote();
-    os.delete(&format!("{}/boot.log", src.prefix)).unwrap();
+    for (name, _) in crate::remote::OPTIONAL {
+        os.delete(&format!("{}/{name}", src.prefix)).unwrap();
+    }
     let (_, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
-    assert!(!r.downloaded.contains(&"boot.log".to_owned()));
-    assert!(!s.snapshot_dir(ID).join("boot.log").exists());
+    assert_eq!(r.downloaded, ["manifest.json", "vmstate", "mem.index.json"]);
+    for (name, _) in crate::remote::OPTIONAL {
+        assert!(!s.snapshot_dir(ID).join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_list_that_cant_be_used_only_makes_the_wake_slower() {
+    let too_large = vec![b' '; first::MAX_BYTES as usize + 1];
+    for (bad, kept) in [(&b"{\"format\":"[..], true), (&too_large, false)] {
+        let (_d, s, os, src) = remote();
+        let key = format!("{}/mem.first.json", src.prefix);
+        os.insert(&key, bad, jiff::Timestamp::now());
+        pull(&s, &os, &src, ID, false, &no()).unwrap();
+        let dir = s.snapshot_dir(ID);
+        assert_eq!(dir.join("mem.first.json").exists(), kept);
+        assert!(First::read(&dir, testkit::PAGE).is_unknown());
+    }
+}
+
+#[test]
+fn an_optional_object_is_asked_for_once_more_if_that_may_help() {
+    // How often it was asked for, and whether it is there.
+    let asked = |status, times| {
+        let (_d, s, os, src) = remote();
+        os.clear_log();
+        let with = StoreError::Status {
+            key: "k".into(),
+            status,
+            body: String::new(),
+        };
+        os.fail_gets("mem.first.json", with, times);
+        pull(&s, &os, &src, ID, false, &no()).unwrap();
+        let got = s.snapshot_dir(ID).join("mem.first.json").exists();
+        assert!(s.snapshot_dir(ID).join("boot.log").exists());
+        let log = os.log();
+        let n = log.iter().filter(|l| l.key.ends_with("mem.first.json")).count();
+        (n, got)
+    };
+    assert_eq!(asked(503, 0), (1, true));
+    assert_eq!(asked(503, 1), (2, true));
+    assert_eq!(asked(503, 2), (2, false));
+    assert_eq!(asked(403, 1), (1, false), "it won't change its mind");
 }
 
 #[test]
@@ -248,10 +299,8 @@ fn locate_finds_an_id_by_listing_or_takes_a_key() {
 #[test]
 fn a_public_url_is_its_own_store() {
     let url = format!("https://cdn.example.com/x/snapshots/{}/{ID}", fp_dir());
-    let (cfg, src) = public_source(&url).unwrap();
-    assert_eq!(cfg.endpoint, "https://cdn.example.com");
     assert_eq!(
-        src,
+        public_source(&url).unwrap(),
         Source {
             store: "https://cdn.example.com".into(),
             prefix: format!("x/snapshots/{}/{ID}", fp_dir()),

@@ -27,6 +27,8 @@ struct State {
     outage: bool,
     /// The next this many requests fail.
     fail_next: u32,
+    /// GETs of the keys that end so fail with that, this many times yet.
+    fail_gets: Option<(String, StoreError, u32)>,
     /// Range GETs of keys with these prefixes come back with a flipped byte.
     corrupt: Vec<String>,
     /// Range GETs take this long first.
@@ -62,6 +64,11 @@ impl MemStore {
     /// The next `n` requests fail.
     pub fn fail_next(&self, n: u32) {
         self.lock().fail_next = n;
+    }
+
+    /// The next `n` GETs of whole objects whose keys end in `end` fail `with` that.
+    pub fn fail_gets(&self, end: &str, with: StoreError, n: u32) {
+        self.lock().fail_gets = Some((end.to_owned(), with, n));
     }
 
     /// Range GETs of keys starting with `prefix` are served with a byte flipped.
@@ -179,7 +186,14 @@ impl RangeGet for MemStore {
 
 impl ObjectStore for MemStore {
     fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
-        let st = self.begin("GET", key, None)?;
+        let mut st = self.begin("GET", key, None)?;
+        if let Some((end, with, n)) = &mut st.fail_gets
+            && *n > 0
+            && key.ends_with(end.as_str())
+        {
+            *n -= 1;
+            return Err(with.clone());
+        }
         st.objects
             .get(key)
             .map(|(b, _)| b.clone())
@@ -304,6 +318,12 @@ mod tests {
         s.fail_next(2);
         assert!(s.get("k").unwrap_err().retryable());
         assert!(s.head("k").is_err());
+        assert_eq!(s.get("k").unwrap(), b"abc");
+        let missing = StoreError::NotFound("k".into());
+        s.fail_gets("k", missing.clone(), 1);
+        s.insert("other", b"o", Timestamp::UNIX_EPOCH);
+        assert_eq!(s.get("other").unwrap(), b"o");
+        assert_eq!(s.get("k").unwrap_err(), missing);
         assert_eq!(s.get("k").unwrap(), b"abc");
         s.set_outage(true);
         assert!(s.list("").is_err());

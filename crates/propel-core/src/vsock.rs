@@ -98,16 +98,51 @@ fn hybrid(uds: &Path) -> io::Result<Stream> {
     ))
 }
 
+/// A connection whose reads wait until `until`, or until `abort`, asked every [`POLL`], fails.
+struct Patient<'a> {
+    s: &'a Stream,
+    until: Instant,
+    abort: &'a dyn Fn() -> Result<()>,
+}
+
+impl Read for Patient<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
+            }
+            // Best effort, as for a [`DeadlineStream`].
+            let _ = self
+                .s
+                .set_read_timeout(Some(left.clamp(Duration::from_millis(1), POLL)));
+            match (&mut self.s).read(buf) {
+                Err(e) if is_timeout(&e) => (self.abort)().map_err(io::Error::other)?,
+                r => return r,
+            }
+        }
+    }
+}
+
 /// One attempt: connect and complete the handshake, or say why not.
-fn try_connect(uds: &Path, port: u32, io_timeout: Duration) -> io::Result<Stream> {
+fn try_connect(
+    uds: &Path,
+    port: u32,
+    io_timeout: Duration,
+    abort: &dyn Fn() -> Result<()>,
+) -> io::Result<Stream> {
     if let Some(addr) = tcp_endpoint(uds)? {
         return tcp_connect(addr, port, io_timeout);
     }
     let mut s = hybrid(uds)?;
-    s.set_read_timeout(Some(io_timeout))?;
     s.set_write_timeout(Some(io_timeout))?;
     s.write_all(encode_connect(port).as_bytes())?;
-    let line = read_handshake_line(&mut s)?
+    let answer = &mut Patient {
+        s: &s,
+        until: Instant::now() + io_timeout,
+        abort,
+    };
+    let line = read_handshake_line(answer)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "no guest listener yet"))?;
     decode_connect_reply(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     s.set_read_timeout(None)?;
@@ -116,7 +151,8 @@ fn try_connect(uds: &Path, port: u32, io_timeout: Duration) -> io::Result<Stream
 }
 
 /// Opens a stream to guest `port`, retrying every `retry` until `timeout`. `abort` runs between
-/// attempts; an error from it ends the wait (a dead VM, a stop request).
+/// attempts, and while one waits for its answer; an error from it ends the wait (a dead VM, a stop
+/// request).
 pub fn connect_with(
     uds: &Path,
     port: u32,
@@ -131,6 +167,7 @@ pub fn connect_with(
             uds,
             port,
             left.clamp(Duration::from_millis(50), Duration::from_secs(2)),
+            &abort,
         ) {
             Ok(s) => return Ok(s),
             // A port the guest can't serve (STEP on gVisor) never appears: no retrying.
@@ -425,8 +462,21 @@ impl Control {
 
     /// Connects and checks the protocol version (`hello`).
     pub fn connect(uds: &Path, timeout: Duration) -> Result<(Control, HelloResult)> {
-        let mut c = Control::on(connect(uds, CONTROL_PORT, timeout)?)?;
-        let hello = c.hello(timeout)?;
+        Control::connect_unless(uds, timeout, &|| false)
+    }
+
+    /// [`Control::connect`] that also ends, soon after `stop` says so, with [`crate::boot::stopped`].
+    pub fn connect_unless(
+        uds: &Path,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Control, HelloResult)> {
+        let stream = connect_with(uds, CONTROL_PORT, timeout, CONNECT_RETRY, || match stop() {
+            true => Err(crate::boot::stopped("while the guest was called")),
+            false => Ok(()),
+        })?;
+        let mut c = Control::on(stream)?;
+        let hello = c.call_unless(Op::Hello { protocol: PROTOCOL }, timeout, Some(stop))?;
         Ok((c, hello))
     }
 

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LIST1: &str = include_str!("../../../tests/golden/s3/list-objects-v2-page1.xml");
 const LIST1_HEADERS: &str = include_str!("../../../tests/golden/s3/list-objects-v2-page1.headers");
@@ -86,6 +87,8 @@ struct Server {
     addr: std::net::SocketAddr,
     replies: Arc<Mutex<VecDeque<Reply>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// Accepted so far.
+    connections: Arc<AtomicUsize>,
 }
 
 fn read_request(r: &mut BufReader<TcpStream>) -> Option<Seen> {
@@ -127,10 +130,12 @@ impl Server {
         let addr = l.local_addr().unwrap();
         let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (r, s) = (replies.clone(), seen.clone());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (r, s, n) = (replies.clone(), seen.clone(), connections.clone());
         std::thread::spawn(move || {
             for c in l.incoming() {
                 let Ok(c) = c else { return };
+                n.fetch_add(1, Ordering::SeqCst);
                 let (r, s) = (r.clone(), s.clone());
                 std::thread::spawn(move || {
                     let mut w = c.try_clone().unwrap();
@@ -151,7 +156,12 @@ impl Server {
                 });
             }
         });
-        Server { addr, replies, seen }
+        Server {
+            addr,
+            replies,
+            seen,
+            connections,
+        }
     }
 
     fn url(&self) -> String {
@@ -372,6 +382,28 @@ fn a_range_get_times_out_as_a_whole() {
 }
 
 #[test]
+fn a_range_get_tells_when_its_answer_began() {
+    // The body comes 300 ms after its head: a link that is slow, not a store.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/b", l.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut c = l.accept().unwrap().0;
+        read_request(&mut BufReader::new(c.try_clone().unwrap())).unwrap();
+        c.write_all(b"HTTP/1.1 206 X\r\ncontent-length: 3\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        c.write_all(b"abc").unwrap();
+    });
+    let cfg = RemoteConfig::parse(&url, Addressing::Path, None, None).unwrap();
+    let s = HttpStore::new(cfg, Duration::from_secs(5));
+    let sent = Instant::now();
+    let (body, begun) = s.get_range_timed("k", 5, 3).unwrap();
+    assert_eq!(body, b"abc");
+    assert!(begun + Duration::from_millis(250) < sent.elapsed(), "{begun:?}");
+    server.join().unwrap();
+}
+
+#[test]
 fn an_unreachable_store_is_a_retryable_transport_error() {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -514,4 +546,30 @@ fn the_host_header_drops_a_default_port() {
     assert_eq!(host_of("http://a:9000"), "a:9000");
     assert_eq!(host_of("https://a:80"), "a:80");
     assert_eq!(host_of("noscheme:443"), "noscheme");
+}
+
+#[test]
+fn the_threads_of_a_wake_keep_a_connection_each() {
+    use crate::remote::{RangeGet as _, chunks::HELPERS};
+    let threads = HELPERS + 2;
+    let head = "HTTP/1.1 206 X\ncontent-length: 90\ncontent-range: bytes 10-99/1000";
+    let srv = Server::start(vec![Reply::captured(head, &[0; 90]); threads * 20]);
+    let s = srv.store(false);
+    // All together, so that all of them hand their connections back at once.
+    let round = std::sync::Barrier::new(threads);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                for _ in 0..20 {
+                    round.wait();
+                    assert_eq!(s.get_range("k", 10, 90).unwrap().len(), 90);
+                }
+            });
+        }
+    });
+    let n = srv.connections.load(Ordering::SeqCst);
+    assert!(
+        (1..=threads).contains(&n),
+        "{n} connections for {threads} threads"
+    );
 }

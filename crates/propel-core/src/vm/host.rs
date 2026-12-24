@@ -12,7 +12,7 @@ use crate::vm::{
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 use propel_proto::guest::GuestMode;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long a bake's guest gets to stop Paper and power off.
@@ -230,9 +230,18 @@ impl HeldVm {
         exited(self.held.vm_mut().stop())
     }
 
-    /// The failure report, of the logs, which outlive the VM.
-    fn failure(&self, what: String) -> PropelError {
-        boot_failure(what, &self.handle.dir, &[])
+    /// What is reported when `what` failed with `e`.
+    fn failure(&self, what: &str, e: PropelError) -> PropelError {
+        failure(what, e, &self.handle.dir)
+    }
+}
+
+/// `e`, which `what` failed with, and the logs of the VM in `dir`, which outlive it. That its memory couldn't
+/// be served any more stays what it is, the whole reason ([`crate::vmm::Vm::memory_failure`]).
+fn failure(what: &str, e: PropelError, dir: &Path) -> PropelError {
+    match e {
+        PropelError::RemoteFetchFailed { .. } | PropelError::GuestCrashed { .. } => e,
+        e => boot_failure(format!("{what}: {}", e.bare_message()), dir, &[]),
     }
 }
 
@@ -244,7 +253,7 @@ impl RunningVm for HeldVm {
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>> {
         let t = Instant::now();
         if let Err(e) = self.held.vm().pause() {
-            let e = self.failure(format!("pause: {}", e.bare_message()));
+            let e = self.failure("pause", e);
             self.end();
             return Err(e);
         }
@@ -283,7 +292,7 @@ impl PausedVm for HeldPaused {
         let created = vm.held.vm().snapshot(dst, vm.mem_mib);
         let created = created
             .inspect(|_| dumped())
-            .map_err(|e| vm.failure(e.bare_message()));
+            .map_err(|e| vm.failure("snapshot", e));
         let ended = vm.end();
         Ok((created?, ended))
     }
@@ -296,6 +305,23 @@ impl PausedVm for HeldPaused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_that_cant_be_served_stays_the_reason_of_a_failed_dump() {
+        let d = tempfile::tempdir().unwrap();
+        let gone = PropelError::RemoteFetchFailed {
+            message: "the store is gone".into(),
+            chunk: Some(7),
+        };
+        assert_eq!(failure("snapshot", gone.clone(), d.path()), gone);
+        let crashed = crate::vmm::guest_crashed("the UFFD handler failed".into(), vec!["a log".into()]);
+        assert_eq!(failure("snapshot", crashed.clone(), d.path()), crashed);
+        let e = failure("snapshot", PropelError::Internal("no room".into()), d.path());
+        assert!(
+            matches!(&e, PropelError::BootFailed { message, .. } if message == "snapshot: no room"),
+            "{e:?}"
+        );
+    }
 
     #[test]
     fn a_snapshot_boot_is_not_forwarded_and_carries_its_readiness() {

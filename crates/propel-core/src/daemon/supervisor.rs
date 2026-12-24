@@ -63,11 +63,13 @@ use crate::boot::{request_stop, with_cancel};
 use crate::build::Built;
 use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
+use crate::first::First;
 use crate::instance::host::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
 use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
 use crate::manifest::Manifest;
 use crate::net::groups::Groups;
 use crate::net::slots::{SlotNet, lock_dir};
+use crate::pagesource::PageSource;
 use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
 use crate::vm::StagingDir;
@@ -300,6 +302,7 @@ struct Inner {
     /// `snapshots push` and `snapshots pull` running inside their request ([`Transfer`]):
     /// `busy`, like a background push.
     transfers_in_flight: AtomicUsize,
+    public_stores: super::remote::PublicStores,
     /// Instances whose metadata push is on the wire. Only held briefly: never across a guest
     /// call, so one slow guest can't stall another instance's metadata, reset or snap.
     mds: super::inflight::InFlight,
@@ -613,6 +616,7 @@ impl Supervisor {
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
             transfers_in_flight: AtomicUsize::new(0),
+            public_stores: super::remote::PublicStores::default(),
             mds: super::inflight::InFlight::new(),
             groups,
             prewarm: Mutex::new(None),
@@ -1276,16 +1280,16 @@ impl Inner {
             }
             // A public snapshot needs no credentials (and can't be leased).
             _ if tier.public => {
-                let cfg = crate::remote::RemoteConfig::public(&tier.store)?;
                 let policy = crate::remote::chunks::FetchPolicy::default();
-                let os = Arc::new(crate::remote::http::HttpStore::new(cfg, policy.timeout));
-                (os, policy, None)
+                (self.public_stores.at(&tier.store)?, policy, None)
             }
             _ => return Err(super::remote::no_store("a lazy remote restore")),
         };
         let source = crate::remote::chunks::open(&self.cfg.store, m, os, policy)?;
+        let first = First::read(&self.cfg.store.snapshot_dir(&m.id), source.block_size());
         Ok(instance::Pages {
             source: Arc::new(source),
+            first,
             pin,
         })
     }
@@ -1751,7 +1755,7 @@ impl Inner {
             break self.hold_ephemeral(live, &ckpt, spec.mem_mib);
         };
         // A checkpoint that came too late is answered by its sender going away.
-        ckpt.close();
+        ckpt.close(None);
         self.work_ends();
         guard(&self.table).live.remove(&spec.id);
         if let Some(i) = outcome {
@@ -1776,13 +1780,12 @@ impl Inner {
         loop {
             match live.hold_until(&|| ckpt.offered()) {
                 Ended::Stopped => return None,
-                Ended::Crashed(r) => {
-                    crate::logln!(
-                        "propel-engine serve: {} crashed: {}",
-                        r.instance.id,
-                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
-                    );
-                    return Some(r.instance);
+                Ended::Crashed(crash) => {
+                    ckpt.close(Some(crash.error.clone()));
+                    let why = crash.error.clone();
+                    let i = crash.end().instance;
+                    crate::logln!("propel-engine serve: {} crashed: {why}", i.id);
+                    return Some(i);
                 }
                 Ended::Interrupted(l) => {
                     let Some(job) = ckpt.take() else {
@@ -1809,7 +1812,8 @@ impl Inner {
                             });
                         }
                         Err((Some(l), e)) => {
-                            crate::logln!("propel-engine serve: checkpoint refused, still ready: {e}");
+                            let now = l.memory_failure().map_or("still ready", |_| "its memory is lost");
+                            crate::logln!("propel-engine serve: checkpoint refused, {now}: {e}");
                             job.finish(Err(e));
                             live = *l;
                         }

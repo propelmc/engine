@@ -26,7 +26,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -246,6 +246,11 @@ impl Vm {
     /// Never: its memory is a file's, which the kernel reads.
     pub fn failed(&self) -> Option<String> {
         None
+    }
+
+    /// Never set, as [`Vm::failed`].
+    pub fn lost(&self) -> Arc<AtomicBool> {
+        Arc::default()
     }
 
     /// That its network group ended it, and why.

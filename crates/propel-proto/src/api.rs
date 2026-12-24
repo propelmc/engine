@@ -712,8 +712,8 @@ impl PruneRequest {
     }
 }
 
-/// `POST /v1/snapshots/{id}/push`: the snapshot's disk tier, vmstate, index and boot log
-/// uploaded to the daemon's object store, its manifest last.
+/// `POST /v1/snapshots/{id}/push`: the snapshot's disk tier, vmstate, index, boot log and the list of
+/// what its server asked for first uploaded to the daemon's object store, its manifest last.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PushRequest {
@@ -724,8 +724,9 @@ pub struct PushRequest {
     pub drop_local: bool,
 }
 
-/// `POST /v1/snapshots/pull`: a snapshot's manifest, vmstate, index and boot log fetched from
-/// the object store (or a public URL), committed locally with its remote tier only.
+/// `POST /v1/snapshots/pull`: a snapshot's manifest, vmstate, index, boot log and the list of what its
+/// server asked for first fetched from the object store (or a public URL), committed locally with its
+/// remote tier only.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PullRequest {
@@ -1403,9 +1404,9 @@ pub struct ChunkStats {
     pub retries: u64,
     /// Reads that failed: a transport error, a timeout or a frame that failed its sha256.
     pub chunk_failures: u64,
-    /// Chunk loads (fetch, verify, decompress) that kept a fault waiting over 100 ms.
+    /// Chunk loads (fetch, verify, decompress) that took over 100 ms, also those no fault waited for.
     pub stalls_over_100ms: u64,
-    /// A chunk load's wait, in milliseconds.
+    /// How long a chunk load took, in milliseconds, whether a fault waited for it or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_wait_ms_p50: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1414,8 +1415,8 @@ pub struct ChunkStats {
     pub prefetch: PrefetchStats,
 }
 
-/// Chunks loaded before the server asked for them (a local disk tier's only): those it asked for on its
-/// last wake, or on a first one those after each it asks for.
+/// Chunks loaded before the server asked for them: those it asked for on its last wake, or on a first
+/// one those after each it asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PrefetchStats {
     pub chunks: u64,

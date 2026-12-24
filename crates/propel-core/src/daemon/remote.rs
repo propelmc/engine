@@ -9,8 +9,11 @@
 //! snapshot while it uploads, so remote GC elsewhere never takes an upload in progress for an
 //! interrupted one. Meanwhile the local tiers stay authoritative, and the job keeps the daemon
 //! up (`busy()`), as a pending disk tier does.
+//!
+//! Public snapshots are read from stores of their own ([`PublicStores`]).
 
 use crate::remote::chunks::FetchPolicy;
+use crate::remote::http::HttpStore;
 use crate::remote::lease::{Leases, RENEW};
 use crate::remote::{ObjectStore, RemoteConfig};
 use crate::snapshots;
@@ -20,7 +23,7 @@ use propel_proto::ErrorCode;
 use propel_proto::api::RemoteInfo;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -48,6 +51,25 @@ impl std::fmt::Debug for Remote {
             .field("cfg", &self.cfg)
             .field("push_on_hibernate", &self.push_on_hibernate)
             .finish_non_exhaustive()
+    }
+}
+
+/// Where public snapshots are read from, by endpoint. All that read from one at a time share it, as each has
+/// its own connections; it is gone with the last of them.
+#[derive(Debug, Default)]
+pub struct PublicStores(Mutex<BTreeMap<String, Weak<HttpStore>>>);
+
+impl PublicStores {
+    pub fn at(&self, endpoint: &str) -> Result<Arc<HttpStore>> {
+        let mut stores = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        stores.retain(|_, s| s.strong_count() > 0);
+        if let Some(s) = stores.get(endpoint).and_then(Weak::upgrade) {
+            return Ok(s);
+        }
+        let cfg = RemoteConfig::public(endpoint)?;
+        let s = Arc::new(HttpStore::new(cfg, FetchPolicy::default().timeout));
+        stores.insert(endpoint.to_owned(), Arc::downgrade(&s));
+        Ok(s)
     }
 }
 

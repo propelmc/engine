@@ -65,6 +65,32 @@ fn connect_with_stops_as_soon_as_abort_says_so() {
     assert!(t.elapsed() < Duration::from_secs(1));
 }
 
+/// It answers no more, and the caller learns why at once instead of at the end of its patience: at the
+/// connection's handshake, or at the first request.
+#[test]
+fn a_call_to_a_guest_whose_vm_is_lost_ends_wherever_it_waits() {
+    for answers in [&b""[..], b"OK 1073741824\n"] {
+        let d = tempfile::tempdir().unwrap();
+        let uds = d.path().join("v.sock");
+        let l = UnixListener::bind(&uds).unwrap();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut s in l.incoming().flatten() {
+                let _ = s.write_all(answers);
+                open.push(s);
+            }
+        });
+        let t = Instant::now();
+        let lost = || t.elapsed() >= Duration::from_millis(50);
+        let Err(e) = Control::connect_unless(&uds, Duration::from_secs(60), &lost) else {
+            panic!("it never said hello");
+        };
+        assert!(e.to_string().contains("stopp"), "{e}");
+        // An attempt that nobody ends takes 2 s.
+        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+    }
+}
+
 #[test]
 fn offset_to_counts_raw_bytes_not_the_cleaned_text() {
     let vm = fake_vm(0, 0, true);

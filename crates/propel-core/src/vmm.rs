@@ -110,6 +110,11 @@ fn restore_failed(message: String, log_tail: Vec<String>) -> PropelError {
     PropelError::RestoreFailed { message, log_tail }
 }
 
+/// The error of a server that ended while it was in use.
+pub fn guest_crashed(message: String, log_tail: Vec<String>) -> PropelError {
+    PropelError::GuestCrashed { message, log_tail }
+}
+
 /// [`boot_failure`] (the logs' tails; `KVM_EXIT_FAIL_ENTRY` in `fc.log` is the retryable
 /// `infra_kvm_entry_failed`) as `restore_failed`.
 pub fn restore_failure(message: String, dir: &Path) -> PropelError {
@@ -122,14 +127,38 @@ impl Vm {
         check(self.running(), self.name(), self.dir(), what, tail)
     }
 
-    /// Fails the restore once the VM is gone (checked first: its end explains memory that nobody
-    /// reads any more), its memory can't be served, or a stop was requested.
+    /// Why a server that was in use ended, `why` as far as its VM shows it: `guest_crashed` with the logs'
+    /// tails, unless something else is known to have caused it ([`Vm::cause`]).
+    pub fn crashed(&self, why: String) -> PropelError {
+        let e = self.cause().unwrap_or_else(|| boot_failure(why, self.dir(), &[]));
+        relabel(e, guest_crashed)
+    }
+
+    /// Why its memory can't be served any more, if so, and with it the reason for whatever else fails from
+    /// then on: the one place that says so of a server in use, be it saved just then or not. While it is
+    /// restored that is [`Vm::check_restoring`].
+    pub fn memory_failure(&self) -> Option<PropelError> {
+        let why = self.failed()?;
+        // Nobody reads the memory of a VM that ended, and its logs say why it did.
+        Some(self.crashed(match self.running() {
+            true => format!("the UFFD handler failed: {why}"),
+            false => format!("{} exited", self.name()),
+        }))
+    }
+
+    /// Fails the restore once its memory can't be served, the VM is gone, or a stop was requested. The
+    /// object store's failure comes first, as the VM may end of it. All others come after the VM's end, which
+    /// explains memory that nobody reads any more.
     pub fn check_restoring(&self, what: &str) -> Result<()> {
+        if let Some(e) = self.cause() {
+            return Err(relabel(e, restore_failed));
+        }
         self.check(what, &[]).map_err(|e| relabel(e, restore_failed))?;
         match self.failed() {
-            Some(why) => Err(self.cause().unwrap_or_else(|| {
-                restore_failure(format!("the UFFD handler failed {what}: {why}"), self.dir())
-            })),
+            Some(why) => Err(restore_failure(
+                format!("the UFFD handler failed {what}: {why}"),
+                self.dir(),
+            )),
             None => Ok(()),
         }
     }

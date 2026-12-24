@@ -51,7 +51,7 @@ fn a_current_snapshot_is_kept_and_an_expired_one_goes_manifest_first() {
         .map(|l| l.key)
         .collect();
     assert_eq!(deletes[0], format!("{b}/manifest.json"), "the manifest first");
-    assert_eq!(deletes.len(), 5);
+    assert_eq!(deletes.len(), 6);
     assert!(os.keys().iter().all(|k| !k.contains(B)));
 }
 
@@ -195,7 +195,7 @@ fn store_failures_end_the_prune() {
     os.refuse_deletes(Some(403));
     let e = prune(&testkit::cfg(), &os, &Known::default(), now(), false).unwrap_err();
     assert!(e.to_string().contains("removing"), "{e}");
-    assert_eq!(os.keys().len(), 5);
+    assert_eq!(os.keys().len(), 6);
 }
 
 /// A store that writes a lease on `id` right after the first listing of its leases: a host

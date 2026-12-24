@@ -23,6 +23,7 @@ fn pushes_every_object_manifest_last_and_records_the_remote_tier() {
             "mem.index.json",
             "mem.chunks",
             "boot.log",
+            "mem.first.json",
             "manifest.json"
         ]
     );
@@ -98,7 +99,10 @@ fn an_interrupted_push_resumes_and_never_overwrites() {
     m.clear_log();
     let (_, r) = push(&s, &cfg, &m, ID, &no()).unwrap();
     assert_eq!(r.skipped, ["vmstate", "mem.index.json"]);
-    assert_eq!(r.uploaded, ["mem.chunks", "boot.log", "manifest.json"]);
+    assert_eq!(
+        r.uploaded,
+        ["mem.chunks", "boot.log", "mem.first.json", "manifest.json"]
+    );
     assert!(
         !m.log()
             .iter()
@@ -202,10 +206,12 @@ fn only_a_ready_disk_tier_is_pushed() {
 }
 
 #[test]
-fn a_snapshot_without_a_boot_log_pushes_without_one() {
+fn a_snapshot_pushes_without_the_optional_files_it_lacks() {
     let (_d, s) = testkit::store();
     testkit::commit(&s);
-    std::fs::remove_file(s.snapshot_dir(ID).join(store::BOOT_LOG)).unwrap();
+    for (name, _) in crate::remote::OPTIONAL {
+        std::fs::remove_file(s.snapshot_dir(ID).join(name)).unwrap();
+    }
     let (_, r) = push(&s, &testkit::cfg(), &MemStore::new(), ID, &no()).unwrap();
     assert_eq!(
         r.uploaded,
@@ -217,6 +223,21 @@ fn a_snapshot_without_a_boot_log_pushes_without_one() {
     std::fs::remove_file(s.snapshot_dir(ID).join(store::VMSTATE)).unwrap();
     let e = push(&s, &testkit::cfg(), &MemStore::new(), ID, &no()).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Internal, "{e}");
+}
+
+#[test]
+fn an_optional_object_of_another_size_stays_and_doesnt_refuse_the_push() {
+    let (_d, s) = testkit::store();
+    let local = testkit::commit(&s);
+    let m = MemStore::new();
+    let cfg = testkit::cfg();
+    let prefix = snapshot_prefix(&cfg, &local.fingerprint_hash, ID);
+    let first = format!("{prefix}/mem.first.json");
+    super::super::put_bytes(&m, &first, b"{}").unwrap();
+    let (now, r) = push(&s, &cfg, &m, ID, &no()).unwrap();
+    assert_eq!(r.skipped, ["mem.first.json"]);
+    assert_eq!(m.object(&first).unwrap(), b"{}", "never overwritten");
+    assert!(pushed_to(&now, &cfg));
 }
 
 #[test]

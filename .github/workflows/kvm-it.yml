@@ -57,14 +57,16 @@
 # Brigadier ones too, completion, permission, aliases, help and events, a snapshot and a reset of such a
 # server, and what is refused, breaks, hangs or ends the server.
 #
-# The `remote` job is IT-19a and IT-19b (remote paging) on the same snapshot, against an
+# The `remote` job is IT-19a, IT-19b and IT-19c (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
 # netem` 4 Gbit / 1.5 ms each way: wake → Play of one volume from a local disk tier, lazily from
 # the store (Range GETs through userfaultfd) and after a whole download, 10 rounds each, lazy's
-# median below the download's; then a corrupt chunk (an ephemeral instance crashes naming it, a
-# volume's instance stops and its next wake cold-boots the world), an outage mid-session, a
-# missing chunk file or index refused before the fork (still asleep, generation kept), the lease
-# a lazy instance holds, and `snapshots prune --remote`.
+# median at most 0.9 of the download's; then a corrupt chunk (an ephemeral instance crashes naming it, a
+# volume's instance stops and its next wake cold-boots the world), an outage mid-session, one while
+# a server is snapped or put to sleep (which fails with it at once), a missing chunk file or index
+# refused before the fork (still asleep, generation kept), the lease a lazy instance holds, and
+# `snapshots prune --remote`; then wakes from a store with 50 and 120 ms added to every request, from
+# one 120 ms away, and over 100 Mbit.
 #
 # The `upgrade` job is IT-upgrade: the upgrade sequence (wsl/install.sh's: `reset-failed`,
 # `propel-engine setup`, start) over a daemon that was killed, which leaves its 2 GiB hot snapshot
@@ -157,7 +159,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it21 it23 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1484,7 +1486,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 150
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19a ') || contains(format(' {0} ', inputs.only), ' it19b ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19a ') || contains(format(' {0} ', inputs.only), ' it19b ') || contains(format(' {0} ', inputs.only), ' it19c ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1543,6 +1545,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19b ') }}
         run: tests/it/run.sh it19b
 
+      - name: IT-19c wakes from a far store (50 and 120 ms per request, 120 ms away) and over a slow link
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19c ') }}
+        run: tests/it/run.sh it19c
+
       - name: nothing left
         run: tests/it/run.sh leftovers
 
@@ -1577,7 +1583,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### remote paging ITs (IT-19a, IT-19b) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo "### remote paging ITs (IT-19a, IT-19b, IT-19c) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             tests/it/run.sh summary
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

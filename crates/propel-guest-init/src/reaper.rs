@@ -64,6 +64,8 @@ impl Reaper {
 
     /// Spawns `cmd` and registers the child before any reap can look at it.
     pub fn spawn(&'static self, cmd: &mut Command) -> io::Result<Child> {
+        #[cfg(target_os = "macos")]
+        only_its_own_streams(cmd);
         let mut g = self.lock();
         let child = cmd.spawn()?;
         let pid = child.id() as i32;
@@ -161,6 +163,26 @@ impl Reaper {
     }
 }
 
+/// Makes `cmd`'s child keep its three streams only.
+///
+/// macOS can't open a pipe that is closed on exec from the start, so a child started in between
+/// keeps the ends of another thread's. In the unit tests, all that runs this there, a stand-in for
+/// the JVM that did so left the other thread's `spawn` waiting for that pipe's end for good.
+#[cfg(target_os = "macos")]
+fn only_its_own_streams(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: both calls are plain system calls, which a forked child may make. A number without
+    // an open file is an error that changes nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            for fd in 3..libc::getdtablesize().min(10_240) {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +225,31 @@ mod tests {
         assert_eq!(r.wait(pid, Duration::from_millis(20)), None);
         c.kill().unwrap();
         assert_eq!(r.wait(pid, Duration::from_secs(10)), Some(128 + libc::SIGKILL));
+    }
+
+    /// A pipe that another thread is just opening.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(clippy::zombie_processes, reason = "the Reaper waits for it, not the Child")]
+    fn a_child_keeps_no_pipe_of_another_thread() {
+        use std::io::Read as _;
+        use std::os::fd::FromRawFd as _;
+        let mut ends = [0; 2];
+        // SAFETY: a valid out-pointer for two descriptors, which only the two files below own.
+        let (mut read, write) = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            (
+                std::fs::File::from_raw_fd(ends[0]),
+                std::fs::File::from_raw_fd(ends[1]),
+            )
+        };
+        let r = reaper();
+        let mut c = r.spawn(Command::new("sleep").arg("30")).unwrap();
+        drop(write);
+        let t = Instant::now();
+        assert_eq!(read.read(&mut [0]).unwrap(), 0);
+        assert!(t.elapsed() < Duration::from_secs(20), "the child held the pipe");
+        c.kill().unwrap();
     }
 
     /// Global mode collects every zombie. `waitid(P_ALL)` in the shared test process could

@@ -69,15 +69,16 @@ struct Fx {
 const FIXTURES: u16 = 30;
 
 /// Fixture `k`'s port base in a process with id `pid`: 200 ports (10 slots) each, all in
-/// 20000–31999, below Linux's ephemeral range (32768–60999). A fixture port in that range could
-/// already be some other test's `bind(:0)` or outgoing connection, and the pool would open
+/// 19200–25199 or 26700–32699: below Linux's ephemeral range (32768–60999), and around the ports of a
+/// Minecraft server or of Propel daemons on the same machine (25565 on). A fixture port in either could
+/// already be some other test's `bind(:0)` or outgoing connection, or a slot, and the pool would open
 /// without that slot. Two halves of [`FIXTURES`], picked by pid, for binaries side by side.
 fn port_base_of(pid: u32, k: u16) -> u16 {
     assert!(
         k < FIXTURES,
         "more than {FIXTURES} pool fixtures: give port_base_of more room"
     );
-    20_000 + (pid % 2) as u16 * 6_000 + k * 200
+    19_200 + (pid % 2) as u16 * 7_500 + k * 200
 }
 
 /// The next fixture's port base.
@@ -92,7 +93,8 @@ fn fixture_ports_stay_below_the_ephemeral_range_and_apart() {
         .flat_map(|pid| (0..FIXTURES).map(move |k| port_base_of(pid, k)))
         .collect();
     for b in &bases {
-        assert!((20_000..=32_000 - 200).contains(b), "{b}");
+        assert!((19_200..=32_768 - 200).contains(b), "{b}");
+        assert!(!(25_565 - 199..26_700).contains(b), "{b}");
     }
     bases.sort_unstable();
     assert!(bases.windows(2).all(|w| w[1] - w[0] >= 200), "{bases:?}");

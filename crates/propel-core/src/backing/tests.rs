@@ -515,7 +515,13 @@ fn the_decision_says_what_pages_nested_guests_get() {
         "{}",
         d.reason
     );
-    assert!(d.warnings.is_empty());
+    assert!(d.warnings.is_empty() && i.huge_blocks());
+    // Small ones do well enough under Hyper-V, and start faster.
+    i.env = HypervNested;
+    assert!(!i.huge_blocks());
+    let d = decide(BackingRequest::Auto, &i).unwrap();
+    assert!(d.reason.ends_with("with 4 KiB pages"), "{}", d.reason);
+    i.env = KvmNested;
     // Whatever restores run on, boots and wakes don't get better pages.
     i.pool = PoolMeasure::Free(5248);
     i.guest_pages = GuestPages::Small {

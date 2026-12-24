@@ -13,7 +13,7 @@
 //! **Faults.** A fault is served as the block around it — the source's
 //! [`PageSource::block_size`](crate::pagesource::PageSource::block_size), aligned in the memory
 //! file and clipped to its region: [`BLOCK`] (64 KiB, the granularity proven in [CF]) for a mapped
-//! hot file ([`HUGE`] where KVM is nested, for the sake of huge pages), a whole 2 MiB chunk for the
+//! hot file ([`HUGE`] where small pages are slow: `BackingInput::huge_blocks`), a whole 2 MiB chunk for the
 //! disk and remote tiers, which verify and decompress a chunk at a time anyway (served at 64 KiB, a
 //! wake decompressed each chunk ~10 times). Within a block, each run of all-zero [`BLOCK`]s is one
 //! `UFFDIO_ZEROPAGE` and each run of data one `UFFDIO_COPY`, unless the block becomes a huge page
@@ -35,9 +35,10 @@
 //! hundreds of thousands, so it outlasted its 30 s, and the snapshot taken anyway woke up too busy
 //! to answer. In memory registered with userfaultfd the kernel collapses neither a hole nor its
 //! shared zero page, hence the zeros as data: a touched all-zero chunk costs its 2 MiB, which the
-//! instance's reservation already holds. A chunk stays on 4 KiB pages when no huge page is free;
-//! after a few such in a row, or 250 ms lost to them, no more are tried, because the kernel first
-//! looks for memory to free or move, and the guest waits. 64 KiB blocks are never collapsed.
+//! instance's reservation already holds. A chunk for which the kernel has no huge page at that
+//! moment is handed over on 4 KiB pages and tried again while the guest runs
+//! (`crate::thp::Handover`), and so are all others once such attempts have kept the guest waiting
+//! for 250 ms. 64 KiB blocks are never collapsed.
 //!
 //! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a
 //! pipe wakes its `poll`), closing the uffd and the socket. A fatal error is recorded for the

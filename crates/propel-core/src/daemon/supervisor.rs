@@ -137,7 +137,7 @@ pub struct DaemonConfig {
     /// (without it, wakes cold-boot the volume).
     pub uffd: bool,
     /// A restore through userfaultfd gets its memory in whole 2 MiB blocks, for the guest to have huge
-    /// pages: where KVM is nested, small ones are slow. Elsewhere they cost less memory and time.
+    /// pages ([`BackingInput::huge_blocks`](crate::backing::BackingInput::huge_blocks)).
     pub huge_blocks: bool,
     /// The object store (`--remote-url`): push, pull, lazy remote restores, leases, remote GC.
     pub remote: Option<Arc<super::remote::Remote>>,

@@ -171,6 +171,15 @@ impl BackingInput {
             guest_pages: GuestPages::of(f, c.env),
         }
     }
+
+    /// Whether a restore through userfaultfd gets its memory in blocks of 2 MiB, each a huge page: where
+    /// KVM is nested and the kernel can make them. Not under Hyper-V: small pages do well there, and
+    /// whole blocks would only make every start 0.2 s longer (0.3 s without them).
+    pub fn huge_blocks(&self) -> bool {
+        self.uffd != UffdUse::Unavailable
+            && self.guest_pages == GuestPages::Huge
+            && self.env != EnvClass::HypervNested
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,9 +305,9 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             warnings,
         })
     };
-    let uffd_pages = match i.guest_pages {
-        GuestPages::Huge => "userfaultfd with 2 MiB pages as far as the host has them",
-        _ => "userfaultfd with 4 KiB pages",
+    let uffd_pages = match i.huge_blocks() {
+        true => "userfaultfd with 2 MiB pages as far as the host has them",
+        false => "userfaultfd with 4 KiB pages",
     };
     let uffd_note = match i.uffd {
         UffdUse::RootOnly => " (root-only here; the daemon runs as root)",

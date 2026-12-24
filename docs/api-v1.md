@@ -2040,8 +2040,8 @@ counters, refreshed while the instance runs.
 | `demand_faults` | page-fault events served |
 | `bytes_copied` | bytes served with `UFFDIO_COPY` |
 | `zero_blocks` | 64 KiB blocks served with `UFFDIO_ZEROPAGE`: all-zero in the snapshot, and in no chunk that was to become a huge page (one is copied whole) |
-| `huge_chunks` | optional: 2 MiB chunks of memory served as one huge page: a woken server's, and any instance's where KVM is nested |
-| `small_chunks` | optional: those that were to be and stayed on 4 KiB pages, because no huge page was free. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
+| `huge_chunks` | optional: 2 MiB chunks of memory that are one huge page: a woken server's, and any instance's where KVM is nested under something other than Hyper-V |
+| `small_chunks` | optional: those that were to be and are on 4 KiB pages so far, because no huge page was free; they are tried again while the guest runs, for 5 minutes. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
 | `eexist` | faults whose block was already (partly) present |
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |

@@ -15,7 +15,7 @@ use crate::instance::{
 };
 use crate::net::slots::Slot;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
-use crate::thp::BootMemory;
+use crate::thp::Pages;
 use crate::uffd::linux::UffdServer;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
@@ -52,7 +52,7 @@ pub struct Vm {
     slot: Slot,
     child: Option<Child>,
     /// What makes a booted guest's memory huge pages.
-    memory: Option<BootMemory>,
+    memory: Option<Pages>,
     uffd: Option<UffdServer>,
     /// A gVisor sandbox's host side (its netns, state, image dir).
     sandbox: Option<Sandbox>,
@@ -182,18 +182,20 @@ impl Vm {
                 .unwrap_or_else(|| boot_failure(m, p.dir, &[]))
         })?;
         let api = vm.api(API_TIMEOUT);
-        let put = |c: &config::Call| {
+        let put = |api: &FcApi, c: &config::Call| {
             api.put(c.path, &c.body)
                 .map_err(|e| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
         };
         let calls = cfg.calls();
         let (start, configure) = calls.split_last().expect("calls end with InstanceStart");
         let t = Instant::now();
-        configure.iter().try_for_each(put)?;
+        configure.iter().try_for_each(|c| put(&api, c))?;
         let configure = t.elapsed();
-        vm.memory = Some(BootMemory::start(p.id, vm.pid, u64::from(cfg.mem_mib) << 20));
+        let memory = u64::from(cfg.mem_mib) << 20;
+        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory));
+        let api = vm.api(API_TIMEOUT + crate::thp::hold_max(memory));
         let at = Instant::now();
-        put(start)?;
+        put(&api, start)?;
         let run = at.elapsed();
         Ok((
             vm,

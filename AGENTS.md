@@ -106,7 +106,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   2 MiB backing; there is no `uffd-2m`. On macOS itself (`hvf`) it is the only one: a restore maps the
   snapshot's file.
 - **Guest memory that is ordinary memory gets its 2 MiB pages one way** (`thp::Huge`: a cold boot, a
-  wake, `uffd-4k` on nested hosts), before the guest touches it: after that it is too late to matter.
+  wake, `uffd-4k` on nested hosts but Hyper-V's), before the guest touches it: afterwards costs more
+  than it saves.
 - **Every Firecracker (and foreground `runsc`) is forked on an `fc-spawner` thread:** PDEATHSIG
   fires when the forking *thread* exits. The pre-exec hook never allocates.
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation is one

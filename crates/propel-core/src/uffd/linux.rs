@@ -6,7 +6,7 @@ use super::{
     UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE, block_size, decode, parse_regions, percentiles, runs,
 };
 use crate::pagesource::PageSource;
-use crate::thp::Huge;
+use crate::thp::Handover;
 use crate::{PropelError, Result};
 use propel_proto::api::UffdStats;
 use std::io;
@@ -32,10 +32,18 @@ struct Counters {
     eexist: AtomicU64,
     eagain: AtomicU64,
     removes: AtomicU64,
-    /// 2 MiB blocks served as one huge page, and those that were to be one and stayed on small ones.
+    /// 2 MiB blocks that are one huge page, and those that were to be one and are on small ones so far.
     huge: AtomicU64,
     small: AtomicU64,
     samples: Mutex<Vec<u32>>,
+}
+
+impl Counters {
+    /// One of `small` is a huge page now.
+    fn became_huge(&self) {
+        self.huge.fetch_add(1, Ordering::Relaxed);
+        self.small.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What the serving thread shares with its owner.
@@ -455,7 +463,7 @@ struct Server<'a> {
     cause: &'a Mutex<Option<PropelError>>,
     buf: Vec<u8>,
     /// Serves whole 2 MiB blocks as huge pages; `None` where it can't.
-    huge: Option<Huge>,
+    huge: Option<Handover>,
 }
 
 impl<'a> Server<'a> {
@@ -517,7 +525,8 @@ impl<'a> Server<'a> {
         };
         let mut existed = false;
         // A whole 2 MiB block becomes one huge page before the guest sees it: all of it placed as
-        // data (zeros too), nobody woken, collapsed, then everyone woken.
+        // data (zeros too), nobody woken, collapsed, then everyone woken. One that can't be is tried again
+        // while the guest runs.
         let huge = whole && len == HUGE && dst.is_multiple_of(HUGE) && self.huge.is_some();
         let parts = match huge {
             true => vec![(0, n, false)],
@@ -543,19 +552,13 @@ impl<'a> Server<'a> {
             }
         }
         if huge && let Some(h) = &mut self.huge {
+            let done = h.collapse(dst);
             let c = self.counters;
-            let count = if h.collapse(dst) { &c.huge } else { &c.small };
+            let count = if done { &c.huge } else { &c.small };
             count.fetch_add(1, Ordering::Relaxed);
             let _ = self.uffd.range_op(UFFDIO_WAKE, dst, len);
-            if h.hopeless() {
-                crate::logln!(
-                    "uffd: too few free huge pages: {} chunks became one, {} didn't ({:.0} ms lost); the rest stay \
-                     on 4 KiB pages",
-                    c.huge.load(Ordering::Relaxed),
-                    c.small.load(Ordering::Relaxed),
-                    crate::boot::ms(h.lost())
-                );
-                self.huge = None;
+            if !done {
+                h.later(dst);
             }
         }
         if existed {
@@ -677,7 +680,7 @@ fn serve(
     listener: &UnixListener,
     stop: &OwnedFd,
     source: &dyn PageSource,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     handshake_timeout: Duration,
 ) -> std::result::Result<(), String> {
     let Some((stream, uffd_fd, regions)) = handshake(listener, stop, source.len(), handshake_timeout)? else {
@@ -694,7 +697,8 @@ fn serve(
         &shared.cause,
     );
     if srv.blocks.contains(&HUGE) {
-        match Huge::of(pid) {
+        let s = shared.clone();
+        match Handover::of("uffd", pid, move || s.counters.became_huge()) {
             Ok(h) => srv.huge = Some(h),
             Err(why) => crate::logln!("uffd: the guest stays on 4 KiB pages: {why}"),
         }
@@ -1091,7 +1095,7 @@ mod tests {
     /// and the threads that wait for one, all asleep until it is a huge page, run on.
     #[test]
     fn serves_whole_chunks_as_huge_pages() {
-        match Huge::of(std::process::id()) {
+        match crate::thp::Huge::of(std::process::id()) {
             Ok(_) => whole_chunks(0, true),
             Err(why) => crate::logln!("skipped: {why}"),
         }
@@ -1175,15 +1179,17 @@ mod tests {
     }
 
     fn become_huge(img: &[u8], src: &dyn PageSource) {
-        let me = match Huge::of(std::process::id()) {
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
+        let me = match Handover::of("test", std::process::id(), move || s.counters.became_huge()) {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
         let Some(vm) = FakeVm::at(0, img.len()) else {
             return;
         };
-        let (counters, cause) = (Counters::default(), Mutex::new(None));
-        let mut srv = vm.server(src, &counters, &cause);
+        let counters = &shared.counters;
+        let mut srv = vm.server(src, counters, &shared.cause);
         srv.huge = Some(me);
         let base = vm.base as u64;
         // Chunk 0 holds a page already: a fault served before.
@@ -1196,16 +1202,21 @@ mod tests {
         }
         assert!(vm.slice() == img, "guest memory matches the image");
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        // One that missed is made one a little later.
+        let t = Instant::now();
+        while n(&counters.small) > 0 && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             (n(&counters.huge), n(&counters.small)),
             (4, 0),
             "the tail is no whole chunk"
         );
         assert_eq!(crate::testkit::huge_bytes(base), 4 * HUGE);
+        assert!(vm.slice() == img, "and still does");
     }
 
-    /// Where a chunk can't become a huge page it is served all the same, and once that is given up the
-    /// ones after it as before: their zeros as the kernel's zero page.
+    /// A chunk that can't become a huge page is served all the same, as data, for it to be made one later.
     #[test]
     fn a_chunk_that_cant_become_a_huge_page_is_served_on_small_ones() {
         let (img, src) = chunked_image();
@@ -1214,25 +1225,24 @@ mod tests {
         };
         // A process that is gone by the time its memory should change.
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-        let gone = Huge::of(child.id());
+        let gone = Handover::of("test", child.id(), || panic!("nothing became one"));
         child.kill().unwrap();
         child.wait().unwrap();
-        let mut gone = match gone {
+        let gone = match gone {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
-        gone.missed = crate::thp::MAX_MISSES - 3;
         let (counters, cause) = (Counters::default(), Mutex::new(None));
         let mut srv = vm.server(&src, &counters, &cause);
         srv.huge = Some(gone);
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        for c in 0..5 {
+        for c in 0..4 {
             assert_eq!(srv.serve(vm.base as u64 + c * HUGE), Ok(Served::Yes), "chunk {c}");
-            assert_eq!(srv.huge.is_some(), c < 2, "the third miss is the last");
-            assert_eq!(n(&counters.bytes_zeroed), 0, "chunk {c}");
         }
+        assert_eq!(n(&counters.bytes_zeroed), 0);
+        assert_eq!(srv.serve(vm.base as u64 + 4 * HUGE), Ok(Served::Yes), "the tail");
         assert!(vm.slice() == &img[..], "guest memory matches the image");
-        assert_eq!((n(&counters.huge), n(&counters.small)), (0, 3));
+        assert_eq!((n(&counters.huge), n(&counters.small)), (0, 4));
     }
 
     /// A 2 MiB block with pages already present (here placed by hand, as another vCPU's fault

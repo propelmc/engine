@@ -252,7 +252,7 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     Ok(Plan {
         backend,
         uffd,
-        huge_blocks: uffd && input.guest_pages == backing::GuestPages::Huge,
+        huge_blocks: uffd && input.huge_blocks(),
         assets: crate::snapshots::installed_assets_for(ctx, backend)?,
         summary: summary(&facts),
         listen: listen_config(ctx, a, propel_core::daemon::listen::propel_gid())?,

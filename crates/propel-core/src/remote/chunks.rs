@@ -78,6 +78,9 @@ const HALVED_AFTER: Duration = Duration::from_millis(500);
 const FAR: u32 = 8;
 /// No longer wait than this is put down to distance: less than a request may take, so one that hangs counts.
 const FAR_MAX: Duration = Duration::from_millis(1500);
+/// Decompressors kept for the next loads: what a guest that runs asks for now and then needs. A wake's
+/// others, one per load at once, are made in no time next to a request, and their memory is given back.
+const SPARE: usize = 2;
 
 /// How hard a remote chunk is tried (spec §3.1 defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +241,7 @@ pub struct RemoteChunks {
     telemetry: Telemetry,
     pace: Pace,
     spill: Option<Spill>,
-    /// Decompressors no thread uses just now.
+    /// Decompressors no thread uses just now, [`SPARE`] at most.
     zstd: Mutex<Vec<Decompressor<'static>>>,
     cache: Mutex<PageCache>,
 }
@@ -307,7 +310,10 @@ impl RemoteChunks {
             .map_err(PropelError::internal)?;
         let why = match zstd.decompress_to_buffer(&frame, out) {
             Ok(n) if n == out.len() => {
-                decoders().push(zstd);
+                let mut spare = decoders();
+                if spare.len() < SPARE {
+                    spare.push(zstd);
+                }
                 return Ok(true);
             }
             Ok(n) => format!("decompressed to {n} bytes, expected {}", out.len()),

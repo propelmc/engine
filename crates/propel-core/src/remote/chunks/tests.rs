@@ -352,6 +352,15 @@ fn a_far_store_keeps_its_helpers() {
 }
 
 #[test]
+fn a_wakes_decompressors_go_with_it() {
+    let (m, src, _) = pages(8 * HELPERS as u64);
+    m.set_delay(MS(5));
+    wake(&src, 4);
+    let spare = src.zstd.lock().unwrap().len();
+    assert!((1..=SPARE).contains(&spare), "{spare}");
+}
+
+#[test]
 fn a_load_ahead_counts_once_the_guest_waits_for_it() {
     let (m, src) = remote(quick());
     m.set_delay(STALL + MS(50));

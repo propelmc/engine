@@ -1,19 +1,24 @@
 //! What a waking guest's memory is loaded with before the guest asks for it: the pages it asked for on
-//! its last wake ([`First`]), in that order, by helping threads beside the one that answers its faults (as
-//! many as the source wants: [`PageSource::helpers`](crate::pagesource::PageSource::helpers)). A guest that
-//! never woke before has no such list: there each fault brings the [`NEXT`] pages after it too, until the
-//! guest answers. That saves half of its waits, and three in four of those pages are asked for.
+//! its last wake ([`First`]), in that order, by helping threads beside the one that reads its faults (as
+//! many at once as the source wants: [`PageSource::helpers`](crate::pagesource::PageSource::helpers)). A
+//! guest that never woke before has no such list: there each fault brings the [`NEXT`] pages after it too,
+//! until the guest answers. That saves half of its waits, and three in four of those pages are asked for.
 //!
 //! **Faults come first.** A guest asks for several pages at once, and one thread that answers in turn
 //! has them wait for each other: 28 ms on a wake from an object store, where a page took 7. So whichever
-//! helper is free takes a fault before any page nobody asked for, and those that no helper is free for are
-//! the thread's own: none waits for pages that are only loaded ahead.
+//! helper is free takes a fault before any page nobody asked for, and one helper takes nothing but faults:
+//! it is free for one while all others load. Those that no helper is free for are left to the thread that
+//! reads them. As it reads no others meanwhile, it is the last to be asked: only once two of the guest's
+//! faults are being answered can a third have to wait, and only ever for one of those, never for pages that
+//! are loaded ahead.
 
 use crate::first::First;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+/// How long a thread with nothing to load keeps the memory it loaded into (2 MiB).
+pub const IDLE: Duration = Duration::from_secs(1);
 /// The pages after one asked for that come with it, for a guest nothing is known about.
 const NEXT: u64 = 2;
 
@@ -69,9 +74,10 @@ impl Ahead {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What to do next; waits for something. `buf` is what the helper reads into: once the guest answers,
-    /// one that waits keeps none. `None`: it was stopped.
-    pub fn take(&self, buf: &mut Vec<u8>) -> Option<Next> {
+    /// What to do next; waits for something. `loads`: whether this helper is to load pages nobody asked
+    /// for, looked at before each. `buf` is what it reads into: one that waits for [`IDLE`] keeps none.
+    /// `None`: it was stopped.
+    pub fn take(&self, buf: &mut Vec<u8>, loads: impl Fn() -> bool) -> Option<Next> {
         let mut s = self.state();
         loop {
             if s.stopped {
@@ -80,14 +86,20 @@ impl Ahead {
             if let Some((addr, since)) = s.faults.pop_front() {
                 return Some(Next::Fault(addr, since));
             }
-            if let Some(p) = s.pages.pop_front() {
-                return Some(Next::Load(p));
-            }
-            if s.settled {
-                *buf = Vec::new();
+            if !s.pages.is_empty() && loads() {
+                return s.pages.pop_front().map(Next::Load);
             }
             s.free += 1;
-            s = self.more.wait(s).unwrap_or_else(PoisonError::into_inner);
+            s = if buf.capacity() == 0 {
+                self.more.wait(s).unwrap_or_else(PoisonError::into_inner)
+            } else {
+                let waited = self.more.wait_timeout(s, IDLE);
+                let (s, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+                if waited.timed_out() {
+                    *buf = Vec::new();
+                }
+                s
+            };
             s.free -= 1;
         }
     }
@@ -132,7 +144,7 @@ impl Ahead {
     }
 
     /// No page is loaded any more, not even one a thread took already.
-    fn stop(&self) {
+    pub fn stop(&self) {
         self.state().stopped = true;
         self.more.notify_all();
     }
@@ -154,28 +166,21 @@ impl Ahead {
     }
 }
 
-/// Stops it when dropped, so in a panic too: the threads that wait for something to do would never end.
-#[derive(Debug)]
-pub struct StopOnDrop<'a>(pub &'a Ahead);
-
-impl Drop for StopOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PAGE: u64 = 2 << 20;
 
+    /// What a helper that loads ahead is given next.
+    fn take(a: &Ahead) -> Option<Next> {
+        a.take(&mut Vec::new(), || true)
+    }
+
     /// What is there to be done now.
     fn all(a: &Ahead) -> Vec<Next> {
         let n = |s: MutexGuard<'_, State>| s.faults.len() + s.pages.len();
-        (0..n(a.state()))
-            .filter_map(|_| a.take(&mut Vec::new()))
-            .collect()
+        (0..n(a.state())).filter_map(|_| take(a)).collect()
     }
 
     fn wait_for(a: &Ahead, cond: impl Fn(&State) -> bool) {
@@ -189,7 +194,7 @@ mod tests {
         let a = Ahead::new(First::unknown(PAGE).next(vec![19, 1, 1006, 17, 4]));
         a.asked(300);
         assert_eq!(a.learned(), None, "it hasn't answered");
-        assert_eq!(a.take(&mut Vec::new()), Some(Next::Load(19)));
+        assert_eq!(take(&a), Some(Next::Load(19)));
         a.given(19);
         a.given(300);
         a.settle();
@@ -209,7 +214,7 @@ mod tests {
         assert_eq!(all(&a), [Next::Load(16), Next::Load(17)]);
         a.given(15);
         std::thread::scope(|s| {
-            let waits = s.spawn(|| [a.take(&mut Vec::new()), a.take(&mut Vec::new())]);
+            let waits = s.spawn(|| [take(&a), take(&a)]);
             wait_for(&a, |s| s.free == 1);
             a.asked(40);
             let next = [41, 42].map(|p| Some(Next::Load(p)));
@@ -233,7 +238,7 @@ mod tests {
             "no helper at all"
         );
         std::thread::scope(|s| {
-            let helper = s.spawn(|| a.take(&mut Vec::new()));
+            let helper = s.spawn(|| take(&a));
             wait_for(&a, |s| s.free == 1);
             a.state().pages.push_back(3);
             a.fault(7, t);
@@ -245,17 +250,45 @@ mod tests {
     }
 
     #[test]
-    fn once_the_guest_answers_a_helper_that_waits_keeps_no_buffer() {
+    fn a_helper_that_is_to_load_nothing_ahead_still_takes_faults() {
+        let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]));
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            let faults_only = s.spawn(|| a.take(&mut Vec::new(), || false));
+            wait_for(&a, |s| s.free == 1);
+            assert_eq!(take(&a), Some(Next::Load(2)), "that is for the others");
+            a.fault(9, t);
+            assert_eq!(a.left_over(), None, "it is free for it");
+            assert_eq!(faults_only.join().unwrap(), Some(Next::Fault(9, t)));
+        });
+        // Asked before each: one that loaded so far may be one too many by now.
+        let wanted = std::cell::Cell::new(true);
+        let next = || a.take(&mut Vec::new(), || wanted.replace(false));
+        assert_eq!(next(), Some(Next::Load(3)));
+        a.state().pages.push_back(4);
+        a.fault(9, t);
+        assert_eq!(next(), Some(Next::Fault(9, t)));
+    }
+
+    #[test]
+    fn a_helper_gives_its_buffer_back_once_it_has_waited_a_while() {
         let a = Ahead::new(First::unknown(PAGE));
-        a.settle();
+        let t = Instant::now();
         std::thread::scope(|s| {
             let helper = s.spawn(|| {
                 let mut buf = vec![1u8; 9];
-                (a.take(&mut buf), buf.capacity())
+                let first = a.take(&mut buf, || true);
+                let kept = buf.capacity();
+                (first, kept, a.take(&mut buf, || true), buf.capacity())
             });
             wait_for(&a, |s| s.free == 1);
-            drop(StopOnDrop(&a));
-            assert_eq!(helper.join().unwrap(), (None, 0));
+            a.fault(5, t);
+            // Between one page and the next it is kept.
+            while t.elapsed() < IDLE + Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            a.stop();
+            assert_eq!(helper.join().unwrap(), (Some(Next::Fault(5, t)), 9, None, 0));
         });
     }
 
@@ -263,9 +296,9 @@ mod tests {
     fn a_stop_ends_it_at_once() {
         let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]));
         assert!(!a.stopped());
-        drop(StopOnDrop(&a));
+        a.stop();
         assert!(a.stopped());
-        assert_eq!(a.take(&mut Vec::new()), None);
+        assert_eq!(take(&a), None);
         a.settle();
         assert_eq!(a.learned(), None, "nothing was learned");
     }

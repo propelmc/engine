@@ -303,6 +303,18 @@ pub struct ObjectInfo {
 pub trait RangeGet: Send + Sync + std::fmt::Debug {
     /// `len` bytes of `key` from `off` (exactly: a shorter body is a transport error).
     fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError>;
+
+    /// The same, and how long the answer took to begin: as long as all of it, for one that can't tell.
+    fn get_range_timed(
+        &self,
+        key: &str,
+        off: u64,
+        len: u64,
+    ) -> std::result::Result<(Vec<u8>, std::time::Duration), StoreError> {
+        let began = std::time::Instant::now();
+        let b = self.get_range(key, off, len)?;
+        Ok((b, began.elapsed()))
+    }
 }
 
 /// The object store operations push, pull, leases and GC use. Keys are full keys in the

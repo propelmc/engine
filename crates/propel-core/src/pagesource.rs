@@ -5,8 +5,9 @@
 //!   fault is one `UFFDIO_COPY` straight out of the mapping.
 //! - [`ChunkSource`]: the disk tier (`propel.chunks/v1`: per-2 MiB zstd-1 frames, zero pages
 //!   omitted, per-chunk sha256) read in place. It is the v0.2 `LocalCompressedChunks` seam, and
-//!   `RemoteChunks` (object storage, Range GETs over the same format) plugs in next to it: the handler
-//!   only asks it how many threads may load at once ([`PageSource::helpers`]).
+//!   `RemoteChunks` (object storage, Range GETs over the same format) plugs in next to it. A block of it is
+//!   a request or several, so it says how many threads may load at once ([`PageSource::helpers`]), and asks
+//!   before each request whether the block is still wanted ([`PageSource::read_while`]).
 
 use crate::chunks::{ChunkIndex, FrameDecoder};
 use crate::fsx::ReadAt;
@@ -14,7 +15,7 @@ use crate::{PropelError, Result};
 use propel_proto::api::ChunkStats;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Which chunked tier a source pages from (`uffd.disk` or `uffd.remote`).
@@ -35,6 +36,16 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
 
     /// Fills `dst` with the bytes at `off..off + dst.len()`, which must lie within [`Self::len`].
     fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()>;
+
+    /// [`Self::read_at`] for as long as the block is wanted: a source that may take several requests for it
+    /// asks `wanted` before each. `false`: it wasn't any more, and `dst` is as it may be. `ahead`: the guest
+    /// doesn't wait for the block yet ([`Self::awaited`]).
+    fn read_while(&self, off: u64, dst: &mut [u8], _ahead: bool, _wanted: &dyn Fn() -> bool) -> Result<bool> {
+        self.read_at(off, dst).map(|()| true)
+    }
+
+    /// The guest waits for the block at `off` from now on, which is being read ahead.
+    fn awaited(&self, _off: u64) {}
 
     /// The bytes at `off..off + len` without a copy, when the source lives in memory.
     fn mapped(&self, _off: u64, _len: usize) -> Option<&[u8]> {
@@ -57,14 +68,16 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         true
     }
 
-    /// How many threads may help the one that answers the guest's faults just now
-    /// ([`crate::uffd::ahead`]). Each asks before each block, and those that are too many leave for good.
+    /// How many threads may load blocks ahead of the guest just now ([`crate::uffd::ahead`]). Each asks
+    /// before each block; it never becomes more.
     ///
     /// Unless the source knows better, as many as are of use where loading is work for a CPU: three are as
     /// fast as seven, as each huge page is made with Firecracker's address space to itself.
     fn helpers(&self) -> usize {
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        cpus.saturating_sub(1).min(3)
+        // Asked for before each block, and to count them is a system call and more.
+        static CPUS: OnceLock<usize> = OnceLock::new();
+        let count = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        CPUS.get_or_init(count).saturating_sub(1).min(3)
     }
 
     /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first
@@ -226,14 +239,14 @@ pub(crate) fn check_range(src: &dyn PageSource, off: u64, len: usize) -> Result<
 
 /// Fills `dst` with the bytes at `off` of an image in the chunks of `index`. `load` fills a buffer with a
 /// page, all of it: straight where it is wanted, or for a part of one through `cache`, which isn't
-/// locked meanwhile.
+/// locked meanwhile. `false`: it gave a page up, and so does this.
 pub(crate) fn read_chunked(
     index: &ChunkIndex,
     cache: &Mutex<PageCache>,
     mut off: u64,
     mut dst: &mut [u8],
-    load: impl Fn(u64, &mut [u8]) -> Result<()>,
-) -> Result<()> {
+    load: impl Fn(u64, &mut [u8]) -> Result<bool>,
+) -> Result<bool> {
     let cached = || cache.lock().unwrap_or_else(PoisonError::into_inner);
     while !dst.is_empty() {
         let idx = off / index.page_bytes;
@@ -242,17 +255,21 @@ pub(crate) fn read_chunked(
         let n = (len - at).min(dst.len());
         let (now, rest) = dst.split_at_mut(n);
         if n == len {
-            load(idx, now)?;
+            if !load(idx, now)? {
+                return Ok(false);
+            }
         } else if !cached().read(idx, at, now) {
             let mut page = vec![0; len];
-            load(idx, &mut page)?;
+            if !load(idx, &mut page)? {
+                return Ok(false);
+            }
             now.copy_from_slice(&page[at..at + n]);
             cached().put(idx, page);
         }
         off += n as u64;
         dst = rest;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A whole file mapped read-only (`MAP_SHARED`: the hot file's own pages, never a copy).
@@ -467,7 +484,10 @@ impl<S: ReadAt> PageSource for ChunkSource<S> {
 
     fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
         check_range(self, off, dst.len())?;
-        read_chunked(&self.index, &self.cache, off, dst, |idx, out| self.load(idx, out))
+        read_chunked(&self.index, &self.cache, off, dst, |idx, out| {
+            self.load(idx, out).map(|()| true)
+        })
+        .map(drop)
     }
 
     fn block_size(&self) -> u64 {
@@ -725,7 +745,7 @@ mod tests {
         let v = image();
         let index = crate::chunks::write_chunks(&v[..], 4096, &mut Vec::new()).unwrap();
         let cache = Mutex::new(PageCache::new(2));
-        let read = |ok: bool| {
+        let read = |ok: Option<bool>| {
             let mut b = [0u8; 4];
             read_chunked(&index, &cache, 8, &mut b, |idx, out| {
                 assert!(
@@ -733,12 +753,15 @@ mod tests {
                     "nobody waits for a load to read another page"
                 );
                 out.copy_from_slice(&v[idx as usize * 4096..][..out.len()]);
-                ok.then_some(()).ok_or(PropelError::Internal("on purpose".into()))
+                ok.ok_or(PropelError::Internal("on purpose".into()))
             })
-            .map(|()| b)
+            .map(|read| read.then_some(b))
         };
-        assert!(read(false).is_err() && cache.lock().unwrap().is_empty());
-        assert_eq!(read(true).unwrap(), v[8..12]);
-        assert_eq!(read(false).unwrap(), v[8..12], "it is there");
+        assert!(read(None).is_err() && cache.lock().unwrap().is_empty());
+        assert_eq!(read(Some(false)).unwrap(), None, "given up");
+        assert!(cache.lock().unwrap().is_empty());
+        let there = Some(v[8..12].try_into().unwrap());
+        assert_eq!(read(Some(true)).unwrap(), there);
+        assert_eq!(read(None).unwrap(), there, "it is there");
     }
 }

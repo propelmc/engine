@@ -188,24 +188,153 @@ fn loads_under_the_stall_threshold_never_spend_the_budget() {
     assert_eq!(st.stalls_over_100ms, 0);
 }
 
+const MS: fn(u64) -> Duration = Duration::from_millis;
+
+/// Loads under way, each with since when the guest waits for it, if it does.
+fn paced(quickest: Option<Duration>, loads: &[Option<Instant>]) -> Paced {
+    let load = |&awaited| UnderWay {
+        id: 0,
+        chunk: 0,
+        awaited,
+    };
+    Paced {
+        quickest,
+        under_way: loads.iter().map(load).collect(),
+        ..Paced::default()
+    }
+}
+
 #[test]
-fn loads_that_stall_together_count_once() {
-    let ms = Duration::from_millis;
+fn waits_that_stall_together_count_once() {
     let t = Instant::now();
-    let mut c = Counted::default();
-    assert_eq!(c.count(t), ms(0), "no loads");
+    let mut p = paced(Some(MS(5)), &[]);
+    let mut spent = |loads: &[Option<Instant>], at| {
+        p.under_way = paced(None, loads).under_way;
+        p.count(t + MS(at));
+        assert_eq!(p.crowded, MS(0));
+        p.spent
+    };
+    assert_eq!(spent(&[], 0), MS(0), "no loads");
     // Two that overlap: the first stalls from 100 ms on, the second from 150 ms on.
-    c.loads = vec![t, t + ms(50)];
-    assert_eq!(c.count(t + ms(90)), ms(0));
-    assert_eq!(c.count(t + ms(300)), ms(200));
-    assert_eq!(c.count(t + ms(300)), ms(200), "no time passed");
+    let both = [Some(t), Some(t + MS(50))];
+    assert_eq!(spent(&both, 90), MS(0));
+    assert_eq!(spent(&both, 300), MS(200));
+    assert_eq!(spent(&both, 300), MS(200), "no time passed");
     // The first ends: the second is stalling already.
-    c.loads.remove(0);
-    assert_eq!(c.count(t + ms(400)), ms(300));
+    assert_eq!(spent(&both[1..], 400), MS(300));
     // One that begins now has its own `STALL` first.
-    c.loads = vec![t + ms(400)];
-    assert_eq!(c.count(t + ms(450)), ms(300));
-    assert_eq!(c.count(t + ms(520)), ms(320));
+    assert_eq!(spent(&[Some(t + MS(400))], 450), MS(300));
+    assert_eq!(spent(&[Some(t + MS(400))], 520), MS(320));
+}
+
+#[test]
+fn a_stall_is_the_links_beside_loads_ahead_and_the_stores_otherwise() {
+    let t = Instant::now();
+    let after = |p: &mut Paced, at| {
+        p.count(t + MS(at));
+        (p.crowded, p.spent)
+    };
+    // A near store, whose loads are slow as there are so many.
+    let mut p = paced(Some(MS(5)), &[Some(t), None]);
+    assert_eq!(after(&mut p, 300), (MS(200), MS(0)));
+    // It has the link to itself, and is as slow.
+    p.under_way.pop();
+    assert_eq!(after(&mut p, 400), (MS(200), MS(100)));
+    // A far one, whose loads take that long anyway: up to three times.
+    let mut p = paced(Some(MS(120)), &[Some(t), None]);
+    assert_eq!(after(&mut p, 360), (MS(0), MS(260)));
+    assert_eq!(after(&mut p, 460), (MS(100), MS(260)));
+    // One that never answered isn't known to be crowded.
+    let mut p = paced(None, &[Some(t), None]);
+    assert_eq!(after(&mut p, 1100), (MS(0), MS(1000)));
+    // Loads that nobody waits for.
+    let mut p = paced(Some(MS(5)), &[None, None]);
+    assert_eq!(after(&mut p, 60_000), (MS(0), MS(0)));
+}
+
+#[test]
+fn half_the_helpers_stop_for_each_half_second_on_a_full_link() {
+    let (_m, src) = remote(quick());
+    let after = |ms| {
+        src.pace.now().crowded = MS(ms);
+        src.helpers()
+    };
+    assert_eq!([0, 499, 500, 1000, 1500, 2000].map(after), [16, 16, 8, 4, 2, 1]);
+    assert_eq!([2500, 10_000, 1 << 40].map(after), [0, 0, 0]);
+}
+
+/// Loads as the handler does, each chunk once: `HELPERS` threads ahead, and the guest `own` chunks.
+fn wake(src: &RemoteChunks, own: u64) {
+    let pages = src.index.pages.len() as u64;
+    let next = std::sync::atomic::AtomicU64::new(own);
+    std::thread::scope(|s| {
+        for k in 0..HELPERS {
+            let next = &next;
+            s.spawn(move || {
+                let mut page = vec![0; PAGE as usize];
+                while k < src.helpers() {
+                    let p = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if p >= pages || !src.read_while(p * PAGE, &mut page, true, &|| true).unwrap() {
+                        return;
+                    }
+                }
+            });
+        }
+        for p in 0..own {
+            src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+        }
+    });
+}
+
+/// 120 ms away, which is no full link: a guest that waits 20 ms longer than `STALL` for each of its own
+/// chunks keeps all helpers.
+#[test]
+fn a_far_store_keeps_its_helpers() {
+    let (m, src, _) = pages(8 + 8 * HELPERS as u64);
+    m.set_delay(MS(120));
+    wake(&src, 8);
+    assert_eq!(src.helpers(), HELPERS);
+    let crowded = src.pace.now().crowded;
+    assert!(crowded < MS(100), "{crowded:?}: 8 waits of 20 ms each and more");
+    assert!(src.pace.spent() >= MS(8 * 20));
+}
+
+#[test]
+fn a_load_ahead_counts_once_the_guest_waits_for_it() {
+    let (m, src) = remote(quick());
+    m.set_delay(STALL + MS(50));
+    let mut page = vec![0; PAGE as usize];
+    assert!(src.read_while(0, &mut page, true, &|| true).unwrap());
+    assert_eq!(src.pace.spent(), MS(0), "nobody waited for it");
+    assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 1);
+
+    let since = || src.pace.now().under_way[0].awaited;
+    let load = src.pace.begin(3, true);
+    src.awaited(2 * PAGE);
+    assert_eq!(since(), None, "another chunk");
+    src.awaited(3 * PAGE);
+    let first = since();
+    assert!(first.is_some());
+    src.awaited(3 * PAGE);
+    assert_eq!(since(), first, "a second fault there began to wait later");
+    drop(load);
+    assert!(src.pace.now().under_way.is_empty());
+}
+
+#[test]
+fn a_chunk_that_isnt_wanted_any_more_costs_no_further_request() {
+    let (m, src) = remote(quick());
+    m.set_outage(true);
+    let requests = |wanted_for: usize| {
+        m.clear_log();
+        let asked = std::cell::Cell::new(0);
+        let wanted = || asked.replace(asked.get() + 1) < wanted_for;
+        let read = src.read_while(0, &mut [0; 4], true, &wanted);
+        (read.ok(), m.log().len())
+    };
+    assert_eq!(requests(0), (Some(false), 0));
+    assert_eq!(requests(2), (Some(false), 2));
+    assert_eq!(requests(9), (None, 3), "it failed");
 }
 
 #[test]
@@ -228,20 +357,9 @@ fn a_store_that_is_slow_for_many_loads_at_once_spends_the_budget_once() {
         }
     });
     assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 16);
-    assert!(src.stalls.spent() >= Duration::from_millis(400));
-    assert!(src.stalls.counted().loads.is_empty());
+    assert!(src.pace.spent() >= MS(400));
+    assert!(src.pace.now().under_way.is_empty());
     src.read_at(20 * PAGE, &mut [0; 4]).unwrap();
-}
-
-#[test]
-fn half_the_helpers_stop_for_each_half_second_of_stalls() {
-    let (_m, src) = remote(quick());
-    let after = |ms| {
-        src.stalls.counted().spent = Duration::from_millis(ms);
-        src.helpers()
-    };
-    assert_eq!([0, 499, 500, 1000, 1500, 2000].map(after), [16, 16, 8, 4, 2, 1]);
-    assert_eq!([2500, 10_000, 1 << 40].map(after), [0, 0, 0]);
 }
 
 #[test]
@@ -387,9 +505,13 @@ fn with_retries_retries_only_what_may_succeed() {
     assert_eq!(n, 1);
 }
 
-/// 40 distinct data pages: more than the LRU's [`CHUNK_CACHE_PAGES`].
+/// More distinct data pages than the LRU's [`CHUNK_CACHE_PAGES`].
 fn many_pages() -> (Arc<MemStore>, RemoteChunks, Vec<u8>) {
-    let pages = CHUNK_CACHE_PAGES as u64 + 24;
+    pages(CHUNK_CACHE_PAGES as u64 + 24)
+}
+
+/// `pages` distinct data pages.
+fn pages(pages: u64) -> (Arc<MemStore>, RemoteChunks, Vec<u8>) {
     let mut img = vec![0u8; (pages * PAGE) as usize];
     for (i, b) in img.iter_mut().enumerate() {
         *b = ((i as u64 / PAGE) as u8).wrapping_mul(7) | 1;

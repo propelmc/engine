@@ -8,22 +8,33 @@
 //! **Bounded retries** ([`FetchPolicy`]): a chunk gets at most `attempts` requests; a frame
 //! that fails its sha256 is retried once from the origin, then fails for good; transport errors
 //! back off exponentially (`backoff_min` → `backoff_max`). Past any limit the read fails with
-//! `remote_fetch_failed` naming the chunk. If the guest asked for it, the UFFD handler stops: the
-//! supervisor kills the VM (`crashed`, or `stopped` for a volume, whose next wake cold-boots). A chunk
-//! that was only loaded ahead is left for when the guest asks.
+//! `remote_fetch_failed` naming the chunk. If the guest waits for it, be it since its load began or since
+//! some time later, the UFFD handler stops: the supervisor kills the VM (`crashed`, or `stopped` for a
+//! volume, whose next wake cold-boots). A chunk that was loaded ahead and that nobody waits for is left for
+//! when the guest asks, and then gets its requests anew. Before each request the handler is asked whether
+//! the chunk is still wanted ([`PageSource::read_while`]): one that is loaded ahead isn't once fewer
+//! helpers are, and none is once the VM ends. So that waits for the requests under way, 2 s at most.
 //!
-//! **The stall budget** (`stall_budget`) is how long a degraded store may keep an instance waiting in
-//! all. A load stalls from [`STALL`] (100 ms) after its start on, its retries and backoffs included, and
-//! what counts is the time during which at least one load is stalling ([`Stalls`]): ten that hang
-//! together for a second are one second. A healthy store's loads (a few ms each) never spend any,
-//! however many a wake needs. Loads ahead count like the others, as the guest may be waiting for them;
-//! that they don't use the budget up is the next paragraph's.
+//! **What counts is the guest's wait** ([`Pace`]): it stalls from [`STALL`] (100 ms) after it began to wait
+//! for a chunk on, until that is there, retries and backoffs included. Of loads that stall together only the
+//! time counts, once: ten that hang for a second are one second. Chunks loaded ahead that it doesn't wait for
+//! never count, however long they take. Its stalls are put down to one of two causes, never to both:
 //!
-//! **Loading ahead** ([`PageSource::helpers`]): a load is a wait for the network, so [`HELPERS`] threads
-//! do it at once. Where that is more than the link carries (a slow one, or many servers waking at the
-//! same time) each load takes that much longer, stalls, and would end a server that is served well one
-//! chunk at a time. So for each [`HALVED_AFTER`] of stalls only half as many go on, down to none: the
-//! guest's own faults then have the link, and most of the budget, for themselves.
+//! - **Too much at once.** A load is a wait for the network, so [`HELPERS`] threads load ahead
+//!   ([`PageSource::helpers`]). Where that is more than the link carries (a slow one, or many servers waking
+//!   at the same time) each load takes that much longer, those the guest waits for too, and it would end a
+//!   server that is served well one chunk at a time. So for each [`HALVED_AFTER`] that it stalls while
+//!   others are loaded ahead only half as many go on, down to none. A store that is far away, or takes its
+//!   time to begin an answer, is no full link, and fewer helpers would only make it slower: there a wait
+//!   counts as too long for this from three times the store's quickest answer on. That is the time until a
+//!   GET's answer begins, which no link is too slow for. (Not a HEAD's: some stores answer that from an index,
+//!   far sooner than they begin to read an object.)
+//! - **A degraded store**, which is all other stalls. They are taken from the instance's stall budget
+//!   (`stall_budget`, 10 s in all). A healthy store's loads (a few ms each) never spend any, however many a
+//!   wake needs.
+//!
+//! So a guest is kept waiting for 10 s by its store, and for up to 2.5 s more, and the end of the requests
+//! under way, until it has the link to itself.
 //!
 //! **One fetch per chunk:** the UFFD handler serves a whole chunk per fault
 //! ([`PageSource::block_size`] is `page_bytes`) and places each once, so each chunk is normally fetched,
@@ -35,8 +46,9 @@
 //! left behind by a crash.
 //!
 //! **Concurrency:** reads of different chunks share nothing but the store's keep-alive pool: no lock is
-//! held during a request, a file access or a decompression. A fault is served by a thread of its own and
-//! takes a kept connection or opens one, so it never waits behind chunks that are loaded ahead.
+//! held during a request, a file access or a decompression. A fault takes a kept connection or opens one,
+//! and one helper loads nothing else ([`crate::uffd::ahead`]), so it never waits behind chunks that are
+//! loaded ahead, except for its own.
 
 use super::{ObjectStore, RangeGet, StoreError};
 use crate::chunks::{ChunkEntry, ChunkIndex};
@@ -53,7 +65,7 @@ use zstd::bulk::Decompressor;
 
 /// Threads that load chunks ahead of the guest's faults.
 pub const HELPERS: usize = 16;
-/// Half of them stop each time the loads have stalled for this long.
+/// Half of them stop each time the guest has stalled for this long beside what they load.
 const HALVED_AFTER: Duration = Duration::from_millis(500);
 
 /// How hard a remote chunk is tried (spec §3.1 defaults).
@@ -68,8 +80,8 @@ pub struct FetchPolicy {
     /// The first retry's backoff, doubled per retry up to `backoff_max`.
     pub backoff_min: Duration,
     pub backoff_max: Duration,
-    /// The instance's stalls in all: the time during which a chunk load was past [`STALL`], retries and
-    /// backoffs included.
+    /// The instance's stalls in all: the time during which its guest had waited for a chunk for longer than
+    /// [`STALL`], retries and backoffs included.
     pub stall_budget: Duration,
 }
 
@@ -95,62 +107,111 @@ impl FetchPolicy {
     }
 }
 
-/// How long the loads of an instance have stalled: the time during which at least one of them was.
+/// How an instance's loads go: what its guest waits for, how long that stalled and why (see the module
+/// doc), and so how many threads may load ahead.
 #[derive(Debug, Default)]
-struct Stalls(Mutex<Counted>);
+struct Pace(Mutex<Paced>);
 
 #[derive(Debug, Default)]
-struct Counted {
-    /// When each load under way began, the oldest first.
-    loads: Vec<Instant>,
+struct Paced {
+    under_way: Vec<UnderWay>,
+    /// How many have begun.
+    begun: u64,
+    /// The least time an answer took to begin.
+    quickest: Option<Duration>,
+    /// The stalls for want of a link to itself, which is what the helpers are halved by, and all others,
+    /// which are what the budget is for.
+    crowded: Duration,
     spent: Duration,
-    /// `spent` is the count up to here.
+    /// Both are counted up to here.
     until: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct UnderWay {
+    /// Which it is, of all that have begun.
+    id: u64,
+    chunk: u64,
+    /// Since when the guest waits for it, if it does.
+    awaited: Option<Instant>,
 }
 
 /// A load under way, until it is dropped.
 struct Load<'a> {
-    stalls: &'a Stalls,
-    since: Instant,
+    pace: &'a Pace,
+    id: u64,
 }
 
-impl Stalls {
-    fn counted(&self) -> MutexGuard<'_, Counted> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+impl Pace {
+    /// Counted up to now, as whatever is about to change (who waits, what is under way) decides how the
+    /// time from here on counts.
+    fn now(&self) -> MutexGuard<'_, Paced> {
+        let mut p = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        p.count(Instant::now());
+        p
     }
 
-    fn load(&self) -> Load<'_> {
-        let mut c = self.counted();
-        let since = Instant::now();
-        c.loads.push(since);
-        Load { stalls: self, since }
+    /// `ahead`: the guest doesn't wait for `chunk`.
+    fn begin(&self, chunk: u64, ahead: bool) -> Load<'_> {
+        let mut p = self.now();
+        let id = p.begun;
+        p.begun += 1;
+        let awaited = p.until.filter(|_| !ahead);
+        p.under_way.push(UnderWay { id, chunk, awaited });
+        Load { pace: self, id }
     }
 
-    fn spent(&self) -> Duration {
-        self.counted().count(Instant::now())
-    }
-}
-
-impl Counted {
-    /// Counts up to `now`. As every load's end counts too, those under way are all that can have stalled
-    /// since the last time, and the oldest of them for the longest.
-    fn count(&mut self, now: Instant) -> Duration {
-        if let Some(&oldest) = self.loads.first() {
-            let from = self.until.map_or(oldest + STALL, |u| u.max(oldest + STALL));
-            self.spent += now.saturating_duration_since(from);
+    /// The guest waits for `chunk` from now on. One that isn't under way just begins or just ended.
+    fn awaited(&self, chunk: u64) {
+        let mut p = self.now();
+        let now = p.until;
+        for l in p.under_way.iter_mut().filter(|l| l.chunk == chunk) {
+            l.awaited = l.awaited.or(now);
         }
-        self.until = Some(now);
-        self.spent
+    }
+
+    /// An answer took `d` to begin.
+    fn answered(&self, d: Duration) {
+        let mut p = self.now();
+        p.quickest = Some(p.quickest.map_or(d, |q| q.min(d)));
+    }
+
+    /// What is taken from the stall budget.
+    fn spent(&self) -> Duration {
+        self.now().spent
+    }
+
+    fn helpers(&self) -> usize {
+        let halvings = self.now().crowded.as_millis() / HALVED_AFTER.as_millis();
+        HELPERS >> halvings.min(31)
+    }
+}
+
+impl Paced {
+    /// Counts the stalls up to `now`. As whatever changes them counts first, it was all the same since
+    /// `until`, and of all the loads the guest waits for the one it has waited for the longest is what counts.
+    fn count(&mut self, now: Instant) {
+        let until = self.until.replace(now);
+        let Some(since) = self.under_way.iter().filter_map(|l| l.awaited).min() else {
+            return;
+        };
+        let past = |limit: Duration| {
+            let from = until.map_or(since + limit, |u| u.max(since + limit));
+            now.saturating_duration_since(from)
+        };
+        let others = self.under_way.iter().any(|l| l.awaited.is_none());
+        let crowded = match self.quickest {
+            Some(q) if others => past(STALL.max(q * 3)),
+            _ => Duration::ZERO,
+        };
+        self.crowded += crowded;
+        self.spent += past(STALL) - crowded;
     }
 }
 
 impl Drop for Load<'_> {
     fn drop(&mut self) {
-        let mut c = self.stalls.counted();
-        c.count(Instant::now());
-        if let Some(i) = c.loads.iter().position(|t| *t == self.since) {
-            c.loads.remove(i);
-        }
+        self.pace.now().under_way.retain(|l| l.id != self.id);
     }
 }
 
@@ -162,7 +223,7 @@ pub struct RemoteChunks {
     get: Arc<dyn RangeGet>,
     policy: FetchPolicy,
     telemetry: Telemetry,
-    stalls: Stalls,
+    pace: Pace,
     spill: Option<Spill>,
     /// Decompressors no thread uses just now.
     zstd: Mutex<Vec<Decompressor<'static>>>,
@@ -200,7 +261,7 @@ impl RemoteChunks {
             get,
             policy,
             telemetry: Telemetry::default(),
-            stalls: Stalls::default(),
+            pace: Pace::default(),
             spill: None,
             zstd: Mutex::default(),
             cache: Mutex::new(PageCache::new(CHUNK_CACHE_PAGES)),
@@ -217,13 +278,15 @@ impl RemoteChunks {
         self
     }
 
-    /// Fills `out` with page `idx`, all of it.
-    fn load(&self, idx: u64, out: &mut [u8]) -> Result<()> {
+    /// Fills `out` with page `idx`, all of it. `false`: it isn't `wanted` any more.
+    fn load(&self, idx: u64, out: &mut [u8], ahead: bool, wanted: &dyn Fn() -> bool) -> Result<bool> {
         let Some(e) = self.index.frame(idx) else {
             out.fill(0);
-            return Ok(());
+            return Ok(true);
         };
-        let frame = self.frame(e)?;
+        let Some(frame) = self.frame(e, ahead, wanted)? else {
+            return Ok(false);
+        };
         let decoders = || self.zstd.lock().unwrap_or_else(PoisonError::into_inner);
         let spare = decoders().pop();
         let mut zstd = spare
@@ -232,7 +295,7 @@ impl RemoteChunks {
         let why = match zstd.decompress_to_buffer(&frame, out) {
             Ok(n) if n == out.len() => {
                 decoders().push(zstd);
-                return Ok(());
+                return Ok(true);
             }
             Ok(n) => format!("decompressed to {n} bytes, expected {}", out.len()),
             Err(e) => format!("zstd: {e}"),
@@ -241,13 +304,13 @@ impl RemoteChunks {
     }
 
     /// The frame of `e`, verified: the spill's, or else the store's, which is kept there.
-    fn frame(&self, e: &ChunkEntry) -> Result<Vec<u8>> {
+    fn frame(&self, e: &ChunkEntry, ahead: bool, wanted: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>> {
         if let Some(kept) = self.spill.as_ref().and_then(|s| s.get(e)) {
-            return Ok(kept);
+            return Ok(Some(kept));
         }
-        let frame = self.fetch(e)?;
-        if let Some(s) = &self.spill {
-            s.put(e, &frame);
+        let frame = self.fetch(e, ahead, wanted)?;
+        if let (Some(s), Some(b)) = (&self.spill, &frame) {
+            s.put(e, b);
         }
         Ok(frame)
     }
@@ -258,27 +321,38 @@ impl RemoteChunks {
     }
 
     /// The frame of `e` from the store, verified, within the policy and what is left of the stall
-    /// budget.
-    fn fetch(&self, e: &ChunkEntry) -> Result<Vec<u8>> {
+    /// budget, for as long as it is `wanted`.
+    fn fetch(&self, e: &ChunkEntry, ahead: bool, wanted: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>> {
         let (p, tm) = (&self.policy, &self.telemetry);
-        let load = self.stalls.load();
+        let began = Instant::now();
+        let _load = self.pace.begin(e.idx, ahead);
         let mut attempts = 0;
         let mut corrupt = 0;
         let result = loop {
-            if self.stalls.spent() >= p.stall_budget {
+            if !wanted() {
+                return Ok(None);
+            }
+            if self.pace.spent() >= p.stall_budget {
                 break Err(format!(
                     "the instance's {} ms stall budget is spent",
                     p.stall_budget.as_millis()
                 ));
             }
+            if attempts > 0 {
+                tm.retry();
+            }
             attempts += 1;
             tm.request();
-            let why = match self.get.get_range(&self.key, e.off, e.len) {
-                Ok(b) if b.len() as u64 == e.len && Sha256Hex::of(&b) == e.sha256 => {
+            let got = self.get.get_range_timed(&self.key, e.off, e.len);
+            if let Ok((_, begun)) = &got {
+                self.pace.answered(*begun);
+            }
+            let why = match got {
+                Ok((b, _)) if b.len() as u64 == e.len && Sha256Hex::of(&b) == e.sha256 => {
                     tm.read(e.len);
-                    break Ok(b);
+                    break Ok(Some(b));
                 }
-                Ok(b) => {
+                Ok((b, _)) => {
                     tm.failure();
                     corrupt += 1;
                     let why = if b.len() as u64 == e.len {
@@ -302,10 +376,9 @@ impl RemoteChunks {
             if attempts >= p.attempts {
                 break Err(why);
             }
-            tm.retry();
             std::thread::sleep(p.backoff(attempts));
         };
-        tm.wait(load.since.elapsed());
+        tm.wait(began.elapsed());
         result.map_err(|why| self.failed(e, &format!("{why} after {attempts} request(s)")))
     }
 }
@@ -419,7 +492,7 @@ pub fn open(
 }
 
 /// `f` up to the policy's attempts, backing off between retryable failures.
-fn with_retries<T>(
+pub(super) fn with_retries<T>(
     p: &FetchPolicy,
     mut f: impl FnMut() -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
@@ -439,8 +512,18 @@ impl PageSource for RemoteChunks {
     }
 
     fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+        self.read_while(off, dst, false, &|| true).map(drop)
+    }
+
+    fn read_while(&self, off: u64, dst: &mut [u8], ahead: bool, wanted: &dyn Fn() -> bool) -> Result<bool> {
         crate::pagesource::check_range(self, off, dst.len())?;
-        read_chunked(&self.index, &self.cache, off, dst, |idx, out| self.load(idx, out))
+        read_chunked(&self.index, &self.cache, off, dst, |idx, out| {
+            self.load(idx, out, ahead, wanted)
+        })
+    }
+
+    fn awaited(&self, off: u64) {
+        self.pace.awaited(off / self.index.page_bytes);
     }
 
     fn block_size(&self) -> u64 {
@@ -452,8 +535,7 @@ impl PageSource for RemoteChunks {
     }
 
     fn helpers(&self) -> usize {
-        let halvings = self.stalls.spent().as_millis() / HALVED_AFTER.as_millis();
-        HELPERS >> halvings.min(31)
+        self.pace.helpers()
     }
 
     fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {

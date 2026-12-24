@@ -9,7 +9,7 @@ use super::{ObjectInfo, ObjectStore, RangeGet, RemoteConfig, StoreError};
 use crate::digest::Sha256Hex;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a connect may take.
 const CONNECT: Duration = Duration::from_secs(5);
@@ -257,8 +257,12 @@ pub fn parse_list(xml: &str) -> Result<(Vec<ObjectInfo>, Option<String>), String
 
 impl RangeGet for HttpStore {
     fn get_range(&self, key: &str, off: u64, len: u64) -> Result<Vec<u8>, StoreError> {
+        self.get_range_timed(key, off, len).map(|(b, _)| b)
+    }
+
+    fn get_range_timed(&self, key: &str, off: u64, len: u64) -> Result<(Vec<u8>, Duration), StoreError> {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let range = vec![("range".to_owned(), format!("bytes={off}-{}", off + len - 1))];
         let (url, headers) = self.prepare("GET", Some(key), &[], &range, EMPTY_SHA256);
@@ -271,7 +275,9 @@ impl RangeGet for HttpStore {
         for (k, v) in &headers {
             req = req.header(k, v);
         }
+        let sent = Instant::now();
         let mut resp = req.call().map_err(|e| Self::transport(key, e))?;
+        let begun = sent.elapsed();
         // A server that ignores Range sends the whole object: usable from 0 only, its first
         // `len` bytes. A 206 must carry exactly the range (one byte more is read to tell).
         let cap = match resp.status().as_u16() {
@@ -292,7 +298,7 @@ impl RangeGet for HttpStore {
                 format!("{} bytes for the {len} asked for at {off}", body.len()),
             ));
         }
-        Ok(body)
+        Ok((body, begun))
     }
 }
 

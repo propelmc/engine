@@ -371,7 +371,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `plugin_load_failed` | 422 | 9 | no | `{log_tail}` when there is one ([a plugin didn't load](#post-v1instancesidplugins) into a running server, or the server crashed or hung as it did; or a checkpoint of an instance that this happened to) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
-| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls in all, the time during which a chunk load was past 100 ms) |
+| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy: 3 requests of 2 s each for a chunk the server waits for (2 if what comes is corrupt), including those sent while it was still loaded ahead of the server, and 10 s of [stalls](#object-store) in all |
 | `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
 | `server_busy` | 503 `*` | 4 `*` | yes | `{instance, what, after_ms, retry_after_s}`: before its memory was to be saved (a hibernate or a checkpoint), the instance's server didn't do `what` within `after_ms`: `finish its garbage collection` (a checkpoint asks for one only with `prep`) or `answer a status ping`. It is in the middle of something and would come back too busy to answer, so nothing was saved: it runs on as it was |
 
@@ -1226,14 +1226,20 @@ fetched once however often the guest comes back to it.
 
 A woken server asks for hundreds of chunks before it answers, so 16 threads load them ahead, each on
 a keep-alive connection of its own: those it asked for on its last wake (`mem.first.json`), or on a
-first wake the two after each it asks for. What it asks for itself always goes first. Without the
-list, or with a damaged one, the wake is only slower.
+first wake the two after each it asks for. What it asks for itself always goes first, and one more
+thread loads nothing else. Without the list, or with a damaged one, the wake is only slower.
 
-Each request gets 2 s; a chunk gets 3 attempts (50 → 400 ms backoff, a corrupt frame retried once);
-and an instance's stalls get 10 s in all: the time during which at least one of its chunk loads was
-past 100 ms, so loads that hang together count once. For each 0.5 s of them half of the 16 threads
-stop, so on a slow or shared link the server's own requests have it to themselves. A chunk that
-fails while it is loaded ahead is tried again when the server asks for it. What a failure does:
+Each request gets 2 s, and a chunk 3 requests (50 → 400 ms backoff, a corrupt frame retried once). A
+chunk that fails while it is loaded ahead is tried again when the server asks for it, but one it
+already waits for has failed for good. And the server may stall for 10 s in all: the time it has
+waited for a chunk for more than 100 ms, however many it waits for at once. What is loaded ahead and
+nobody waits for never counts.
+
+Too many loads at once make each of them slow, too, on a slow or shared link. So while other chunks
+are loaded ahead, a wait of over 100 ms, and of over 3 times what the store's quickest answer took to
+begin, isn't taken from those 10 s. Instead half of the 16 threads stop for each 0.5 s of such waits,
+until after 2.5 s the server's own requests have the link to themselves. A store that is only far
+away keeps all 16. What a failure does:
 
 | failure | result |
 |---|---|
@@ -2152,8 +2158,8 @@ The chunk counters (`ChunkStats`), so a local and a remote wake compare on one h
 | `requests` | chunk reads (Range GETs for `remote`), retries included |
 | `retries` | reads repeated after a failed one |
 | `chunk_failures` | failed reads: a transport error, a timeout, a frame that failed its sha256 |
-| `stalls_over_100ms` | chunk loads that took over 100 ms |
-| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: how long loading a chunk took, in milliseconds |
+| `stalls_over_100ms` | chunk loads that took over 100 ms, also those the server didn't wait for |
+| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: how long loading a chunk took, in milliseconds, whether the server waited for it or not |
 | `prefetch` | `{chunks, useful, wasted}`: chunks loaded before the server asked for them: those it asked for on its last wake, or on a first one those after each it asks for. What became of them isn't known: `useful` and `wasted` are 0 |
 
 ### Snapshot

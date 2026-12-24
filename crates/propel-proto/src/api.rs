@@ -1404,9 +1404,9 @@ pub struct ChunkStats {
     pub retries: u64,
     /// Reads that failed: a transport error, a timeout or a frame that failed its sha256.
     pub chunk_failures: u64,
-    /// Chunk loads (fetch, verify, decompress) that kept a fault waiting over 100 ms.
+    /// Chunk loads (fetch, verify, decompress) that took over 100 ms, also those no fault waited for.
     pub stalls_over_100ms: u64,
-    /// A chunk load's wait, in milliseconds.
+    /// How long a chunk load took, in milliseconds, whether a fault waited for it or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_wait_ms_p50: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

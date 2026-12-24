@@ -372,6 +372,28 @@ fn a_range_get_times_out_as_a_whole() {
 }
 
 #[test]
+fn a_range_get_tells_when_its_answer_began() {
+    // The body comes 300 ms after its head: a link that is slow, not a store.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/b", l.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut c = l.accept().unwrap().0;
+        read_request(&mut BufReader::new(c.try_clone().unwrap())).unwrap();
+        c.write_all(b"HTTP/1.1 206 X\r\ncontent-length: 3\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        c.write_all(b"abc").unwrap();
+    });
+    let cfg = RemoteConfig::parse(&url, Addressing::Path, None, None).unwrap();
+    let s = HttpStore::new(cfg, Duration::from_secs(5));
+    let sent = Instant::now();
+    let (body, begun) = s.get_range_timed("k", 5, 3).unwrap();
+    assert_eq!(body, b"abc");
+    assert!(begun + Duration::from_millis(250) < sent.elapsed(), "{begun:?}");
+    server.join().unwrap();
+}
+
+#[test]
 fn an_unreachable_store_is_a_retryable_transport_error() {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -553,7 +575,7 @@ fn the_threads_of_a_wake_keep_a_connection_each() {
     let cfg = RemoteConfig::parse(&url, Addressing::Path, None, None).unwrap();
     let s = HttpStore::new(cfg, Duration::from_secs(5));
     // All together, so that all of them hand their connections back at once.
-    let threads = HELPERS + 1;
+    let threads = HELPERS + 2;
     let round = std::sync::Barrier::new(threads);
     std::thread::scope(|sc| {
         for _ in 0..threads {

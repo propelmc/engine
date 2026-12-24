@@ -86,7 +86,7 @@ egress = "none"                  # offline guest (deterministic tests); "nat" op
 
 [snapshot]
 ready  = "{ready}"                   # ready when a real Server List Ping answers
-settle = "{settle}"
+# settle = "3s"                  # a longer pause before the snapshot, for plugins that go on after the start
 # warmup_join = false            # default: one throwaway offline login before the snapshot, so a
 #                                # restored server's first real join is fast (off with
 #                                # online-mode or white-list)
@@ -96,7 +96,6 @@ settle = "{settle}"
         memory_mib = vm.memory_mib,
         vcpus = vm.vcpus,
         ready = snapshot.ready,
-        settle = snapshot.settle,
     ))
 }
 
@@ -149,6 +148,7 @@ mod tests {
                         || rest.starts_with("path")
                         || rest.starts_with("project")
                         || rest.starts_with("version")
+                        || rest.starts_with("settle")
                         || rest.starts_with("warmup_join") =>
                 {
                     rest.to_owned()
@@ -159,6 +159,7 @@ mod tests {
             .join("\n");
         let r = Recipe::from_toml(&uncommented, None).unwrap();
         assert_eq!(r.plugins.len(), 2);
+        assert_eq!(r.settle().as_millis(), 3_000);
         assert_eq!(r.snapshot.warmup_join, Some(false));
         r.validate_for_build(None).unwrap();
     }

@@ -56,7 +56,7 @@ dns    = ["1.1.1.1"]                        # used only when egress = "nat"
 [snapshot]
 ready    = "slp"                            # "slp" | "log:<regex>"; both also require Paper's "Done (" line
 warmup   = [ {{ line = "lp creategroup base", expect = "successfully created", timeout = "10s" }} ]
-settle   = "3s"                             # the default
+settle   = "3s"                             # default; "500ms" for Paper and Purpur with warmup_join
 warmup_join = true                          # default unless online-mode or white-list: one offline join, then its files are removed
 prep     = true                             # GC.run + drop_caches before pause (needs init_on_free=1)
 max_age  = "7d"
@@ -113,7 +113,7 @@ fn parses_the_spec_example() {
         r.snapshot.warmup[0].expect.as_deref(),
         Some("successfully created")
     );
-    assert_eq!(r.snapshot.settle.as_millis(), 3_000);
+    assert_eq!(r.settle().as_millis(), 3_000);
     assert_eq!(r.snapshot.max_age.as_secs(), 604_800);
 }
 
@@ -136,7 +136,7 @@ fn defaults_apply_to_a_minimal_recipe() {
     assert_eq!(r.snapshot, SnapshotSpec::default());
     assert_eq!(r.snapshot.ready, ReadyCondition::Slp);
     assert!(r.snapshot.prep && r.snapshot.debug_exec && r.snapshot.bake.is_none());
-    assert_eq!(r.snapshot.settle.as_millis(), DEFAULT_SETTLE_MS);
+    assert_eq!(r.settle().as_millis(), 500);
     assert_eq!(r.snapshot.warmup_join, None);
     assert!(r.warmup_join() && !r.online_mode());
 }
@@ -580,6 +580,24 @@ fn warmup_join_defaults_from_online_mode_and_the_white_list() {
         let rec = r(props, snap);
         assert_eq!(rec.warmup_join(), want, "{props} / {snap}");
         rec.validate_for_build(None).unwrap();
+    }
+    // The build does less for these before the snapshot, so they get longer for it by themselves.
+    for (props, snap, want) in [
+        ("", "", 500),
+        ("", "warmup_join = false", 3_000),
+        ("\"online-mode\" = true", "", 3_000),
+        ("\"online-mode\" = true", "settle = \"1s\"", 1_000),
+        ("", "settle = \"0s\"", 0),
+    ] {
+        assert_eq!(r(props, snap).settle().as_millis(), want, "{props} / {snap}");
+    }
+    for (kind, want) in [
+        ("purpur@26.3", 500),
+        ("folia@26.3", 3_000),
+        ("fabric@26.3", 3_000),
+    ] {
+        let r = Recipe::from_toml(&format!("[server]\ntype = \"{kind}\"\neula = true\n"), None).unwrap();
+        assert_eq!(r.settle().as_millis(), want, "{kind}");
     }
     let e = r("\"online-mode\" = true", "warmup_join = true")
         .validate_for_build(None)
@@ -1039,6 +1057,9 @@ fn server_type_helpers_describe_each_software() {
     assert_eq!(other.title(), "Forge");
     assert!(!other.managed() && !other.takes_plugins() && !other.takes_mods());
     assert_eq!(ServerType::Other(String::new()).title(), "");
+    let kept: Vec<_> = all.iter().filter(|k| k.keeps_left_chunks()).collect();
+    assert_eq!(kept, [&ServerType::Paper, &ServerType::Purpur]);
+    assert!(other.keeps_left_chunks(), "taken for a Paper");
 }
 
 #[test]

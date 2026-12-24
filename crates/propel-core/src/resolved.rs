@@ -603,7 +603,7 @@ impl ResolvedRecipe {
                         timeout_ms: w.timeout.as_millis(),
                     })
                     .collect(),
-                settle_ms: snap.settle.as_millis(),
+                settle_ms: recipe.settle().as_millis(),
                 prep: snap.prep,
                 max_age_s: snap.max_age.as_secs(),
                 debug_exec: snap.debug_exec,

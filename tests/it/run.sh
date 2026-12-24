@@ -31,7 +31,8 @@
 #   run.sh it5                   # spawn --count 4: ladders, concurrent chunk-gen, a 5th → exit 7
 #   run.sh it13 [N]              # zero-kick reset: a joined player is transferred, held and spliced
 #                                #   into the new instance, N times; then N 0-player resets; then
-#                                #   IT13_JOINS (20) restores' first joins (SLP → Play p95 < 1 s)
+#                                #   IT13_JOINS (20) restores' first joins (SLP → Play median
+#                                #   ≤ 250 ms, p95 < 1 s)
 #   run.sh it6 RECIPE_DIR        # daemon crash & cleanup (a)–(e); RECIPE_DIR is the IT recipe's
 #   run.sh it14 [N]              # volumes: a cold boot and a restore in another instance dir write
 #                                #   the volume (G-DRV); N mutate → hibernate → wake cycles (+7d
@@ -477,7 +478,7 @@ first_join() {
 # resets with nobody connected take the fast path (no drain).
 #
 # The warmup join: the restored instance has no trace of PropelWarmup (files, usercache), and a
-# first join and a reconnect are sub-second and faster than on `it-virgin`, the same recipe built with
+# first join and a reconnect are within their limits and faster than on `it-virgin`, the same recipe built with
 # `warmup_join = false` (built here, removed at the end).
 cmd_it13() {
   local n=${1:-3} i f r c a b id nid t0 wall drain ms ga gb warm virgin dir join_slp join_con wmed host=
@@ -621,15 +622,18 @@ cmd_it13() {
   # The warmup join's point: a warmed first join and reconnect beat the virgin ones.
   awk -v w="${warm%% *}" -v v="${virgin%% *}" 'BEGIN { exit !(w < v) }' \
     || die "IT-13: the warmed first join (${warm%% *} ms) isn't faster than the virgin one (${virgin%% *} ms)"
-  wmed=$(jq -r 'select(.it == "it13") | .transfer_to_play_ms' "$IT/results.jsonl" | stats | sed -n 's/.*median=\([0-9.]*\).*/\1/p')
+  wmed=$(jq -r 'select(.it == "it13") | .transfer_to_play_ms, .transfer_to_play_b_ms' "$IT/results.jsonl" | stats | sed -n 's/.*median=\([0-9.]*\).*/\1/p')
   [ -n "$wmed" ] && [ -n "${warm%% *}" ] && [ -n "${virgin%% *}" ] && [ -n "$ga" ] \
     || die "IT-13: a join time is missing (warmed reconnect median '$wmed', virgin '$ga')"
   awk -v w="$wmed" -v v="$ga" 'BEGIN { exit !(w < v) }' \
     || die "IT-13: the warmed reconnect (median $wmed ms) isn't faster than the virgin one ($ga ms)"
   # The full warmup join into Play (its dwell warms C2 and the Play, chunk and Netty paths) leaves
-  # both sub-second: every restore's first join up to the p95, and the reconnects' median.
-  awk -v w="$(sed -n 's/.* p95=\([0-9.]*\).*/\1/p' <<< "$jp")" -v r="$wmed" 'BEGIN { exit !(w != "" && w < 1000 && r < 1000) }' \
-    || die "IT-13: the warmed first joins ($jp) or reconnects (median $wmed ms) aren't sub-second"
+  # every restore's first join up to the p95 sub-second. The medians are lower by far, as long as the
+  # chunks around the spawn are loaded when the player comes: 92-167 and 249-362 ms on GitHub's runners,
+  # 296-831 and 450-1041 ms while they weren't.
+  awk -v p="$(sed -n 's/.* p95=\([0-9.]*\).*/\1/p' <<< "$jp")" -v w="${warm%% *}" -v r="$wmed" \
+    'BEGIN { exit !(p != "" && p < 1000 && w <= 250 && r <= 420) }' \
+    || die "IT-13: the warmed first joins ($jp; limits p95 1000, median 250 ms) or reconnects (median $wmed, limit 420 ms) are slow"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.

@@ -26,8 +26,8 @@ pub(crate) struct Script {
     /// Play packets sent after the join, then the server closes (or holds when `hold`).
     pub play_packets: usize,
     pub hold: bool,
-    /// After the play packets, one small packet every `.0` until `.1` were sent.
-    pub trickle: Option<(Duration, usize)>,
+    /// After the play packets, `.2` every `.0` until `.1` were sent.
+    pub trickle: Option<(Duration, usize, Vec<u8>)>,
     /// Stop answering at this stage (the client must time out).
     pub stall: Option<Stage>,
     /// Raw bytes sent instead of the stage's first packet.
@@ -150,41 +150,53 @@ pub(crate) fn resource_pack(id: &[u8; 16], prompt: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// A fake Paper on 127.0.0.1 serving one connection by `script`; `on_close` runs once the
-/// client has gone (the build tests log "left the game" from it).
+/// client has gone.
 pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'static) -> (SocketAddr, Seen) {
+    let mut on_close = Some(on_close);
+    fake_server_for(vec![script], move |_| on_close.take().expect("one connection")())
+}
+
+/// [`fake_server`] for one connection after the other, each by its script; `on_close` gets which one it
+/// was (the build tests log "left the game" from it).
+pub(crate) fn fake_server_for(
+    scripts: Vec<Script>,
+    mut on_close: impl FnMut(usize) + Send + 'static,
+) -> (SocketAddr, Seen) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let seen: Seen = Arc::default();
     let log = seen.clone();
     std::thread::spawn(move || {
-        // Server List Pings are answered (protocol 777) until a login arrives.
-        let mut srv = loop {
-            let (s, _) = l.accept().unwrap();
-            let mut srv = Srv { s, threshold: None };
-            let Some(hs) = srv.recv() else { continue };
-            if hs.1.last() == Some(&1) {
-                if script.refuse_status {
+        for (i, script) in scripts.iter().enumerate() {
+            // Server List Pings are answered (protocol 777) until a login arrives.
+            let mut srv = loop {
+                let (s, _) = l.accept().unwrap();
+                let mut srv = Srv { s, threshold: None };
+                let Some(hs) = srv.recv() else { continue };
+                if hs.1.last() == Some(&1) {
+                    if script.refuse_status {
+                        continue;
+                    }
+                    let status = r#"{"version":{"name":"Paper 26.3","protocol":777},"description":"x"}"#;
+                    let _ = srv.recv(); // status request
+                    srv.send(0x00, &string(status));
+                    if let Some((_, token)) = srv.recv() {
+                        srv.send(0x01, &token);
+                    }
                     continue;
                 }
-                let status = r#"{"version":{"name":"Paper 26.3","protocol":777},"description":"x"}"#;
-                let _ = srv.recv(); // status request
-                srv.send(0x00, &string(status));
-                if let Some((_, token)) = srv.recv() {
-                    srv.send(0x01, &token);
-                }
-                continue;
+                log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
+                break srv;
+            };
+            run(&mut srv, script, &log);
+            if script.hold {
+                // Until the client hangs up.
+                let mut b = [0u8; 1024];
+                while matches!(srv.s.read(&mut b), Ok(n) if n > 0) {}
             }
-            log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
-            break srv;
-        };
-        run(&mut srv, &script, &log);
-        if script.hold {
-            // Until the client hangs up.
-            let mut b = [0u8; 1024];
-            while matches!(srv.s.read(&mut b), Ok(n) if n > 0) {}
+            drop(srv);
+            on_close(i);
         }
-        drop(srv);
-        on_close();
     });
     (addr, seen)
 }
@@ -305,25 +317,40 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
     for i in 0..sc.play_packets {
         srv.send(0x30 + i as i32, &vec![i as u8; 1000 * (i + 1)]);
     }
-    if let Some((every, n)) = sc.trickle {
-        for _ in 0..n {
-            std::thread::sleep(every);
-            if !srv.send(0x26, &[0; 8]) {
+    if let Some((every, n, packet)) = &sc.trickle {
+        for _ in 0..*n {
+            std::thread::sleep(*every);
+            if !srv.send(0x26, packet) {
                 return;
             }
         }
     }
 }
 
+/// A stay of `ms`, whatever comes.
+fn exactly(ms: u64) -> Dwell {
+    let d = Duration::from_millis(ms);
+    Dwell {
+        min: d,
+        chunks: u32::MAX,
+        max: d,
+    }
+}
+
+/// A chunk's packet: where it is, then what is in it.
+fn chunk(x: i32, z: i32, bytes: usize) -> Vec<u8> {
+    [&x.to_be_bytes()[..], &z.to_be_bytes(), &vec![7; bytes]].concat()
+}
+
 fn go(sc: Script) -> (Result<JoinReport, JoinError>, Seen) {
-    go_for(sc, 777, Duration::from_secs(5), Duration::from_millis(300))
+    go_for(sc, 777, Duration::from_secs(5), exactly(300))
 }
 
 fn go_for(
     sc: Script,
     protocol: i32,
     timeout: Duration,
-    dwell: impl Into<Dwell>,
+    dwell: Dwell,
 ) -> (Result<JoinReport, JoinError>, Seen) {
     let (addr, seen) = fake_server(sc, || {});
     (join(addr, protocol, WARMUP_PLAYER, timeout, dwell), seen)
@@ -474,7 +501,7 @@ fn old_protocols_are_refused_before_connecting() {
         765,
         WARMUP_PLAYER,
         JOIN_TIMEOUT,
-        PLAY_DWELL,
+        FIRST_DWELL,
     )
     .unwrap_err();
     assert!(matches!(e, JoinError::Unsupported(765)));
@@ -492,7 +519,7 @@ fn a_stalled_server_times_out_at_the_stage_it_stalled() {
             },
             777,
             Duration::from_millis(400),
-            PLAY_DWELL,
+            FIRST_DWELL,
         );
         let e = r.unwrap_err();
         assert!(matches!(e, JoinError::Timeout(s) if s == stage), "{stage}: {e:?}");
@@ -566,77 +593,81 @@ fn malformed_streams_are_protocol_errors() {
 }
 
 #[test]
-fn the_dwell_ends_once_the_server_goes_quiet_but_not_before_its_minimum_or_after_its_maximum() {
+fn the_dwell_ends_with_its_chunks_but_not_before_its_minimum_or_after_its_maximum() {
     // Wall-clock bounds here are lower bounds, or upper bounds many seconds wide: a loaded CI
     // runner can stall either thread for hundreds of milliseconds, and the fake server's
     // trickle runs on its own clock, not the client's.
-    let stay = |dwell: Dwell, trickle: Option<(Duration, usize)>| {
+    let stay = |dwell: Dwell, trickle: (Duration, usize, Vec<u8>)| {
         let (addr, _) = fake_server(
             Script {
+                play_packets: 2,
                 hold: true,
-                trickle,
+                trickle: Some(trickle),
                 ..Script::default()
             },
             || {},
         );
         let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(30), dwell).unwrap();
-        (r.total_ms - r.play_ms, r.play_packets)
+        (r.total_ms - r.play_ms, r.chunks, r.play_packets)
     };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    let burst = u32::try_from(Script::default().play_packets).unwrap();
+    let every = Duration::from_millis(20);
 
-    // A burst, then nothing: kept open until the minimum, then the quiet ends it (long before
-    // the maximum).
+    // As many as it waits for: left at once, long before the maximum.
     let d = Dwell {
-        min: Duration::from_millis(400),
-        quiet: Duration::from_millis(50),
+        min: Duration::ZERO,
+        chunks: 5,
         max: Duration::from_secs(20),
     };
-    let (t, n) = stay(d, None);
-    assert!(t >= ms(d.min) - 1.0, "ended before its minimum: {t}");
-    assert!(t < ms(d.max) / 2.0, "the quiet should have ended it: {t}");
-    assert_eq!(n, burst);
+    let (t, chunks, n) = stay(d, (every, 1000, chunk(-3, 7, 2000)));
+    assert_eq!((chunks, n), (5, 7));
+    assert!(t < ms(d.max) / 2.0, "stayed after its last chunk: {t}");
 
-    // Packets every 40 ms for 2 s, far past the minimum and past minimum + quiet: each one
-    // keeps it open, so all are counted. A stall under ~1 s between two of them can't end it.
+    // The same, but for the minimum.
     let d = Dwell {
-        min: Duration::from_millis(100),
-        quiet: Duration::from_secs(1),
-        max: Duration::from_secs(25),
+        min: Duration::from_millis(600),
+        ..d
     };
-    let (t, n) = stay(d, Some((Duration::from_millis(40), 50)));
-    assert_eq!(n, burst + 50, "a packet came after the dwell ended ({t} ms)");
-    assert!(t >= ms(d.quiet) - 1.0, "{t}");
-    assert!(t < ms(d.max) / 2.0, "the quiet should have ended it: {t}");
+    let (t, chunks, _) = stay(d, (every, 1000, chunk(0, -1, 2000)));
+    assert!(t >= ms(d.min) - 1.0, "ended before its minimum: {t}");
+    assert!(chunks >= 5 && t < ms(d.max) / 2.0, "{chunks} {t}");
 
-    // A server that never goes quiet (a packet every 20 ms for 20 s, against a 10 s quiet): only
-    // the maximum ends it.
+    // Fewer, and then only other packets: the maximum ends it.
     let d = Dwell {
-        min: Duration::from_millis(100),
-        quiet: Duration::from_secs(10),
+        min: Duration::ZERO,
+        chunks: 5,
         max: Duration::from_millis(500),
     };
-    let (t, n) = stay(d, Some((Duration::from_millis(20), 1000)));
+    let (t, chunks, n) = stay(d, (every, 1000, vec![0; 8]));
     assert!(t >= ms(d.max) - 1.0, "ended before its maximum: {t}");
-    assert!(t < ms(d.quiet), "ran past its maximum: {t}");
-    assert!(n < burst + 1000, "{n}");
+    assert!(t < ms(every) * 1000.0 / 2.0, "ran past its maximum: {t}");
+    assert!(chunks == 0 && n > 2, "{chunks} {n}");
 
-    let t0 = Instant::now();
-    let dwell = Dwell {
-        min: Duration::from_millis(300),
-        max: Duration::from_millis(900),
-        quiet: Duration::from_millis(150),
-    };
-    assert_eq!(dwell.until(t0, t0), t0 + Duration::from_millis(300));
-    let late = t0 + Duration::from_millis(400);
-    assert_eq!(dwell.until(t0, late), late + Duration::from_millis(150));
-    assert_eq!(
-        dwell.until(t0, t0 + Duration::from_secs(5)),
-        t0 + Duration::from_millis(900)
-    );
-    let fixed = Dwell::from(Duration::from_millis(200));
-    assert_eq!(fixed.until(t0, late), t0 + Duration::from_millis(200));
-    assert!(PLAY_DWELL.min < PLAY_DWELL.max && PLAY_DWELL.quiet < PLAY_DWELL.min);
+    assert_eq!(d.with_at_most(3).chunks, 3);
+    assert_eq!(d.with_at_most(6), d);
+    // What a second visit loads, the first one has seen.
+    for (seen, wants) in [(0, 0), (49, 39), (65, 52), (81, 52)] {
+        assert_eq!(again_dwell(seen).chunks, wants, "{seen}");
+    }
+    assert!(again_dwell(65).max < FIRST_DWELL.max);
+}
+
+#[test]
+fn a_chunk_is_told_by_its_place_and_its_size() {
+    for (x, z) in [(0, 0), (-1, 5), (1_875_000, -1_875_000)] {
+        assert!(is_chunk(&chunk(x, z, 505)), "{x} {z}");
+    }
+    assert!(!is_chunk(&chunk(0, 0, 504)), "too small");
+    assert!(!is_chunk(&[]));
+    assert!(!is_chunk(&chunk(1_875_001, 0, 9000)), "outside of any world");
+    assert!(!is_chunk(&chunk(0, i32::MIN, 9000)), "outside of any world");
+    // A light update: the same place in VarInts, then its masks. The command tree: a count first.
+    for start in [
+        &[0x05, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0x01, 0x00][..],
+        &[0xb4, 0x12, 0x00, 0x1c, 0x01, 0x02, 0x03, 0x04],
+    ] {
+        assert!(!is_chunk(&[start, &[0; 4096]].concat()));
+    }
 }
 
 #[test]
@@ -665,7 +696,7 @@ fn a_server_that_closes_is_reported_at_its_stage_but_ends_a_dwell_cleanly() {
         },
         777,
         Duration::from_secs(5),
-        Duration::from_secs(5),
+        exactly(5000),
     );
     let r = r.unwrap();
     assert_eq!(r.play_packets, 1);
@@ -681,7 +712,7 @@ fn connect_failures_are_io_errors() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     drop(l);
-    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2), PLAY_DWELL).unwrap_err();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(2), FIRST_DWELL).unwrap_err();
     assert!(
         matches!(
             e,
@@ -839,7 +870,7 @@ fn one_deadline_holds_across_a_server_that_drips_bytes() {
         }
     });
     let t = Instant::now();
-    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400), PLAY_DWELL).unwrap_err();
+    let e = join(addr, 777, WARMUP_PLAYER, Duration::from_millis(400), FIRST_DWELL).unwrap_err();
     assert!(matches!(e, JoinError::Timeout(Stage::Login)), "{e:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 }

@@ -93,7 +93,7 @@ dns    = ["1.1.1.1"]            # used only when egress = "nat"
 [snapshot]
 ready      = "slp"              # "slp" | "log:<regex>"
 warmup     = [ { line = "lp creategroup base", expect = "successfully created", timeout = "10s" } ]
-settle     = "3s"
+settle     = "500ms"            # default: "3s" without warmup_join, and for all but Paper and Purpur
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
 # bake     = true               # true: never a single-boot build; false: one despite plugins
@@ -390,7 +390,7 @@ the recipe's `egress`.
 |---|---|---|---|
 | `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
-| `settle` | duration | `"3s"` | How long to wait after the warmup (and the warmup join) and before `prep`. `"0s"` is allowed. |
+| `settle` | duration | see rules | How long to wait after the warmup (and the warmup join) and before `prep`. Default: `"500ms"` for Paper and Purpur with `warmup_join`, whose build has done most of what there is to wait for; `"3s"` otherwise. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. Without it the guest's kernel also boots without `init_on_free=1`, which only `prep` needs: 1.6–4 s sooner, for a disk tier that compresses less well. |
 | `bake` | boolean | Propel decides | `true`: always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. `false`: a single-boot build also with plugins that get no egress, for ones that download nothing on their first start. Where a single boot is impossible for another reason (no patched Paperclip, `vm.run_mib` too small), the server is baked all the same, without egress where the server itself needs none. |
@@ -418,28 +418,38 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
 2. logs in as the offline player `PropelWarmup`: Handshake → Login Start → Set Compression →
    Login Success → Login Acknowledged → configuration (Known Packs echoed, a server resource
    pack (`resource-pack`) reported loaded without downloading it, keep-alives answered, Finish
-   Configuration acknowledged) → the first Play packets, which it reads for 2 s before it
-   disconnects. The whole join has 20 s;
+   Configuration acknowledged) → Play, where it stays until the server has sent it 65 chunks (49 with
+   a `view-distance` of 2, which has no more), at least 1 s and at most 3 s; on Fabric and vanilla
+   just 1 s. The whole join has 20 s;
 3. waits up to 10 s for Paper's `PropelWarmup left the game`, the line Paper logs once it has
    saved the player;
-4. asks the guest to delete what the visit left: `<uuid>.dat` and `.dat_old` in
+4. runs 300 ticks as fast as the server can (`tick sprint 300`), then `save-all flush`. Paper unloads
+   and saves a player's chunks 10 s after it left; this way that is done once, in the build, and not by
+   every restored server, in CPU time and memory of its own. A server without these commands (Folia)
+   goes on without them and without step 5, and so does one that takes longer than 20 s for its ticks or
+   60 s for its save; the build says so. With a `delay-chunk-unloads-by` above 15 s (Paper's world
+   settings) the chunks stay loaded, and each restored server unloads them itself;
+5. on Paper and Purpur, logs in as `PropelWarmup` once more, for 52 chunks (or four fifths of what it
+   got the first time, if that is less; about 1 s, at most 2 s), and runs `save-all flush` again. Paper
+   lets a player in once the chunks around its spawn are loaded, and looks at them only once a tick.
+   This way they are when a restored server's first player comes, until Paper unloads them: 10 s after
+   this visit, of which the build has used `settle` and `prep`, so a `settle` of some seconds undoes it.
+   Vanilla and Fabric unload a player's chunks as soon as it leaves. A server that doesn't let the player
+   in again (its own `bukkit.yml` with a `connection-throttle`, a plugin) goes on without it, and the
+   build says so;
+6. asks the guest to delete what the player left: `<uuid>.dat` and `.dat_old` in
    `<level-name>/players/data/`, `<uuid>.json` in `players/stats/` and `players/advancements/`
    (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
    player's entry in `usercache.json`;
-5. runs 300 ticks as fast as the server can (`tick sprint 300`), then `save-all flush`. Paper unloads
-   and saves a player's chunks 10 s after it left; this way that is done once, in the build, and not by
-   every restored server, in CPU time and memory of its own. A server without these commands (Folia)
-   goes on without them, and so does one that takes longer than 20 s for its ticks or 60 s for its
-   save; the build says so. With a `delay-chunk-unloads-by` above 15 s (Paper's world settings) the
-   chunks stay loaded, and each restored server unloads them itself;
 
 and then settles and preps as usual, so a freshly restored server has no `PropelWarmup` player
 file and no `usercache.json` entry. Paper's in-memory user cache still holds the name, though: a
 restored server that saves `usercache.json` again (on a graceful stop, or when it caches another
 player's profile) may write back a harmless `PropelWarmup` name → UUID line, never a player file.
-A kick, a timeout or a missing `left the game` line fails the build with `boot_failed` and the log
-since the join; `warmup_join = false` builds without it.
-The world is 300 ticks (15 s) older for step 5. They run in a world that a `warmup` line froze
+A kick (but in step 5), a timeout or a missing `left the game` line fails the build with `boot_failed`
+and the log since the join; `warmup_join = false` builds without it.
+A Paper or Purpur plugin sees `PropelWarmup` join and leave twice.
+The world is 300 ticks (15 s) older for step 4. They run in a world that a `warmup` line froze
 (`tick freeze`) too, which stays frozen afterwards; they take the place of a `tick sprint` that a
 `warmup` line left running; and mobs, plugin timers and whatever else the `warmup` lines set going move
 on by as much. A snapshot that must hold the exact moment after its `warmup` lines needs
@@ -685,7 +695,7 @@ command to run.
 The message names the first difference and ends with `(run \`propel-engine build\` without --locked to
 update it)`. The lock includes `recipe_hash`, so under `--locked` any recipe edit that changes the
 hash fails until the lock is updated. That includes edits such as `vm.vcpus` or
-`snapshot.settle`.
+`snapshot.settle`, and an engine release that changes a default the recipe leaves out.
 
 ## `recipe_hash`
 
@@ -858,7 +868,7 @@ and `lock_changed`.
 - the snapshot `name` comes from `--name`, or is derived from the directory name;
 - the server is `type = "paper@26.3"` (`--paper` picks another version), its newest stable build;
 - `[vm]`, `[network]` and `[snapshot]` show the defaults: `memory_mib = 2048`, `vcpus = 2`,
-  `egress = "none"`, `ready = "slp"`, `settle = "3s"`, and `warmup_join = false` as a comment;
+  `egress = "none"`, `ready = "slp"`, and `settle` and `warmup_join = false` as comments;
 - `[server.properties]` and the `path` and `modrinth` plugin forms are included as comments;
 - `eula = false` is written unless `--accept-eula` is given, and `propel-engine build` refuses the recipe
   until you set it to `true`;

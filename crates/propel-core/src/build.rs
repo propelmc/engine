@@ -35,12 +35,11 @@ use crate::vm::{Hypervisor, Ready, Started, VmSpec};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 
+mod warmup_join;
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{
-    ForgetPlayerResult, HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult,
-};
+use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult};
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -59,9 +58,6 @@ pub const SNAPSHOT_LOG_OFFSET: &str = "snapshot_log_offset";
 /// Idle window of a warmup line without `expect` (the same as `propel-engine exec`'s default).
 pub const WARMUP_IDLE: Duration = Duration::from_millis(propel_proto::api::DEFAULT_EXEC_IDLE_MS);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a build waits, after its warmup join, for Paper to log the player leaving (it has
-/// saved the player's files by then, so removing them now is final).
-pub const WARMUP_LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The guest's own limit on a renewal, and a margin for the reply.
 const RENEW_TIMEOUT: Duration = propel_proto::control::RENEW_TIMEOUT.saturating_add(Duration::from_secs(2));
 
@@ -1248,7 +1244,12 @@ impl Builder<'_> {
                 }
                 boot::stop_checkpoint("before the bake's pre-join")?;
                 let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
-                *prejoined = warmup_join(h, &mut ctl, r, progress)?.is_some();
+                *prejoined = warmup_join::before_bake_ends(warmup_join::Host {
+                    vm: h,
+                    ctl: &mut ctl,
+                    recipe: r,
+                    progress,
+                })?;
                 Ok(())
             };
             self.hv.bake(
@@ -1432,29 +1433,13 @@ impl Builder<'_> {
         timings.insert("warmup".to_owned(), ms_since(t));
         if r.snapshot.warmup_join {
             boot::stop_checkpoint("before the warmup join")?;
-            let t = Instant::now();
-            if let Some(play_ms) = warmup_join(&h, &mut ctl, r, progress)? {
-                timings.insert("warmup_join_play".to_owned(), play_ms);
-                timings.insert("warmup_join".to_owned(), ms_since(t));
-                let t = Instant::now();
-                progress(
-                    BuildPhase::Warmup,
-                    format!(
-                        "running {UNLOAD_TICKS} ticks at once, so {}'s chunks unload",
-                        crate::mc::join::WARMUP_PLAYER
-                    ),
-                );
-                if let Some(why) = unload_join(&h.vsock())? {
-                    let what = format!(
-                        "{}'s chunks may still be loaded: {why}. Each server started from this snapshot then \
-                         unloads them itself, and uses more memory for it",
-                        crate::mc::join::WARMUP_PLAYER
-                    );
-                    crate::logln!("build: {what}");
-                    progress(BuildPhase::Warmup, what);
-                }
-                timings.insert("warmup_join_unload".to_owned(), ms_since(t));
-            }
+            let host = warmup_join::Host {
+                vm: &h,
+                ctl: &mut ctl,
+                recipe: r,
+                progress,
+            };
+            warmup_join::before_snapshot(host, timings)?;
         }
         let settle = Duration::from_millis(r.snapshot.settle_ms);
         progress(BuildPhase::Settle, format!("settling {} s", settle.as_secs_f64()));
@@ -1767,177 +1752,6 @@ impl Drop for HotGuard<'_> {
         }
     }
 }
-
-/// `snapshot.warmup_join`: one offline join of [`mc::join::WARMUP_PLAYER`] into Play
-/// ([`mc::join::join`]), then — once Paper logged the player leaving — its files and usercache
-/// entries are removed in the guest (`forget_player`). Returns the connect → Play time, or `None`
-/// when the server's protocol predates the join client (skipped, with a progress line).
-///
-/// [`mc::join::WARMUP_PLAYER`]: crate::mc::join::WARMUP_PLAYER
-/// [`mc::join::join`]: crate::mc::join::join
-fn warmup_join(
-    h: &crate::vm::VmHandle,
-    ctl: &mut Control,
-    r: &ResolvedRecipe,
-    progress: &mut dyn FnMut(BuildPhase, String),
-) -> Result<Option<f64>> {
-    use crate::mc::join::{self, JOIN_TIMEOUT, MIN_PROTOCOL, PLAY_DWELL, WARMUP_PLAYER};
-    let protocol = match &h.slp {
-        Some(s) => s.protocol,
-        None => {
-            crate::mc::slp::ping(h.direct, CONTROL_TIMEOUT)
-                .map_err(|e| PropelError::BootFailed {
-                    message: format!(
-                        "snapshot.warmup_join: the server list ping failed: {e}; {WARMUP_JOIN_OFF}"
-                    ),
-                    log_tail: Vec::new(),
-                })?
-                .protocol
-        }
-    };
-    // A protocol number no VarInt can carry is no protocol this client speaks.
-    let protocol = i32::try_from(protocol).unwrap_or(-1);
-    if protocol < MIN_PROTOCOL {
-        progress(
-            BuildPhase::Warmup,
-            format!("warmup join skipped: protocol {protocol} predates Minecraft 1.20.5"),
-        );
-        return Ok(None);
-    }
-    progress(
-        BuildPhase::Warmup,
-        format!("warmup join as {WARMUP_PLAYER} (protocol {protocol})"),
-    );
-    let from = ctl.drain_logs(0, CONTROL_TIMEOUT, |_| Ok(()))?;
-    let failed = |ctl: &mut Control, what: String| {
-        let mut tail = Vec::new();
-        let _ = ctl.drain_logs(from, CONTROL_TIMEOUT, |l| {
-            tail.push(strip_ansi(&l.text));
-            Ok(())
-        });
-        let skip = tail.len().saturating_sub(boot::TAIL_LINES);
-        PropelError::BootFailed {
-            message: format!("snapshot.warmup_join: {what}; {WARMUP_JOIN_OFF}"),
-            log_tail: tail.split_off(skip),
-        }
-    };
-    let joined = match join::join(h.direct, protocol, WARMUP_PLAYER, JOIN_TIMEOUT, PLAY_DWELL) {
-        Ok(j) => j,
-        Err(e) => return Err(failed(ctl, e.to_string())),
-    };
-    progress(
-        BuildPhase::Warmup,
-        format!(
-            "joined in {:.0} ms ({} packets in Play); waiting for {WARMUP_PLAYER} to leave",
-            joined.play_ms, joined.play_packets
-        ),
-    );
-    // Paper saves the player's files before it logs the departure.
-    let left = format!("{WARMUP_PLAYER} left the game");
-    let deadline = Instant::now() + WARMUP_LEFT_TIMEOUT;
-    let mut at = from;
-    let mut gone = false;
-    while !gone {
-        boot::stop_checkpoint("during the warmup join")?;
-        at = ctl.drain_logs(at, CONTROL_TIMEOUT, |l| {
-            gone |= strip_ansi(&l.text).contains(&left);
-            Ok(())
-        })?;
-        if !gone {
-            if Instant::now() >= deadline {
-                return Err(failed(
-                    ctl,
-                    format!(
-                        "Paper didn't log \"{left}\" within {} s",
-                        WARMUP_LEFT_TIMEOUT.as_secs()
-                    ),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    let forgot: ForgetPlayerResult = match ctl.call(
-        Op::ForgetPlayer {
-            level: crate::recipe::level_name(&r.properties),
-            uuid: joined.uuid.clone(),
-            name: WARMUP_PLAYER.to_owned(),
-        },
-        CONTROL_TIMEOUT,
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            return Err(failed(
-                ctl,
-                format!("removing {WARMUP_PLAYER}'s files failed: {e}"),
-            ));
-        }
-    };
-    progress(
-        BuildPhase::Warmup,
-        format!(
-            "{WARMUP_PLAYER} left; removed {} ({})",
-            forgot.removed.len(),
-            if forgot.removed.is_empty() {
-                "nothing was saved".to_owned()
-            } else {
-                forgot.removed.join(", ")
-            }
-        ),
-    );
-    Ok(Some(joined.play_ms))
-}
-
-/// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
-/// unloads and saves them.
-const UNLOAD_TICKS: u32 = 300;
-/// The most each `tick` command of [`unload_join`] takes.
-const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
-/// The most its save takes. A server that still saves when the snapshot is taken goes on with it in every
-/// restore, before it does anything else.
-const UNLOAD_SAVE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-
-/// Has the server unload and save what the warmup join loaded, now and not 10 s later. Left to the
-/// settle, which is shorter, every server restored from the snapshot does it again: in CPU time, and in
-/// memory of its own for each page it writes. That is all that is lost if the server can't, so it is no
-/// error: what kept it from it is returned. Folia doesn't know these commands and says so at once.
-fn unload_join(uds: &Path) -> Result<Option<String>> {
-    // `None`: the server answered with `done`.
-    let ask = |line: &str, done: &str, timeout: Duration| -> Result<Option<String>> {
-        boot::stop_checkpoint("after the warmup join")?;
-        // At the start of a message: a plugin may log such words in the middle of one.
-        let unknown = "(?:^|: )(?:Unknown or incomplete command|Unknown command|Incorrect argument)";
-        let done = regex::Regex::new(done).map_err(PropelError::internal)?;
-        let answer = regex::Regex::new(&format!("{done}|{unknown}")).map_err(PropelError::internal)?;
-        let said = crate::vsock::console_exec(uds, line, Some(&answer), WARMUP_IDLE, timeout);
-        Ok(match said {
-            Ok(x) if x.lines.last().is_some_and(|l| done.is_match(l)) => None,
-            Ok(_) => Some(format!("the server doesn't know `{line}`")),
-            Err(PropelError::ExpectNotMatched { .. }) => Some(format!(
-                "the server wasn't done with `{line}` after {} s",
-                timeout.as_secs()
-            )),
-            Err(e) => Some(format!("`{line}` failed: {e}")),
-        })
-    };
-    let sprint = ask(
-        &format!("tick sprint {UNLOAD_TICKS}"),
-        "Sprint completed",
-        UNLOAD_TIMEOUT,
-    )?;
-    // Whatever came of it: a server that still sprinted would do so in every restore.
-    let stop = ask(
-        "tick sprint stop",
-        "Interrupted the current tick sprint|No tick sprint in progress",
-        UNLOAD_TIMEOUT,
-    )?;
-    if let Some(why) = sprint.or(stop) {
-        return Ok(Some(why));
-    }
-    ask("save-all flush", "Saved the game", UNLOAD_SAVE_TIMEOUT)
-}
-
-/// The fix a failed warmup join names.
-const WARMUP_JOIN_OFF: &str = "set `warmup_join = false` under [snapshot] to build without it";
 
 /// Sleeps `d`, waking early (as a failure) on SIGINT/SIGTERM.
 fn sleep_checked(d: Duration) -> Result<()> {

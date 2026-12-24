@@ -16,12 +16,11 @@
 //!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
 //!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
 //! - Play: the first packet means the player is in; the client reads what the server sends (the
-//!   spawn chunks) for the [`PLAY_DWELL`] — at least a second, then until the server has sent
-//!   nothing for a quarter of one, at most two — and closes.
+//!   chunks around the spawn) for a [`Dwell`], and closes.
 //!
 //! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
-//! clientbound configuration packets that moved between versions (`SelectKnownPacks`, Add
-//! Resource Pack) are recognised by their shape, not their id, so a newer server's protocol
+//! clientbound packets that moved between versions (`SelectKnownPacks`, Add Resource Pack, the
+//! chunks) are recognised by their shape, not their id, so a newer server's protocol
 //! number comes from its own Server List Ping. Everything is bounded: one deadline for the whole
 //! join (every read and write gets what is left of it), [`MAX_FRAME`] per packet and
 //! [`MAX_INFLATED`] per decompressed packet.
@@ -36,41 +35,52 @@ use std::time::{Duration, Instant};
 pub const WARMUP_PLAYER: &str = "PropelWarmup";
 /// The whole warmup join may take this long.
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the client stays in Play, reading what the server sends after the join: the spawn
-/// chunks' burst usually ends well inside a second, and a server that keeps sending is left at
-/// two.
-pub const PLAY_DWELL: Dwell = Dwell {
+/// A visit that often has the chunks around the spawn generated first, which takes some machines seconds.
+pub const FIRST_DWELL: Dwell = Dwell {
     min: Duration::from_secs(1),
-    max: Duration::from_secs(2),
-    quiet: Duration::from_millis(250),
+    chunks: 65,
+    max: Duration::from_secs(3),
 };
+/// The stay of a visit to the same place, after one that got `seen` chunks: for the chunks it leaves loaded.
+/// A player who logs in waits for those up to 3 away from where it will stand, and that is anywhere within
+/// 10 blocks of the spawn (`spawnRadius`): mostly up to 4 away from where this one stood. Paper loads the
+/// nearest first and has about 100 when it has sent 52, 1.1 s into the visit (`player-max-chunk-load-rate`,
+/// `player-max-chunk-send-rate`). It wants a fifth fewer than the first got, and has no minimum, or it would
+/// have some loaded that the first visit never saw.
+pub fn again_dwell(seen: u32) -> Dwell {
+    Dwell {
+        min: Duration::ZERO,
+        chunks: seen.min(FIRST_DWELL.chunks) * 4 / 5,
+        max: Duration::from_secs(2),
+    }
+}
 
-/// The client's stay in Play: at least `min`, then until the server has been `quiet` that long,
-/// at most `max`.
+/// The client's stay in Play: at least `min`, then until it has `chunks`, at most `max`.
+///
+/// Not until the chunks stop coming: where they are generated first, a second can pass without one. And
+/// Fabric sends 9 and then waits for an answer whose id differs between versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dwell {
     pub min: Duration,
+    pub chunks: u32,
     pub max: Duration,
-    pub quiet: Duration,
 }
 
 impl Dwell {
-    /// When reading may stop, the last packet having come at `last`, the stay at `start`.
-    fn until(&self, start: Instant, last: Instant) -> Instant {
-        (start + self.max).min((start + self.min).max(last + self.quiet))
+    /// This stay where there are at most `chunks` to wait for.
+    pub fn with_at_most(self, chunks: u32) -> Dwell {
+        Dwell {
+            chunks: self.chunks.min(chunks),
+            ..self
+        }
+    }
+
+    /// How long it is with `chunks` so far.
+    fn with(&self, chunks: u32) -> Duration {
+        if chunks < self.chunks { self.max } else { self.min }
     }
 }
 
-impl From<Duration> for Dwell {
-    /// Exactly `d` (unless the server lets go first).
-    fn from(d: Duration) -> Dwell {
-        Dwell {
-            min: d,
-            max: d,
-            quiet: Duration::ZERO,
-        }
-    }
-}
 /// Minecraft 1.20.5: the oldest protocol this client speaks.
 pub const MIN_PROTOCOL: i32 = 766;
 /// The longest frame the protocol allows (a 3-byte VarInt length).
@@ -185,8 +195,9 @@ pub struct JoinReport {
     pub configured_ms: f64,
     pub play_ms: f64,
     pub total_ms: f64,
-    /// Packets read in Play (the first one included).
+    /// Packets read in Play (the first one included), and how many were chunks.
     pub play_packets: u32,
+    pub chunks: u32,
     pub play_bytes: u64,
 }
 
@@ -486,9 +497,8 @@ pub fn join(
     protocol: i32,
     name: &str,
     timeout: Duration,
-    dwell: impl Into<Dwell>,
+    dwell: Dwell,
 ) -> Result<JoinReport, JoinError> {
-    let dwell = dwell.into();
     if protocol < MIN_PROTOCOL {
         return Err(JoinError::Unsupported(protocol));
     }
@@ -590,13 +600,16 @@ pub fn join(
     c.recv()?;
     let play_ms = ms();
     let played_from = c.read_bytes;
-    let mut play_packets = 1;
+    let (mut play_packets, mut chunks) = (1, 0);
     let start = Instant::now();
-    c.until = dwell.until(start, start);
+    c.until = start + dwell.with(chunks);
     // The dwell is over, or the server let go (or garbled): either way the join happened.
-    while c.recv().is_ok() {
+    while let Ok((_, p)) = c.recv() {
         play_packets += 1;
-        c.until = dwell.until(start, Instant::now());
+        if is_chunk(&p) {
+            chunks += 1;
+            c.until = start + dwell.with(chunks);
+        }
     }
     let play_bytes = c.read_bytes - played_from;
     drop(c);
@@ -609,8 +622,21 @@ pub fn join(
         play_ms,
         total_ms: ms(),
         play_packets,
+        chunks,
         play_bytes,
     })
+}
+
+/// Whether a Play packet looks like a chunk (its id differs between versions): its x and z, two plain ints
+/// far smaller than such an int can be, and more than half a kilobyte in all, which even an empty one's
+/// heightmaps take. Hardly another packet of a join does, and one or two more don't matter.
+fn is_chunk(p: &[u8]) -> bool {
+    let near = |b: &[u8]| {
+        let at = i32::from_be_bytes(b.try_into().expect("four bytes"));
+        // The world border's.
+        at.unsigned_abs() <= 30_000_000 / 16
+    };
+    p.len() > 512 && near(&p[..4]) && near(&p[4..8])
 }
 
 /// A cookie request's answer: the same key, no payload.

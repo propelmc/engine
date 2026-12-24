@@ -225,6 +225,14 @@ fn run(mut nic: Nic, asked: &Receiver<Ask>, raw: &Sender<Vec<u8>>, late: bool) {
         nic.plug_in();
     }
     loop {
+        // Before the asking is looked at: a client that comes after `Echo` was asked for finds it listening.
+        for f in if on { nic.receive() } else { Vec::new() } {
+            if f[12..14] == [8, 0] && f[23] != 6 {
+                let _ = raw.send(f);
+            } else {
+                cable.rx.push_back(f);
+            }
+        }
         loop {
             match asked.try_recv() {
                 Ok(a) => {
@@ -261,13 +269,6 @@ fn run(mut nic: Nic, asked: &Receiver<Ask>, raw: &Sender<Vec<u8>>, late: bool) {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-            }
-        }
-        for f in if on { nic.receive() } else { Vec::new() } {
-            if f[12..14] == [8, 0] && f[23] != 6 {
-                let _ = raw.send(f);
-            } else {
-                cable.rx.push_back(f);
             }
         }
         iface.poll(
@@ -331,6 +332,22 @@ fn run(mut nic: Nic, asked: &Receiver<Ask>, raw: &Sender<Vec<u8>>, late: bool) {
     }
 }
 
+/// Gives `s` one of its buffers, of a size that macOS then doesn't change by itself.
+fn buffer(s: &impl AsRawFd, which: libc::c_int) {
+    let size: libc::c_int = 64 << 10;
+    // SAFETY: an open socket and a live int with its size.
+    let r = unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            which,
+            (&raw const size).cast(),
+            size_of_val(&size) as libc::socklen_t,
+        )
+    };
+    assert_eq!(r, 0);
+}
+
 fn connect(port: u16) -> TcpStream {
     let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.set_read_timeout(Some(LIMIT)).unwrap();
@@ -367,9 +384,12 @@ fn clients_reach_the_guests_ports() {
     });
     // Its ports went round (it started near the last one) and are remembered.
     assert_eq!(g.link.next_port.load(Ordering::SeqCst), 16385);
-    // Nobody listens on the other port: the client is hung up on.
-    let mut c = connect(g.ports[1]);
-    assert!(matches!(c.read(&mut [0; 1]), Ok(0) | Err(_)));
+    // Nobody listens on the other port: the client is hung up on, sometimes before it knows it is through.
+    if let Ok(mut c) = TcpStream::connect(("127.0.0.1", g.ports[1])) {
+        c.set_read_timeout(Some(LIMIT)).unwrap();
+        let end = c.read(&mut [0; 1]);
+        assert!(matches!(end, Ok(0)) || end.is_err_and(|e| e.kind() == ErrorKind::ConnectionReset));
+    }
 }
 
 #[test]
@@ -522,18 +542,7 @@ fn datagrams_are_relayed_both_ways() {
         assert_eq!(f, datagram(at, 5000, b"answer"));
     }
     // Too large for the link, to a blocked address, and without egress: gone.
-    let room: libc::c_int = 64 << 10; // macOS sends no more than 9 KiB at once without it
-    // SAFETY: an open socket and a live int.
-    let r = unsafe {
-        libc::setsockopt(
-            far.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&raw const room).cast(),
-            size_of_val(&room) as libc::socklen_t,
-        )
-    };
-    assert_eq!(r, 0);
+    buffer(&far, libc::SO_SNDBUF); // macOS sends no more than 9 KiB at once without it
     far.send_to(&vec![0; LARGEST_DATAGRAM + 1], from.unwrap())
         .unwrap();
     g.ask
@@ -905,6 +914,8 @@ fn a_client_that_reads_slowly_still_gets_everything() {
     s.until("a connection", |s| s.flows.iter().any(|f| !f.waits()));
     // The way to the client is full already; what the guest says comes after that, and then its goodbye.
     let mut host = s.stack.flows[0].host.as_ref().unwrap().try_clone().unwrap();
+    buffer(&host, libc::SO_SNDBUF);
+    buffer(&c, libc::SO_RCVBUF);
     let (mut before, mut full) = (0, 0);
     while full < 50 {
         match host.write(&[0; 10_000]) {

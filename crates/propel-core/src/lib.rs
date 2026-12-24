@@ -13,9 +13,9 @@
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
 //!   [`setup`]: `propel-engine setup`'s host integration (group, udev rule, systemd units).
 //! - The boot stack: [`boot`] (a cold boot, end to end), [`vmm`] (the program that runs one VM),
-//!   [`fc`] (Firecracker's API, config, spawner and cgroups), [`net`] (slots and the forwarder), [`vsock`] (host end of the STEP and
-//!   control channels), [`console`] (ANSI stripping for `--expect`), [`mc`] (the Server List Ping
-//!   client).
+//!   [`fc`] (Firecracker's API, config, spawner and cgroups), `thp` (a guest's 2 MiB pages, Linux),
+//!   [`net`] (slots and the forwarder), [`vsock`] (host end of the STEP and control channels),
+//!   [`console`] (ANSI stripping for `--expect`), [`mc`] (the Server List Ping client).
 
 pub mod assets;
 pub mod backing;
@@ -61,6 +61,8 @@ pub mod setup;
 pub mod snapshots;
 pub mod staging;
 pub mod store;
+#[cfg(target_os = "linux")]
+pub mod thp;
 pub mod tool;
 pub mod uffd;
 pub mod velocity;

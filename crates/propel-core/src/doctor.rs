@@ -5,7 +5,7 @@
 use crate::PropelError;
 use crate::assets::installed::InstalledAssets;
 use crate::assets::{AssetLock, AssetPlan, AssetStore, GuestPayload};
-use crate::backing::{self, BackingDecision, BackingInput, BackingRequest, HugetlbVerdict};
+use crate::backing::{self, BackingDecision, BackingInput, BackingRequest, GuestPages, HugetlbVerdict};
 use crate::digest::Digest;
 use crate::macos::{self, MacFacts};
 use crate::manifest::Arch;
@@ -369,46 +369,45 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
     }
 }
 
-/// The fix for THP that isn't `always`: now, and for every boot.
-const THP_FIX: &str = "echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled; to keep it, boot with transparent_hugepage=always";
-
 /// Transparent hugepages. Under nested virtualization every 4 KiB host page behind a guest's
-/// memory is a separate fault through two levels of page tables; with THP `always` the host
-/// backs it with 2 MiB pages, which is what makes a cold boot and a restore's first touches fast.
-/// Apple's nested KVM needs it (a cold boot takes over 10 minutes without): a failure there; any
-/// other nested host is warned; bare metal passes either way. `None`: an x86 host whose THP
-/// setting isn't readable (no THP in the kernel), which has nothing to fix.
+/// memory is a separate fault through two levels of page tables; 2 MiB pages are what makes a cold boot
+/// and a wake fast. Propel asks the kernel for them, whatever its setting; a nested host whose kernel
+/// can't give them is warned ([`GuestPages`]). Apple's nested KVM needs `always` (a cold boot takes
+/// over 10 minutes without): a failure there. Bare metal passes either way. `None`: an x86 host whose
+/// THP setting isn't readable (no THP in the kernel) and that has no use for it.
 fn thp_check(f: &HostFacts, env: EnvClass) -> Option<Check> {
     let sel = f.thp.as_deref().and_then(probe::sysfs_choice);
-    if sel.is_none() && f.arch == Arch::X86_64 {
+    let pages = GuestPages::of(f, env);
+    if sel.is_none() && f.arch == Arch::X86_64 && !matches!(pages, GuestPages::Small { .. }) {
         return None;
     }
     let sel = sel.unwrap_or("unknown");
-    let title = "Transparent hugepages";
-    Some(if backing::thp_always(f.thp.as_deref()) {
-        check("thp", title, Status::Pass, "always")
-    } else if env == EnvClass::AppleVzNested {
-        check(
-            "thp",
-            title,
+    let row = |status, summary: String| check("thp", "Transparent hugepages", status, summary);
+    let slow = |summary: String, fix: &str| {
+        row(Status::Warn, summary)
+            .detail(format!(
+                "{env}: each 4 KiB host page behind guest memory faults through two levels of page tables; \
+                 one of 2 MiB does so once"
+            ))
+            .fix(fix)
+    };
+    let always = backing::thp_always(f.thp.as_deref());
+    Some(match pages {
+        _ if env == EnvClass::AppleVzNested && !always => row(
             Status::Fail,
             format!("{sel}: cold boots take over 10 minutes on Apple nested KVM without `always`"),
         )
-        .fix(THP_FIX)
-    } else if env != EnvClass::BareMetal {
-        check(
-            "thp",
-            title,
-            Status::Warn,
+        .fix(backing::THP_FIX),
+        GuestPages::Small { why, fix } => slow(
+            format!("{sel}: nested guests get only 4 KiB pages and can take minutes to start: {why}"),
+            fix,
+        ),
+        GuestPages::Huge => row(Status::Pass, format!("{sel}; guests get theirs on request")),
+        GuestPages::Any if env != EnvClass::BareMetal && !always => slow(
             format!("{sel}: nested guests boot and fault in memory slowly without `always`"),
-        )
-        .detail(format!(
-            "{env}: each 4 KiB host page behind guest memory faults through two levels of page tables; \
-             `always` backs it with 2 MiB pages"
-        ))
-        .fix(THP_FIX)
-    } else {
-        check("thp", title, Status::Pass, sel.to_owned())
+            backing::THP_FIX,
+        ),
+        GuestPages::Any => row(Status::Pass, sel.to_owned()),
     })
 }
 
@@ -706,7 +705,7 @@ pub fn macos_report(m: &MacFacts) -> DoctorReport {
             )
             .detail(format!(
                 "One 2 GiB instance needs its 2 MiB pool and its snapshot's ({} MiB) inside the VM, so the VM gets at least {} GiB; macOS may swap while it runs. The VM stops when it is unused.",
-                crate::backing::min_pool_pages() * crate::backing::HUGEPAGE_MIB,
+                crate::backing::trial_pool_pages() * crate::backing::HUGEPAGE_MIB,
                 macos::MIN_MEMORY_GIB
             )),
         );

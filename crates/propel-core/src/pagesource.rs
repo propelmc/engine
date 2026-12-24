@@ -41,7 +41,8 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     }
 
     /// How much the UFFD handler serves per fault (aligned in the image): [`BLOCK`] for a
-    /// mapped file, whose reads cost nothing; a chunked source's whole page, which it verifies
+    /// mapped file, whose reads cost nothing, unless the guest is to have huge pages
+    /// ([`MappedFile::in_blocks_of`]); a chunked source's whole page, which it verifies
     /// and decompresses at once anyway, so each chunk is loaded once per restore rather than
     /// once per 64 KiB.
     ///
@@ -221,6 +222,7 @@ pub struct MappedFile {
     path: PathBuf,
     ptr: *const u8,
     len: u64,
+    block: u64,
 }
 
 // SAFETY: the mapping is read-only and lives as long as `self`; nothing writes through it.
@@ -240,6 +242,7 @@ impl MappedFile {
             path: path.to_path_buf(),
             ptr: Box::into_raw(b).cast::<u8>().cast_const(),
             len,
+            block: crate::uffd::BLOCK,
         })
     }
 
@@ -271,7 +274,14 @@ impl MappedFile {
             path: path.to_path_buf(),
             ptr,
             len,
+            block: crate::uffd::BLOCK,
         })
+    }
+
+    /// Served in blocks of `block` bytes.
+    pub fn in_blocks_of(mut self, block: u64) -> MappedFile {
+        self.block = block;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -322,6 +332,10 @@ impl PageSource for MappedFile {
     fn mapped(&self, off: u64, len: usize) -> Option<&[u8]> {
         let end = off.checked_add(len as u64).filter(|&e| e <= self.len)?;
         Some(&self.slice()[off as usize..end as usize])
+    }
+
+    fn block_size(&self) -> u64 {
+        self.block
     }
 }
 
@@ -486,12 +500,14 @@ mod tests {
         assert_eq!(m.mapped(8192, 4096).unwrap(), &v[8192..12288]);
         assert!(m.mapped(v.len() as u64 - 1, 2).is_none());
         assert!(m.mapped(u64::MAX, 2).is_none(), "no overflow");
+        assert_eq!(m.block_size(), crate::uffd::BLOCK);
         let e = m.read_at(v.len() as u64, &mut [0u8; 1]).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::RestoreFailed);
         assert!(e.to_string().contains("beyond"), "{e}");
         // Empty files map to nothing.
         std::fs::write(&p, b"").unwrap();
-        let empty = MappedFile::open(&p).unwrap();
+        let empty = MappedFile::open(&p).unwrap().in_blocks_of(crate::uffd::HUGE);
+        assert_eq!(empty.block_size(), crate::uffd::HUGE);
         assert!(empty.is_empty());
         assert_eq!(empty.mapped(0, 0), Some(&[][..]));
         assert!(MappedFile::open(&d.path().join("missing")).is_err());

@@ -44,8 +44,9 @@ fn put(path: &'static str, body: Value) -> Call {
 }
 
 impl BootConfig {
-    /// Every configuration call, then `InstanceStart`. Boot memory is always anonymous 4 KiB
-    /// (no `huge_pages`), so one snapshot restores under both memory backings (§6.2).
+    /// Every configuration call, then `InstanceStart`. Boot memory is always ordinary
+    /// memory (no `huge_pages`), so one snapshot restores under both memory backings (§6.2); the
+    /// kernel makes its 2 MiB pages (`crate::thp`).
     pub fn calls(&self) -> Vec<Call> {
         let [root, server] = self.drive_calls();
         vec![

@@ -56,6 +56,7 @@ fn spec() -> SpawnSpec {
         run_dir: "/run/propel".into(),
         cgroup: true,
         chunks: None,
+        huge_blocks: false,
         drives: Vec::new(),
         volume_disk: None,
         keep_slot: false,

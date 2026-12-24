@@ -57,6 +57,7 @@ fn input_with(env: EnvClass, tlb: bool, pool: Pool, uffd: UffdUse) -> BackingInp
         need_pages: min_pool_pages(),
         hot_pages: 0,
         uffd,
+        guest_pages: GuestPages::Any,
     }
 }
 
@@ -65,7 +66,8 @@ fn pool_arithmetic() {
     assert_eq!(pages_for(2048), 1024);
     assert_eq!(pages_for(2049), 1025);
     assert_eq!(pages_for(1), 1);
-    assert_eq!(min_pool_pages(), 2 * 1024 + 64);
+    assert_eq!(min_pool_pages(), 2 * 1024);
+    assert_eq!(trial_pool_pages(), 2 * 1024 + 64);
     assert_eq!(instance_pool_pages(), 1024 + 64);
     // Hot pages count towards the need, but the trial always looks for one instance's room.
     assert_eq!(trial_pages(2112, 0, 1088), 2112);
@@ -114,7 +116,7 @@ fn a_restart_with_a_hot_snapshot_counts_its_pages() {
     assert_eq!(e.exit_code(), 8);
     assert!(
         e.to_string()
-            .contains("only 1111 2 MiB pages could be freed of the 2112 one snapshot + one instance need"),
+            .contains("only 1111 2 MiB pages could be freed of the 2048 one snapshot + one instance need"),
         "{e}"
     );
     // A host truly short even with its hot snapshot still refuses cleanly, naming both counts.
@@ -124,7 +126,7 @@ fn a_restart_with_a_hot_snapshot_counts_its_pages() {
         hugetlb_verdict(&i),
         HugetlbVerdict::Short {
             free: 1924,
-            reason: "only 900 2 MiB pages could be freed (plus 1024 held by Propel's hot snapshots) of the 2112 one snapshot + one instance need".into()
+            reason: "only 900 2 MiB pages could be freed (plus 1024 held by Propel's hot snapshots) of the 2048 one snapshot + one instance need".into()
         }
     );
     let e = decide(BackingRequest::Auto, &i).unwrap_err();
@@ -134,7 +136,7 @@ fn a_restart_with_a_hot_snapshot_counts_its_pages() {
         "{e}"
     );
     match decide(BackingRequest::Hugetlb, &i).unwrap_err() {
-        PropelError::CapacityExhausted { need, available, .. } => assert_eq!((need, available), (2112, 1924)),
+        PropelError::CapacityExhausted { need, available, .. } => assert_eq!((need, available), (2048, 1924)),
         other => panic!("{other:?}"),
     }
 }
@@ -284,7 +286,7 @@ fn spec_rows_with_their_messages() {
     assert_eq!(d.mode, MemoryBacking::Uffd4k);
     assert!(
         d.reason
-            .contains("only 100 2 MiB pages could be freed of the 2112"),
+            .contains("only 100 2 MiB pages could be freed of the 2048"),
         "{}",
         d.reason
     );
@@ -302,7 +304,7 @@ fn spec_rows_with_their_messages() {
     .unwrap_err();
     assert_eq!(
         e.details().unwrap(),
-        serde_json::json!({"resource": "hugepages", "unit": "pages", "need": 2112, "available": 100, "retry_after_s": 1})
+        serde_json::json!({"resource": "hugepages", "unit": "pages", "need": 2048, "available": 100, "retry_after_s": 1})
     );
     let e = decide(
         BackingRequest::Hugetlb,
@@ -349,9 +351,10 @@ fn inputs_come_from_the_probe() {
             hyperv_remote_tlb_flush: true,
             hugetlb_available: true,
             pool: PoolMeasure::Free(2112),
-            need_pages: 2112,
+            need_pages: 2048,
             hot_pages: 0,
             uffd: UffdUse::Usable,
+            guest_pages: GuestPages::Any,
         }
     );
     let mut f = aws_intel();
@@ -461,4 +464,73 @@ fn each_backing_names_the_hot_tier_it_needs() {
     assert_eq!(d(MemoryBacking::Hugetlb2m).hot_kind(), HotKind::Hugetlbfs);
     assert_eq!(d(MemoryBacking::Uffd4k).hot_kind(), HotKind::file());
     assert_eq!(d(MemoryBacking::File4k).hot_kind(), HotKind::file());
+}
+
+/// The slack is for the pool to grow with: a host that has all pages but some of it can still hold one
+/// snapshot and one instance.
+#[test]
+fn a_pool_short_of_its_slack_alone_still_serves() {
+    let mut i = input(KvmNested, false, Pool::Enough, true);
+    for (free, mode) in [
+        (2049, MemoryBacking::Hugetlb2m),
+        (2048, MemoryBacking::Hugetlb2m),
+        (2047, MemoryBacking::Uffd4k),
+    ] {
+        i.pool = PoolMeasure::Free(free);
+        assert_eq!(decide(BackingRequest::Auto, &i).unwrap().mode, mode, "{free}");
+    }
+}
+
+#[test]
+fn a_nested_guests_own_pages_depend_on_the_kernel() {
+    let of = |aligned, collapse, thp: &str, env| {
+        let mut f = aws_intel();
+        (f.thp_aligned, f.thp_collapse, f.thp) = (aligned, collapse, Some(thp.into()));
+        GuestPages::of(&f, env)
+    };
+    const MADVISE: &str = "always [madvise] never";
+    const ALWAYS: &str = "[always] madvise never";
+    let small = |p| matches!(p, GuestPages::Small { .. });
+    // Linux 6.7 and newer, whatever the setting.
+    assert_eq!(of(Some(true), Some(true), MADVISE, KvmNested), GuestPages::Huge);
+    // Before that no page of it is a huge one for KVM.
+    assert!(small(of(Some(false), Some(true), ALWAYS, HypervNested)));
+    assert!(small(of(Some(false), Some(false), ALWAYS, ArmNested)));
+    // Aligned by a patched kernel that can't collapse: the setting decides.
+    assert_eq!(of(Some(true), Some(false), ALWAYS, KvmNested), GuestPages::Any);
+    assert!(small(of(Some(true), Some(false), MADVISE, KvmNested)));
+    // A probe that couldn't tell, and bare metal.
+    assert_eq!(of(None, None, MADVISE, KvmNested), GuestPages::Any);
+    assert_eq!(of(Some(false), Some(false), MADVISE, BareMetal), GuestPages::Any);
+}
+
+#[test]
+fn the_decision_says_what_pages_nested_guests_get() {
+    let mut i = input(KvmNested, false, Pool::Short, true);
+    i.guest_pages = GuestPages::Huge;
+    let d = decide(BackingRequest::Auto, &i).unwrap();
+    assert!(
+        d.reason
+            .ends_with("falling back to userfaultfd with 2 MiB pages as far as the host has them"),
+        "{}",
+        d.reason
+    );
+    assert!(d.warnings.is_empty());
+    // Whatever restores run on, boots and wakes don't get better pages.
+    i.pool = PoolMeasure::Free(5248);
+    i.guest_pages = GuestPages::Small {
+        why: "of the kernel",
+        fix: "get another",
+    };
+    let d = decide(BackingRequest::Auto, &i).unwrap();
+    assert_eq!(d.mode, MemoryBacking::Hugetlb2m);
+    assert!(
+        d.reason.contains("boots and wakes get only 4 KiB pages"),
+        "{}",
+        d.reason
+    );
+    assert_eq!(
+        d.warnings,
+        ["starts can take minutes: KVM is nested and of the kernel; get another"]
+    );
 }

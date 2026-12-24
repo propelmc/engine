@@ -408,6 +408,8 @@ impl Inner {
             run_dir: self.run().to_path_buf(),
             cgroup: self.cfg.cgroup,
             chunks,
+            // Its chunks are of 2 MiB anyway.
+            huge_blocks: false,
             drives: match path {
                 WakePath::Restore(m, _) => instance::drives(&m.artifacts, true),
                 WakePath::ColdBoot(_) => Vec::new(),
@@ -1291,6 +1293,7 @@ impl Inner {
             run_dir: self.run().to_path_buf(),
             cgroup: false,
             chunks: None,
+            huge_blocks: false,
             drives: Vec::new(),
             volume_disk: None,
             keep_slot: false,

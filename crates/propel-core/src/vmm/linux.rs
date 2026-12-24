@@ -15,6 +15,7 @@ use crate::instance::{
 };
 use crate::net::slots::Slot;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
+use crate::thp::BootMemory;
 use crate::uffd::linux::UffdServer;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
@@ -41,7 +42,7 @@ fn running(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// A VM and what is its own. Dropped, it is killed and reaped, then its UFFD handler goes (nothing
+/// A VM and what is its own. Dropped, it is killed and reaped, then what serves its memory goes (nothing
 /// faults any more), its sandbox's host side, its cgroup, and the spawner thread last: a VM dies
 /// with the thread that forked it.
 #[derive(Debug)]
@@ -50,6 +51,8 @@ pub struct Vm {
     dir: PathBuf,
     slot: Slot,
     child: Option<Child>,
+    /// What makes a booted guest's memory huge pages.
+    memory: Option<BootMemory>,
     uffd: Option<UffdServer>,
     /// A gVisor sandbox's host side (its netns, state, image dir).
     sandbox: Option<Sandbox>,
@@ -60,6 +63,7 @@ pub struct Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.stop();
+        self.memory.take();
         self.uffd.take();
         self.sandbox.take();
         if let Some(cg) = self.cgroup.take() {
@@ -83,6 +87,7 @@ impl Vm {
             dir: p.dir.to_path_buf(),
             slot: *p.slot,
             child: None,
+            memory: None,
             uffd: None,
             sandbox: None,
             cgroup,
@@ -186,6 +191,7 @@ impl Vm {
         let t = Instant::now();
         configure.iter().try_for_each(put)?;
         let configure = t.elapsed();
+        vm.memory = Some(BootMemory::start(p.id, vm.pid, u64::from(cfg.mem_mib) << 20));
         let at = Instant::now();
         put(start)?;
         let run = at.elapsed();
@@ -213,7 +219,13 @@ impl Vm {
             let source: Arc<dyn PageSource> = match (&spec.pages, &spec.chunks) {
                 (Some(p), _) => p.source.clone(),
                 (None, Some(chunks)) => Arc::new(ChunkSource::open(chunks)?),
-                (None, None) => Arc::new(MappedFile::open(&spec.hot)?),
+                (None, None) => {
+                    let hot = MappedFile::open(&spec.hot)?;
+                    Arc::new(match spec.huge_blocks {
+                        true => hot.in_blocks_of(crate::uffd::HUGE),
+                        false => hot,
+                    })
+                }
             };
             vm.uffd = Some(UffdServer::start(
                 &p.dir.join(crate::uffd::SOCKET),

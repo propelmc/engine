@@ -9,6 +9,10 @@
 //! file-4k is never chosen by auto; asked for explicitly it is allowed only on bare-metal and
 //! kvm-nested hosts that don't advertise Hyper-V remote TLB flush (spec §6.2).
 //! ```
+//!
+//! It is about the snapshots' memory that many instances share. Memory of a guest's own (a boot's, a
+//! wake's, and uffd-4k's) is ordinary memory, and gets its 2 MiB pages from the kernel one by one
+//! ([`GuestPages`]).
 
 use crate::PropelError;
 use crate::probe::{Classification, EnvClass, HostFacts, UffdFacts, sysfs_choice};
@@ -37,11 +41,17 @@ pub fn pages_for(memory_mib: u64) -> u64 {
     memory_mib.div_ceil(HUGEPAGE_MIB)
 }
 
-/// Pages for one hot snapshot plus one instance of the default recipe size, plus slack: the bar
-/// `auto` sets for hugetlb-2m. Pages Propel's own hot snapshots already hold count towards it
-/// ([`BackingInput::hot_pages`]).
+/// Pages for one hot snapshot plus one instance of the default recipe size: the bar `auto` sets for
+/// hugetlb-2m. Pages Propel's own hot snapshots already hold count towards it
+/// ([`BackingInput::hot_pages`]). Without the slack the pool grows with, which a restore does without
+/// too when it can't be had ([`crate::hugepool::ensure_usable`]).
 pub fn min_pool_pages() -> u64 {
-    pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + instance_pool_pages()
+    2 * pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into())
+}
+
+/// The pages the probe's trial asks for: [`min_pool_pages`] with the slack.
+pub fn trial_pool_pages() -> u64 {
+    min_pool_pages() + POOL_SLACK_PAGES
 }
 
 /// Pages one instance of the default recipe size takes, plus slack: what must be free beyond
@@ -51,7 +61,7 @@ pub fn instance_pool_pages() -> u64 {
     pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + POOL_SLACK_PAGES
 }
 
-/// The free pages the probe's trial grows the pool for: what [`min_pool_pages`] still needs
+/// The free pages the probe's trial grows the pool for: what [`trial_pool_pages`] still needs
 /// beyond the `hot` pages Propel's hot snapshots hold, but never less than `floor` (one
 /// instance's room), so a restart with hot snapshots in place still learns whether one more
 /// restore fits.
@@ -85,6 +95,42 @@ pub enum UffdUse {
     Unavailable,
 }
 
+/// The pages a guest's own memory gets where KVM is nested. Each 4 KiB one of it costs a trap to the
+/// hypervisor below at its first touch there, which together can take minutes (`thp`'s module doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestPages {
+    /// KVM isn't nested, or this isn't known.
+    Any,
+    /// 2 MiB, as far as the host has memory free in one piece.
+    Huge,
+    /// 4 KiB, on whatever memory.
+    Small { why: &'static str, fix: &'static str },
+}
+
+/// Makes the kernel back memory with 2 MiB pages unasked: now, and for every boot.
+pub const THP_FIX: &str = "echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled; to keep it, boot with transparent_hugepage=always";
+
+impl GuestPages {
+    pub fn of(f: &HostFacts, env: EnvClass) -> GuestPages {
+        if env == EnvClass::BareMetal {
+            return GuestPages::Any;
+        }
+        match (f.thp_aligned, f.thp_collapse) {
+            (Some(false), _) => GuestPages::Small {
+                why: "this kernel puts a guest's memory on no 2 MiB boundary (Linux does since 6.7)",
+                fix: "run Linux 6.7 or newer on this machine, or Propel on one that isn't a VM",
+            },
+            (_, Some(true)) => GuestPages::Huge,
+            (_, Some(false)) if !thp_always(f.thp.as_deref()) => GuestPages::Small {
+                why: "transparent huge pages aren't `always`, and this kernel makes none when asked (Linux does \
+                      since 6.1)",
+                fix: THP_FIX,
+            },
+            _ => GuestPages::Any,
+        }
+    }
+}
+
 /// The facts the decision reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackingInput {
@@ -98,6 +144,7 @@ pub struct BackingInput {
     /// snapshot already), on top of what the pool could free.
     pub hot_pages: u64,
     pub uffd: UffdUse,
+    pub guest_pages: GuestPages,
 }
 
 impl BackingInput {
@@ -121,6 +168,7 @@ impl BackingInput {
             need_pages: min_pool_pages(),
             hot_pages: h.propel_hot_pages.unwrap_or(0),
             uffd,
+            guest_pages: GuestPages::of(f, c.env),
         }
     }
 }
@@ -237,12 +285,20 @@ pub fn hugetlb_verdict(i: &BackingInput) -> HugetlbVerdict {
 }
 
 pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, PropelError> {
-    let ok = |mode, reason: String, warnings: Vec<String>| {
+    let ok = |mode, mut reason: String, mut warnings: Vec<String>| {
+        if let GuestPages::Small { why, fix } = i.guest_pages {
+            reason.push_str("; boots and wakes get only 4 KiB pages, which nested KVM is slow with");
+            warnings.push(format!("starts can take minutes: KVM is nested and {why}; {fix}"));
+        }
         Ok(BackingDecision {
             mode,
             reason,
             warnings,
         })
+    };
+    let uffd_pages = match i.guest_pages {
+        GuestPages::Huge => "userfaultfd with 2 MiB pages as far as the host has them",
+        _ => "userfaultfd with 4 KiB pages",
     };
     let uffd_note = match i.uffd {
         UffdUse::RootOnly => " (root-only here; the daemon runs as root)",
@@ -269,7 +325,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             } else if uffd_ok {
                 ok(
                     MemoryBacking::Uffd4k,
-                    format!("{why}; falling back to userfaultfd with 4 KiB pages{uffd_note}"),
+                    format!("{why}; falling back to {uffd_pages}{uffd_note}"),
                     vec![],
                 )
             } else {
@@ -307,7 +363,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             } else {
                 ok(
                     MemoryBacking::Uffd4k,
-                    format!("userfaultfd with 4 KiB pages (requested){uffd_note}"),
+                    format!("{uffd_pages} (requested){uffd_note}"),
                     vec![],
                 )
             }

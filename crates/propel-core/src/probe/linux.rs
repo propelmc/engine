@@ -64,6 +64,8 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         ),
         uffd: uffd(),
         thp: read_trim("/sys/kernel/mm/transparent_hugepage/enabled"),
+        thp_aligned: crate::thp::aligns(),
+        thp_collapse: crate::thp::collapses(),
         dmesg_remote_tlb_flush,
         kvm_report_ignored_msrs: kvm_report_ignored_msrs(),
     }

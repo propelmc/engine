@@ -192,7 +192,7 @@ pub const MAX_DEFAULT_MEMORY_GIB: u32 = 6;
 /// What macOS keeps by default.
 pub const HOST_RESERVE_GIB: u32 = 6;
 /// The least memory the VM gets: one 2 GiB guest's 2 MiB pool with its snapshot
-/// ([`crate::backing::min_pool_pages`], 4224 MiB) plus the L1's own needs. Less, and the daemon
+/// ([`crate::backing::trial_pool_pages`], 4224 MiB) plus the L1's own needs. Less, and the daemon
 /// refuses to start.
 pub const MIN_MEMORY_GIB: u32 = 6;
 
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(tight_host(&f(None, Some(12))), None);
         assert_eq!(tight_host(&f(None, None)), None);
         // The floor holds one default instance's pool and its snapshot, plus 1 GiB for the L1.
-        assert!(u64::from(MIN_MEMORY_GIB) << 10 >= crate::backing::min_pool_pages() * 2 + 1024);
+        assert!(u64::from(MIN_MEMORY_GIB) << 10 >= crate::backing::trial_pool_pages() * 2 + 1024);
         assert_eq!(VmShape::default_for(&f(Some(0), None)), s(8, 6));
         assert_eq!(VmShape::default_for(&f(None, Some(1 << 20))), s(8, 6));
         // An M1/M2 gets a plain VM (gVisor); an M3+ or an unknown chip a nested one.

@@ -274,6 +274,23 @@ fn thp_is_warned_on_every_nested_host_but_never_fails_one_apple_aside() {
     // `always`: a pass.
     f.thp = Some("[always] madvise never".into());
     assert_eq!(status_of(&linux_report(&f, installed()), "thp"), Status::Pass);
+    // Its kernel has no use for that: a warning all the same, with what helps.
+    f.thp_aligned = Some(false);
+    let r = linux_report(&f, installed());
+    let t = get(&r, "thp");
+    assert!(r.ok && t.status == Status::Warn, "{t:?}");
+    assert!(
+        t.summary
+            .starts_with("always: nested guests get only 4 KiB pages")
+    );
+    assert!(t.fix.as_deref().unwrap().contains("Linux 6.7 or newer"));
+    // Propel gets the pages itself: a pass, whatever the setting.
+    f.thp = Some("always [madvise] never".into());
+    (f.thp_aligned, f.thp_collapse) = (Some(true), Some(true));
+    assert_eq!(
+        get(&linux_report(&f, installed()), "thp").summary,
+        "madvise; guests get theirs on request"
+    );
     // Never `never` on bare metal: nothing to warn about there.
     let mut bare = azure_amd();
     bare.cpuid.as_mut().unwrap().hypervisor_bit = false;
@@ -315,7 +332,7 @@ fn hugepage_states() {
         None,
     );
     assert_eq!(short.status, Status::Warn);
-    assert!(short.summary.contains("only 900 of 2112"), "{}", short.summary);
+    assert!(short.summary.contains("only 900 of 2048"), "{}", short.summary);
     // Pages already reserved by something else don't count: only free pages serve a guest.
     let reserved = with(
         Some(HugepageTrial {
@@ -410,7 +427,7 @@ fn hugepages_held_by_hot_snapshots_are_reported_and_counted() {
     assert_eq!(short.status, Status::Warn);
     assert_eq!(
         short.summary,
-        "only 1924 of 2112 pages (3.8 GiB) could be freed, 1024 of them held by Propel's hot snapshots: memory is short or fragmented"
+        "only 1924 of 2048 pages (3.8 GiB) could be freed, 1024 of them held by Propel's hot snapshots: memory is short or fragmented"
     );
     assert!(!short.detail.unwrap().contains("compacted"));
 }

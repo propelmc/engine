@@ -168,6 +168,13 @@ pub struct HostFacts {
     pub uffd: UffdFacts,
     /// `/sys/kernel/mm/transparent_hugepage/enabled`, raw (`always [madvise] never`).
     pub thp: Option<String>,
+    /// The kernel puts memory as large as a guest's on a 2 MiB boundary (Linux 6.7), without which KVM
+    /// maps no huge page of it; `None`: not known (an older probe's facts, too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thp_aligned: Option<bool>,
+    /// It makes 2 MiB pages when asked to, whatever its setting (`MADV_COLLAPSE`, Linux 6.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thp_collapse: Option<bool>,
     /// `dmesg` has "Using hypercall for remote TLB flush"; `None` when dmesg isn't readable.
     pub dmesg_remote_tlb_flush: Option<bool>,
     /// `kvm.report_ignored_msrs` (x86 KVM logs every ignored guest MSR access at KERN_ERR);

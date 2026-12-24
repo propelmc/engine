@@ -102,8 +102,11 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   its `assets_hash` is unaffected by gVisor. A snapshot restores only on its own backend
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.
 - **`--memory-backing file-4k` is never chosen by `auto`,** and allowed only on bare-metal and
-  `kvm-nested` hosts without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the 2 MiB backing; there is no `uffd-2m`. On
-  macOS itself (`hvf`) it is the only one: a restore maps the snapshot's file.
+  `kvm-nested` hosts without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the
+  2 MiB backing; there is no `uffd-2m`. On macOS itself (`hvf`) it is the only one: a restore maps the
+  snapshot's file.
+- **Guest memory that is ordinary memory gets its 2 MiB pages one way** (`thp::Huge`: a cold boot, a
+  wake, `uffd-4k` on nested hosts), before the guest touches it: after that it is too late to matter.
 - **Every Firecracker (and foreground `runsc`) is forked on an `fc-spawner` thread:** PDEATHSIG
   fires when the forking *thread* exits. The pre-exec hook never allocates.
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation is one

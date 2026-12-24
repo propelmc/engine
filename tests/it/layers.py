@@ -6,8 +6,9 @@
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
 built over and over, as somebody would who works on a plugin: a new version of it, another config, one
-that others need, one that only a start can load, one less. Each time the server has to have what the
-recipe has, however it was built. Then one with four plugins from Modrinth, of which one changes as well.
+that others need, one that another needs without saying so, one that only a start can load, one less. Each
+time the server has to have what the recipe has, however it was built. Then one with four plugins from
+Modrinth, of which one changes as well.
 The last line is JSON: how long the builds took, in seconds.
 """
 
@@ -68,9 +69,10 @@ class Project:
         # Another server in each run: what the last one's builds were like is remembered.
         with open(os.path.join(self.dir, "run.txt"), "w") as f:
             f.write(f"{time.time()}\n")
+        self.version = None  # of Mine
         self.config(None)
-        self.built, self.awaited = [], set()
-        self.others = {b["id"] for b in self.e.json("snapshots", "ls", "--bases") if "base_without" in b}
+        self.built, self.awaited, self.others = [], set(), set()
+        self.others = {b["id"] for b in self.bases()}
 
     def put(self, name, version="1"):
         """This version of the fixture's plugin `name`, which differs in its plugin.yml alone."""
@@ -83,11 +85,20 @@ class Project:
                 z.writestr(item, body)
         with open(self.path(name), "wb") as f:
             f.write(out.getvalue())
+        if name == "Mine":
+            self.version = version
+
+    def remove(self, name):
+        os.remove(self.path(name))
+
+    def has(self, name):
+        return os.path.exists(self.path(name))
 
     def path(self, name):
         return os.path.join(self.dir, "plugins", f"{name}.jar")
 
     def config(self, greeting):
+        self.greeting = greeting or "no greeting"
         with open(os.path.join(self.dir, "propel.toml"), "w") as f:
             f.write(self.recipe + (CONFIG if greeting else ""))
         with open(os.path.join(self.dir, "mine.yml"), "w") as f:
@@ -103,7 +114,9 @@ class Project:
         for old in self.built[:-2]:
             self.e.run("snapshots", "rm", old)
         self.built = self.built[-2:]
-        return snapshot["layering"], took
+        how = snapshot["layering"]
+        print(f"{self.name}: {took:6.1f} s  {', '.join(how.get('late', [])) if how['used'] else how['reason']}", flush=True)
+        return how, took
 
     def layered(self, *late):
         """A build that loads these."""
@@ -119,42 +132,50 @@ class Project:
 
     def bases(self):
         """Those of this server."""
-        every = [s for s in self.e.json("snapshots", "ls", "--bases") if "base_without" in s]
-        ok(len(every) <= 3, "bases stay that are too many", every)  # one more until the last one is tidied up after
-        return [s for s in every if s["id"] not in self.others]
+        return [b for b in self.e.json("snapshots", "ls", "--bases") if "base_without" in b and b["id"] not in self.others]
 
     def await_base(self, *without):
         """Until there is a new base without these."""
         began, want = time.monotonic(), sorted(without)
         is_it = lambda b: b["id"] not in self.awaited and sorted(b["base_without"]) == want
-        until(lambda: any(map(is_it, self.bases())), f"a base without {want}", 180)
+        # As any build, but behind everything else that the host does.
+        until(lambda: any(map(is_it, self.bases())), f"a base without {want}", 600, every=1)
         self.awaited.update(b["id"] for b in self.bases())
-        return round(time.monotonic() - began, 1)
+        took = round(time.monotonic() - began, 1)
+        print(f"{self.name}: {took:6.1f} s  for a base without {', '.join(want)}", flush=True)
+        return took
 
-    def runs(self, version, greeting="no greeting", others=("First", "Second")):
-        """A server of the last build has these plugins and no more."""
+    def runs(self):
+        """A server of the last build has the recipe's plugins, as they are now, and no more."""
         name = self.name
         self.e.spawn(name, name)
         listed = self.e.run("exec", name, "plugins").stdout
-        for plugin in ("First", "Second", "Mine", "Starts"):
-            is_one = plugin in others or plugin == "Mine" and version is not None
-            ok((plugin in listed) == is_one, f"plugins, about {plugin}", listed)
-        if version is not None:
-            self.e.run("exec", name, "mine", "--expect", f"version {version}, {greeting}")
-        if "Second" in others:
-            self.e.run("exec", name, "second is there", "--expect", "second is there")
+        for plugin in ("First", "Second", "Mine", "Leans", "Starts"):
+            ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
+        for plugin, command, says in (
+            ("Mine", "mine", f"version {self.version}, {self.greeting}"),
+            ("Second", "second is there", "second is there"),
+            ("Leans", "leans", "leans on Mine"),
+        ):
+            if self.has(plugin):
+                self.e.run("exec", name, command, "--expect", says)
         self.e.run("reset", name)
         self.e.run("kill", name)
 
     def clear(self):
-        for snapshot in self.built + [b["id"] for b in self.bases()]:
+        """Removes all of it. Propel keeps no more than two bases, whosever they are."""
+        bases = lambda: [s for s in self.e.json("snapshots", "ls", "--bases") if "base_without" in s]
+        until(lambda: len(bases()) <= 2, "no more than two bases are left", 120, every=1)
+        for snapshot in self.built:
             self.e.run("snapshots", "rm", snapshot)
+        for base in self.bases():
+            self.e.run("snapshots", "rm", base["id"], code=None)  # Propel may be about to do the same
 
 
-def world(p, version):
+def world(p):
     """A world made of a layered snapshot is that server's, from its disk alone too."""
     run, name = p.e.run, p.name
-    has_it = lambda: run("exec", name, "mine", "--expect", f"version {version}, ")
+    has_it = lambda: run("exec", name, "mine", "--expect", f"version {p.version}, ")
     run("volumes", "rm", "--force", name, code=None)
     p.e.spawn(name, name, "--volume", name, "--timeout", "120s")
     has_it()
@@ -203,67 +224,81 @@ def real(e, scratch, jars):
 def layers(e, scratch, jars):
     """One server, over and over; the times."""
     p, took = Project(e, scratch, jars), {}
-    for name in ("First", "Second", "Mine"):
+    for name in ("First", "Second", "Leans", "Mine"):
         p.put(name)
     p.whole("first_build")
 
-    # The plugin that changes. The second build has no base yet, the next ones have.
+    # The plugin that changes. The second build has no base yet, the next ones have: once the first try has
+    # shown that Leans doesn't run without it, in twice the time of a whole build.
     p.put("Mine", "2")
     took["whole"] = p.whole("no_base")
-    p.runs(2)
-    took["base"] = p.await_base("Mine")
+    p.runs()
+    time.sleep(2 * took["whole"] + 10)
+    ok(not p.bases(), "a base where a plugin is off", p.bases())
+    p.put("Mine", "3")
+    p.whole("no_base")
+    took["base"] = p.await_base("Leans", "Mine")
     ok(all("base_without" not in s for s in e.json("snapshots", "ls")), "a base is listed")
+    p.put("Mine", "4")
+    p.layered("Leans", "Mine")
+    p.runs()
+    p.remove("Leans")
     took["layered"] = []
-    for version in (3, 4, 5):
+    for version in (5, 6, 7):
         p.put("Mine", version)
         took["layered"].append(p.layered("Mine"))
-        p.runs(version)
+        p.runs()
     # Its config alone, and that undone: the name means the snapshot before again.
     for greeting in ("hello", None, "good morning"):
         p.config(greeting)
-        took["layered"].append(p.layered("Mine"))
-        p.runs(5, greeting or "no greeting")
-    world(p, 5)
+        secs = p.layered("Mine")
+        p.runs()
+        if greeting:
+            took["layered"].append(secs)
+    world(p)
 
-    # One more that changes, and who needs it.
+    # One more that changes, and who needs it. A build doesn't wait for the base that is being made.
     p.put("Second", "2")
     p.whole("no_base")
-    p.await_base("Mine", "Second")
+    time.sleep(6)
     p.put("Second", "3")
+    took["past_a_base"] = p.whole("no_base")
+    ok(took["past_a_base"] < 1.5 * took["whole"] + 15, "a build waited for a base", took)
+    p.await_base("Mine", "Second")
+    p.put("Second", "4")
     p.layered("Mine", "Second")
-    p.runs(5, "good morning")
+    p.runs()
 
     # Gone, and back.
     p.config(None)
-    os.remove(p.path("Mine"))
+    p.remove("Mine")
     p.layered("Second")
-    p.runs(None)
-    p.put("Mine", "6")
+    p.runs()
+    p.put("Mine", "8")
     p.layered("Mine", "Second")
-    p.runs(6)
+    p.runs()
 
     # One that doesn't load late: tried once, and in the base from then on.
-    with_starts = ("First", "Second", "Starts")
     p.put("Starts")
     p.whole("load_failed")
-    p.runs(6, others=with_starts)
+    p.runs()
     p.await_base("Mine", "Second")
-    p.put("Mine", "7")
+    p.put("Mine", "9")
     p.layered("Mine", "Second")
-    p.runs(7, others=with_starts)
+    p.runs()
 
     # One that says itself that it has to see the start: no base is worth making until it stays as it is.
     p.put("First", "2")
     p.whole("needs_start")
-    p.runs(7, others=with_starts)
-    p.put("Mine", "8")
+    p.runs()
+    p.put("Mine", "10")
     p.whole("no_base")
-    p.runs(8, others=with_starts)
+    p.runs()
     p.await_base("Mine")  # the others stayed as they are for five builds
 
-    p.put("Mine", "9")
+    p.put("Mine", "11")
     p.whole("disabled", "--no-layers")
-    p.runs(9, others=with_starts)
+    p.runs()
     p.clear()
     return took
 

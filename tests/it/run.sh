@@ -1310,7 +1310,7 @@ cmd_it6() {
   fi
   [ "$ms" -le 15000 ] || die "IT-6c: the stop took $ms ms"
   [ -z "$(sudo ip netns list | awk '/^propel-s/')" ] || { sudo ip netns list; die "IT-6c: slot netns left"; }
-  [ -z "$(sudo find /sys/fs/cgroup/propel/instances -mindepth 1 -maxdepth 1 -type d 2> /dev/null)" ] \
+  [ -z "$(sudo find /sys/fs/cgroup/propel/instances /sys/fs/cgroup/propel-bases -mindepth 1 -maxdepth 1 -type d 2> /dev/null)" ] \
     || die "IT-6c: instance cgroups left"
   baseline_ok IT-6c
   log "IT-6c: SIGTERM → exit 0 in $ms ms, pool at baseline"
@@ -3032,7 +3032,8 @@ deadline() {
     it19c) echo $((600 + ${n:-3} * 5 * 150)) ;;
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
-    it24 | it25) echo 1800 ;;
+    it24) echo 1800 ;;
+    it25) echo 3000 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;

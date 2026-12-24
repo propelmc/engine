@@ -129,7 +129,10 @@ pub fn connect(
     if host.is_none() {
         match &ctx.platform {
             Platform::Wsl(b) => return bridged(b, no_start, o, err),
-            Platform::Mac if no_start => crate::mac::set_up(&ctx.store())?,
+            Platform::Mac if no_start => {
+                crate::mac::for_us(ctx)?;
+                crate::mac::set_up(&ctx.store())?;
+            }
             Platform::Mac => drop(crate::client::connect(ctx, None, Policy::Strict, o, err)?),
             Platform::Linux => {}
         }

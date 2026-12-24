@@ -347,8 +347,32 @@ fn doctor_on_macs() {
         assert_eq!(r.code, 8);
         assert!(r.out.contains(says), "{chip} {os}: {}", r.out);
     }
-    let r = Host::new(mac("Apple M3 Pro", "15.3.1")).run(&["doctor", "--backend", "gvisor"]);
-    assert!(r.err.contains("leave --backend out"), "{}", r.err);
+}
+
+/// A `PROPEL_BACKEND` left over from another system is one failed check, not the end of the report.
+#[test]
+fn doctor_reports_a_backend_this_system_hasnt_got() {
+    for (host, backend, says) in [
+        (mac("Apple M3 Pro", "15.3.1"), "gvisor", "need Linux"),
+        (mac("Apple M3 Pro", "15.3.1"), "firecracker", "need Linux"),
+        (golden("azure-hyperv-nested.json"), "hvf", "needs macOS"),
+    ] {
+        let h = Host::new(host);
+        let r = h.run(&["doctor", "--json", "--backend", backend]);
+        assert_eq!(r.code, 8, "{backend}: {}", r.err);
+        let v = json(&r.out);
+        let checks = v["checks"].as_array().unwrap();
+        assert!(checks.len() > 3 && v["ok"] == false, "{}", r.out);
+        let asked = checks.iter().find(|c| c["id"] == "backend_asked").unwrap();
+        assert_eq!(asked["status"], "fail");
+        assert!(asked["summary"].as_str().unwrap().contains(says), "{asked}");
+        assert!(
+            asked["fix"].as_str().unwrap().starts_with("leave --backend out"),
+            "{asked}"
+        );
+        let without = json(&h.run(&["doctor", "--json"]).out);
+        assert_eq!(without["checks"].as_array().unwrap().len(), checks.len() - 1);
+    }
 }
 
 /// Macs that can't run Propel, and what they are told that it needs.

@@ -151,17 +151,20 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
     let report = match ctx.probe(ProbeDepth::Full) {
         HostSnapshot::Linux(f) => {
             // Doctor reports on the backend asked for, even where it can't run.
-            let backend = match a.backend {
-                BackendArg::Auto => doctor::auto_backend(&f),
-                BackendArg::Firecracker => BackendId::Firecracker,
-                BackendArg::Gvisor => BackendId::Gvisor,
-                BackendArg::Hvf => return Err(hvf_needs_a_mac()),
+            let (backend, asked) = match a.backend {
+                BackendArg::Auto => (doctor::auto_backend(&f), Ok(())),
+                BackendArg::Firecracker => (BackendId::Firecracker, Ok(())),
+                BackendArg::Gvisor => (BackendId::Gvisor, Ok(())),
+                BackendArg::Hvf => (doctor::auto_backend(&f), Err(hvf_needs_a_mac())),
             };
-            doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend)
+            let mut r = doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend);
+            r.extend(no_such_backend(asked));
+            r
         }
         HostSnapshot::Macos(m) => {
-            crate::mac::has_backend(a.backend)?;
-            crate::mac::doctor(ctx, &m)
+            let mut r = crate::mac::doctor(ctx, &m);
+            r.extend(no_such_backend(crate::mac::has_backend(a.backend)));
+            r
         }
         HostSnapshot::Windows(wf) => {
             let mut r = doctor::windows_report(&wf);
@@ -181,6 +184,17 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// The failed check of a `--backend` (`PROPEL_BACKEND`) this system hasn't got.
+fn no_such_backend(asked: Result<()>) -> Vec<Check> {
+    let Err(PropelError::EnvUnsupported { message, remedy }) = asked else {
+        return Vec::new();
+    };
+    vec![Check {
+        fix: remedy,
+        ..Check::new("backend_asked", "--backend", Status::Fail, message)
+    }]
 }
 
 /// Setup progress: each step a phase of the spinner on stderr.

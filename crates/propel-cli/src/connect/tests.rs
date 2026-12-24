@@ -308,6 +308,40 @@ fn without_setup_it_is_daemon_unreachable() {
     assert_eq!(r.code, 3, "{}", r.err);
 }
 
+/// Not even `--no-start` names an endpoint that isn't this user's: root's, or that of another home whose
+/// daemon has the run directory.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_a_mac_it_names_only_the_users_own_daemon() {
+    let dir = crate::testkit::short_dir();
+    let ctx = |home: &str, is_root| Ctx {
+        is_root,
+        platform: crate::ctx::Platform::Mac,
+        autostart: true,
+        propel_home: dir.path().join(home),
+        ..Ctx::for_tests(dir.path())
+    };
+    for home in ["one", "two"] {
+        crate::testkit::set_up(&ctx(home, false).propel_home);
+    }
+    let no_start = &["--json", "--no-start"];
+    let r = connect(|| Ok(ctx("one", false)), no_start);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(r.json()["running"], false);
+    for args in [&["--json"][..], no_start] {
+        let r = connect(|| Ok(ctx("one", true)), args);
+        assert_eq!(r.code, 8, "{args:?}: {}", r.err);
+        assert!(r.err.contains("without sudo"), "{}", r.err);
+    }
+    let two = ctx("two", false);
+    let mut held = two.store().claim(std::time::Duration::ZERO).unwrap();
+    let sock = two.run_dir.join("propel.sock");
+    held.sign(&propel_core::store::Daemon::new(1, &two.propel_home, &sock));
+    let r = connect(|| Ok(ctx("one", false)), no_start);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("another PROPEL_HOME"), "{}", r.err);
+}
+
 /// A daemon that speaks API `api`: one `GET /v1/health` answered by hand, per connection.
 fn other_api_daemon(api: u32) -> std::net::SocketAddr {
     use std::io::{BufRead, BufReader, Write};

@@ -19,6 +19,7 @@ use crate::velocity;
 use crate::{PropelError, Result};
 use propel_proto::api::BackendId;
 use propel_proto::guest::{GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
+use propel_proto::plugins;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -51,9 +52,6 @@ pub const DEFAULT_BUKKIT_YML: &str = "# Written by Propel: every connection arri
 # so the per-IP connection throttle is off. Bring your own bukkit.yml through [[files]] to\n\
 # change it.\n\
 settings:\n  connection-throttle: -1\n";
-
-/// What destinations of plugins and their files start with.
-pub const PLUGINS_DIR: &str = "plugins/";
 
 /// Every file Propel writes with a default the recipe may replace: server-dir path → content.
 /// Only the Paper family reads `bukkit.yml`.
@@ -151,11 +149,7 @@ impl Artifact {
     /// Whether the server loads it as a plugin: one of the recipe's, or a jar that `[[files]]` or
     /// `seed_files` place in `plugins/`.
     pub fn is_plugin_jar(&self) -> bool {
-        self.role == ArtifactRole::Plugin
-            || self
-                .dest
-                .strip_prefix("plugins/")
-                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+        self.role == ArtifactRole::Plugin || plugins::is_jar(&self.dest)
     }
 }
 
@@ -754,22 +748,25 @@ impl ResolvedRecipe {
         self.bake_key_with(assets_hash, &self.launch_config(), ImageKind::Baked)
     }
 
-    /// What a single-boot image's `level-seed` is derived from where the recipe sets none: the
-    /// server, its properties and its files, but nothing under `plugins/` and nothing that plugins
-    /// change (the bake's egress in `launch.json`, whether there is a bake). So a recipe has one world
-    /// whichever plugins it lists, and one with the server it is without them.
-    pub fn seed_key(&self) -> Digest {
-        let files: Vec<&Artifact> = self
-            .artifacts
-            .iter()
-            .filter(|a| !a.dest.starts_with(PLUGINS_DIR))
-            .collect();
-        let v = json!({
-            "server": self.server,
-            "properties": self.properties,
-            "artifacts": files,
-        });
-        Digest::of(&crate::jcs::canonical_bytes(&v).expect("resolved recipes contain only JCS-safe values"))
+    /// The server that is left of it without its plugins: nothing is in `plugins/`, no jar and no file.
+    pub fn without_plugins(&self) -> ResolvedRecipe {
+        let mut r = self.clone();
+        r.artifacts.retain(|a| !a.dest.starts_with(plugins::DIR));
+        r
+    }
+
+    /// What decides the world this server generates, as far as the recipe does and unless a plugin has
+    /// a hand in it: the server [without its plugins](Self::without_plugins), its properties and its
+    /// files. The seed that an image pins and the key of a cached world both come from this, so a recipe
+    /// has one world whichever plugins it lists.
+    pub fn world_content(&self) -> Value {
+        let r = self.without_plugins();
+        json!({
+            "server": r.server,
+            "properties": r.properties,
+            "artifacts": r.artifacts,
+            "defaults": r.default_files(),
+        })
     }
 
     /// The bake key of an image that starts with `launch` and is of `kind`.

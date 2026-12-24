@@ -15,6 +15,7 @@ use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle
 use propel_guest_init::testkit::{FakeVm, fake_vm};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
@@ -2970,8 +2971,9 @@ mod fast {
             // The unbaked image pins the seed a volume's first start generates its world from.
             let r = b.manifest_recipe(&fx);
             let key = r.bake_key_with(&fx.host.assets_hash, &l, ImageKind::FirstStart);
+            let seed = pinned_seed(&r).unwrap();
             assert!(
-                p["server.properties"].contains(&format!("level-seed={}\n", pinned_seed(&r.seed_key()))),
+                p["server.properties"].contains(&format!("level-seed={seed}\n")),
                 "{}",
                 p["server.properties"]
             );
@@ -3173,7 +3175,7 @@ mod fast {
         assert_eq!(b.manifest.stats["image"], serde_json::json!("baked"));
         let rec = world_record(&fx);
         let a = Sha256Hex::of(&std::fs::read(fx.dir.join("plugins/a.jar")).unwrap());
-        assert_eq!(rec.plugins, BTreeSet::from([a]));
+        assert_eq!(rec.plugins.jars, BTreeSet::from([a]));
         assert!(rec.prejoined);
         assert_eq!(rec.dirs, ["world"]);
         // The tar holds the world, never a player's files or the lock.
@@ -3198,7 +3200,7 @@ mod fast {
         r.unwrap();
         assert!(has(&events, "cached the base world ("), "{events:?}");
         let b = Sha256Hex::of(&std::fs::read(fx.dir.join("plugins/b.jar")).unwrap());
-        assert_eq!(world_record(&fx).plugins, BTreeSet::from([a, b]));
+        assert_eq!(world_record(&fx).plugins.jars, BTreeSet::from([a, b]));
 
         // The same plugins again: the world is staged into the image, no pre-join, nothing
         // cached anew.
@@ -3219,11 +3221,18 @@ mod fast {
             let p = packed.last().unwrap();
             assert_eq!(p["world/level.dat"], "lvl");
             assert!(!p.contains_key("world/players/data/x.dat"));
-            assert!(
-                !p["server.properties"].contains("level-seed"),
-                "a baked image keeps its world"
-            );
         }
+        // All of them have the seed of the server without its plugins.
+        let packed = fx.images.packed.borrow();
+        let seed = |p: &BTreeMap<String, String>| {
+            let props = p["server.properties"].lines();
+            let seeds: Vec<_> = props.filter(|l| l.starts_with("level-seed=")).collect();
+            assert_eq!(seeds.len(), 1, "{seeds:?}");
+            seeds[0].to_owned()
+        };
+        assert_eq!(packed.len(), 3);
+        assert!(packed.iter().all(|p| seed(p) == seed(&packed[0])));
+        drop(packed);
         let joins =
             |ev: &[(BuildPhase, String)]| ev.iter().filter(|(_, m)| m.starts_with("warmup join as")).count();
         assert_eq!(joins(&events), 2, "only the snapshot boot's: {events:?}");
@@ -3233,7 +3242,7 @@ mod fast {
         let (r, events) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &force);
         r.unwrap();
         assert!(has(&events, "cached the base world ("), "{events:?}");
-        assert_eq!(world_record(&fx).plugins, BTreeSet::from([b]));
+        assert_eq!(world_record(&fx).plugins.jars, BTreeSet::from([b]));
 
         // A plugin that loads at STARTUP may shape the world: never cached or reused.
         plugin(&fx, "c.jar", "name: C\nload: STARTUP\n");
@@ -3250,7 +3259,7 @@ mod fast {
     }
 
     #[test]
-    fn a_single_boot_image_stages_a_cached_world_only_with_the_recipes_own_seed() {
+    fn a_single_boot_image_stages_the_world_that_a_bake_cached() {
         for seed in ["", "[server.properties]\nlevel-seed = \"42\"\n"] {
             let fx = Fx::new();
             fx.hv.bake_serves.set(true);
@@ -3264,38 +3273,26 @@ mod fast {
                      [network]\negress = \"{egress}\"\n{SNAP}warmup_join = false\n"
                 ))
             };
+            let build = |egress: &str| {
+                let opts = BuildOptions::default();
+                let (r, events) = fx.build_with(Fake::with(vec![]), &text(egress), Some(&lock), &opts);
+                (r.unwrap(), events)
+            };
             // Offline plugins: a classic bake, its world cached.
-            let (r, events) = fx.build_with(
-                Fake::with(vec![]),
-                &text("none"),
-                Some(&lock),
-                &BuildOptions::default(),
-            );
-            r.unwrap();
+            let (_, events) = build("none");
             assert!(has(&events, "cached the base world ("), "{events:?}");
-            // Egress nat: single boot. The cached world has the bake's seed, so only a recipe
-            // seed makes it the world this image would generate.
-            let (r, events) = fx.build_with(
-                Fake::with(vec![]),
-                &text("nat"),
-                Some(&lock),
-                &BuildOptions::default(),
-            );
-            let b = r.unwrap();
+            // Egress nat: single boot, of the same world, whether the recipe names its seed or not.
+            let (b, events) = build("nat");
             assert_eq!(b.manifest.stats["image"], serde_json::json!("first_start"));
-            let packed = fx.images.packed.borrow();
-            let p = packed.last().unwrap();
-            let props = &p["server.properties"];
-            assert_eq!(props.matches("level-seed=").count(), 1, "{props}");
-            if seed.is_empty() {
-                assert!(!has(&events, "cached base world ("), "{events:?}");
-                assert!(!p.contains_key("world/level.dat"));
-            } else {
-                assert!(has(&events, "cached base world ("), "{events:?}");
-                assert_eq!(p["world/level.dat"], "lvl");
-                assert!(props.contains("level-seed=42\n"));
+            assert!(has(&events, "cached base world ("), "{events:?}");
+            {
+                let packed = fx.images.packed.borrow();
+                let props = |i: usize| packed[i]["server.properties"].clone();
+                assert_eq!(packed[1]["world/level.dat"], "lvl");
+                assert_eq!(props(0), props(1));
+                assert_eq!(props(1).matches("level-seed=").count(), 1);
+                assert_eq!(props(1).contains("level-seed=42\n"), !seed.is_empty());
             }
-            drop(packed);
             fx.assert_clean();
         }
     }

@@ -785,27 +785,29 @@ With the server patched, Propel skips the bake boot when nothing needs it: no pl
 `"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = false` goes single-boot with plugins all the same (they get no egress on their first start), and `snapshot.bake = true` asks for the bake boot. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
-image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from the
-server, its properties and its files, but from nothing in `plugins/`) unless the recipe sets one, so
-a volume created from it generates the same world on its first start, and so does a build with
-other plugins. A single-boot image starts from a cached base world (below) only when the recipe
-sets `level-seed` itself: a cached world generated from another seed would make the image's
-content depend on the cache.
+image has a bake key of its own.
+
+### One world per recipe
+
+Unless the recipe sets `level-seed` or brings its own `[world]`, every image's `server.properties`
+pins a `level-seed`. It is derived from the server, its properties and its files, but from nothing in
+`plugins/`. So all of these have the same world: a baked image and a single-boot one, a build with
+other plugins or other settings for them, and a volume created from the snapshot, on its first start.
 
 ### Base world cache
 
 A Paper-family bake keeps the world it generated (with `warmup_join`, after one join loaded the
 spawn chunks; players' files and the session lock dropped) in `worlds/`, keyed by everything that
-shapes a fresh world except the plugins: the server, every property, every file and seed,
-Propel's default files and `assets_hash`. A later bake of the same key — a plugin added or
-updated — starts from that world instead of generating one. A world is neither kept nor reused
-when the recipe brings its own `[world]`, has mods, or has a plugin that may shape the world
-before it exists (`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it is reused only
-while every plugin it ran with is still in the recipe — exactly those plugins, for a pre-joined
-world, whose joined chunks were generated with every plugin enabled (a plugin added since may
-populate new chunks). `snapshots prune` removes patched servers
-and worlds that no remaining snapshot's recipe would reuse, once past its grace (10 minutes by
-default), and the daemon removes them by itself after 3 days.
+shapes a fresh world except the plugins: what the [seed](#one-world-per-recipe) is derived from, and
+`assets_hash`. A later build of the same key — a plugin added or updated — starts from that world
+instead of generating one, a single-boot one too. A world is neither kept nor reused when the recipe
+brings its own `[world]`, has mods, or has a plugin that may shape the world before it exists
+(`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it is reused only while every plugin it ran
+with is still in the recipe, with the same files in `plugins/` — exactly those plugins, for a
+pre-joined world, whose joined chunks were generated with every plugin enabled (a plugin added since
+may populate new chunks). `snapshots prune` removes patched servers and worlds that no remaining
+snapshot's recipe would reuse, once past its grace (10 minutes by default), and the daemon removes
+them by itself after 3 days.
 
 ### What re-bakes and what only re-snapshots
 

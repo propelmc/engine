@@ -477,12 +477,23 @@ pub fn lock_file_shared(path: &Path) -> Result<FileLock> {
 /// Opens (creating it, never truncating) the lock file at `path`, its directory created first.
 /// The error is the open's, for a caller that maps its kind.
 pub fn open_lock_file(path: &Path) -> Result<File, std::io::Error> {
-    std::fs::create_dir_all(parent_dir(path))?;
-    File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
+    let open = || {
+        std::fs::create_dir_all(parent_dir(path))?;
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+    };
+    // An uninstall, whose lock this one waits for, may remove the directory in the middle of it. What that
+    // looks like differs: not found, or there already, and on a Mac even an invalid argument.
+    for _ in 0..10 {
+        match open() {
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            opened => return opened,
+        }
+    }
+    open()
 }
 
 fn try_lock_path(path: &Path, kind: LockKind) -> Result<Option<FileLock>> {
@@ -740,6 +751,31 @@ mod tests {
         let e = remove_existing(d.path()).unwrap_err();
         assert!(e.to_string().contains("remove"), "{e}");
         assert!(d.path().exists());
+    }
+
+    /// (On Windows the remover's own handle can keep others out of the directory.)
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_opens_while_its_directory_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("run");
+        let lock = dir.join("lock");
+        let (go, rounds) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|t| {
+            // Once a round, often as soon as it is made: before the file is in it.
+            let dir = &dir;
+            t.spawn(move || {
+                for () in rounds {
+                    while std::fs::remove_dir(dir).is_err() {}
+                }
+            });
+            for _ in 0..200 {
+                go.send(()).unwrap();
+                open_lock_file(&lock).unwrap();
+                std::fs::remove_file(&lock).unwrap();
+            }
+            drop(go);
+        });
     }
 
     #[test]

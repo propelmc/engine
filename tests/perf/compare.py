@@ -99,6 +99,7 @@ class Engine:
         log(self.side, "setup")
         os.makedirs(self.home, exist_ok=True)
         if MAC:
+            # Up to 0.3.1 a plain `setup` made a Linux VM.
             subprocess.run([self.exe, "setup", "--backend", "hvf"], env=self.env, check=True, stdout=sys.stderr)
         else:
             # It also installs the units of a daemon of its own, which must not run beside this one.

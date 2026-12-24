@@ -2935,8 +2935,7 @@ impl Backend for Supervisor {
     }
 
     /// Instances asleep — wake-on-join gateways included — are not work: an idle-exit daemon
-    /// (the macOS VM, where Lima forwards game ports only while it runs) may stop with them, and
-    /// its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
+    /// may stop with them, and its next start re-binds their gateways. A wake or a hibernate in flight has a VM thread,
     /// so it is `live` and holds the daemon up; a wake on join counts from its login on. A
     /// network is held in memory alone, so while one exists the daemon stays up (an exit would
     /// forget it, and a woken backend would come back unreachable from its proxies).

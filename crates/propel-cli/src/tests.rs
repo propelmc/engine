@@ -69,14 +69,12 @@ fn version_json_reports_the_pinned_agent() {
         .keys()
         .cloned()
         .collect();
-    let payload = crate::lima::Payload::embedded().sha256;
-    assert_eq!(v.linux_aarch64_sha256.as_deref(), payload);
-    let x64 = crate::bridge::Payload::embedded_x86_64().sha256;
-    assert_eq!(v.linux_x86_64_sha256.as_deref(), x64);
+    let payload = crate::wsl::Payload::embedded().sha256;
+    assert_eq!(v.linux_x86_64_sha256.as_deref(), payload);
     assert_eq!(
         keys.len(),
-        5 + usize::from(payload.is_some()) + usize::from(x64.is_some()) + usize::from(v.e2fsprogs.is_some()),
-        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_aarch64_sha256 / linux_x86_64_sha256 when embedded, e2fsprogs on a Mac set up without a VM): {keys:?}"
+        5 + usize::from(payload.is_some()) + usize::from(v.e2fsprogs.is_some()),
+        "exactly {{version, build_id, agent_sha256, guest_init_sha256, api}} (+ linux_x86_64_sha256 when embedded, e2fsprogs on a Mac that has them): {keys:?}"
     );
     // Global flags work before the subcommand too.
     assert_eq!(propel(&["--json", "version"]).out, r.out);
@@ -95,15 +93,13 @@ fn version_human_lists_every_digest() {
     if propel_core::embedded::GUEST_INIT_SHA256.is_none() {
         assert!(r.out.contains("guest-init  stub"));
     }
-    match (crate::lima::Payload::embedded().sha256, cfg!(target_os = "macos")) {
-        (Some(s), _) => assert!(
-            r.out
-                .contains(&format!("  lima-vm     {s} (linux-aarch64 daemon)"))
-        ),
-        (None, true) => assert!(r.out.contains("  lima-vm     stub (dev build;"), "{}", r.out),
-        (None, false) => assert!(!r.out.contains("lima-vm"), "{}", r.out),
-    }
-    match (crate::bridge::Payload::embedded_x86_64().sha256, cfg!(windows)) {
+    assert_eq!(
+        r.out.contains("\n  e2fsprogs   "),
+        cfg!(target_os = "macos"),
+        "{}",
+        r.out
+    );
+    match (crate::wsl::Payload::embedded().sha256, cfg!(windows)) {
         (Some(s), _) => assert!(
             r.out
                 .contains(&format!("  wsl-vm      {s} (linux-x86_64 daemon)"))
@@ -111,24 +107,18 @@ fn version_human_lists_every_digest() {
         (None, true) => assert!(r.out.contains("  wsl-vm      stub (dev build;"), "{}", r.out),
         (None, false) => assert!(!r.out.contains("wsl-vm"), "{}", r.out),
     }
-    // Only macOS builds bridge to a Lima VM, and Windows builds to the WSL distro.
+    use crate::ctx::Platform;
     let ctx = crate::ctx::Ctx::from_env().unwrap();
-    assert_eq!(ctx.bridge.is_some(), cfg!(any(target_os = "macos", windows)));
-    assert_eq!(ctx.local_http.is_some(), cfg!(windows));
-    if let Some(b) = &ctx.bridge {
-        let endpoint = b.endpoint().to_string();
-        if cfg!(windows) {
-            assert_eq!((b.name(), endpoint.as_str()), ("propel", "http://127.0.0.1:7171"));
-        } else {
-            assert!(
-                endpoint.ends_with(".propel/lima/propel-vm/sock/propel.sock")
-                    || std::env::var_os("PROPEL_HOME").is_some(),
-                "{endpoint}"
-            );
-            assert_eq!(b.name(), "propel-vm");
+    let os = match &ctx.platform {
+        Platform::Mac => "macos",
+        Platform::Linux => "linux",
+        Platform::Wsl(b) => {
+            assert_eq!(b.url(), "http://127.0.0.1:7171");
+            assert_eq!(b.build_id, env!("PROPEL_BUILD_ID_RESOLVED"));
+            "windows"
         }
-        assert_eq!(b.build_id(), env!("PROPEL_BUILD_ID_RESOLVED"));
-    }
+    };
+    assert_eq!(os, std::env::consts::OS);
 }
 
 #[test]
@@ -387,19 +377,19 @@ fn serve_plans_its_listeners_and_host_summary() {
     );
 }
 
-/// A 6 GiB Apple M3 `propel-vm` restarting with hot snapshots in `/run/propel/hugetlbfs`: the
+/// A daemon in a 6 GiB Linux VM on an Apple M3, restarting with hot snapshots in `/run/propel/hugetlbfs`: the
 /// daemon starts, and when they leave less than one instance's room it evicts the oldest whose
 /// disk tier can re-warm it; a host short even counting them is still refused (exit 8).
 #[test]
 fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
-    let lima = concat!(
+    let vm = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../propel-core/tests/golden/fake-probe/lima-apple-vz.json"
+        "/../propel-core/tests/golden/fake-probe/apple-vz-nested.json"
     );
     let golden = include_str!("../../propel-core/tests/golden/manifest-v1.json");
     let d = tempfile::tempdir().unwrap();
     let facts = |free: u64, hot: u64| {
-        let crate::ctx::HostSnapshot::Linux(mut f) = crate::ctx::load_fake_probe(Path::new(lima)).unwrap()
+        let crate::ctx::HostSnapshot::Linux(mut f) = crate::ctx::load_fake_probe(Path::new(vm)).unwrap()
         else {
             panic!()
         };
@@ -524,80 +514,10 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     );
 }
 
-/// Records every command line; fails them all when `fail` is set.
-#[derive(Default)]
-struct Cmds {
-    lines: std::sync::Mutex<Vec<String>>,
-    fail: bool,
-}
-
-impl propel_core::setup::Runner for Cmds {
-    fn run(&self, argv: &[&str]) -> propel_core::Result<()> {
-        self.lines.lock().unwrap().push(argv.join(" "));
-        if self.fail {
-            return Err(PropelError::Internal("systemctl failed".into()));
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn idle_poweroff_runs_only_after_an_idle_exit() {
-    use clap::Parser;
-    use propel_core::daemon::listen::ExitReason;
-    let args = |argv: &[&str]| {
-        let cli =
-            Cli::try_parse_from(["propel-engine", "serve"].into_iter().chain(argv.iter().copied())).unwrap();
-        let Cmd::Serve(a) = cli.cmd else { panic!() };
-        a
-    };
-    let on = args(&["--idle-exit", "30m", "--idle-poweroff"]);
-    assert!(on.idle_poweroff);
-    let after = |ended, a: &crate::cli::ServeArgs| {
-        let r = Cmds::default();
-        let res = crate::serve::after_exit(ended, a, &r);
-        (res, r.lines.into_inner().unwrap())
-    };
-    // An idle exit with the flag: one asynchronous poweroff.
-    let (res, lines) = after(Ok(ExitReason::Idle), &on);
-    res.unwrap();
-    assert_eq!(lines, ["systemctl poweroff --no-block"]);
-    // A signal, an error, or an idle exit without the flag: never.
-    let (res, lines) = after(Ok(ExitReason::Signal), &on);
-    res.unwrap();
-    assert!(lines.is_empty(), "a signal never powers off");
-    let (res, lines) = after(Err(PropelError::Internal("shutdown panicked".into())), &on);
-    assert_eq!(res.unwrap_err().code(), ErrorCode::Internal, "the error is kept");
-    assert!(lines.is_empty(), "an error never powers off");
-    let (res, lines) = after(Ok(ExitReason::Idle), &args(&["--idle-exit", "30m"]));
-    res.unwrap();
-    assert!(lines.is_empty(), "idle exit alone just exits");
-    // A poweroff that fails is the daemon's error.
-    let failing = Cmds {
-        fail: true,
-        ..Cmds::default()
-    };
-    let e = crate::serve::after_exit(Ok(ExitReason::Idle), &on, &failing).unwrap_err();
-    assert!(e.to_string().contains("systemctl failed"), "{e}");
-
-    // --idle-poweroff needs --idle-exit, and a session daemon never powers the host off.
-    for (argv, needle) in [
-        (&["serve", "--idle-poweroff"][..], "--idle-exit"),
-        (
-            &["serve", "--idle-exit", "10m", "--idle-poweroff", "--session"],
-            "--session",
-        ),
-    ] {
-        let r = propel(argv);
-        assert_eq!(r.code, 2, "{argv:?}");
-        assert!(r.err.contains(needle), "{argv:?}: {}", r.err);
-    }
-}
-
-/// Without the bridge (every non-macOS build), `propel-engine vm` explains itself. (With it:
+/// Where the daemon runs on the host itself, `propel-engine vm` explains itself. (On Windows:
 /// vm/tests.rs.)
 #[test]
-fn vm_is_macos_only() {
+fn vm_is_windows_only() {
     let d = tempfile::tempdir().unwrap();
     for sub in [
         &["vm", "start"][..],
@@ -606,15 +526,65 @@ fn vm_is_macos_only() {
         &["vm", "shell"],
         &["vm", "destroy"],
         &["vm", "upgrade"],
-        &["vm", "config", "--cpus", "4", "--memory", "8"],
+        &["vm", "config", "--idle-timeout", "15m"],
     ] {
         let r = run_in(d.path(), sub);
         assert_eq!(r.code, 8, "{sub:?}");
         assert!(
-            r.err.starts_with("error[env_unsupported]: `propel-engine vm`"),
+            r.err.starts_with("error[env_unsupported]: `propel-engine vm`") && !r.err.contains("Lima"),
             "{}",
             r.err
         );
+    }
+    // Who used it for the VM of an earlier version on a Mac learns what has become of that. What deletes it
+    // is said only to who wanted that, with what goes, and never as the remedy, which scripts follow.
+    std::fs::create_dir_all(d.path().join("home/lima/propel-vm")).unwrap();
+    for (sub, deletes) in [("stop", false), ("start", false), ("destroy", true)] {
+        let r = run_in(d.path(), &["vm", sub, "--json"]);
+        assert_eq!(r.code, 8);
+        let e = json_err(&r).error;
+        for says in [
+            "still holds its worlds and snapshots",
+            "`propel-engine doctor` says how",
+        ] {
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        let old = crate::mac::old_vm::OldVm::find(&d.path().join("home")).unwrap();
+        let delete = format!(
+            "This deletes it, with every world and snapshot in it: {}",
+            old.delete
+        );
+        assert_eq!(e.message.ends_with(&delete), deletes, "{}", e.message);
+        assert_eq!(
+            r.err.matches("limactl").count(),
+            if deletes { 2 } else { 0 },
+            "{}",
+            r.err
+        );
+    }
+}
+
+#[test]
+fn a_volumes_size_takes_a_unit_or_none() {
+    use clap::Parser;
+    let size = |s: &str| {
+        let argv = ["propel-engine", "volumes", "create", "snap", "--size", s];
+        match Cli::try_parse_from(argv)?.cmd {
+            Cmd::Volumes(crate::cli::VolumesCmd::Create { size, .. }) => Ok(size),
+            other => panic!("{other:?}"),
+        }
+    };
+    for (s, n) in [("11", 11), ("11GiB", 11), ("11gib", 11), ("11G", 11), (" 8g ", 8)] {
+        assert_eq!(size(s).unwrap(), Some(n), "{s:?}");
+    }
+    for (s, why) in [
+        ("0", "must be 1–1024 GiB"),
+        ("1025", "must be 1–1024 GiB"),
+        ("11MB", "expected GiB"),
+        ("", "expected GiB"),
+    ] {
+        let e: clap::Error = size(s).unwrap_err();
+        assert!(e.to_string().contains(why), "{s:?}: {e}");
     }
 }
 
@@ -1295,7 +1265,7 @@ fn instance_commands_parse_their_flags() {
 mod daemon;
 
 #[test]
-fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
+fn the_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
     let cap = |resource: &str| PropelError::CapacityExhausted {
         unit: "pages".into(),
         resource: resource.into(),
@@ -1303,15 +1273,16 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
         available: 0,
         retry_after_s: 5,
     };
-    let e = mac_capacity_hint(cap("2 MiB hugepages"));
-    assert_eq!(hint(&e).as_deref(), Some(MAC_MEMORY_HINT));
+    let e = capacity_hint(cap("2 MiB hugepages"));
+    assert_eq!(hint(&e).as_deref(), Some(crate::wsl::WSL_MEMORY_HINT));
     assert_eq!(e.code(), ErrorCode::CapacityExhausted);
     assert_eq!(e.retry_after_s(), Some(5), "still retryable after {} s", 5);
-    for slots in [
+    for other in [
         "instances: all 8 of this daemon's slots are in use",
         "network slots: every slot is locked",
+        "space for a memory dump in /var/lib/propel/snapshots/.staging",
     ] {
-        assert_eq!(hint(&mac_capacity_hint(cap(slots))), None, "{slots}");
+        assert_eq!(hint(&capacity_hint(cap(other))), None, "{other}");
     }
     // A spawn refused while queued behind a request short of memory: the hint; behind one
     // short of slots, or of a turn it never got: none.
@@ -1324,14 +1295,10 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
         available: 300,
         retry_after_s: 5,
     };
-    let e = mac_capacity_hint(queued("2 MiB hugepages", "pages"));
-    assert_eq!(hint(&e).as_deref(), Some(MAC_MEMORY_HINT));
+    let e = capacity_hint(queued("2 MiB hugepages", "pages"));
+    assert_eq!(hint(&e).as_deref(), Some(crate::wsl::WSL_MEMORY_HINT));
     for (resource, unit) in [("network slots", "slots"), ("capacity", "instances")] {
-        assert_eq!(
-            hint(&mac_capacity_hint(queued(resource, unit))),
-            None,
-            "{resource}"
-        );
+        assert_eq!(hint(&capacity_hint(queued(resource, unit))), None, "{resource}");
     }
     // Counted in slots or instances, whatever the resource says: no memory hint.
     for unit in ["slots", "instances"] {
@@ -1342,7 +1309,7 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
             available: 0,
             retry_after_s: 5,
         };
-        assert_eq!(hint(&mac_capacity_hint(e)), None, "{unit}");
+        assert_eq!(hint(&capacity_hint(e)), None, "{unit}");
     }
     // A hint of its own is kept; other errors pass through.
     let own = hinted(
@@ -1352,17 +1319,20 @@ fn the_mac_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
         serde_json::json!({}),
     );
     assert_eq!(
-        hint(&mac_capacity_hint(own)).as_deref(),
+        hint(&capacity_hint(own)).as_deref(),
         Some("propel-engine kill --all")
     );
-    let other = mac_capacity_hint(PropelError::InvalidArgument("x".into()));
+    let other = capacity_hint(PropelError::InvalidArgument("x".into()));
     assert_eq!((other.code(), hint(&other)), (ErrorCode::InvalidArgument, None));
     // A reported refusal without details still gets the hint.
     let bare = PropelError::Reported(propel_proto::ErrorObject::new(
         ErrorCode::CapacityExhausted,
         "capacity exhausted",
     ));
-    assert_eq!(hint(&mac_capacity_hint(bare)).as_deref(), Some(MAC_MEMORY_HINT));
+    assert_eq!(
+        hint(&capacity_hint(bare)).as_deref(),
+        Some(crate::wsl::WSL_MEMORY_HINT)
+    );
 }
 
 #[test]

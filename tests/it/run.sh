@@ -84,15 +84,12 @@
 #                                #   goes at once, unless it is in use; a stop leaves none, the
 #                                #   next start pre-warms one; a plain prune removes expired, stale and leftovers but
 #                                #   never what a live or an asleep instance uses
-#   run.sh tight                 # IT-tight (tests/it/tight.sh): a 6 GiB Mac's VM (~5.6 GiB
+#   run.sh tight                 # IT-tight (tests/it/tight.sh): a VM of 6 GiB (~5.6 GiB
 #                                #   MemAvailable, a 3 GiB shm): 3 snapshots, re-warms, a volume's
 #                                #   wake and hibernate, snaps on their parent's hot tier, --fork
 #                                #   (done or refused cleanly), a hibernate and a build staged on disk beside a
 #                                #   memory-only snapshot, a VM reboot, 2 builds at once (one waits for room);
 #                                #   MemAvailable ≥ 256 MiB, no OOM kill, the pool back
-#   run.sh mac-smoke             # the macOS pre-release smoke, inside propel-vm (`cargo xtask
-#                                #   mac-smoke`): build, spawn, upgrade restart over the hot
-#                                #   snapshot, spawn, reset, prune, cleanup
 #   run.sh leftovers             # nothing of any instance is left
 #   run.sh summary               # markdown metrics from results.jsonl
 #   run.sh percentiles [FILE…]   # the p50/p95/p99 table of the headline latencies (a markdown
@@ -1025,7 +1022,7 @@ cmd_it12() {
   # Apple nested KVM without hugetlb: hugetlb-2m is the only backing allowed there, and it's
   # unavailable, so every request is refused, each for its own reason.
   local apple=$IT/apple-nohuge.json mode want
-  jq '.linux.hugetlb.sysfs_2m = false | .linux.hugetlb.trial = null' "$FAKE_PROBE/lima-apple-vz.json" > "$apple"
+  jq '.linux.hugetlb.sysfs_2m = false | .linux.hugetlb.trial = null' "$FAKE_PROBE/apple-vz-nested.json" > "$apple"
   while IFS='|' read -r mode want; do
     refused "c-$mode" "serve --memory-backing $mode on apple-vz-nested without hugetlb" "$want" \
       env PROPEL_FAKE_PROBE="$apple" "$P" --json serve --memory-backing "$mode"
@@ -2394,16 +2391,14 @@ daemon_crash() {
   sudo systemctl reset-failed propel.service || true
 }
 
-# `upgrade_restart TAG [SETUP FLAGS…]`: the upgrade sequence of lima/install.sh (how propel-vm
-# upgrades) against this host's daemon — failed units reset, `propel-engine setup`, daemon-reload,
+# `upgrade_restart TAG [SETUP FLAGS…]`: the upgrade sequence of wsl/install.sh (how a WSL2
+# distro upgrades) against this host's daemon — failed units reset, `propel-engine setup`, daemon-reload,
 # restart (`start_over_hot`) over the hot tiers the old daemon leaves, as releases up to 0.2.0 do.
-# `propel-engine setup` runs as SETUP_BIN (default $P): the unit's ExecStart names that binary when it
-# is in /usr/local/bin (or /usr/bin), else setup's root-owned copy of it in /usr/local/lib/propel.
 upgrade_restart() {
   local tag=$1
   shift
   sudo systemctl reset-failed propel.socket propel.service || true
-  sudo "${SETUP_BIN:-$P}" --quiet setup "$@" || die "$tag: propel-engine setup"
+  sudo "$P" --quiet setup "$@" || die "$tag: propel-engine setup"
   daemon_crash
   start_over_hot "$tag"
 }
@@ -2646,53 +2641,6 @@ cmd_upgrade() {
   sp volumes rm "$vol" > /dev/null
   trap - EXIT
   log "IT-upgrade: a plain prune removed the expired, the stale and the leftover, and kept what live and asleep instances use"
-}
-
-# ---- mac-smoke: the macOS pre-release check, inside propel-vm --------------------------------
-
-# `cargo xtask mac-smoke` (= `cargo xtask it --lima -- mac-smoke`) on an Apple M3+ Mac: the xtask
-# installs this build into propel-vm through lima/install.sh — the upgrade path, over the
-# previous run's hot snapshot if one is left — and this runs inside it: build → spawn → the
-# upgrade sequence again with the hot snapshot in place → spawn → zero-kick reset → a plain
-# prune → cleanup.
-cmd_mac_smoke() {
-  local dir=$IT/smoke f g id t0 tb i
-  t0=$(mono_ms)
-  mkdir -p "$dir"
-  printf '%s\n' 'name = "smoke"' '' '[server]' 'type = "paper@26.3#273"' 'eula = true' > "$dir/propel.toml"
-  tb=$(mono_ms)
-  sp --json build "$dir" > "$IT/smoke-build.json" 2> "$IT/smoke-build.err" || { cat "$IT/smoke-build.err"; die "mac-smoke: build"; }
-  build_record "$IT/smoke-build.json" cold $(($(mono_ms) - tb))
-  id=$(jq -r .id "$IT/smoke-build.json")
-  disk_ready "$id"
-  log "mac-smoke: built $id (cached: $(jq -r '.cached // false' "$IT/smoke-build.json"))"
-  # A few hot spawns: the percentiles below.
-  for i in $(seq 1 "${SMOKE_SPAWNS:-5}"); do
-    f=$IT/smoke-1-$i.json
-    spawn_into "$f" smoke || die "mac-smoke: spawn #$i"
-    "$P" ping "$(game_host "$f")" --json --timeout 5s | jq -e '.version' > /dev/null || die "mac-smoke: SLP"
-    record "$f" it2
-    kill_checked "$f"
-  done
-  sudo test -f "$(hot_of "$id")" || die "mac-smoke: no hot tier to restart over"
-  # Setup as the installed binary, as lima/install.sh runs it: the unit must never name this
-  # run's copy under /tmp.
-  SETUP_BIN=/usr/local/bin/propel-engine upgrade_restart "mac-smoke"
-  log "mac-smoke: restarted over the hot snapshot: $(health | jq -r .memory_backing.reason)"
-  f=$IT/smoke-2.json
-  spawn_into "$f" smoke || die "mac-smoke: the spawn after the restart"
-  g=$IT/smoke-reset.json
-  sp --json reset "$(id_of "$f")" > "$g" 2> "$g.err" || { cat "$g.err" >&2; die "mac-smoke: reset"; }
-  jq -e '.state == "ready"' "$g" > /dev/null || { jq . "$g" >&2; die "mac-smoke: not ready after the reset"; }
-  record "$g" it13z
-  "$P" ping "$(game_host "$g")" --json --timeout 5s > /dev/null || die "mac-smoke: SLP after the reset"
-  kill_checked "$g"
-  sp --json snapshots prune > "$IT/smoke-prune.json" || die "mac-smoke: prune"
-  sp --json snapshots inspect "$id" > /dev/null || die "mac-smoke: the prune removed a current snapshot"
-  sp snapshots rm "$id" > /dev/null
-  sp --json snapshots prune --grace 0s > /dev/null
-  log "mac-smoke: passed in $((($(mono_ms) - t0) / 1000)) s"
-  cmd_percentiles "$IT/results.jsonl" >&2
 }
 
 # ---- IT-23: plugins loaded into running servers ---------------------------------------------------
@@ -2963,7 +2911,6 @@ deadline() {
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
-    mac-smoke) echo 1500 ;;
     tight) echo 2400 ;;
     *) echo 300 ;;
   esac
@@ -2992,10 +2939,6 @@ case $cmd in
     t0=$(mono_ms)
     "cmd_$cmd" "$@"
     jq -nc --arg cmd "$cmd" --arg args "$*" --argjson ms $(($(mono_ms) - t0)) '{cmd: $cmd, args: $args, ms: $ms}' >> "$IT/passed.jsonl"
-    ;;
-  mac-smoke)
-    preflight
-    cmd_mac_smoke "$@"
     ;;
   leftovers | summary | percentiles | strays | cleanup | recover | acceptance) "cmd_$cmd" "$@" ;;
   *) die "unknown command $cmd" ;;

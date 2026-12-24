@@ -107,14 +107,12 @@ fn facts_round_trip_and_collect_runs_anywhere() {
         native_arch: None,
         wsl_exe: true,
         wsl: Some("WSL version: 2.3.26.0".into()),
-        cpus: None,
     };
     let j = serde_json::to_value(&f).unwrap();
-    assert_eq!(j.get("cpus"), None, "skipped when unknown");
+    assert_eq!(j.get("native_arch"), None, "skipped when unknown");
     assert_eq!(serde_json::from_value::<WinFacts>(j).unwrap(), f);
     let c = collect();
     assert_eq!(c.arch, std::env::consts::ARCH);
-    assert!(c.cpus.is_some_and(|n| n > 0));
     if cfg!(windows) {
         assert!(c.windows_version.as_deref().and_then(build_of).is_some(), "{c:?}");
         assert_eq!(c.native_arch.as_deref(), Some("x86_64"), "windows-latest");

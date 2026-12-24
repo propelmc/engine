@@ -4,7 +4,7 @@
 
 use super::{IMAGE_TMP_PREFIX, OP_ID_PREFIX, STAGING, Store, is_id, is_snapshot_id};
 use crate::assets::AssetStore;
-use crate::daemon::listen::{SOCKET_ENDING, SOCKET_FILE};
+use crate::daemon::listen::{SOCKET_ENDING, SOCKET_FILE, TOKEN_FILE};
 use crate::digest::Digest;
 use crate::instance::is_instance_id;
 use crate::volume::{NAMES_LOCK, STAGING_PREFIX, is_volume_id};
@@ -33,7 +33,7 @@ struct Kept {
     files: &'static [&'static str],
 }
 
-/// The home, but for the runtime assets. (The API token isn't in it: on macOS it may be a VM's.)
+/// The home, but for the runtime assets.
 const HOME: Kept = Kept {
     dirs: &[
         ("blobs/servers", crate::resolve::known::is_key),
@@ -59,6 +59,7 @@ const HOME: Kept = Kept {
         ("worlds", is_cached),
     ],
     files: &[
+        TOKEN_FILE,
         crate::daemon::sweep::LEGACY_LAST_USED,
         crate::remote::HOST_ID_FILE,
         super::STORE_LOCK,
@@ -152,9 +153,34 @@ fn named(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<Option<Vec<PathBuf
     Ok(Some(found))
 }
 
+/// Whether there is a file (or a link) at `path`.
+fn is_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| !m.is_dir())
+}
+
 impl Kept {
-    /// Removes it all from `base`. What somebody else put in the same directories stays, and those
-    /// directories with it. The files and directories directly in `base` that it was, or was in.
+    /// Whether any of it is in `base` (or it can't be told). An empty directory is no sign of it: an
+    /// `images` may be anybody's.
+    fn is_in(&self, base: &Path) -> bool {
+        let there = |found: Result<Option<Vec<_>>>| found.map_or(true, |f| f.is_some_and(|f| !f.is_empty()));
+        self.files.iter().any(|f| is_file(&base.join(f)))
+            || there(self.torn_in(base))
+            || self
+                .dirs
+                .iter()
+                .any(|(d, own)| there(own_in(&base.join(d), *own)))
+    }
+
+    /// What a crashed writer left of one of its files.
+    fn torn_in(&self, base: &Path) -> Result<Option<Vec<PathBuf>>> {
+        named(base, |n| {
+            crate::fsx::temp_sibling_of(n).is_some_and(|of| self.files.contains(&of))
+        })
+    }
+
+    /// Removes it all from `base`, which is Propel's: its directories go when they are empty. What somebody
+    /// else put in them stays, and they with it. The files and directories directly in `base` that it was,
+    /// or was in.
     fn remove_from(&self, base: &Path) -> Result<Vec<PathBuf>> {
         let mut was = BTreeSet::new();
         for (name, own) in self.dirs {
@@ -165,32 +191,27 @@ impl Kept {
             for p in &found {
                 crate::fsx::remove_any(p)?;
             }
-            // With the one it is in.
-            let empty = dir.ancestors().take_while(|d| *d != base);
-            for d in empty {
-                if std::fs::remove_dir(d).is_err() {
-                    break;
-                }
-            }
-            if !found.is_empty() || !dir.exists() {
+            if remove_empty(base, name) || !found.is_empty() {
                 was.extend(Path::new(name).components().next().map(|top| base.join(top)));
             }
         }
-        // What a crashed writer left of one of its files, first.
-        let torn = |n: &str| crate::fsx::temp_sibling_of(n).is_some_and(|of| self.files.contains(&of));
-        for p in named(base, torn)?.unwrap_or_default() {
+        for p in self.torn_in(base)?.unwrap_or_default() {
             crate::fsx::remove_any(&p)?;
             was.insert(p);
         }
-        for name in self.files {
-            let path = base.join(name);
-            if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-                crate::fsx::remove_any(&path)?;
-                was.insert(path);
-            }
+        for path in self.files.iter().map(|f| base.join(f)).filter(|p| is_file(p)) {
+            crate::fsx::remove_any(&path)?;
+            was.insert(path);
         }
         Ok(was.into_iter().collect())
     }
+}
+
+/// Removes the directory `name` in `base` if it is empty, and then the one it is in. Whether it did.
+fn remove_empty(base: &Path, name: &str) -> bool {
+    let dir = base.join(name);
+    let up = dir.ancestors().take_while(|d| *d != base);
+    up.take_while(|d| std::fs::remove_dir(d).is_ok()).count() > 0
 }
 
 impl Store {
@@ -205,10 +226,28 @@ impl Store {
             })
     }
 
+    /// Whether [`Store::remove_data`] has anything to remove: the data, or what is only kept for it.
+    pub fn has_kept(&self) -> bool {
+        HOME.is_in(&self.home)
+    }
+
     /// Removes the daemon's data, which none may be using ([`Store::claim`]): its snapshots, images and
-    /// volumes, and all it keeps for them. What of the home it was.
+    /// volumes, and all it keeps for them. What of the home it was. A home that Propel was never set up in
+    /// stays as it is.
     pub fn remove_data(&self) -> Result<Vec<PathBuf>> {
+        if !self.has_kept() && !AssetStore::new(&self.home).has_any() {
+            return Ok(Vec::new());
+        }
         HOME.remove_from(&self.home)
+    }
+
+    /// Removes the empty ones of the data's directories, as long as the runtime assets say whose they are.
+    pub fn remove_empty(&self) {
+        if AssetStore::new(&self.home).has_any() {
+            for (name, _) in HOME.dirs {
+                remove_empty(&self.home, name);
+            }
+        }
     }
 
     /// Removes what a daemon on a Mac left in its run directory, but for its locks. What of the directory
@@ -219,11 +258,20 @@ impl Store {
 }
 
 impl AssetStore {
+    /// Whether anything is installed, or left of an install that was cut short.
+    pub fn has_any(&self) -> bool {
+        RUNTIME.is_in(&self.runtime)
+    }
+
     /// Removes all that is installed, its records last: a run after one that was cut short finds them. And
     /// the directory, if nothing else is in it. Whether there was anything.
     pub fn remove(&self) -> Result<bool> {
-        let was = RUNTIME.remove_from(&self.runtime)?;
-        Ok(std::fs::remove_dir(&self.runtime).is_ok() || !was.is_empty())
+        if !self.has_any() {
+            return Ok(false);
+        }
+        RUNTIME.remove_from(&self.runtime)?;
+        let _ = std::fs::remove_dir(&self.runtime);
+        Ok(true)
     }
 }
 
@@ -258,6 +306,7 @@ mod tests {
             s.snapshot_staging("op_1").join("mem"),
             s.verified_dir().join(format!("{}.json", "0a".repeat(32))),
             s.lock_file(),
+            s.home.join(TOKEN_FILE),
             s.home.join(crate::remote::HOST_ID_FILE),
             s.home.join(crate::daemon::sweep::LEGACY_LAST_USED),
             crate::instance::persisted_dir(s).join(format!("{}.json", new_id("ins_"))),
@@ -286,14 +335,40 @@ mod tests {
     fn all_of_the_data_goes_and_nothing_of_anybody_elses() {
         let d = tempfile::tempdir().unwrap();
         let s = Store::new(&d.path().join("home"), &d.path().join("run"));
-        assert!(!s.has_data() && s.remove_data().unwrap().is_empty(), "no home");
+        let nothing = || !s.has_data() && !s.has_kept() && s.remove_data().unwrap().is_empty();
+        assert!(nothing(), "no home");
         everything(&s);
-        assert!(s.has_data());
+        assert!(s.has_data() && s.has_kept());
         let was = listed(&s);
         let gone: Vec<_> = s.remove_data().unwrap();
         assert_eq!(gone, was.iter().map(|n| s.home.join(n)).collect::<Vec<_>>());
         assert!(listed(&s).is_empty(), "{:?}", listed(&s));
-        assert!(!s.has_data());
+        assert!(nothing());
+        // Empty directories may be anybody's. What a daemon that never made anything leaves beside them
+        // says that they are Propel's: no data, but all of it goes.
+        let empty = ["hot", "images", "volumes", "worlds"].map(|d| s.home.join(d));
+        let make = || empty.iter().for_each(|d| std::fs::create_dir(d).unwrap());
+        make();
+        assert!(nothing() && empty.iter().all(|d| d.is_dir()));
+        let token = s.home.join(TOKEN_FILE);
+        std::fs::write(&token, "x").unwrap();
+        assert!(!s.has_data() && s.has_kept());
+        let gone = [std::slice::from_ref(&token), &empty].concat();
+        assert_eq!(s.remove_data().unwrap(), gone);
+        // So do the runtime assets, also to an uninstall that keeps the data.
+        let runtime = AssetStore::new(&s.home).runtime;
+        make();
+        s.remove_empty();
+        assert!(empty.iter().all(|d| d.is_dir()));
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(runtime.join(".lock"), "").unwrap();
+        assert_eq!(s.remove_data().unwrap(), empty);
+        make();
+        std::fs::write(empty[1].join("holiday.png"), "theirs").unwrap();
+        s.remove_empty();
+        assert_eq!(listed(&s), ["images", "runtime"]);
+        std::fs::remove_dir_all(&empty[1]).unwrap();
+        std::fs::remove_dir_all(&runtime).unwrap();
 
         // A home that has more in it, under the same names.
         let own = everything(&s);
@@ -329,7 +404,7 @@ mod tests {
                 "worlds"
             ]
         );
-        assert!(!s.has_data() && s.remove_data().unwrap().is_empty());
+        assert!(nothing());
         // A file where a directory of Propel's would be isn't Propel's.
         std::fs::write(s.home.join("recipes"), "theirs").unwrap();
         assert!(s.remove_data().unwrap().is_empty() && s.home.join("recipes").is_file());
@@ -341,6 +416,9 @@ mod tests {
         let s = Store::new(d.path(), &d.path().join("run"));
         let a = AssetStore::new(&s.home);
         assert!(s.remove_run().unwrap().is_empty() && !a.remove().unwrap());
+        // An empty one may be anybody's.
+        std::fs::create_dir_all(a.runtime.join("dl")).unwrap();
+        assert!(!a.has_any() && !a.remove().unwrap() && a.runtime.join("dl").is_dir());
         let key: Digest = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
         let snap = crate::store::snapshot_id();
         let put = |paths: &[PathBuf]| {

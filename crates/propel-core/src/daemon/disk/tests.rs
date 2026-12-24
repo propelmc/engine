@@ -129,7 +129,7 @@ fn a_disk_tier_being_written_counts_as_pending_and_keeps_the_daemon_busy() {
     for _ in 0..10 {
         assert_eq!(jobs.pending(), 1);
         // What the supervisor's `busy` sees with no instance and no build: busy, so idle exit
-        // (and --idle-poweroff after it) waits for the compression.
+        // waits for the compression.
         assert!(crate::daemon::busy_with(0, 0, jobs.pending(), false));
         std::thread::sleep(Duration::from_millis(20));
     }

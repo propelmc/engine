@@ -115,18 +115,16 @@ fn unreachable_daemons_name_the_fix() {
     let m = t.unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     assert_eq!(m.code(), ErrorCode::DaemonUnreachable);
     assert!(m.to_string().contains("--http"), "{m}");
-    // Through a bridge (WSL2's 127.0.0.1:7171, Lima's socket): the VM's daemon, nothing to
-    // start or join on this host.
-    for b in [t.bridged(), c.clone().bridged()] {
-        let m = b
-            .unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
-            .to_string();
-        assert!(
-            m.contains("propel-engine vm status") && m.contains("propel-engine vm shell"),
-            "{m}"
-        );
-        assert!(!m.contains("--http") && !m.contains("sudo"), "{m}");
-    }
+    // Through the bridge: the WSL2 distro's daemon, nothing to start or join on this host.
+    let m = t
+        .bridged()
+        .unreachable(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        .to_string();
+    assert!(
+        m.contains("propel-engine vm status") && m.contains("propel-engine vm shell"),
+        "{m}"
+    );
+    assert!(!m.contains("--http") && !m.contains("sudo"), "{m}");
 }
 
 /// A TCP server answering every connection with `answer`.
@@ -369,12 +367,6 @@ fn a_daemon_that_never_answers_is_unreachable_not_a_hang() {
     assert!(m.contains("GET /v1/health: no answer from the daemon in"), "{m}");
     assert!(m.contains("in 300 ms; is it wedged?"), "{m}");
     assert!(m.contains("journalctl -u propel.service"), "{m}");
-    // A bridged user's way in is through the VM; a Linux user's is the host's journal.
-    assert_eq!(
-        m.contains("propel-engine vm shell -- journalctl"),
-        cfg!(any(target_os = "macos", target_os = "windows")),
-        "{m}"
-    );
     // A stream waits for its head the same way.
     let e = c
         .stream::<()>("POST", "/v1/snapshots", None, |_| Ok(true))

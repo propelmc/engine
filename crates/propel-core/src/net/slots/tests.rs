@@ -24,7 +24,6 @@ fn slot_names_addresses_and_ports_follow_the_spec_table() {
         (direct.to_string(), host.to_string()),
         ("10.201.3.2:25565".into(), "127.0.0.1:25660".into())
     );
-    // Lima forwards 25600–25759 for 8 slots (§5.5).
     assert_eq!(net.slot(7).unwrap().host_port(19), 25759);
     assert_eq!(net.cidr(), "10.201.0.0/16");
     assert!(net.slot(256).unwrap_err().contains("out of range"));

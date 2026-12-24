@@ -51,9 +51,9 @@ pub const SERVICE_UNIT: &str = "propel.service";
 pub const SOCKET_UNIT: &str = "propel.socket";
 /// The link `systemctl enable propel.socket` makes.
 pub const SOCKET_WANTS_PATH: &str = "etc/systemd/system/sockets.target.wants/propel.socket";
-/// The link `systemctl enable propel.service` makes (a bridge's VM starts its daemon at boot).
+/// The link `systemctl enable propel.service` makes (a WSL2 distro starts its daemon at boot).
 pub const SERVICE_WANTS_PATH: &str = "etc/systemd/system/multi-user.target.wants/propel.service";
-/// The service's drop-ins (a bridge's idle timeout, an operator's flags).
+/// The service's drop-ins (a WSL2 distro's idle timeout, an operator's flags).
 pub const SERVICE_DROPINS_PATH: &str = "etc/systemd/system/propel.service.d";
 /// Where setup keeps the root-owned copy of a binary it ran as from anywhere else.
 pub const LIB_DIR: &str = "usr/local/lib/propel";
@@ -1651,7 +1651,7 @@ mod tests {
         assert!(elsewhere.join("keep").exists());
     }
 
-    /// Everything a CI setup from a user's binary installs, plus a bridge's drop-in and boot link.
+    /// Everything a CI setup from a user's binary installs, plus the WSL2 bridge's drop-in and boot link.
     fn installed() -> (tempfile::TempDir, SystemPaths) {
         let (d, paths, exe) = home_binary(b"propel");
         let param = paths.path(KVM_REPORT_IGNORED_MSRS);
@@ -1660,7 +1660,7 @@ mod tests {
         let mut o = opts(true, None);
         o.exe = &exe;
         integrate(&paths, &Rec::default(), &o).unwrap();
-        let dropin = paths.path(SERVICE_DROPINS_PATH).join("lima-idle.conf");
+        let dropin = paths.path(SERVICE_DROPINS_PATH).join("wsl-idle.conf");
         std::fs::create_dir_all(dropin.parent().unwrap()).unwrap();
         std::fs::write(&dropin, "[Service]\n").unwrap();
         let wants = paths.path(SERVICE_WANTS_PATH);

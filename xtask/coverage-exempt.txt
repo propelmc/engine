@@ -5,7 +5,7 @@
 #
 # e.g. crates/propel-core/src/daemon/supervisor/foo.rs  root + KVM only: IT-15 and IT-17 drive it
 
-crates/propel-cli/src/native.rs      macOS only: its own tests run in macos.yml, and tests/it/mac.py drives it
+crates/propel-cli/src/mac.rs         macOS only: its own tests run in macos.yml, and tests/it/mac.py drives it
 crates/propel-core/src/daemon/supervisor/slept.rs  macOS only: its own tests run in macos.yml; the rest needs a Mac that slept
 crates/propel-core/src/vmm.rs        what isn't tested here needs a VM: the KVM integration run, and tests/it/mac.py on a Mac
 crates/propel-core/src/vmm/linux.rs  root + KVM only: every boot and restore of the KVM integration run goes through it

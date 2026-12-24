@@ -102,7 +102,7 @@ mod chaos_keeps_every_capacity_invariant {
     chaos_shards!(0; s00 s01 s02 s03 s04 s05 s06 s07 s08 s09 s10 s11 s12 s13 s14 s15);
 }
 
-/// A 6 GiB VM (what `propel-engine setup` gives a Mac at least) after three builds of a 2 GiB
+/// A 6 GiB VM after three builds of a 2 GiB
 /// server: the hot tiers of the older two are evicted as each build needs room, and one instance
 /// still starts with its hugepages — Propel's own cache never refuses it.
 #[test]
@@ -324,12 +324,12 @@ fn queued_builds_take_their_turn_with_spawns() {
     }
 }
 
-/// The 6 GiB gate (a Mac's default VM, `MemAvailable` 5734 MiB at rest): a 2 GiB server that has
+/// The 6 GiB gate (`MemAvailable` 5734 MiB at rest): a 2 GiB server that has
 /// faulted in 1 GiB is checkpointed with neither a second hot tier nor a RAM copy — the parent's
 /// hot file becomes the new snapshot's and the dump is staged on disk — without growing the
 /// pool; the instance carries on from it, and the parent is left to re-warm from its disk tier.
 #[test]
-fn a_2_gib_checkpoint_fits_a_6_gib_mac() {
+fn a_2_gib_checkpoint_fits_a_6_gib_host() {
     use propel_proto::api::{CheckpointHot, DumpStaging};
     let mut m = Model::new(6 * GIB, 410 * MIB, 0, MemoryBacking::Hugetlb2m, 2 * GIB);
     assert_eq!(m.host.available(), 5734 * MIB);
@@ -398,7 +398,7 @@ fn a_2_gib_build_fits_beside_a_hot_tier_on_a_6_gib_mac() {
     m.teardown();
 }
 
-/// Two 1 GiB builds at once on a 6 GiB Mac, however tight what else is on it makes that, and
+/// Two 1 GiB builds at once on a 6 GiB host, however tight what else is on it makes that, and
 /// whatever the second's VM has taken as the first's hot tier is made: a build whose VM was
 /// admitted gets its hot tier. (What a VM had taken once counted as still promised too, so
 /// the first was refused and thrown away, its boot done.)

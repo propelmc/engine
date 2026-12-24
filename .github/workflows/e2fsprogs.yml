@@ -1,4 +1,4 @@
-# The e2fsprogs programs that `propel-engine setup --backend hvf` brings to a Mac, built from the
+# The e2fsprogs programs that `propel-engine setup` brings to a Mac, built from the
 # source that third_party/e2fsprogs/pin.env names, once per version rather than with every engine
 # release. A pull request that changes how they are built leaves the files as an artifact:
 #
@@ -108,7 +108,7 @@ jobs:
             exit 1
           fi
           cat > ../notes.md <<NOTES
-          The e2fsprogs programs that \`propel-engine setup --backend hvf\` downloads on a Mac (macOS on Apple silicon). They are not a part of Propel: e2fsprogs is under the GNU General Public License, version 2, and some of its libraries are under the LGPL, version 2, or BSD- and MIT-style licences. \`NOTICE\` in the archive has the texts.
+          The e2fsprogs programs that \`propel-engine setup\` downloads on a Mac (macOS on Apple silicon). They are not a part of Propel: e2fsprogs is under the GNU General Public License, version 2, and some of its libraries are under the LGPL, version 2, or BSD- and MIT-style licences. \`NOTICE\` in the archive has the texts.
 
           Beside the programs are their unmodified source and what builds them (\`build.sh\`, \`pin.env\`, \`NOTICE\`). Whoever offers the programs elsewhere has to offer these there as well.
           NOTES

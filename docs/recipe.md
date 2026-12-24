@@ -334,7 +334,7 @@ sha256 changes only when its content does.
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `memory_mib` | integer | `2048` | Even, in 512..=262144. Guest memory, and the working set `--memory-backing auto` sizes for. A Mac without a Linux VM runs up to 63488. |
+| `memory_mib` | integer | `2048` | Even, in 512..=262144. Guest memory, and the working set `--memory-backing auto` sizes for. On macOS at most 63488. |
 | `vcpus` | integer | `2` | 1..=64. |
 | `run_mib` | integer | `768` | ≥ 64. Size cap of the guest's `/run` tmpfs, which holds the overlay upper layer and the Paper log. |
 | `tmp_mib` | integer | `256` | ≥ 16. Size cap of the guest's `/tmp` tmpfs. |

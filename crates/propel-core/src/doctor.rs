@@ -228,7 +228,7 @@ impl DoctorReport {
         }
     }
 
-    /// Adds checks made outside the probe (the macOS bridge's), keeping `ok` in step.
+    /// Adds checks made outside the probe (the daemon's, by the CLI), keeping `ok` in step.
     pub fn extend(&mut self, checks: impl IntoIterator<Item = Check>) {
         self.checks.extend(checks);
         self.ok = !self.checks.iter().any(|c| c.status == Status::Fail);
@@ -273,7 +273,7 @@ fn env_label(env: EnvClass) -> &'static str {
         EnvClass::HypervNested => "nested under Hyper-V",
         EnvClass::KvmNested => "nested under KVM",
         EnvClass::OtherNested => "nested under another hypervisor",
-        EnvClass::AppleVzNested => "nested under Apple Virtualization (Lima)",
+        EnvClass::AppleVzNested => "nested under Apple Virtualization",
         EnvClass::ArmNested => "nested arm64 VM",
     }
 }
@@ -637,8 +637,8 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
 
 /// What installs the runtime assets `auto` picks.
 const SETUP: &str = "sudo propel-engine setup";
-/// What installs those of Propel's own VMs on a Mac.
-pub const NATIVE_SETUP: &str = "propel-engine setup --backend hvf";
+/// The same on a Mac.
+const MAC_SETUP: &str = "propel-engine setup";
 
 /// The runtime assets' check; `setup` is the command that installs them.
 fn assets_check(assets: &AssetsStatus, setup: &str) -> Check {
@@ -662,116 +662,9 @@ fn assets_check(assets: &AssetsStatus, setup: &str) -> Check {
     }
 }
 
-/// The macOS report: the Lima bridge's host requirements (the CLI adds the bridge's own state).
-pub fn macos_report(m: &MacFacts) -> DoctorReport {
-    let mut checks = Vec::new();
-    let chip_gen = m.chip.as_deref().and_then(macos::apple_chip_generation);
-    checks.push(match (chip_gen, m.chip.as_deref()) {
-        (Some(g), Some(chip)) if g >= macos::MIN_CHIP => {
-            check("apple_silicon", "Apple silicon", Status::Pass, chip.to_owned())
-        }
-        (Some(_), Some(chip)) => check(
-            "apple_silicon",
-            "Apple silicon",
-            Status::Warn,
-            format!("{chip}: no nested virtualization; the Lima VM runs gVisor (unmeasured on M1/M2)"),
-        )
-        .detail(format!(
-            "Firecracker needs nested virtualization: an Apple M{} or later. gVisor has no page sharing (~1.5 GiB per Paper instance, each admitted at its whole memory): the default 6 GiB VM fits fewer instances than with Firecracker.",
-            macos::MIN_CHIP
-        )),
-        (_, chip) => check(
-            "apple_silicon",
-            "Apple silicon",
-            Status::Fail,
-            format!(
-                "{}: Propel on macOS needs Apple silicon (M{} or later)",
-                chip.unwrap_or("unknown CPU"),
-                macos::MIN_CHIP
-            ),
-        )
-        .fix("use a Linux host with KVM"),
-    });
-    if let Some(gib) = macos::tight_host(m) {
-        checks.push(
-            check(
-                "mac_memory",
-                "Memory",
-                Status::Warn,
-                format!(
-                    "{gib} GiB: the Propel VM needs {} GiB for one instance, leaving macOS {} GiB",
-                    macos::MIN_MEMORY_GIB,
-                    gib.saturating_sub(macos::MIN_MEMORY_GIB)
-                ),
-            )
-            .detail(format!(
-                "One 2 GiB instance needs its 2 MiB pool and its snapshot's ({} MiB) inside the VM, so the VM gets at least {} GiB; macOS may swap while it runs. The VM stops when it is unused.",
-                crate::backing::min_pool_pages() * crate::backing::HUGEPAGE_MIB,
-                macos::MIN_MEMORY_GIB
-            )),
-        );
-    }
-    let os = m.macos_version.as_deref().and_then(macos::parse_version);
-    checks.push(match (os, m.macos_version.as_deref()) {
-        (Some(v), Some(s)) if v >= macos::MIN_MACOS => check("macos", "macOS", Status::Pass, s.to_owned()),
-        (_, s) => check(
-            "macos",
-            "macOS",
-            Status::Fail,
-            format!(
-                "{}: nested virtualization needs macOS {} or later",
-                s.unwrap_or("unknown version"),
-                macos::MIN_MACOS.0
-            ),
-        )
-        .fix("update macOS (System Settings → General → Software Update)"),
-    });
-    let lima = m.limactl.as_deref().and_then(macos::limactl_version);
-    checks.push(match (lima, m.limactl.as_deref()) {
-        (Some(v), Some(s)) if v >= macos::MIN_LIMA => check("lima", "Lima", Status::Pass, s.to_owned()),
-        (Some(_), Some(s)) => check(
-            "lima",
-            "Lima",
-            Status::Fail,
-            format!(
-                "{s}: Propel needs Lima {}.{} or later",
-                macos::MIN_LIMA.0,
-                macos::MIN_LIMA.1
-            ),
-        )
-        .fix("brew upgrade lima"),
-        (None, Some(s)) => check(
-            "lima",
-            "Lima",
-            Status::Fail,
-            format!(
-                "can't read the Lima version from {s:?}; Propel needs Lima {}.{} or later",
-                macos::MIN_LIMA.0,
-                macos::MIN_LIMA.1
-            ),
-        )
-        .fix("brew upgrade lima"),
-        _ => check("lima", "Lima", Status::Fail, "limactl is not installed").fix("brew install lima"),
-    });
-    let host = DoctorHost {
-        os: Os::Macos,
-        arch: std::env::consts::ARCH.into(),
-        kernel: None,
-        cpu: m.chip.clone(),
-        env: None,
-        evidence: None,
-        hyperv_remote_tlb_flush: None,
-        root: false,
-    };
-    DoctorReport {
-        macos: Some(m.clone()),
-        ..DoctorReport::new(host, checks)
-    }
-}
-
-/// What Propel's own VMs need of a Mac itself: `serve` refuses one without ([`require_native`]).
+/// What Propel needs of a Mac itself: `serve` refuses one without ([`require_mac`]).
 /// `vms`: [`crate::macos::hypervisor`].
-fn native_requirements(m: &MacFacts, vms: bool) -> [Check; 3] {
+fn mac_requirements(m: &MacFacts, vms: bool) -> [Check; 3] {
     let chip = m.chip.as_deref().unwrap_or("unknown CPU");
     let apple = m.chip.as_deref().and_then(macos::apple_chip_generation);
     let chip = match apple {
@@ -823,9 +716,9 @@ fn native_requirements(m: &MacFacts, vms: bool) -> [Check; 3] {
     [chip, system, hypervisor]
 }
 
-/// Refuses a Mac on which Propel's own VMs can't run ([`crate::macos::hypervisor`]: `vms`).
-pub fn require_native(m: &MacFacts, vms: bool) -> crate::Result<()> {
-    let missing = native_requirements(m, vms)
+/// Refuses a Mac on which Propel can't run ([`crate::macos::hypervisor`]: `vms`).
+pub fn require_mac(m: &MacFacts, vms: bool) -> crate::Result<()> {
+    let missing = mac_requirements(m, vms)
         .into_iter()
         .find(|c| c.status == Status::Fail);
     match missing {
@@ -840,10 +733,10 @@ pub fn require_native(m: &MacFacts, vms: bool) -> crate::Result<()> {
 /// What a server or two take of the disk.
 const SERVERS_DISK: u64 = 4 << 30;
 
-/// What Propel's own VMs need of a Mac ([`native_requirements`]), and what they have here: the
+/// The macOS report: what Propel needs of a Mac ([`mac_requirements`]), and what it has here: the
 /// e2fsprogs (and what became of Propel's own, `installed`), the disk of the daemon's home, its runtime
 /// assets. The CLI adds the daemon's own row.
-pub fn macos_native_report(
+pub fn macos_report(
     m: &MacFacts,
     vms: bool,
     e2fsprogs: Option<&crate::tool::Source>,
@@ -851,7 +744,7 @@ pub fn macos_native_report(
     disk: Option<crate::snapshots::hot::FsSpace>,
     assets: AssetsStatus,
 ) -> DoctorReport {
-    let mut checks = Vec::from(native_requirements(m, vms));
+    let mut checks = Vec::from(mac_requirements(m, vms));
     let missing = installed.and_then(|e| Some((&e.version, e.missing.as_ref()?)));
     checks.push(match e2fsprogs {
         Some(s) if let Some((version, why)) = missing => check(
@@ -861,7 +754,7 @@ pub fn macos_native_report(
             format!("{s}, not Propel's own {version}: {why}"),
         )
         .detail(s.dir().display().to_string())
-        .fix(NATIVE_SETUP),
+        .fix(MAC_SETUP),
         Some(s) => {
             check("e2fsprogs", "e2fsprogs", Status::Pass, s.to_string()).detail(s.dir().display().to_string())
         }
@@ -871,7 +764,7 @@ pub fn macos_native_report(
             Status::Fail,
             "none: servers' disks are made with them",
         )
-        .fix(NATIVE_SETUP),
+        .fix(MAC_SETUP),
     });
     if let Some(s) = disk {
         // With less, a server's saved memory is dropped to make room before long.
@@ -884,7 +777,7 @@ pub fn macos_native_report(
         let gib = s.free >> 30;
         checks.push(check("disk", "Disk", status, format!("{gib} GiB free{what}")));
     }
-    checks.push(assets_check(&assets, NATIVE_SETUP));
+    checks.push(assets_check(&assets, MAC_SETUP));
     let host = DoctorHost {
         os: Os::Macos,
         arch: std::env::consts::ARCH.into(),

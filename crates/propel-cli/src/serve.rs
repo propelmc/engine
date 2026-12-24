@@ -1,14 +1,11 @@
 //! `propel-engine serve` (spec §3.2, §5.2): decides the memory backing once, starts the supervisor
 //! (reconcile, slot pool, background disk tiers) and serves the API until SIGTERM/SIGINT or
-//! `--idle-exit` — after which `--idle-poweroff` powers the machine off (spec §5.5: the Lima VM
-//! sleeps when unused).
+//! `--idle-exit`.
 
 use crate::cli::{BackendArg, HttpListen, MemoryBackingArg, ServeArgs};
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
 use propel_core::backing::{self, BackingDecision, BackingInput, BackingRequest};
-use propel_core::daemon::listen::ExitReason;
 use propel_core::probe::{self, HostFacts};
-use propel_core::setup::Runner;
 use propel_core::{PropelError, Result};
 use propel_proto::api::{BackendId, HostSummary};
 
@@ -29,7 +26,7 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
     let not_linux = || PropelError::EnvUnsupported {
         message: "`propel-engine serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux"
             .into(),
-        remedy: Some("on macOS the Lima bridge runs the daemon (`propel-engine vm start`)".into()),
+        remedy: Some("on Windows the daemon runs in WSL2: `propel-engine setup`".into()),
     };
     let HostSnapshot::Linux(quick) = ctx.probe(ProbeDepth::Quick) else {
         return Err(not_linux());
@@ -257,23 +254,12 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     })
 }
 
-/// [`plan`] on macOS: Propel's own VMs, as the user who starts it. A clone maps its snapshot's memory
+/// [`plan`] on macOS: a VM for each server, as the user who starts it. A clone maps its snapshot's memory
 /// file: that is the only backing, and a volume's wake maps the one its hibernate kept.
 fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: bool) -> Result<Plan> {
-    let refused = |message: &str, remedy: &str| {
-        Err(PropelError::EnvUnsupported {
-            message: message.into(),
-            remedy: Some(remedy.into()),
-        })
-    };
-    if !matches!(a.backend, BackendArg::Auto | BackendArg::Hvf) {
-        return refused(
-            "Firecracker and gVisor need Linux; on macOS Propel runs its own microVMs",
-            "leave --backend out, or use hvf",
-        );
-    }
-    propel_core::doctor::require_native(m, propel_core::macos::hypervisor())?;
-    crate::native::usable(ctx)?;
+    crate::mac::has_backend(a.backend)?;
+    propel_core::doctor::require_mac(m, propel_core::macos::hypervisor())?;
+    crate::mac::usable(ctx)?;
     if backing_request(a.memory_backing) != BackingRequest::Auto {
         return Err(PropelError::InvalidArgument(
             "--memory-backing chooses Firecracker's backing; on macOS a clone always maps its snapshot's file"
@@ -281,10 +267,10 @@ fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: 
         ));
     }
     if remote {
-        return refused(
-            "remote tiers (--remote-url) are not supported on macOS",
-            "run the daemon on a Linux host with KVM, or drop --remote-url",
-        );
+        return Err(PropelError::EnvUnsupported {
+            message: "remote tiers (--remote-url) are not supported on macOS".into(),
+            remedy: Some("run the daemon on a Linux host with KVM, or drop --remote-url".into()),
+        });
     }
     let backend = BackendId::Hvf;
     Ok(Plan {
@@ -305,26 +291,6 @@ fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: 
         assets: crate::snapshots::installed_assets_for(ctx, backend)?,
         listen: listen_config(ctx, a, None)?,
     })
-}
-
-/// What `--idle-poweroff` runs: asynchronous, so the daemon exits before systemd stops it.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub const POWEROFF: &[&str] = &["systemctl", "poweroff", "--no-block"];
-
-/// What follows the daemon's run: its error as is; after an idle exit with `--idle-poweroff`,
-/// [`POWEROFF`] through `runner`. [`propel_core::daemon::listen::run`] returns only once the
-/// backend's shutdown finished (instances reaped, hugepages handed back, slots and the socket
-/// gone), and an idle exit happens only while nothing runs — so nothing is cut short. A signal
-/// (`systemctl stop`, Ctrl-C) or an error never powers off.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn after_exit(ended: Result<ExitReason>, a: &ServeArgs, runner: &dyn Runner) -> Result<()> {
-    match ended? {
-        ExitReason::Idle if a.idle_poweroff => {
-            propel_core::logln!("propel-engine serve: idle; powering off (--idle-poweroff)");
-            runner.run(POWEROFF)
-        }
-        ExitReason::Idle | ExitReason::Signal => Ok(()),
-    }
 }
 
 /// The daemon's object store from `--remote-url` (or `PROPEL_REMOTE_URL`) and the
@@ -435,9 +401,5 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         remote,
         prewarm: !a.no_prewarm,
     })?;
-    after_exit(
-        propel_core::daemon::listen::run(Arc::new(sup), &p.listen),
-        a,
-        ctx.runner.as_ref(),
-    )
+    propel_core::daemon::listen::run(Arc::new(sup), &p.listen)
 }

@@ -8,8 +8,8 @@
 //!   [`tool`]: the host tools Propel runs (e2fsprogs, `cp`).
 //! - [`embedded`]: build-time artefacts (the jars of `guest/`, guest init).
 //! - [`probe`]: host facts and environment classification, [`backing`]: the memory-backing
-//!   decision, [`doctor`]: both as `propel-engine doctor` checks, [`macos`] / [`windows`]: the
-//!   macOS and Windows clients' requirements.
+//!   decision, [`doctor`]: both as `propel-engine doctor` checks, [`macos`] / [`windows`]: what
+//!   Propel needs of a Mac or a Windows PC.
 //! - [`assets`]: the pinned runtime assets, `assets_hash` and the asset providers;
 //!   [`setup`]: `propel-engine setup`'s host integration (group, udev rule, systemd units).
 //! - The boot stack: [`boot`] (a cold boot, end to end), [`vmm`] (the program that runs one VM),
@@ -96,7 +96,6 @@ pub fn version_info(build_id: &str) -> propel_proto::api::VersionInfo {
         agent_sha256: embedded::AGENT_SHA256.to_owned(),
         guest_init_sha256: embedded::GUEST_INIT_SHA256.map(str::to_owned),
         api: propel_proto::API_VERSION,
-        linux_aarch64_sha256: None,
         linux_x86_64_sha256: None,
         e2fsprogs: None,
     }

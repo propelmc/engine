@@ -5,16 +5,26 @@
 # listener on 127.0.0.1:7171, ping it, run a console command, reset it in place, kill it.
 #
 # Needs: a running daemon you can reach (on Linux: `sudo propel-engine setup`, then membership of the
-# `propel` group; in CI: the setup-engine action), curl and jq.
+# `propel` group; on a Mac: `propel-engine setup`, then `propel-engine serve` in another terminal; in
+# CI: the setup-engine action), curl and jq.
 #
-# Env: PROPEL (the CLI, default `propel-engine`), PROPEL_SOCK (default /run/propel/propel.sock),
-# PROPEL_HTTP (default http://127.0.0.1:7171), PROPEL_API_TOKEN (default: read from
-# /var/lib/propel/api-token), DEMO_OUT (a directory to keep every response in).
+# Env: PROPEL (the CLI, default `propel-engine`), PROPEL_SOCK (default /run/propel/propel.sock, on a Mac
+# ~/.propel/run/propel.sock), PROPEL_HTTP (default http://127.0.0.1:7171), PROPEL_API_TOKEN (default:
+# read from /var/lib/propel/api-token, on a Mac ~/.propel/api-token), DEMO_OUT (a directory to keep
+# every response in).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 PROPEL=${PROPEL:-propel-engine}
-SOCK=${PROPEL_SOCK:-/run/propel/propel.sock}
+if [ "$(uname)" = Darwin ]; then
+  home=${PROPEL_HOME:-$HOME/.propel}
+  default_sock=${PROPEL_RUN_DIR:-$home/run}/propel.sock token_file=$home/api-token
+  hint="run \`propel-engine serve\` in another terminal"
+else
+  default_sock=/run/propel/propel.sock token_file=/var/lib/propel/api-token
+  hint="join the propel group"
+fi
+SOCK=${PROPEL_SOCK:-$default_sock}
 HTTP=${PROPEL_HTTP:-http://127.0.0.1:7171}
 OUT=${DEMO_OUT:-$(mktemp -d)}
 mkdir -p "$OUT"
@@ -27,8 +37,8 @@ die() {
 
 TOKEN=${PROPEL_API_TOKEN:-}
 if [ -z "$TOKEN" ]; then
-  TOKEN=$(cat /var/lib/propel/api-token 2> /dev/null) \
-    || die "no PROPEL_API_TOKEN and /var/lib/propel/api-token isn't readable (join the propel group)"
+  TOKEN=$(cat "$token_file" 2> /dev/null) \
+    || die "no PROPEL_API_TOKEN and $token_file isn't readable ($hint)"
 fi
 
 # `api METHOD PATH [JSON]` over the Unix socket, `web METHOD PATH [JSON]` over HTTP with the

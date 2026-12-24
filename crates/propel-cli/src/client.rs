@@ -6,7 +6,8 @@
 //! details intact), so exit codes are the same as if the command ran in-process.
 
 use crate::cli::Host;
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Platform};
+use crate::handshake::Policy;
 #[cfg(unix)]
 use propel_core::store::{OLD_LOG, SESSION_LOG};
 use propel_core::{PropelError, Result};
@@ -83,8 +84,8 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
-/// What a session daemon is told besides. On a Mac it listens on nothing but its socket: the TCP port
-/// may be a VM's, whose daemon the bridge reaches there.
+/// What a session daemon is told besides. A Mac's has one backend, whatever `PROPEL_BACKEND` says, and
+/// listens on nothing but its socket: every other home's would want the same TCP port.
 #[cfg(unix)]
 const SESSION_ARGS: &[&str] = if cfg!(target_os = "macos") {
     &["--backend", "hvf", "--http", "off"]
@@ -128,8 +129,7 @@ pub fn start_lock(
 }
 
 /// Where the daemon at `host` that doesn't answer logs: beside its socket (a session daemon), in the
-/// bridge's VM, which `propel-engine vm shell` reaches (macOS, Windows), or on the Linux host it runs
-/// on.
+/// WSL2 distro, which `propel-engine vm shell` reaches, or on the Linux host it runs on.
 fn where_to_look(host: &str) -> String {
     #[cfg(unix)]
     if let Some(log) = host
@@ -140,7 +140,7 @@ fn where_to_look(host: &str) -> String {
         return format!("its log: {}", log.display());
     }
     let _ = host;
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
+    if cfg!(windows) {
         "its log: `propel-engine vm shell -- journalctl -u propel.service`".to_owned()
     } else {
         "its log: `journalctl -u propel.service` on the host it runs on".to_owned()
@@ -309,11 +309,11 @@ pub struct Session {
 #[derive(Debug, Clone)]
 pub struct Client {
     pub target: Target,
-    /// Through a bridge (Lima, WSL2): the daemon's `direct` addresses are inside the VM, so they
-    /// are dropped from what the CLI shows (spec §5.5, §5.6).
+    /// Into the WSL2 distro: the daemon's `direct` addresses are inside it, so they are dropped from
+    /// what the CLI shows (spec §5.6).
     pub bridged: bool,
     /// Start `propel-engine serve --session` when the default socket has no daemon (as root, or on a
-    /// Mac that runs its VMs itself).
+    /// Mac).
     autostart: Option<Session>,
     /// The read/write timeout of a plain request ([`CALL_TIMEOUT`]).
     timeout: Duration,
@@ -353,48 +353,42 @@ pub fn token_file(ctx: &Ctx) -> Option<PathBuf> {
     })
 }
 
-/// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise, on macOS and
-/// Windows, the bridge's endpoint (Lima's forwarded socket, WSL2's forwarded `127.0.0.1:7171`)
-/// once [`crate::bridge::VmBridge::ensure`] has the daemon up and of this build (its status
-/// lines on `err`, unless `quiet`); on a Mac that runs the daemon itself, its socket, once
-/// [`crate::native::connect`] has seen to its build; otherwise the local daemon socket.
+/// The client for a daemon command: `--host`/`PROPEL_HOST` as given; otherwise this computer's
+/// daemon, of this build. On Windows [`crate::wsl::WslBridge::ensure`] has it up first, on a Mac
+/// [`crate::mac::connect`] sees to its build (their status lines on `err`, unless `quiet`).
 pub fn connect(
     ctx: &Ctx,
     host: Option<&Host>,
-    policy: crate::bridge::Policy,
+    policy: Policy,
     o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Client> {
-    match (host, ctx.daemon_bridge()) {
-        (None, Some(b)) => {
-            // Starting or upgrading the VM takes seconds: each step is a spinner phase.
-            let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
+    // Starting or upgrading it takes seconds: each step is a spinner phase.
+    let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
+    let c = match (host, &ctx.platform) {
+        (None, Platform::Wsl(b)) => {
             b.ensure(policy, &mut |m| sp.step(m))?;
-            sp.finish_phase(None);
-            Ok(b.client())
+            b.client()
         }
-        (None, None) if ctx.native => {
-            let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
-            let c = crate::native::connect(ctx, policy, &mut |m| sp.step(m))?;
-            sp.finish_phase(None);
-            Ok(c)
-        }
-        _ => Ok(Client::new(ctx, host)),
-    }
+        (None, Platform::Mac) => crate::mac::connect(ctx, policy, &mut |m| sp.step(m))?,
+        _ => return Ok(Client::new(ctx, host)),
+    };
+    sp.finish_phase(None);
+    Ok(c)
 }
 
-/// [`connect`] for what only reads or ends instances (`ls`, `kill`, `ping`): `None` when the
-/// bridge's VM sleeps ([`crate::bridge::VmBridge::ensure_awake`]), which is left asleep, as
-/// no instance can run in it. Everything else always connects, as [`connect`] does.
+/// [`connect`] for what only reads or ends instances (`ls`, `kill`, `ping`): `None` when the WSL2
+/// distro sleeps ([`crate::wsl::WslBridge::ensure_awake`]), which is left asleep, as no instance
+/// can run in it. Everything else always connects, as [`connect`] does.
 pub fn connect_awake(
     ctx: &Ctx,
     host: Option<&Host>,
-    policy: crate::bridge::Policy,
+    policy: Policy,
     o: crate::Out,
     err: &mut dyn Write,
 ) -> Result<Option<Client>> {
-    match (host, ctx.daemon_bridge()) {
-        (None, Some(b)) => {
+    match (host, &ctx.platform) {
+        (None, Platform::Wsl(b)) => {
             let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
             let awake = b.ensure_awake(policy, &mut |m| sp.step(m))?;
             sp.finish_phase(None);
@@ -468,7 +462,7 @@ impl Client {
         }
     }
 
-    /// The same client, marked as reaching the daemon through a bridge.
+    /// The same client, marked as reaching the daemon in WSL2.
     #[must_use]
     pub fn bridged(mut self) -> Client {
         self.bridged = true;
@@ -495,9 +489,9 @@ impl Client {
     fn unreachable(&self, e: &std::io::Error) -> PropelError {
         use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
         let message = match (&self.target, e.kind()) {
-            // The VM's own daemon (a bridge set it up): nothing to start or join by hand.
+            // The distro's own daemon: nothing to start or join by hand.
             _ if self.bridged => format!(
-                "{e}: the daemon in the VM doesn't answer; see `propel-engine vm status`, its log with `propel-engine vm shell -- journalctl -u propel.service`, or reinstall it with `propel-engine vm upgrade --force`"
+                "{e}: the daemon in WSL doesn't answer; see `propel-engine vm status`, its log with `propel-engine vm shell -- journalctl -u propel.service`, or reinstall it with `propel-engine vm upgrade --force`"
             ),
             (Target::Unix(_), NotFound | ConnectionRefused) if cfg!(target_os = "macos") => {
                 format!("{e}: no daemon is running there (`propel-engine setup` sets one up on this Mac)")
@@ -604,7 +598,7 @@ impl Client {
     fn start_session(&self, Session { exe, store }: &Session, sock: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let dir = propel_core::fsx::parent_dir(sock);
-        let _starting = start_lock(store, || crate::native::set_up(&store.home))?;
+        let _starting = start_lock(store, || crate::mac::set_up(store))?;
         let listens = || std::os::unix::net::UnixStream::connect(sock).is_ok();
         // One that is ending listens no more but still saves its worlds, for as long as systemd too would
         // give it; one that has only just been started doesn't listen yet.

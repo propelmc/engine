@@ -917,7 +917,7 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     // The warmup join: the chunks around it are held while it is there, and at last its files are gone.
     assert_eq!(
         fx.hv.calls.lock().unwrap().chunks_held,
-        ["hold PropelWarmup 5", "left"]
+        ["hold PropelWarmup 3", "left"]
     );
     let msgs: Vec<&str> = events
         .iter()

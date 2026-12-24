@@ -43,7 +43,7 @@ pub mod layered;
 mod warmup_join;
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
-use layered::Loaded;
+use layered::{Layers, Loaded};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
 use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult};
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
@@ -829,6 +829,11 @@ impl Builder<'_> {
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
             snapshots::mark_built(self.store, &m.id);
+            // Whoever rebuilds it reads there that it is to be whole.
+            if !eff.layers && !layers::layering(&m).is_some_and(|l| l.is_disabled()) {
+                m.extra.extend(Layers::disabled(r));
+                snapshots::write_manifest(self.store, &m)?;
+            }
             let want_disk = eff.keep == Keep::HotAndDisk && !snapshots::disk_ready(&m);
             let disk = if want_disk && self.defer_disk_tier {
                 // Pending already (being written), or marked now for the caller to write.
@@ -859,14 +864,14 @@ impl Builder<'_> {
             progress(BuildPhase::Resolve, format!("{BUILDING_AGAIN}{why}"));
         }
         boot::stop_checkpoint("before the bake")?;
-        let mut layers = self.layers(r, lock, eff, reuse == Reuse::No, progress)?;
+        let mut layers = self.layers(r, lock, eff, reuse == Reuse::No, timings, progress)?;
         if let Some((manifest, disk)) = self.layered(r, &fp, eff, &mut layers, timings, progress)? {
             return Ok(Prepared {
                 manifest,
                 disk,
                 cached: false,
                 bake_cached: true,
-                bases: self.built(layers, r, lock),
+                bases: self.built(layers, r, lock, eff),
             });
         }
         let (image, bake_cached) = self.image(r, false, timings, progress)?;
@@ -875,6 +880,7 @@ impl Builder<'_> {
         let marks = layers.marks();
         let subject = self.boot(r, &image, eff, timings, progress)?;
         self.warm(r, &subject, timings, progress)?;
+        self.prep(r, &subject, timings, progress)?;
         self.see_who_is_off(&mut layers, &subject, timings);
         let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
@@ -882,7 +888,7 @@ impl Builder<'_> {
             disk,
             cached: false,
             bake_cached,
-            bases: self.built(layers, r, lock),
+            bases: self.built(layers, r, lock, eff),
         })
     }
 
@@ -1558,7 +1564,7 @@ impl Builder<'_> {
             };
             warmup_join::before_snapshot(host, timings)?;
         }
-        let still = subject.loaded.as_ref().map(Loaded::has_to_run_for);
+        let still = subject.loaded.as_ref().map(Loaded::has_to_settle_for);
         let settle = Duration::from_millis(r.snapshot.settle_ms).max(still.unwrap_or_default());
         progress(BuildPhase::Settle, format!("settling {} s", settle.as_secs_f64()));
         let t = Instant::now();
@@ -1567,18 +1573,16 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Has the guest `h` do what is left before its CPUs stop, for snapshot `id`, and asks what goes with that.
-    fn last_words(
+    /// Has the subject's guest do what makes its memory small, or its restores quick.
+    fn prep(
         &self,
         r: &ResolvedRecipe,
-        h: &crate::vm::VmHandle,
-        id: &str,
-        mut loaded: Option<Loaded>,
+        subject: &Subject,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> Result<LastWords> {
+    ) -> Result<()> {
         let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
-        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+        let (mut ctl, _) = Control::connect(&subject.vm.handle().vsock(), CONTROL_TIMEOUT)?;
         if r.snapshot.prep && !gvisor {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
@@ -1590,8 +1594,14 @@ impl Builder<'_> {
         } else if let Err(e) = ctl.call::<RenewRandomResult>(Op::RenewRandom, RENEW_TIMEOUT) {
             // `prep` rehearses the renewal that each restore waits for; here nothing else has. A
             // server without it only answers its first one slower.
-            crate::logln!("snapshot {id}: no rehearsal of renew_random: {e}");
+            crate::logln!("build {}: no rehearsal of renew_random: {e}", subject.op);
         }
+        Ok(())
+    }
+
+    /// Asks the guest `h`, whose CPUs stop next, for what goes with its snapshot.
+    fn last_words(&self, h: &crate::vm::VmHandle, mut loaded: Option<Loaded>) -> Result<LastWords> {
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
         let mut paper_log = Vec::new();
         let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
             let is_theirs = |loaded: &mut Loaded| loaded.log_offset.is_some_and(|at| l.offset >= at);
@@ -1609,8 +1619,8 @@ impl Builder<'_> {
         })
     }
 
-    /// §5.4 steps 7–11: makes the snapshot of the subject's server, which was warmed up, with `marks` in
-    /// its manifest. What fails here is the host's doing, or the guest's own: no plugin has a part in it.
+    /// §5.4 steps 7–11: makes the snapshot of the subject's server, which is all [prepared](Self::prep), with
+    /// `marks` in its manifest. What fails here is the host's doing, or the guest's own: no plugin has a part in it.
     #[allow(clippy::too_many_arguments)]
     fn take(
         &self,
@@ -1640,7 +1650,7 @@ impl Builder<'_> {
         let h = vm.handle().clone();
 
         // Any failure kills the VM (the box drops).
-        let last = self.last_words(r, &h, &id, loaded, timings, progress);
+        let last = self.last_words(&h, loaded);
         let last = last.map_err(|e| vm.memory_failure().unwrap_or(e))?;
         boot::stop_checkpoint("before the snapshot")?;
 

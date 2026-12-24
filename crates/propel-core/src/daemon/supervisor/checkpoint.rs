@@ -221,7 +221,8 @@ impl PlanHost for Host<'_> {
         }
     }
     fn dump_on_disk(&mut self, bytes: u64) -> Result<Staged> {
-        Staged::on_disk(self.store(), self.op, bytes)
+        self.inner
+            .with_space_of_bases(|| Staged::on_disk(self.store(), self.op, bytes))
     }
     fn finish_disk_tier(&mut self, id: &str) -> Result<()> {
         // It takes seconds: others are admitted meanwhile.

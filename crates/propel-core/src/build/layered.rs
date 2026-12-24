@@ -5,9 +5,12 @@
 //!   So the late plugins go through all that they would there: the recipe's warmup, a player's visit, the
 //!   ticks and the save after it, and the settle ([`Builder::warm`]). After that the server is looked at. The
 //!   agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a
-//!   bake would have given it, is in the log ([`misses_network`]); and no plugin may be off that a start has
-//!   running. Nor may one in a base ([`Builder::make_base`]). Which are off after a start, each whole build
-//!   asks its server ([`Builder::see_who_is_off`]).
+//!   bake would have given it, is in the log ([`misses_network`]); and no plugin may be off. Nor may one in a
+//!   base ([`Builder::make_base`]). Which are off after a start, each whole build asks its server
+//!   ([`Builder::see_who_is_off`]), and only a whole one: a server that was made of another says nothing of
+//!   starts.
+//! - What `--fail-on-log` looks for it looks for in the lines that a start has before it is ready: those of the
+//!   base's start, and those of the late plugins' loading.
 //! - **No build is lost to this, and none is slower for its want of a base.** Whatever goes wrong here,
 //!   the build goes on whole and its result is that one's, an error too. The exceptions are a cancel, and
 //!   a want of room: a whole build needs as much. A base is made afterwards ([`Builder::make_base`]), when
@@ -26,10 +29,10 @@ use super::{
 use crate::boot;
 use crate::digest::{Digest, Sha256Hex};
 use crate::fsx::RemoveOnDrop;
-use crate::jar::uses::Uses;
+use crate::jar::uses::{self, Uses};
 use crate::jar::{PluginInfo, plugin_key};
 use crate::late_plugins::{self, PluginFile};
-use crate::layers::{self, Base, Fault, Layer, Plugins, Reason, Record, Whole};
+use crate::layers::{self, Base, BaseOf, Fault, Layer, Plugins, Reason, Record, Whole};
 use crate::lock::{Lock, LockedPlugin};
 use crate::manifest::{Fingerprint, Manifest, SnapshotState};
 use crate::resolved::ResolvedRecipe;
@@ -70,9 +73,17 @@ static SERVERS_OWN: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("a constant pattern")
 });
 
-/// Whether a plugin looked for a network, says this line of the log.
+/// What a bake wouldn't have had either: a service on the machine itself, and what says no as it is asked.
+static NOT_THERE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\bconnection refused\b|\blocalhost\b|\b127(\.\d{1,3}){3}\b|(^|[^0-9a-f:])::1\b|\b(0:){7}1\b",
+    )
+    .expect("a constant pattern")
+});
+
+/// Whether somebody looked for a network that a bake would have, says this line of the log.
 fn misses_network(line: &str) -> bool {
-    OFFLINE.is_match(line) && !SERVERS_OWN.is_match(line)
+    OFFLINE.is_match(line) && !SERVERS_OWN.is_match(line) && !NOT_THERE.is_match(line)
 }
 
 /// What a layered build restores a base from ([`Builder::clones`]).
@@ -108,6 +119,8 @@ pub struct WantedBase {
     lock: Lock,
     /// Whose it is ([`layers::server_key`]).
     pub server: Digest,
+    /// [`BaseOf::at_ready`].
+    at_ready: bool,
 }
 
 /// What a build has to say of the bases of its server.
@@ -137,18 +150,29 @@ pub(super) struct Loaded {
     enabled: Instant,
 }
 
-/// How long a server runs with a late plugin at least, before the snapshot: as long as one that no player
-/// visits settles after its start ([`crate::recipe`]). What a plugin has put off until a moment later, and
+/// How long a server runs with a late plugin at least, before it is looked at and becomes a snapshot: as long
+/// as one that no player visits settles after its start. What a plugin has put off until a moment later, and
 /// what it asked of a network or a database, is done by then or is in the log.
-const RUNS_FOR: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 3_000 });
+const RUNS_FOR: Duration = Duration::from_millis(if cfg!(test) {
+    50
+} else {
+    crate::recipe::SETTLE_UNVISITED.as_millis()
+});
+/// How much of that is left for the time that the guest's garbage collection takes ([`Builder::prep`]).
+const FOR_PREP: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 
 impl Loaded {
     /// What is left of [`RUNS_FOR`].
-    pub(super) fn has_to_run_for(&self) -> Duration {
+    fn has_to_run_for(&self) -> Duration {
         match self.log_offset {
             Some(_) => RUNS_FOR.saturating_sub(self.enabled.elapsed()),
             None => Duration::ZERO,
         }
+    }
+
+    /// How much of it comes before [`Builder::prep`].
+    pub(super) fn has_to_settle_for(&self) -> Duration {
+        self.has_to_run_for().saturating_sub(FOR_PREP)
     }
 
     /// Where `boot.log` says so.
@@ -171,6 +195,8 @@ pub(super) struct Layers {
     failed: Option<Failed>,
     /// The plugins that didn't run in the server of which the snapshot was made, if anybody has looked.
     off: Option<BTreeSet<String>>,
+    /// Why the server takes no plugins once it runs, if it says so.
+    unable: Option<String>,
     has_plugins: bool,
 }
 
@@ -192,6 +218,8 @@ struct Failure {
     error: PropelError,
     reason: Reason,
     of: Of,
+    /// All that is wrong is a line that this build looks for ([`super::BuildOptions::fail_on_log`]).
+    is_in_the_log: bool,
 }
 
 /// Whose doing it is, which says what a store remembers of it.
@@ -203,6 +231,8 @@ enum Of {
     /// The base's: another one of its recipe takes its place.
     Base,
     /// The base's, and that of any other of its recipe.
+    Recipe,
+    /// The server's, whatever its base has.
     Server,
     /// That of the late plugins, or of the one that is named.
     Late(Fault, Option<String>),
@@ -229,7 +259,12 @@ fn is_the_hosts(e: &PropelError) -> bool {
 
 impl Failure {
     fn new(reason: Reason, of: Of, error: PropelError) -> Failure {
-        Failure { error, reason, of }
+        Failure {
+            error,
+            reason,
+            of,
+            is_in_the_log: false,
+        }
     }
 
     fn room(error: PropelError) -> Failure {
@@ -245,11 +280,12 @@ impl Failure {
         Failure::new(Reason::SnapshotFailed, Of::Host, error)
     }
 
-    fn late(error: PropelError) -> Failure {
+    /// The warmup lines or the visit failed.
+    fn warmup(error: PropelError) -> Failure {
         if is_the_hosts(&error) {
             return Failure::snapshot(error);
         }
-        Failure::new(Reason::LoadFailed, Of::Late(Fault::Failed, None), error)
+        Failure::new(Reason::WarmupFailed, Of::Late(Fault::Failed, None), error)
     }
 
     /// `what` was seen, which isn't an error of anybody's.
@@ -257,9 +293,22 @@ impl Failure {
         Failure::new(reason, of, PropelError::Internal(what))
     }
 
+    /// The server logged `line`, which this build looks for.
+    fn logged(reason: Reason, of: Of, line: &LogLine) -> Failure {
+        Failure {
+            is_in_the_log: true,
+            ..Failure::seen(reason, of, format!("the server logged: {}", line.text))
+        }
+    }
+
     fn not_loaded(e: late_plugins::LoadError) -> Failure {
+        let is_unable = matches!(e.error, PropelError::EnvUnsupported { .. });
         let (reason, of) = if e.is_refusal() {
-            (Reason::Refused, Of::Late(Fault::Unfit, e.plugin))
+            // It has no room for these: the next version may be smaller.
+            let fault = if is_unable { Fault::Failed } else { Fault::Unfit };
+            (Reason::Refused, Of::Late(fault, e.plugin))
+        } else if is_unable {
+            (Reason::ServerType, Of::Server)
         } else if e.is_lost {
             (Reason::LoadFailed, Of::Host)
         } else if e.changed {
@@ -268,13 +317,13 @@ impl Failure {
         } else if is_the_hosts(&e.error) {
             (Reason::BaseFailed, Of::Host)
         } else {
-            (Reason::BaseFailed, Of::Server)
+            (Reason::BaseFailed, Of::Recipe)
         };
         // What it says is the end of a sentence, not a request's answer.
         let error = match e.error {
-            PropelError::InvalidArgument(why) | PropelError::PluginLoadFailed { message: why, .. } => {
-                PropelError::Internal(why)
-            }
+            PropelError::InvalidArgument(why)
+            | PropelError::PluginLoadFailed { message: why, .. }
+            | PropelError::EnvUnsupported { message: why, .. } => PropelError::Internal(why),
             e => e,
         };
         Failure::new(reason, of, error)
@@ -285,12 +334,17 @@ impl Failure {
         let error = self.error.bare_message();
         match (self.reason, &self.of) {
             (Reason::NeedsStart | Reason::NeedsBake, _) => error,
+            (Reason::ServerType, _) => layers::takes_none(&error),
             (Reason::LoadFailed | Reason::Refused, Of::Late(_, Some(plugin))) => {
                 format!("{plugin} didn't load into a running server: {error}")
             }
             (Reason::LoadFailed | Reason::Refused, _) => {
                 format!("{} didn't load into a running server: {error}", late.join(", "))
             }
+            (Reason::WarmupFailed, _) => format!(
+                "the warmup failed in a running server that had just got {}: {error}",
+                late.join(", ")
+            ),
             (Reason::SnapshotFailed, _) => format!("no snapshot could be made of base {base}: {error}"),
             _ => format!("base {base} can't be used: {error}"),
         }
@@ -301,6 +355,8 @@ impl Failure {
 struct StoreJars<'a> {
     store: &'a Store,
     lock: &'a Lock,
+    /// Whether it matters whom their code asks for: not in a build that is whole anyway.
+    reads_code: bool,
 }
 
 impl layers::Jars for StoreJars<'_> {
@@ -308,20 +364,23 @@ impl layers::Jars for StoreJars<'_> {
         crate::jar::plugin_info(&self.store.blob(jar))
     }
     /// Read once: a jar with thousands of classes takes a tenth of a second.
-    fn uses(&self, jar: &Sha256Hex) -> Uses {
+    fn uses(&self, jar: &Sha256Hex) -> std::result::Result<Uses, String> {
+        if !self.reads_code {
+            return Ok(Uses::default());
+        }
         let known = self.store.jar_uses(jar);
         let read = std::fs::read(&known).ok();
         if let Some(uses) = read.and_then(|b| serde_json::from_slice(&b).ok()) {
-            return uses;
+            return Ok(uses);
         }
-        let uses = crate::jar::uses::uses(&self.store.blob(jar)).unwrap_or_else(|e| {
-            crate::logln!("layers: whom the code of {jar} asks for isn't known: {e}");
-            Uses::default()
-        });
+        let uses::Scan { uses, missed } = uses::uses(&self.store.blob(jar), &boot::stop_requested)?;
+        if let Some(missed) = missed {
+            crate::logln!("layers: whom the code of {jar} asks for is only known in part: {missed}");
+        }
         if let Err(e) = crate::fsx::write_json_volatile(&known, &uses, 0o644) {
             crate::logln!("layers: {e}");
         }
-        uses
+        Ok(uses)
     }
     fn bytes(&self, file: &Sha256Hex) -> u64 {
         std::fs::metadata(self.store.blob(file)).map_or(0, |m| m.len())
@@ -334,15 +393,22 @@ impl layers::Jars for StoreJars<'_> {
 }
 
 impl Layers {
-    fn whole(why: Whole, r: &ResolvedRecipe) -> Layers {
+    /// `server`: whose plugins these are, if a store is to remember them.
+    fn whole(why: Whole, r: &ResolvedRecipe, server: Option<Server>) -> Layers {
         Layers {
-            server: None,
+            server,
             how: Err(why),
             wanted: None,
             failed: None,
             off: None,
+            unable: None,
             has_plugins: r.artifacts.iter().any(|a| a.is_plugin_jar()),
         }
+    }
+
+    /// What the snapshot of `r` says that was built whole because `snapshot.layers` is false.
+    pub(super) fn disabled(r: &ResolvedRecipe) -> Map<String, Value> {
+        Layers::whole(Whole::disabled(), r, None).marks()
     }
 
     /// Why the build is whole, if anybody should hear of it.
@@ -398,74 +464,111 @@ impl Builder<'_> {
         lock: &Lock,
         eff: &Effective,
         anew: bool,
+        timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<Layers> {
-        let jars = StoreJars {
-            store: self.store,
-            lock,
-        };
-        let plugins = self.may_be_layered(r, eff).and_then(|()| Plugins::of(r, &jars));
-        let layers = match plugins {
-            Err(why) => {
+        let t = Instant::now();
+        let layers = match self.why_whole(r, eff) {
+            None => self.choose(r, lock, eff, anew, progress)?,
+            Some(why) => {
                 self.make_way(&|_| false, progress)?;
-                Layers::whole(why, r)
-            }
-            Ok(plugins) => {
-                let key = layers::server_key(r);
-                let assets = &self.host.assets_hash;
-                let record = if anew {
-                    layers::remember(self.store, &key, assets, Record::forget_trouble)?
-                } else {
-                    layers::remembered(self.store, &key, assets)
-                };
-                let now = Timestamp::now();
-                let choose = |bases: &[Base]| layers::choose(&plugins, &record, bases, now);
-                let mut choice = choose(&self.bases_of(&key, &jars)?);
-                let fits = |base: &WantedBase| {
-                    let as_if_there = |theirs| Base {
-                        id: String::new(),
-                        recipe_hash: base.recipe.recipe_hash(),
-                        plugins: theirs,
-                    };
-                    choice.how.is_err()
-                        && base.server == key
-                        && Plugins::of(&base.recipe, &jars)
-                            .is_ok_and(|theirs| choose(&[as_if_there(theirs)]).how.is_ok())
-                };
-                if self.make_way(&fits, progress)? {
-                    choice = choose(&self.bases_of(&key, &jars)?);
-                }
-                // Else every build would say that there is none yet.
-                if let (Err(w), Some(late)) = (&mut choice.how, &choice.wanted)
-                    && w.reason == Reason::NoBase
-                {
-                    let base = layers::base_recipe(r, &plugins.files(late)).recipe_hash();
-                    let mem = u64::from(r.vm.memory_mib) << 20;
-                    if let Some(why) = record.is_broken(&base.to_string(), now) {
-                        let without = plugins.names(late).join(", ");
-                        let detail = format!("there is no base without {without}: {why}");
-                        *w = Whole::new(Reason::BaseNotMade, detail);
-                    } else if let Some(full) = self.bases.and_then(|b| b.no_room(mem)) {
-                        *w = Whole::new(
-                            Reason::NoRoom,
-                            format!("{}, and no room for one: {full}", w.detail),
-                        );
-                    }
-                }
-                Layers {
-                    has_plugins: !plugins.is_empty(),
-                    server: Some(Server { key, plugins, record }),
-                    how: choice.how,
-                    wanted: choice.wanted,
-                    failed: None,
-                    off: None,
-                }
+                let is_disabled = why.reason == Reason::Disabled && self.clones.is_some();
+                let server = is_disabled.then(|| self.server(r, lock, Record::default()));
+                Layers::whole(why, r, server.and_then(std::result::Result::ok))
             }
         };
+        timings.insert("layers".to_owned(), ms_since(t));
         if let Some(why) = layers.says() {
             progress(BuildPhase::Resolve, format!("whole build: {why}"));
         }
         Ok(layers)
+    }
+
+    /// The server of `r`, of which `record` is remembered.
+    fn server(&self, r: &ResolvedRecipe, lock: &Lock, record: Record) -> std::result::Result<Server, Whole> {
+        let jars = StoreJars {
+            store: self.store,
+            lock,
+            reads_code: record.builds > 0,
+        };
+        Ok(Server {
+            key: layers::server_key(r),
+            plugins: Plugins::of(r, &jars)?,
+            record,
+        })
+    }
+
+    /// [`Builder::layers`] of a recipe that may be layered.
+    fn choose(
+        &self,
+        r: &ResolvedRecipe,
+        lock: &Lock,
+        eff: &Effective,
+        anew: bool,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<Layers> {
+        let (key, assets) = (layers::server_key(r), &self.host.assets_hash);
+        let mut record = if anew {
+            layers::remember(self.store, &key, assets, Record::forget_trouble)?
+        } else {
+            layers::remembered(self.store, &key, assets)
+        };
+        record.look_for(looks_for(eff));
+        let Server { plugins, record, .. } = match self.server(r, lock, record) {
+            Ok(server) => server,
+            Err(why) => {
+                self.make_way(&|_| false, progress)?;
+                return Ok(Layers::whole(why, r, None));
+            }
+        };
+        let now = Timestamp::now();
+        let at_ready = layers::is_taken_at_ready(r);
+        // There is none of a server that was never built.
+        let bases = || match record.builds {
+            0 => Ok(Vec::new()),
+            _ => self.bases_of(&key, at_ready, lock),
+        };
+        let choose = |bases: &[Base]| layers::choose(&plugins, &record, bases, now);
+        let mut choice = choose(&bases()?);
+        let fits = |base: &WantedBase| {
+            let as_if_there = Base {
+                id: String::new(),
+                recipe_hash: base.recipe.recipe_hash(),
+                plugins: base.plugins.clone(),
+            };
+            choice.how.is_err()
+                && (&base.server, base.at_ready) == (&key, at_ready)
+                && choose(&[as_if_there]).how.is_ok()
+        };
+        if self.make_way(&fits, progress)? {
+            choice = choose(&bases()?);
+        }
+        // Else every build would say that there is none yet.
+        if let (Err(w), Some(late)) = (&mut choice.how, &choice.wanted)
+            && w.reason == Reason::NoBase
+        {
+            let base = layers::base_recipe(r, &plugins.files(late)).recipe_hash();
+            let mem = u64::from(r.vm.memory_mib) << 20;
+            if let Some(why) = record.is_broken(&base.to_string(), now) {
+                let without = plugins.names(late).join(", ");
+                let detail = format!("there is no base without {without}: {why}");
+                *w = Whole::new(Reason::BaseNotMade, detail);
+            } else if let Some(full) = self.bases.and_then(|b| b.no_room(mem)) {
+                *w = Whole::new(
+                    Reason::NoRoom,
+                    format!("{}, and no room for one: {full}", w.detail),
+                );
+            }
+        }
+        Ok(Layers {
+            has_plugins: !plugins.is_empty(),
+            server: Some(Server { key, plugins, record }),
+            how: choice.how,
+            wanted: choice.wanted,
+            failed: None,
+            off: None,
+            unable: None,
+        })
     }
 
     /// [`Bases::make_way`].
@@ -482,37 +585,53 @@ impl Builder<'_> {
         Ok(waited)
     }
 
-    /// Why no build of `r` is layered here, as `Err`.
-    fn may_be_layered(&self, r: &ResolvedRecipe, eff: &Effective) -> std::result::Result<(), Whole> {
+    /// Why no build of `r` is layered here.
+    fn why_whole(&self, r: &ResolvedRecipe, eff: &Effective) -> Option<Whole> {
         if !eff.layers {
-            return Err(Whole::new(Reason::Disabled, "snapshot.layers is false"));
+            return Some(Whole::disabled());
         }
         if self.clones.is_none() {
-            return Err(Whole::new(Reason::Backend, "a build can't restore a server here"));
+            return Some(Whole::new(Reason::Backend, "a build can't restore a server here"));
         }
-        layers::refusal(r).map_or(Ok(()), Err)
+        layers::refusal(r)
     }
 
-    /// The bases of the server `key` that a build can use.
-    fn bases_of(&self, key: &Digest, jars: &dyn layers::Jars) -> Result<Vec<Base>> {
+    /// The bases of the server `key` that a build can use, for recipes with a base like that
+    /// ([`BaseOf::at_ready`]). One that lost a file isn't there: another one takes its place.
+    fn bases_of(&self, key: &Digest, at_ready: bool, lock: &Lock) -> Result<Vec<Base>> {
+        let jars = StoreJars {
+            store: self.store,
+            lock,
+            reads_code: true,
+        };
         let now = Timestamp::now();
+        let is_such =
+            |m: &Manifest| BaseOf::read(m).is_some_and(|b| b.server == *key && b.at_ready == at_ready);
         let base = |m: Manifest| {
             let r = super::recorded_recipe(self.store, &m.fingerprint.recipe_hash).ok()?;
-            let is_there = self.clones == Some(CloneFrom::Hot) || snapshots::disk_ready(&m);
-            (is_there && layers::server_key(&r) == *key).then_some(())?;
             Some(Base {
                 recipe_hash: m.fingerprint.recipe_hash,
-                plugins: Plugins::of(&r, jars).ok()?,
+                plugins: Plugins::of(&r, &jars).ok()?,
                 id: m.id,
             })
         };
         Ok(snapshots::list(self.store)?
             .into_iter()
             .filter_map(snapshots::Entry::ok)
-            .filter(|m| layers::is_base(m) && m.state == SnapshotState::Ready)
+            .filter(|m| is_such(m) && m.state == SnapshotState::Ready && self.is_whole(m))
             .filter(|m| crate::eligibility::check(m, self.host, now, &super::FsProbe).is_eligible())
             .filter_map(base)
             .collect())
+    }
+
+    /// Whether the base `m` has all that a build restores it from, besides its images.
+    fn is_whole(&self, m: &Manifest) -> bool {
+        let dir = self.store.snapshot_dir(&m.id);
+        let is_there = |f: &&str| dir.join(f).is_file();
+        let chunks = [store::MEM_CHUNKS, store::MEM_INDEX];
+        is_there(&store::VMSTATE)
+            && (self.clones == Some(CloneFrom::Hot)
+                || (snapshots::disk_ready(m) && chunks.iter().all(is_there)))
     }
 
     /// Notes which plugins don't run in the subject's server, which has been warmed up, if that says so.
@@ -529,47 +648,62 @@ impl Builder<'_> {
         let t = Instant::now();
         match late_plugins::running(&subject.vm.handle().vsock(), abort) {
             Ok(running) => layers.off = Some(plugins.off(&running)),
-            Err(e) => crate::logln!("layers: which plugins run after a start isn't known: {e}"),
+            Err(e) => {
+                crate::logln!("layers: which plugins run after a start isn't known: {e}");
+                layers.unable = takes_none(e).ok();
+            }
         }
         timings.insert("checks".to_owned(), ms_since(t));
     }
 
     /// The build of `r` has succeeded, as `layers` says: remembers that, and what went wrong on the way.
-    pub(super) fn built(&self, layers: Layers, r: &ResolvedRecipe, lock: &Lock) -> Option<Wish> {
+    pub(super) fn built(
+        &self,
+        layers: Layers,
+        r: &ResolvedRecipe,
+        lock: &Lock,
+        eff: &Effective,
+    ) -> Option<Wish> {
         let Server { key, plugins, .. } = layers.server?;
         let (now, off) = (Timestamp::now(), layers.off.as_ref());
         let record = layers::remember(self.store, &key, &self.host.assets_hash, |record| {
+            record.look_for(looks_for(eff));
             if let Some(Failed { layer, why }) = &layers.failed {
-                let error = &why.error.bare_message();
+                let (error, in_the_log) = (&why.error.bare_message(), why.is_in_the_log);
                 match &why.of {
                     Of::Room | Of::Host => {}
-                    Of::Base => record.broken(&layer.base.id, error, now),
-                    Of::Server => record.broken(&layer.base.recipe_hash.to_string(), error, now),
+                    Of::Base => record.broken(&layer.base.id, error, in_the_log, now),
+                    Of::Recipe => {
+                        record.broken(&layer.base.recipe_hash.to_string(), error, in_the_log, now);
+                    }
+                    Of::Server => record.takes_none(error, now),
                     Of::Late(fault, whose) => {
                         let (late, whose) = (&layer.late, whose.as_deref());
-                        record.failed(&plugins, late, whose, error, *fault, off, now);
+                        record.failed(&plugins, late, whose, error, *fault, in_the_log, off, now);
                     }
                 }
             } else if let Ok(layer) = &layers.how {
                 record.loaded(&layer.late);
+            }
+            if let Some(why) = &layers.unable {
+                record.takes_none(why, now);
             }
             record.built(&plugins, off, now);
         });
         let record = record
             .inspect_err(|e| crate::logln!("propel-engine serve: layers: {e}"))
             .ok()?;
+        let at_ready = layers::is_taken_at_ready(r);
         let wanted = if layers.failed.is_some() {
             // Another one than before: with the plugin in it that didn't load, or in place of one that is
             // broken.
-            let jars = StoreJars {
-                store: self.store,
-                lock,
-            };
-            let bases = self.bases_of(&key, &jars).ok()?;
+            let bases = self.bases_of(&key, at_ready, lock).ok()?;
             layers::choose(&plugins, &record, &bases, now).wanted
         } else {
             layers.wanted
         };
+        // What this build has shown may rule out any.
+        let wanted = wanted.filter(|_| record.refusal(&plugins, now).is_none());
         let base = wanted.map(|late| WantedBase {
             recipe: layers::base_recipe(r, &plugins.files(&late)),
             without: plugins.names(&late),
@@ -577,6 +711,7 @@ impl Builder<'_> {
             line_up: plugins.line_up(),
             lock: lock.clone(),
             server: key,
+            at_ready,
         });
         let is_sound = |b: &WantedBase| {
             let hash = b.recipe.recipe_hash().to_string();
@@ -607,10 +742,9 @@ impl Builder<'_> {
         let mut own = timings.clone();
         let made = self.load_into_base(r, fp, eff, server, layer, &mut own, progress);
         let why = match made {
-            Ok((m, disk, off)) => {
+            Ok((m, disk)) => {
                 *timings = own;
                 snapshots::mark_restored(self.store, &layer.base.id);
-                layers.off = Some(off);
                 return Ok(Some((m, disk)));
             }
             Err(why) => why,
@@ -623,7 +757,9 @@ impl Builder<'_> {
             why.reason,
             why.detail(&layer.base.id, &server.plugins.names(&layer.late)),
         );
-        progress(BuildPhase::Boot, format!("whole build: {}", whole.detail));
+        if whole.reason.is_worth_saying() {
+            progress(BuildPhase::Boot, format!("whole build: {}", whole.detail));
+        }
         layers.failed = Some(Failed {
             layer: layer.clone(),
             why,
@@ -642,24 +778,23 @@ impl Builder<'_> {
         layer: &Layer,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> std::result::Result<(Manifest, Option<DiskReport>, BTreeSet<String>), Failure> {
+    ) -> std::result::Result<(Manifest, Option<DiskReport>), Failure> {
         let mut subject = self.restore(r, eff, &layer.base.id, timings, progress)?;
         // Once its memory can't be read any more, its guest answers nobody, and no plugin has a part in that.
         let lost = subject.vm.lost();
         let done = boot::with_cancel(lost.clone(), || {
             self.bring_up_to_date(r, eff, server, layer, &mut subject, timings, progress)
         });
-        let (marks, off) = done.map_err(|why| subject.vm.memory_failure().map_or(why, Failure::base))?;
+        let marks = done.map_err(|why| subject.vm.memory_failure().map_or(why, Failure::base))?;
         let taken = self.take(r, fp.clone(), subject, eff, marks, timings, progress);
-        let (m, disk) = taken.map_err(|e| match e.code() {
+        taken.map_err(|e| match e.code() {
             ErrorCode::GuestCrashed if lost.load(Ordering::SeqCst) => Failure::base(e),
             _ => Failure::snapshot(e),
-        })?;
-        Ok((m, disk, off))
+        })
     }
 
     /// Makes the server of a base, just restored, the one that `r` describes: what the snapshot's manifest says
-    /// of that, and the plugins that are off in it.
+    /// of that.
     #[allow(clippy::too_many_arguments)]
     fn bring_up_to_date(
         &self,
@@ -670,12 +805,17 @@ impl Builder<'_> {
         subject: &mut Subject,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> std::result::Result<(Map<String, Value>, BTreeSet<String>), Failure> {
+    ) -> std::result::Result<Map<String, Value>, Failure> {
         let vsock = subject.vm.handle().vsock();
         // A base is made without anybody's `--fail-on-log`.
-        if let Some(line) = unwanted(&vsock, 0, eff).map_err(Failure::snapshot)? {
-            let what = format!("its server logged: {}", line.text);
-            return Err(Failure::seen(Reason::BaseFailed, Of::Server, what));
+        let patterns = &eff.fail_on_log;
+        if !patterns.is_empty() {
+            let m = snapshots::load(self.store, &layer.base.id).map_err(Failure::base)?;
+            let ready = BaseOf::read(&m).map_or(0, |b| b.log_ready);
+            let lines = logged(&vsock, 0..ready).map_err(Failure::snapshot)?;
+            if let Some(line) = lines.iter().find(|l| patterns.is_match(&l.text)) {
+                return Err(Failure::logged(Reason::BaseFailed, Of::Recipe, line));
+            }
         }
         let mut loaded = Loaded {
             layering: Layering {
@@ -698,92 +838,69 @@ impl Builder<'_> {
             )?;
         }
         let from = loaded.log_offset;
+        if let Some(from) = from.filter(|_| !patterns.is_empty()) {
+            let lines = logged(&vsock, from..u64::MAX).map_err(Failure::snapshot)?;
+            if let Some(line) = lines.iter().find(|l| patterns.is_match(&l.text)) {
+                let of = Of::Late(Fault::Failed, None);
+                return Err(Failure::logged(Reason::LoadFailed, of, line));
+            }
+        }
         subject.loaded = Some(loaded);
         // What the late plugins do counts, and so does what the server does with them.
         let of_plugins = if from.is_some() {
-            Failure::late
+            Failure::warmup
         } else {
             Failure::snapshot
         };
         self.warm(r, subject, timings, progress).map_err(of_plugins)?;
+        self.prep(r, subject, timings, progress)
+            .map_err(Failure::snapshot)?;
+        let rest = subject
+            .loaded
+            .as_ref()
+            .map_or(Duration::ZERO, Loaded::has_to_run_for);
+        super::sleep_checked(rest).map_err(Failure::snapshot)?;
+        *timings.entry("settle".to_owned()).or_default() += boot::ms(rest);
         let t = Instant::now();
         if let Some(from) = from {
-            self.look_at_log(r, eff, &vsock, from, &server.plugins.names(&layer.late))?;
+            look_at_log(r, server, layer, &vsock, from)?;
         }
-        let off = self.look_at_plugins(server, layer, &vsock)?;
+        self.look_at_plugins(server, layer, &vsock)?;
         timings.insert("checks".to_owned(), ms_since(t));
-        let mut marks = Map::new();
-        if let Some(l) = &mut subject.loaded {
-            let is_off = |p: &String| format!("{p} is off, as after a start");
-            let more: Vec<_> = server.plugins.names(&off).iter().map(is_off).collect();
-            tell(&mut l.layering, more, progress);
-            marks = mark(layers::LAYERING, json!(l.layering));
-        }
-        Ok((marks, off))
+        let layering = subject.loaded.as_ref().map(|l| &l.layering);
+        Ok(layering.map_or_else(Map::new, |l| mark(layers::LAYERING, json!(l))))
     }
 
-    /// Whether the late plugins called `names` have logged from `from` on that a start would have been another.
-    fn look_at_log(
-        &self,
-        r: &ResolvedRecipe,
-        eff: &Effective,
-        vsock: &Path,
-        from: u64,
-        names: &[String],
-    ) -> std::result::Result<(), Failure> {
-        if let Some(line) = unwanted(vsock, from, eff).map_err(Failure::snapshot)? {
-            let what = format!("the server logged: {}", line.text);
-            let of = Of::Late(Fault::Failed, None);
-            return Err(Failure::seen(Reason::LoadFailed, of, what));
-        }
-        if r.only_a_bake_is_online()
-            && let Some(line) = logged(vsock, from, misses_network).map_err(Failure::snapshot)?
-        {
-            let what = format!(
-                "{} found no network, which a bake would have given: {}",
-                names.join(", "),
-                line.text
-            );
-            return Err(Failure::seen(
-                Reason::NeedsBake,
-                Of::Late(Fault::Unfit, None),
-                what,
-            ));
-        }
-        Ok(())
-    }
-
-    /// The plugins that are off in the server at `vsock`, which has been through all: none that runs after a
-    /// start, as far as the last one showed.
+    /// Whether all plugins run in the server at `vsock`, which has been through all. They do in a base, and
+    /// after a start as far as the last one showed ([`Record::refusal`]).
     fn look_at_plugins(
         &self,
         server: &Server,
         layer: &Layer,
         vsock: &Path,
-    ) -> std::result::Result<BTreeSet<String>, Failure> {
-        let Server { plugins, record, .. } = server;
+    ) -> std::result::Result<(), Failure> {
+        let plugins = &server.plugins;
         if plugins.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(());
         }
         let abort = || boot::stop_checkpoint("while its plugins were looked at");
         let off = plugins.off(&late_plugins::running(vsock, abort).map_err(Failure::snapshot)?);
-        let line_up = plugins.line_up();
-        let is_news = |k: &&String| record.ran(&line_up, plugins, k) != Some(false);
-        let news: BTreeSet<String> = off.iter().filter(is_news).cloned().collect();
-        if news.is_empty() {
-            return Ok(off);
+        if off.is_empty() {
+            return Ok(());
         }
-        let what = format!("{} was off before the snapshot", plugins.names(&news).join(", "));
-        let late = plugins.names(&news.intersection(&layer.late).cloned().collect());
-        let of = if layer.late.is_empty() {
-            // The base is as it was, but its recipe had more plugins when it was made.
-            Of::Host
+        let what = format!("{} was off before the snapshot", plugins.names(&off).join(", "));
+        let late = plugins.names(&off.intersection(&layer.late).cloned().collect());
+        let (reason, of) = if layer.late.is_empty() {
+            (Reason::BaseFailed, Of::Base)
         } else if late.is_empty() {
-            Of::Late(Fault::Unfit, None)
+            (Reason::LoadFailed, Of::Late(Fault::Unfit, None))
         } else {
-            Of::Late(Fault::Failed, late.into_iter().next())
+            (
+                Reason::LoadFailed,
+                Of::Late(Fault::Failed, late.into_iter().next()),
+            )
         };
-        Err(Failure::seen(Reason::LoadFailed, of, what))
+        Err(Failure::seen(reason, of, what))
     }
 
     /// Restores base `id` in the room that a boot of `r` would have.
@@ -886,14 +1003,18 @@ impl Builder<'_> {
         loaded.enabled = Instant::now();
         timings.insert("load_plugins".to_owned(), ms_since(t));
 
-        // Which of the base's plugins are off is looked at later, and compared with a start's.
-        let (theirs, others): (Vec<_>, Vec<_>) = got.unlike.into_iter().partition(|u| u.plugin.is_some());
         let mut problems = got.problems;
-        problems.retain(|p| others.iter().all(|u| u.what != *p));
         problems.extend(plugins.undeclared(late));
-        tell(&mut loaded.layering, problems, progress);
-        if let Some(u) = theirs.into_iter().next() {
-            let of = Of::Late(Fault::Unfit, u.plugin);
+        for p in &problems {
+            progress(BuildPhase::Boot, format!("late plugins: {p}"));
+        }
+        loaded.layering.problems = problems;
+        if !got.off.is_empty() {
+            let what = format!("{} doesn't run in it any more", got.off.join(", "));
+            return Err(Failure::seen(Reason::BaseFailed, Of::Base, what));
+        }
+        if let Some(u) = got.unlike.into_iter().next() {
+            let of = Of::Late(Fault::Unfit, Some(u.plugin));
             return Err(Failure::seen(Reason::NeedsStart, of, u.what));
         }
         // Paper has a spark of its own, and then takes no other.
@@ -913,8 +1034,8 @@ impl Builder<'_> {
     /// Makes a base that a build wanted, unless it is there by now. Whoever calls this has seen to it that
     /// the store has room for one more.
     ///
-    /// Of its plugins none may be off that runs after a start with every plugin: it would stay off in whatever
-    /// is made of the base. That one needs one that the base is without, whatever it says of itself. This is
+    /// Of its plugins none may be off: it would stay off in whatever is made of the base. One that ran after a
+    /// start with every plugin needs one that the base is without, whatever it says of itself. This is
     /// remembered, and the next base is without both.
     pub fn make_base(
         &self,
@@ -925,15 +1046,12 @@ impl Builder<'_> {
         self.hot_env.mount(&self.hot_kind)?;
         let r = &want.recipe;
         let hash = r.recipe_hash();
-        let jars = StoreJars {
-            store: self.store,
-            lock: &want.lock,
-        };
         let assets = &self.host.assets_hash;
         let record = layers::remembered(self.store, &want.server, assets);
         let now = Timestamp::now();
         let is_it = |b: &Base| b.recipe_hash == hash && record.is_sound(b, now);
-        if self.bases_of(&want.server, &jars)?.iter().any(is_it) {
+        let there = self.bases_of(&want.server, want.at_ready, &want.lock)?;
+        if there.iter().any(is_it) {
             return Ok(None);
         }
         let plugins = &want.plugins;
@@ -951,33 +1069,37 @@ impl Builder<'_> {
             layers: false,
         };
         let mut timings = BTreeMap::new();
-        // Those that ran beside the others, and those of which nobody knows.
-        let (mut need, mut unknown) = (BTreeSet::new(), BTreeSet::new());
+        // Those that ran beside the others, whether nobody knows that of one, and why the server says nothing.
+        let (mut need, mut is_unknown, mut unable) = (BTreeSet::new(), false, None);
         let mut make = || {
             let (image, _) = self.image(r, true, &mut timings, progress)?;
             boot::stop_checkpoint("before the snapshot boot")?;
             let subject = self.boot(r, &image, &eff, &mut timings, progress)?;
             self.warm(r, &subject, &mut timings, progress)?;
+            self.prep(r, &subject, &mut timings, progress)?;
             let abort = || boot::stop_checkpoint("while its plugins were looked at");
-            let off = plugins.off(&late_plugins::running(&subject.vm.handle().vsock(), abort)?);
-            for k in off {
-                match record.ran(&want.line_up, plugins, &k) {
-                    Some(true) => drop(need.insert(k)),
-                    Some(false) => {}
-                    None => drop(unknown.insert(k)),
-                }
-            }
-            if !need.is_empty() || !unknown.is_empty() {
-                let off = plugins.names(&need.union(&unknown).cloned().collect());
+            let running = late_plugins::running(&subject.vm.handle().vsock(), abort).inspect_err(|e| {
+                unable = takes_none(e.clone()).ok();
+            })?;
+            let off = plugins.off(&running);
+            if !off.is_empty() {
+                let names = plugins.names(&off).join(", ");
+                let without = want.without.join(", ");
+                need = off;
+                need.retain(|k| record.ran(&want.line_up, plugins, k) == Some(true));
+                is_unknown = need.is_empty();
                 return Err(PropelError::Internal(format!(
-                    "{} was off in a server without {}",
-                    off.join(", "),
-                    want.without.join(", ")
+                    "{names} was off in a server without {without}"
                 )));
             }
-            let mut marks = mark(layers::BASE_WITHOUT, json!(want.without));
-            marks.insert(layers::BASE_WITH.to_owned(), json!(plugins.all_names()));
-            let fp = fingerprint(r, self.host);
+            let marks = BaseOf {
+                server: want.server,
+                with: plugins.all_names(),
+                without: want.without.clone(),
+                at_ready: want.at_ready,
+                log_ready: subject.vm.handle().log_offset,
+            };
+            let (fp, marks) = (fingerprint(r, self.host), marks.mark());
             self.take(r, fp, subject, &eff, marks, &mut timings, progress)
         };
         let made = make();
@@ -995,11 +1117,13 @@ impl Builder<'_> {
         let why = &error.bare_message();
         if !need.is_empty() {
             remember(&|record| record.off(plugins, &need, &without, why, now))?;
-        } else if !unknown.is_empty()
+        } else if let Some(why) = &unable {
+            remember(&|record| record.takes_none(why, now))?;
+        } else if is_unknown
             // It gives way to all others: what took too long did because of them.
             || !(boot::stop_requested() || is_the_hosts(&error) || boot::took_too_long(&error))
         {
-            remember(&|record| record.broken(&hash, why, now))?;
+            remember(&|record| record.broken(&hash, why, false, now))?;
         }
         Err(error)
     }
@@ -1026,33 +1150,81 @@ impl Builder<'_> {
     }
 }
 
-/// Adds `problems` to what `layering` says, and says them now.
-fn tell(layering: &mut Layering, problems: Vec<String>, progress: &mut dyn FnMut(BuildPhase, String)) {
-    for p in &problems {
-        progress(BuildPhase::Boot, format!("late plugins: {p}"));
-    }
-    layering.problems.extend(problems);
+/// What a build with `--fail-on-log` looks for ([`Record::look_for`]).
+fn looks_for(eff: &Effective) -> Option<Digest> {
+    let patterns = eff.fail_on_log.patterns();
+    (!patterns.is_empty()).then(|| crate::jcs::digest(patterns).expect("strings are JCS-safe"))
 }
 
-/// The first line from `from` on that `--fail-on-log` looks for.
-fn unwanted(vsock: &Path, from: u64, eff: &Effective) -> Result<Option<LogLine>> {
-    let patterns = &eff.fail_on_log;
-    if patterns.is_empty() {
-        return Ok(None);
+/// Why a server takes no plugins once it runs, if it is that what `e` says of its answer.
+fn takes_none(e: PropelError) -> std::result::Result<String, PropelError> {
+    match e {
+        PropelError::EnvUnsupported { message, .. } => Ok(message),
+        e => Err(e),
     }
-    logged(vsock, from, |l| patterns.is_match(l))
 }
 
-/// The first line that the server at `vsock` logged from `from` on and that `is_it`.
-fn logged(vsock: &Path, from: u64, is_it: impl Fn(&str) -> bool) -> Result<Option<LogLine>> {
+/// Whether the log of the server at `vsock` says from `from` on, when the late plugins came, that one of them
+/// found no network that a bake would have given it. What the base's own plugins find they have found in a
+/// start without a network, as in one of a whole build.
+fn look_at_log(
+    r: &ResolvedRecipe,
+    server: &Server,
+    layer: &Layer,
+    vsock: &Path,
+    from: u64,
+) -> std::result::Result<(), Failure> {
+    if !r.only_a_bake_is_online() {
+        return Ok(());
+    }
+    let lines = logged(vsock, from..u64::MAX).map_err(Failure::snapshot)?;
+    let lines: Vec<_> = lines.into_iter().map(|l| l.text).collect();
+    // Each message with the lines that belong to it, a stack trace for one.
+    for entry in lines.chunk_by(|_, next| !next.starts_with('[')) {
+        let Some(line) = entry.iter().find(|l| misses_network(l)) else {
+            continue;
+        };
+        let whose = server.plugins.logged_by(entry);
+        let (late, others): (BTreeSet<_>, BTreeSet<_>) = whose
+            .into_iter()
+            .map(str::to_owned)
+            .partition(|k| layer.late.contains(k));
+        if late.is_empty() && !others.is_empty() {
+            continue;
+        }
+        let names = server.plugins.names(&late);
+        let (what, of) = match &names[..] {
+            [name] if others.is_empty() => (
+                format!("{name} found no network, which a bake would have given it: {line}"),
+                Of::Late(Fault::Unfit, Some(name.clone())),
+            ),
+            _ => (
+                format!(
+                    "somebody found no network, which a bake would have given, after {} got into a running \
+                     server: {line}",
+                    server.plugins.names(&layer.late).join(", ")
+                ),
+                Of::Late(Fault::Failed, None),
+            ),
+        };
+        return Err(Failure::seen(Reason::NeedsBake, of, what));
+    }
+    Ok(())
+}
+
+/// What the server at `vsock` logged at `offsets`.
+fn logged(vsock: &Path, offsets: std::ops::Range<u64>) -> Result<Vec<LogLine>> {
     let (mut ctl, _) = Control::connect(vsock, super::CONTROL_TIMEOUT)?;
-    let mut found = None;
-    ctl.drain_logs(from, super::CONTROL_TIMEOUT, |mut l| {
-        l.text = crate::console::strip_ansi(&l.text);
-        if found.is_none() && is_it(&l.text) {
-            found = Some(l);
+    let mut lines = Vec::new();
+    ctl.drain_logs(offsets.start, super::CONTROL_TIMEOUT, |mut l| {
+        if l.offset < offsets.end {
+            l.text = crate::console::strip_ansi(&l.text);
+            lines.push(l);
         }
         Ok(())
     })?;
-    Ok(found)
+    Ok(lines)
 }
+
+#[cfg(test)]
+mod tests;

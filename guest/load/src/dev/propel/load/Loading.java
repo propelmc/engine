@@ -20,7 +20,7 @@ public final class Loading {
 
     /**
      * Loads the plugins that are in {@code plugins/} of the directory {@code staged}, with their files.
-     * Returns the {@link Answer}, whose problems are what may be otherwise than after a start. Without that
+     * Returns the {@link Answer}, which says too what may be otherwise than after a start. Without that
      * directory nothing is loaded, and the answer is which plugins run.
      */
     public static String load(Path staged) {
@@ -74,6 +74,7 @@ public final class Loading {
         StringBuilder answer = new StringBuilder();
         start.loaded().forEach(p -> answer.append(loaded(p)));
         start.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
+        start.off().forEach(p -> answer.append(Answer.off(p.getName())));
         start.problems().stream().limit(MOST_PROBLEMS).forEach(p -> answer.append(Answer.problem(p)));
         return answer.append(Answer.OK).toString();
     }

@@ -1023,8 +1023,8 @@ or unusable is listed as `{"id": …, "state": "broken", "error": "<why>", "elig
 "ineligible_reasons": []}`. `error` is `"no manifest"` when the manifest is missing.
 
 The bases of [layered builds](recipe.md#layered-builds) are Propel's own and not among them. With
-`?bases=true` they are: each has `base_without`, the names of the plugins that it is without, and
-`base_with`, those that it has. Everything else about them is as for any snapshot, also under its id in the other routes.
+`?bases=true` they are, each with its [`base`](#snapshot). Under their ids the other routes take them as they
+take any snapshot, but for [push](#post-v1snapshotsidpush): a base stays where it was made.
 
 #### `GET /v1/snapshots/{id}`
 
@@ -2235,7 +2235,7 @@ newer writer added are preserved. The API adds:
 | `bytes` | integer | bytes it occupies (its directory plus its hot file) |
 | `last_restored_at` | string, optional | RFC 3339 UTC, nanoseconds (like `created_at`): when an instance restored from it last came up — a spawn, reset or checkpoint once ready, or a wake that restored a hibernate snapshot. Absent when none has (a build is not a restore). Kept across daemon restarts, gone with the snapshot. To evict the least recently used, order by `last_restored_at`, else `created_at`, as the daemon's own hot-tier eviction does |
 | `layering` | object, optional | how its plugins came into it, below. Absent without plugins, and from an older engine's build |
-| `base_without`, `base_with` | `[string]`, optional | it is a [base](recipe.md#layered-builds), without and with these plugins. Only [`GET /v1/snapshots?bases=true`](#get-v1snapshots) lists it |
+| `base` | object, optional | it is a [base](recipe.md#layered-builds): `without` and `with` are the names of the plugins that builds load into it and of those that it has. What else is in it is Propel's own. Only [`GET /v1/snapshots?bases=true`](#get-v1snapshots) lists it |
 | `lock` | object, optional | `POST /v1/snapshots` only: this resolution's `propel.lock` |
 | `lock_changed` | bool, optional | `POST /v1/snapshots` only: write `lock` to `propel.lock`. Omitted when `false` |
 
@@ -2265,7 +2265,7 @@ than cold-booting without the RAM it slept with.
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
 start (an order that came too late, events around the spawn that a plugin would have heard of, a plugin of the
-base that a late one uses and doesn't name), a line each, and which plugins are off as after a start. Else every plugin started with the server, for the `reason` (a word, see
+base that a late one uses and doesn't name), a line each. Else every plugin started with the server, for the `reason` (a word, see
 [the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json

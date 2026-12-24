@@ -12,8 +12,8 @@ it (`-javaagent:…=/run/propel-load.sock`). The host sends the files to guest i
 agent that path. The agent answers a line per plugin and `ok`, or why not (`Answer`), and about which
 plugin if it knows. The word it says
 that with tells two things: whether the server is still what it was, and whether it is the plugins'
-doing. Only both, a refusal, is for good. Plugins fail for passing causes too: an outage while they
-download, or somebody's `/stop`.
+doing. Only both, a refusal, is in the nature of the plugins. They fail for passing causes too: an outage
+while they download, or somebody's `/stop`.
 
 ## What it does
 
@@ -41,19 +41,26 @@ loaded into.
 
 Plugins may run and yet have problems. An error that one logged as it loaded is no failure, as many
 plugins log one at every start, but it is in the answer. So is an order that came too late: a plugin
-that wants to load before one that runs already, or that such a one would have waited for. Some of them
-make it another server than a start would have (`unlike`), and a build then starts one instead:
+that wants to load before one that runs already, or that such a one would have waited for.
+
+Apart from these it says what makes it another server than a start would have (`unlike`), and a build then
+starts one instead:
 
 - A plugin takes part in generating land: it adds a `BlockPopulator` to a world, or handles
   `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`. The land around the
   spawn is there already.
 - A plugin registers a service by a class that isn't from one of the late plugins, Vault's `Economy` for
   one, while plugins run that may have looked for it.
-- A plugin's `plugin.yml` has a command, or an alias of one, that a plugin from before has. Of two the first
-  keeps it, and which that is at a start only their order in the directory says, unless one of them loads
-  after the other or is there before the worlds. (A command's own name goes before an alias of that name, whoever is first.)
-- A plugin from before is off. It may have disabled itself for want of one of the late ones. A build looks for
-  itself what is off, and compares it with what was off after the last start.
+- A plugin has a command that one from before has, however each registers it: it has taken it, or it has it
+  with its prefix alone (`/mine:spawn`). At a start that may go the other way. The commands of Paper's
+  lifecycle event come last there and take the place of any other, and here only the late ones' do. Of two
+  that a `plugin.yml` has, the first one enabled keeps it, and which that is at a start only their order in
+  the directory says. These are fine where one of them loads after the other or is there before the
+  worlds, and where it is the own name of one and an alias of the other: that goes one way, whoever is first.
+
+And it names the plugins from before that don't run (`off`): they didn't before either, but may at a start
+beside the late ones, for want of which they may have disabled themselves. A build knows what was off in the
+server that it restored, and compares what is off with what was after a start.
 
 ## What it doesn't load
 

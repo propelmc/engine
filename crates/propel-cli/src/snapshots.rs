@@ -137,7 +137,7 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
                 let p = if u == "expired" { Paint::Warn } else { Paint::Dim };
                 Cell::new(u, p)
             };
-            let base = r.base_without.as_ref().map(|_| "(base)");
+            let base = r.base.as_ref().map(|_| "(base)");
             let id = crate::instances::short_id(&r.id);
             let name = match (&r.name, base) {
                 (Some(name), _) => name.clone(),
@@ -182,8 +182,8 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
 /// How the plugins got into `m`, if there is something to say of that, and on further lines what may be
 /// otherwise than after a start.
 pub fn layers_lines(m: &Manifest) -> Vec<String> {
-    if let Some(without) = layers::base_without(m) {
-        return vec![format!("a base for builds, without {}", without.join(", "))];
+    if let Some(base) = layers::BaseOf::read(m) {
+        return vec![format!("a base for builds, without {}", base.without.join(", "))];
     }
     let Some(l) = layers::layering(m) else {
         return Vec::new();

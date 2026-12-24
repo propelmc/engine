@@ -56,7 +56,7 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             b"x: 1\n"
         );
         assert_eq!(std::fs::read(dir.join("plugins/A/empty")).unwrap(), b"");
-        "loaded\tA\t1.0\nproblem\t[A] no database\nunlike\tA\tA makes land\nok\n".into()
+        "loaded\tA\t1.0\nunlike\tA\tA makes land\noff\tShop\nproblem\t[A] no database\nok\n".into()
     });
     let files = [
         file(d.path(), "plugins/A.jar", &jar),
@@ -72,12 +72,12 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             version: "1.0".into()
         }]
     );
-    assert_eq!(l.problems, ["[A] no database", "A makes land"]);
+    assert_eq!(l.problems, ["[A] no database"]);
     let land = Unlike {
-        plugin: Some("A".into()),
+        plugin: "A".into(),
         what: "A makes land".into(),
     };
-    assert_eq!(l.unlike, [land]);
+    assert_eq!((l.unlike, l.off), (vec![land], vec!["Shop".to_owned()]));
     assert_eq!(l.log_offset, before);
 }
 
@@ -270,6 +270,40 @@ fn scripted(dir: &Path, answers: &[&str]) -> PathBuf {
     uds
 }
 
+/// Names and texts of a guest, wherever it may put some, with what a terminal would act on.
+#[test]
+fn what_a_guest_says_is_plain_text() {
+    let d = tempfile::tempdir().unwrap();
+    let jar = [file(d.path(), "plugins/A.jar", &[7; JAR])];
+    let loaded = serde_json::json!({"id": 2, "ok": true, "result": {"loaded": {
+        "plugins": [{"name": "\x1b[31mA", "version": "1\r"}],
+        "problems": ["[A] \x1b]0;title\x07no\n database"],
+        "unlike": [{"plugin": "A\x1b[0m", "what": "\u{9b}2JA makes land"}],
+        "off": ["Sh\x08op"],
+        "load_ms": 1,
+    }}});
+    let uds = scripted(
+        d.path(),
+        &[r#"{"id":2,"event":"send","log_offset":5}"#, &loaded.to_string()],
+    );
+    let l = load(&uds, &jar, TIMEOUT, go_on).unwrap();
+    let said = [
+        &l.plugins[0].name,
+        &l.plugins[0].version,
+        &l.problems[0],
+        &l.unlike[0].plugin,
+        &l.unlike[0].what,
+        &l.off[0],
+    ];
+    assert!(!said.iter().any(|s| s.contains(char::is_control)), "{said:?}");
+    assert_eq!(
+        (l.plugins[0].name.as_str(), l.plugins[0].version.as_str()),
+        ("A", "1")
+    );
+    assert_eq!((l.unlike[0].plugin.as_str(), l.off[0].as_str()), ("A", "Shop"));
+    assert!(l.problems[0].ends_with("no database"), "{said:?}");
+}
+
 #[test]
 fn a_guest_that_answers_otherwise() {
     const SEND: &str = r#"{"id":2,"event":"send","log_offset":5}"#;
@@ -284,6 +318,10 @@ fn a_guest_that_answers_otherwise() {
     ]);
     assert_eq!(facts(&e), (false, false, ErrorCode::EnvUnsupported));
     assert!(e.error.to_string().contains("Folia"));
+    // These alone are too much: others may be less.
+    let e = run(&[r#"{"id":2,"ok":false,"error":{"code":"no_room","message":"3 MiB are free"}}"#]);
+    assert_eq!(facts(&e), (false, true, ErrorCode::EnvUnsupported));
+    assert!(e.is_refusal() && !e.error.to_string().contains("guest: "));
     let e = run(&[r#"{"id":2,"event":"end"}"#]);
     assert_eq!(facts(&e), (false, false, ErrorCode::Internal));
     // It says nothing at all.
@@ -313,6 +351,22 @@ fn a_guest_that_answers_otherwise() {
     ]);
     assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed));
     assert_eq!(e.error.details().unwrap()["log_tail"][0], "A halts");
+    // What it says is shown on terminals, and a plugin may have had a hand in it.
+    const RED: &str = r"\u001b[31m";
+    let failed = format!(
+        r#"{{"id":2,"ok":true,"result":{{"not_loaded":{{"why":"{RED}A\r didn't","plugin":"{RED}A\r","changed":true,"theirs":true}}}}}}"#
+    );
+    let e = run(&[SEND, &failed]);
+    let said = e.error.bare_message();
+    assert_eq!(
+        (said.as_str(), e.plugin.as_deref()),
+        ("plugins failed to load: A didn't", Some("A"))
+    );
+    let error = format!(r#"{{"id":2,"ok":false,"error":{{"code":"internal","message":"{RED}no\r"}}}}"#);
+    for answers in [&[error.as_str()][..], &[SEND, &error]] {
+        let e = run(answers).error.bare_message();
+        assert!(e.ends_with("no") && !e.contains(char::is_control), "{e:?}");
+    }
     // Its log goes on and on: too many lines, or too long ones.
     let log = |text: &str| format!(r#"{{"id":2,"event":"log","offset":5,"next":9,"text":"{text}"}}"#);
     for (line, kept) in [(log("x"), LOG_LINES), (log(&"x".repeat(MAX_LOG / 2)), 2)] {

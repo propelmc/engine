@@ -201,8 +201,10 @@ pub enum ControlErrorCode {
     /// Unparseable frame or invalid fields.
     BadRequest,
     /// Unknown op, or one this guest does not serve: `flush` outside durable mode, `load_plugins` in a
-    /// server that can't take plugins or has no room for them.
+    /// server that can't take plugins.
     Unsupported,
+    /// `load_plugins` in a server that hasn't the room for these.
+    NoRoom,
     /// `hello.protocol` is not one this guest speaks.
     ProtocolMismatch,
     /// The op needs a running JVM and there is none.
@@ -226,6 +228,7 @@ impl ControlErrorCode {
         match self {
             ControlErrorCode::BadRequest => "bad_request",
             ControlErrorCode::Unsupported => "unsupported",
+            ControlErrorCode::NoRoom => "no_room",
             ControlErrorCode::ProtocolMismatch => "protocol_mismatch",
             ControlErrorCode::JavaNotRunning => "java_not_running",
             ControlErrorCode::ExecDisabled => "exec_disabled",
@@ -890,6 +893,7 @@ mod tests {
         for code in [
             ControlErrorCode::BadRequest,
             ControlErrorCode::Unsupported,
+            ControlErrorCode::NoRoom,
             ControlErrorCode::ProtocolMismatch,
             ControlErrorCode::JavaNotRunning,
             ControlErrorCode::ExecDisabled,
@@ -967,6 +971,7 @@ mod tests {
             }],
             problems: vec!["[LuckPerms] no database".into()],
             unlike: vec![],
+            off: vec![],
             load_ms: 840,
         }));
         rt(LoadPluginsResult::NotLoaded(NotLoaded {

@@ -17,7 +17,7 @@
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
 //!             layers/sha256-<key>.json          what is remembered of a server's plugins from build to
 //!                                               build ([`crate::layers::Record`])
-//!             layers/uses-<jar's sha256>.json   whom the code of that plugin asks for
+//!             layers/uses<version>-<jar's sha256>.json  whom the code of that plugin asks for
 //!                                               ([`crate::jar::uses`])
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json,mem.first.json}
 //!             snapshots/<id>/restored           empty: its mtime is when an instance restored
@@ -359,7 +359,8 @@ impl Store {
     }
     /// What the code of a plugin's jar asks for ([`crate::jar::uses`]).
     pub fn jar_uses(&self, jar: &Sha256Hex) -> PathBuf {
-        self.layers_dir().join(format!("uses-{jar}.json"))
+        let version = crate::jar::uses::VERSION;
+        self.layers_dir().join(format!("uses{version}-{jar}.json"))
     }
     /// One writer of a record at a time.
     pub fn layers_lock(&self, key: &Digest) -> PathBuf {

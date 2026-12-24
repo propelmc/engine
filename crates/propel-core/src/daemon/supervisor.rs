@@ -1508,8 +1508,7 @@ impl Inner {
     /// it is there. The caller holds the store.
     fn as_template(&self, mut m: Manifest, deadline: Option<Instant>) -> Result<Manifest> {
         // A world made of a base is somebody's, and so are its snapshots.
-        m.extra.remove(crate::layers::BASE_WITHOUT);
-        m.extra.remove(crate::layers::BASE_WITH);
+        crate::layers::BaseOf::unmark(&mut m);
         // A checkpoint makes no volume, whatever its image.
         if !crate::layers::is_layered(&m) || crate::checkpoint::is_checkpoint(&m) {
             return Ok(m);

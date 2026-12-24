@@ -69,8 +69,10 @@ pub struct Loaded {
     pub plugins: Vec<LoadedPlugin>,
     /// What may be otherwise than after a start with them ([`plugins::Loaded::problems`]).
     pub problems: Vec<String>,
-    /// Those of them that make it another server than a start's.
+    /// What makes it another server than a start's.
     pub unlike: Vec<Unlike>,
+    /// The plugins from before that don't run, as they didn't before.
+    pub off: Vec<String>,
     /// How long the server took, without the files' way into the guest.
     pub load_ms: u64,
     /// Where the server's log stood before: what the plugins said follows.
@@ -81,7 +83,8 @@ pub struct Loaded {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadError {
     /// What the API answers: `plugin_load_failed`, with the end of the server's log, if it was
-    /// changed; `invalid_argument` if it wasn't and that is the plugins' doing. Else what went wrong.
+    /// changed; `invalid_argument` if it wasn't and that is the plugins' doing; `env_unsupported` if the server
+    /// takes none, or has no room for these. Else what went wrong.
     pub error: PropelError,
     /// Whether the server may have a part of the plugins. It is of no use any more then: end it, and
     /// make no snapshot of it.
@@ -96,20 +99,9 @@ pub struct LoadError {
 }
 
 impl LoadError {
-    /// Whether no such server takes these files, now or later.
+    /// Whether such a server doesn't take these files, whatever happens to be the case around it.
     pub fn is_refusal(&self) -> bool {
         self.theirs && !self.changed
-    }
-
-    /// Nothing was changed, and it isn't the plugins' doing.
-    fn before(error: PropelError) -> LoadError {
-        LoadError {
-            error,
-            changed: false,
-            theirs: false,
-            is_lost: false,
-            plugin: None,
-        }
     }
 
     fn refused(why: String, plugin: Option<String>) -> LoadError {
@@ -126,6 +118,19 @@ impl LoadError {
         LoadError {
             error: PropelError::PluginLoadFailed { message, log_tail },
             changed: true,
+            theirs: false,
+            is_lost: false,
+            plugin: None,
+        }
+    }
+}
+
+/// Nothing was changed, and it isn't the plugins' doing.
+impl From<PropelError> for LoadError {
+    fn from(error: PropelError) -> LoadError {
+        LoadError {
+            error,
+            changed: false,
             theirs: false,
             is_lost: false,
             plugin: None,
@@ -203,7 +208,7 @@ fn ask(
     timeout: Duration,
     abort: &dyn Fn() -> Result<()>,
 ) -> std::result::Result<Loaded, LoadError> {
-    let (mut ctl, id, log_offset) = hand_over(uds, files, list, timeout, abort).map_err(LoadError::before)?;
+    let (mut ctl, id, log_offset) = hand_over(uds, files, list, timeout, abort)?;
 
     // The server may have a part of them from here on, unless the guest says that it doesn't.
     let deadline = Instant::now() + timeout + REPLY_MARGIN;
@@ -243,7 +248,7 @@ fn ask(
                 continue;
             }
             // Its word that nothing was changed.
-            GuestFrame::Reply(Reply::Err { error, .. }) => return Err(LoadError::before(guest_error(error))),
+            GuestFrame::Reply(Reply::Err { error, .. }) => return Err(guest_error(error)),
             GuestFrame::Reply(r) => r.into_result(),
             f => return Err(LoadError::failed(unexpected(&f), log)),
         };
@@ -252,6 +257,7 @@ fn ask(
                 plugins: l.plugins.iter().map(plain_plugin).collect(),
                 problems: l.problems.iter().map(|p| plain(p)).collect(),
                 unlike: l.unlike.iter().map(plain_unlike).collect(),
+                off: l.off.iter().map(|p| plain(p)).collect(),
                 load_ms: l.load_ms,
                 log_offset,
             }),
@@ -269,7 +275,7 @@ fn hand_over(
     list: Vec<plugins::PluginFile>,
     timeout: Duration,
     abort: &dyn Fn() -> Result<()>,
-) -> Result<(Control, u64, u64)> {
+) -> std::result::Result<(Control, u64, u64), LoadError> {
     let deadline = Instant::now() + TAKE_TIMEOUT;
     let left = || deadline.saturating_duration_since(Instant::now());
     let late = || PropelError::timeout("the guest to take the plugins", TAKE_TIMEOUT);
@@ -293,7 +299,7 @@ fn hand_over(
             ..
         } => log_offset,
         GuestFrame::Reply(Reply::Err { error, .. }) => return Err(guest_error(error)),
-        f => return Err(PropelError::Internal(unexpected(&f))),
+        f => return Err(PropelError::Internal(unexpected(&f)).into()),
     };
     let mut buf = vec![0; CHUNK];
     for f in files {
@@ -304,7 +310,7 @@ fn hand_over(
             let want = usize::try_from(left).unwrap_or(CHUNK).min(CHUNK);
             from.read_exact(&mut buf[..want]).map_err(read)?;
             if !ctl.send_raw(&buf[..want], deadline, abort)? {
-                return Err(late());
+                return Err(late().into());
             }
             left -= want as u64;
         }
@@ -316,17 +322,20 @@ fn unexpected(f: &GuestFrame) -> String {
     format!("the guest answered `load_plugins` with {f:?}")
 }
 
-/// An error reply: nothing was changed, and it isn't the plugins' doing.
-fn guest_error(e: ControlError) -> PropelError {
-    match e.code {
-        ControlErrorCode::Unsupported => PropelError::EnvUnsupported {
-            message: plain(&e.message),
+/// An error reply: nothing was changed, and it isn't the plugins' doing, unless they are too big.
+fn guest_error(e: ControlError) -> LoadError {
+    let message = plain(&e.message);
+    let theirs = e.code == ControlErrorCode::NoRoom;
+    let error = match e.code {
+        ControlErrorCode::Unsupported | ControlErrorCode::NoRoom => PropelError::EnvUnsupported {
+            message,
             remedy: None,
         },
-        _ => vsock::control_error(ControlError {
-            message: plain(&e.message),
-            ..e
-        }),
+        _ => vsock::control_error(ControlError { message, ..e }),
+    };
+    LoadError {
+        theirs,
+        ..error.into()
     }
 }
 
@@ -345,7 +354,7 @@ fn plain_plugin(p: &LoadedPlugin) -> LoadedPlugin {
 
 fn plain_unlike(u: &Unlike) -> Unlike {
     Unlike {
-        plugin: u.plugin.as_deref().map(plain),
+        plugin: plain(&u.plugin),
         what: plain(&u.what),
     }
 }
@@ -363,7 +372,7 @@ fn not_loaded(n: NotLoaded, log: Vec<String>) -> LoadError {
             ..LoadError::failed(n.why, log)
         },
         (false, true) => LoadError::refused(n.why, n.plugin),
-        (false, false) => LoadError::before(PropelError::Internal(n.why)),
+        (false, false) => PropelError::Internal(n.why).into(),
     }
 }
 

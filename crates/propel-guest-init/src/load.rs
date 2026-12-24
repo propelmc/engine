@@ -42,7 +42,7 @@ pub fn check(server: &Path, files: &[PluginFile]) -> Result<(), Fail> {
     let need = room(files);
     match free_bytes(server) {
         Ok(free) if free < need => Err((
-            Code::Unsupported,
+            Code::NoRoom,
             format!(
                 "{} MiB are free for the server's files, and these plugins need {} (vm.run_mib in the recipe)",
                 free >> 20,
@@ -229,8 +229,8 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
 }
 
 /// The agent's answer, as `guest/load`'s `Answer` writes it: lines that begin with a word and a tab. When
-/// the plugins run: `loaded`, name and version of each, `problem` and what it is, `unlike`, whose it is (or
-/// nothing) and what, and at last `ok`. Else one line, which may end with a tab and the plugin's name:
+/// the plugins run: `loaded`, name and version of each, `unlike`, whose it is and what, `off` and a plugin
+/// from before, `problem` and what it is, and at last `ok`. Else one line, which may end with a tab and the plugin's name:
 ///
 /// | word | the server | the plugins' doing |
 /// |---|---|---|
@@ -252,6 +252,7 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
         plugins: Vec::new(),
         problems: Vec::new(),
         unlike: Vec::new(),
+        off: Vec::new(),
         load_ms: began.elapsed().as_millis() as u64,
     };
     let mut lines = text.lines();
@@ -263,12 +264,12 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
             Some(("broken", why)) => return not_loaded(true, false, why),
             Some(("problem", what)) => all.problems.push(what.into()),
             Some(("unlike", said)) if let Some((plugin, what)) = said.split_once('\t') => {
-                all.problems.push(what.into());
                 all.unlike.push(Unlike {
-                    plugin: Some(plugin).filter(|p| !p.is_empty()).map(str::to_owned),
+                    plugin: plugin.into(),
                     what: what.into(),
                 });
             }
+            Some(("off", plugin)) => all.off.push(plugin.into()),
             Some(("loaded", plugin)) if let Some((name, version)) = plugin.split_once('\t') => {
                 all.plugins.push(LoadedPlugin {
                     name: name.into(),
@@ -336,7 +337,7 @@ mod tests {
         let free = free_bytes(d.path()).unwrap();
         match check(d.path(), &[huge]) {
             Ok(()) => assert!(free >= 2 * plugins::MAX_BYTES + SPARE),
-            Err((code, why)) => assert_eq!((code, why.contains("vm.run_mib")), (Code::Unsupported, true)),
+            Err((code, why)) => assert_eq!((code, why.contains("vm.run_mib")), (Code::NoRoom, true)),
         }
         let (code, why) = check(&d.path().join("gone"), &[jar]).unwrap_err();
         assert_eq!(code, Code::Internal);
@@ -416,27 +417,13 @@ mod tests {
             (l.plugins[1].name.as_str(), l.plugins[1].version.as_str()),
             ("My_Plugin", "1.0 \"b\"")
         );
-        // What makes it another server than a start's is a problem too.
-        assert_eq!(
-            l.problems,
-            [
-                "[LuckPerms] no database",
-                "My_Plugin makes land",
-                "Shop doesn't run"
-            ]
-        );
-        let unlike: Vec<_> = l
-            .unlike
-            .iter()
-            .map(|u| (u.plugin.as_deref(), u.what.as_str()))
-            .collect();
-        assert_eq!(
-            unlike,
-            [
-                (Some("My_Plugin"), "My_Plugin makes land"),
-                (None, "Shop doesn't run")
-            ]
-        );
+        // Each in one list alone.
+        assert_eq!(l.problems, ["[LuckPerms] no database"]);
+        let land = Unlike {
+            plugin: "My_Plugin".into(),
+            what: "My_Plugin makes land".into(),
+        };
+        assert_eq!((l.unlike, l.off), (vec![land], vec!["Shop".to_owned()]));
 
         let mut words = words.split_inclusive('\n');
         let mut next = || parse(words.next().unwrap());

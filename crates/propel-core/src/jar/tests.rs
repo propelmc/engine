@@ -504,7 +504,7 @@ fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
         let e: Vec<(&str, &[u8], bool)> = files.iter().map(|(n, b)| (*n, b.as_bytes(), true)).collect();
         plugin_info(&write_jar(dir.path(), "x.jar", &e))
     };
-    let yml = "\u{feff}name: \"My Plugin\"\r\nversion: 1\r\ndepend: [Vault, 'Luck Perms'] # both\r\n\
+    let yml = "\u{feff}name: \"My Plugin\"\r\nversion: 1\r\nload: postworld\r\nprefix: 'My' # short\r\ndepend: [Vault, 'Luck Perms'] # both\r\n\
                softdepend:\r\n- WorldEdit\r\n  # not Chunky\r\n- \"ProtocolLib\" # maybe\r\n\r\n\
                loadbefore: [\r\n  A,\r\nB\r\n]\r\nprovides:\r\n  - Old\r\nlibraries: null\r\ncommands:\r\n  x: {}\r\n";
     let words = |w: &[&str]| w.iter().map(|&w| w.to_owned()).collect::<Vec<_>>();
@@ -515,6 +515,8 @@ fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
             provides: words(&["old"]),
             after: words(&["vault", "luck_perms", "worldedit", "protocollib"]),
             before: words(&["a", "b"]),
+            is_early: false,
+            prefix: Some("My".into()),
             needs_start: None,
             has_libraries: false,
             package: String::new(),
@@ -558,6 +560,7 @@ fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
     ] {
         let p = info(files).unwrap();
         assert!(p.needs_start.as_ref().unwrap().contains(why), "{p:?}");
+        assert_eq!((p.is_early, p.prefix), (why.contains("STARTUP"), None));
         assert_eq!((p.after, p.has_libraries), (vec![], false));
     }
 

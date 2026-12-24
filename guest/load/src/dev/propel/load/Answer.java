@@ -2,8 +2,8 @@ package dev.propel.load;
 
 /**
  * What the agent answers, which guest init reads ({@code load::parse}). When the plugins run, lines of
- * {@link #loaded}, {@link #problem} and {@link #unlike}, and then {@link #OK}. Else one {@link #line} with
- * one of four words, by whether the server is still what it was and whether it is the plugins' doing:
+ * {@link #loaded}, {@link #unlike}, {@link #off} and {@link #problem}, and then {@link #OK}. Else one
+ * {@link #line} with one of four words, by whether the server is still what it was and whether it is the plugins' doing:
  *
  * <table>
  * <caption>Words</caption>
@@ -13,7 +13,8 @@ package dev.propel.load;
  * <tr><td>{@link #BROKEN}</td><td>changed</td><td>not theirs</td></tr>
  * </table>
  *
- * <p>Only a refusal is for good. Plugins fail for passing causes too, as an outage while they download.
+ * <p>Only a refusal is in the nature of the plugins. They fail for passing causes too, as an outage while they
+ * download.
  */
 public final class Answer {
     public static final String UNABLE = "unable";
@@ -37,9 +38,14 @@ public final class Answer {
         return line("problem", what, MAX_PROBLEM);
     }
 
-    /** A problem that makes it another server than a start's. {@code plugin}: whose it is, null if no late one's. */
+    /** What the late {@code plugin} does that makes it another server than a start's. No {@link #problem} too. */
     public static String unlike(String plugin, String what) {
-        return line("unlike\t" + (plugin == null ? "" : clean(plugin)), what, MAX_PROBLEM);
+        return line("unlike\t" + clean(plugin), what, MAX_PROBLEM);
+    }
+
+    /** A plugin from before that doesn't run, and didn't before. It may at a start, beside the late ones. */
+    public static String off(String plugin) {
+        return line("off", plugin);
     }
 
     public static String line(String word, String why) {

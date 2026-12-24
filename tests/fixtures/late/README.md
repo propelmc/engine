@@ -13,9 +13,12 @@ real plugins:
 - `Quits` turns itself off, whatever else is there.
 - `Later` isn't done when it is enabled: something comes 40 ticks later, something else after two seconds.
 - `Shares` has a command that `Second` has too.
+- `Takes` has `First`'s in its `plugin.yml`, and registers one like `Second`'s itself.
 - `Both` is a Paper plugin as well as Bukkit's, and nothing else.
 - `Plants` adds something to new land, and listens to the chunks that load.
 - `Offers` offers a service whose class isn't its own.
+- `Drops` listens to the items that spawn, `Hunts` to the creatures.
+- `Misses` listens with a class that names one of another plugin, which isn't there.
 - `Starts` fails unless it is enabled as the server starts.
 - `Breaks` throws as Paper asks it for its commands.
 - `Halts` ends the JVM as it is enabled.

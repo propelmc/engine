@@ -97,6 +97,16 @@ impl Table {
     }
 }
 
+/// All that isn't as after a start in the server that `l` was loaded into: who asked for that server has it
+/// as it is.
+fn otherwise(l: &Loaded) -> Vec<String> {
+    let names: Vec<&str> = l.plugins.iter().map(|p| p.name.as_str()).collect();
+    let off = |p: &String| format!("{p} doesn't run, and may at a start with {}", names.join(", "));
+    let unlike = l.unlike.iter().map(|u| u.what.clone());
+    let all = unlike.chain(l.off.iter().map(off));
+    all.chain(l.problems.iter().cloned()).collect()
+}
+
 /// What the caller hears of a load, and what the server is after it: no use if a load that came to
 /// nothing changed it. `ended`: the instance was killed or replaced meanwhile, so whatever went wrong is
 /// that.
@@ -109,8 +119,8 @@ fn outcome(
         Ok(l) => (
             ServerUse::Free,
             Ok(LoadPluginsResponse {
+                problems: otherwise(&l),
                 loaded: l.plugins,
-                problems: l.problems,
                 duration_ms: l.load_ms,
             }),
         ),
@@ -362,11 +372,12 @@ mod tests {
                 name: "A".into(),
                 version: "1".into(),
             }],
-            problems: vec!["[A] no database".into(), "A makes land".into()],
+            problems: vec!["[A] no database".into()],
             unlike: vec![Unlike {
-                plugin: Some("A".into()),
+                plugin: "A".into(),
                 what: "A makes land".into(),
             }],
+            off: vec!["Shop".into()],
             load_ms: 7,
             log_offset: 0,
         };
@@ -374,7 +385,8 @@ mod tests {
         let a = answer.unwrap();
         assert_eq!((after, a.duration_ms, a.loaded.len()), (ServerUse::Free, 7, 1));
         // A server of somebody's isn't refused for it, as a build is.
-        assert_eq!(a.problems, ["[A] no database", "A makes land"]);
+        let off = "Shop doesn't run, and may at a start with A";
+        assert_eq!(a.problems, ["A makes land", off, "[A] no database"]);
 
         // Of use as long as nothing was changed, whoever is to blame.
         let code = |r: Result<LoadPluginsResponse>| r.unwrap_err().code();

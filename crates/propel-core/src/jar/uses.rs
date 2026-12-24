@@ -4,38 +4,70 @@
 //! This reads the constants of its classes, not their code. So it is a guess: a class that calls
 //! `getPlugin("Vault")` for a command only, when all plugins run, counts as well, and a name that a class
 //! gets from another one doesn't. Nor does it see into jars within the jar.
+//!
+//! The jar is anybody's, and the daemon reads it: what is kept of it has a limit ([`MAX_WORDS`]), and whoever
+//! waits for it may stop it. Of a jar that is too much there is what was found until then, and of one with
+//! something in it that is no class, all else.
 
 use super::{Jar, PluginInfo, plugin_key};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// What a plugin's code asks for.
+/// Which [`Uses`] this finds in a jar: another one, whenever that changes.
+pub const VERSION: u32 = 1;
+
+/// What a plugin's code asks for, and what there is of it for others.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Uses {
     /// The words in the classes that look for a plugin by its name, as [`plugin_key`]s.
     names: BTreeSet<String>,
     /// The packages of the classes that its own use and the jar doesn't have.
     packages: BTreeSet<String>,
+    /// Those of its own classes.
+    own: BTreeSet<String>,
 }
 
 impl Uses {
     #[cfg(test)]
-    pub fn by_name(names: Vec<String>) -> Uses {
+    pub fn known(names: Vec<String>, own: Vec<String>) -> Uses {
         Uses {
             names: names.into_iter().collect(),
+            own: own.into_iter().collect(),
             ..Uses::default()
         }
     }
 
-    /// Whether it asks for the plugin `other`.
-    pub fn asks_for(&self, other: &PluginInfo) -> bool {
+    /// Whether it asks for the plugin `other`, whose own code is `theirs`.
+    pub fn asks_for(&self, other: &PluginInfo, theirs: &Uses) -> bool {
         let is_named = |name: &String| self.names.contains(name);
+        // Its jar may have others' classes in it, but these have names of their own.
+        let is_theirs = |p: &String| {
+            is_within(p, home(&other.package)) || (theirs.own.contains(p) && is_akin(p, &other.package))
+        };
         is_named(&plugin_key(&other.name))
             || other.provides.iter().any(is_named)
-            || self.packages.iter().any(|p| is_within(p, home(&other.package)))
+            || self.packages.iter().any(is_theirs)
     }
+
+    /// Whether the jar has the package of the class called `name`.
+    pub fn has_class(&self, name: &str) -> bool {
+        name.rsplit_once('.')
+            .is_some_and(|(package, _)| self.own.contains(package))
+    }
+
+    fn len(&self) -> usize {
+        self.names.len() + self.packages.len() + self.own.len()
+    }
+}
+
+/// Whether two packages are of the same people, by the first two words of their names.
+fn is_akin(a: &str, b: &str) -> bool {
+    let people = |p: &str| p.splitn(3, '.').take(2).map(str::to_owned).collect::<Vec<_>>();
+    let a = people(a);
+    a.len() == 2 && a == people(b)
 }
 
 /// Where a plugin keeps its classes, by the package of its main class: many have a part for each kind of
@@ -59,34 +91,113 @@ fn is_within(package: &str, home: &str) -> bool {
 /// The largest class that is read, and what all of a jar's may come to.
 const MAX_CLASS: u64 = 16 << 20;
 const MAX_CLASSES: u64 = 1 << 30;
+/// The most words that are kept of a jar, and the longest package. The largest plugins have a few thousand.
+const MAX_WORDS: usize = 50_000;
+const MAX_PACKAGE: usize = 255;
 
-/// What the plugin in the jar at `path` asks for, or why that can't be read.
-pub fn uses(path: &Path) -> Result<Uses, String> {
-    uses_in(super::open(path)?)
+/// What was found in a jar.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub uses: Uses,
+    /// What of it was passed over first, and why.
+    pub missed: Option<String>,
 }
 
-fn uses_in<R: Read + Seek>(mut jar: Jar<R>) -> Result<Uses, String> {
+/// What the plugin in the jar at `path` asks for. `Err`: the file can't be read now, or `is_stopped` said so.
+pub fn uses(path: &Path, is_stopped: &dyn Fn() -> bool) -> Result<Scan, String> {
+    let failed = RefCell::new(None);
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut found = Scan::default();
+    let scanned = Jar::open(OnDisk {
+        file,
+        failed: &failed,
+    })
+    .and_then(|jar| {
+        scan(jar, &mut found, &|| match &*failed.borrow() {
+            Some(why) => Err(why.clone()),
+            None if is_stopped() => Err("it was stopped".to_owned()),
+            None => Ok(()),
+        })
+    });
+    match (failed.into_inner(), scanned) {
+        (Some(why), _) => Err(why),
+        (None, Err(why)) if is_stopped() => Err(why),
+        (None, scanned) => Ok(Scan {
+            missed: scanned.err(),
+            ..found
+        }),
+    }
+}
+
+/// A file that notes why the disk failed, which is no fault of what is in the file.
+struct OnDisk<'a> {
+    file: std::fs::File,
+    failed: &'a RefCell<Option<String>>,
+}
+
+impl OnDisk<'_> {
+    fn note<T>(&self, done: std::io::Result<T>) -> std::io::Result<T> {
+        done.inspect_err(|e| drop(self.failed.borrow_mut().replace(e.to_string())))
+    }
+}
+
+impl Read for OnDisk<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buf);
+        self.note(read)
+    }
+}
+
+impl Seek for OnDisk<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = self.file.seek(to);
+        self.note(at)
+    }
+}
+
+/// Adds what `jar` has to `found`, for as long as `goes_on` before each class. `Err`: there is more.
+fn scan<R: Read + Seek>(
+    mut jar: Jar<R>,
+    found: &mut Scan,
+    goes_on: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let own: HashSet<String> = jar.names().filter_map(class_of).map(str::to_owned).collect();
-    let (mut found, mut read) = (Uses::default(), 0);
+    let Scan { uses, missed } = found;
+    let packages = own.iter().filter_map(|class| package_of(class));
+    uses.own.extend(packages.take(MAX_WORDS));
+    let mut read = 0;
     let is_class = |name: &str| class_of(name).is_some();
     jar.read_each(is_class, MAX_CLASS, |name, body| {
-        read += body.len() as u64;
-        if read > MAX_CLASSES {
-            return Err("its classes are too much to read".into());
-        }
-        let constants = Constants::of(body).ok_or_else(|| format!("{name} isn't a class"))?;
-        for class in constants.classes().filter(|c| !own.contains(*c)) {
-            if let Some((package, _)) = class.rsplit_once('/') {
-                found.packages.insert(package.replace('/', "."));
+        goes_on()?;
+        // Some obfuscators leave entries that no server ever reads.
+        let class = body.and_then(|body| {
+            read += body.len() as u64;
+            Constants::of(body).ok_or_else(|| format!("{name} isn't a class"))
+        });
+        let constants = match class {
+            Ok(constants) => constants,
+            Err(why) => {
+                missed.get_or_insert(why);
+                return Ok(());
             }
-        }
+        };
+        let others = constants.classes().filter(|c| !own.contains(*c));
+        uses.packages.extend(others.filter_map(package_of));
         if constants.looks_for_plugins() {
             let names = constants.strings().filter(|s| is_name(s));
-            found.names.extend(names.map(plugin_key));
+            uses.names.extend(names.map(plugin_key));
+        }
+        if read > MAX_CLASSES || uses.len() > MAX_WORDS {
+            return Err("its classes are too much to read".into());
         }
         Ok(())
-    })?;
-    Ok(found)
+    })
+}
+
+/// The package of `class`, an internal name, if it is in one.
+fn package_of(class: &str) -> Option<String> {
+    let (package, _) = class.rsplit_once('/')?;
+    (package.len() <= MAX_PACKAGE).then(|| package.replace('/', "."))
 }
 
 /// The class that a jar has under `entry`, by its internal name (`a/b/C`).
@@ -268,6 +379,12 @@ mod tests {
         }
     }
 
+    fn scan_all(jar: Vec<u8>) -> (Scan, Result<(), String>) {
+        let mut found = Scan::default();
+        let r = scan(Jar::open(Cursor::new(jar)).unwrap(), &mut found, &|| Ok(()));
+        (found, r)
+    }
+
     const BY_NAME: (&str, &str) = ("getPlugin", "(Ljava/lang/String;)Lorg/bukkit/plugin/Plugin;");
 
     #[test]
@@ -302,7 +419,9 @@ mod tests {
             ("META-INF/versions/21/me/mine/Shaded.class", &shared, true),
             ("plugin.yml", b"name: Mine", false),
         ]);
-        let uses = uses_in(Jar::open(Cursor::new(jar)).unwrap()).unwrap();
+        let (scan, r) = scan_all(jar);
+        assert_eq!((r, scan.missed), (Ok(()), None));
+        let uses = scan.uses;
         for (other, asks) in [
             (plugin("Vault", "net.vault.Vault", &[]), true),
             (plugin("my_core", "core.Core", &[]), true),
@@ -318,8 +437,23 @@ mod tests {
             (plugin("Me", "me.Plugin", &[]), false),
             (plugin("Bare", "Plugin", &[]), false),
         ] {
-            assert_eq!(uses.asks_for(&other), asks, "{}: {uses:?}", other.name);
+            let theirs = Uses::default();
+            assert_eq!(uses.asks_for(&other, &theirs), asks, "{}: {uses:?}", other.name);
         }
+        // What others use needn't be beside the main class. But not all in a jar is its plugin's.
+        let core = plugin("Core", "me.clip.core.plugin.Core", &[]);
+        for (own, asks) in [
+            (&["me.clip.papi", "me.clip.core.plugin"][..], true),
+            (&["me.clip.core.plugin"], false),
+        ] {
+            let theirs = Uses {
+                own: own.iter().map(|p| (*p).to_owned()).collect(),
+                ..Uses::default()
+            };
+            assert_eq!(uses.asks_for(&core, &theirs), asks, "{own:?}");
+            assert!(!uses.asks_for(&plugin("Shades", "org.other.Main", &[]), &theirs));
+        }
+        assert!(uses.own.contains("me.mine") && !uses.packages.contains("me.mine"));
         let text = serde_json::to_string(&uses).unwrap();
         assert_eq!(serde_json::from_str::<Uses>(&text).unwrap(), uses);
         assert!(is_within("me", "me"), "but the very package is it");
@@ -339,10 +473,55 @@ mod tests {
                 "a tag of later",
             ),
         ] {
-            let jar = zip(&[("a/B.class", body, false)]);
-            let e = uses_in(Jar::open(Cursor::new(jar)).unwrap()).unwrap_err();
-            assert_eq!(e, "a/B.class isn't a class", "{what}");
+            let asks = class(&[], &["Vault"], &[BY_NAME]);
+            let jar = zip(&[("a/B.class", body, false), ("a/C.class", &asks, true)]);
+            let (scan, r) = scan_all(jar);
+            let missed = scan.missed.as_deref();
+            assert_eq!((r, missed), (Ok(()), Some("a/B.class isn't a class")), "{what}");
+            let vault = plugin("Vault", "a.b.Vault", &[]);
+            assert!(
+                scan.uses.asks_for(&vault, &Uses::default()),
+                "what comes after it counts"
+            );
         }
-        assert!(uses(Path::new("/nonexistent.jar")).is_err());
+    }
+
+    #[test]
+    fn a_jar_costs_no_more_than_so_much() {
+        let many: Vec<String> = (0..60_000).map(|i| format!("p{i}/X")).collect();
+        let classes: Vec<Vec<u8>> = many
+            .chunks(20_000)
+            .map(|some| class(&some.iter().map(String::as_str).collect::<Vec<_>>(), &[], &[]))
+            .collect();
+        let long = format!("{}/X", "x".repeat(MAX_PACKAGE + 1));
+        let jar = zip(&[
+            ("a/A.class", &class(&[&long], &[], &[]), true),
+            ("a/B.class", &classes[0], true),
+            ("a/C.class", &classes[1], true),
+            ("a/D.class", &classes[2], true),
+            ("a/E.class", &class(&["late/X"], &[], &[]), true),
+        ]);
+        let (scan, r) = scan_all(jar);
+        assert!(r.unwrap_err().contains("too much"));
+        // What was found until then stays: it is no less true.
+        assert_eq!((scan.uses.packages.len(), scan.uses.own.len()), (60_000, 1));
+        assert!(!scan.uses.packages.contains("late"));
+    }
+
+    #[test]
+    fn a_disk_that_fails_and_a_cancel_say_nothing_of_a_jar() {
+        let d = tempfile::tempdir().unwrap();
+        let asks = class(&[], &["Vault"], &[BY_NAME]);
+        let path = crate::jar::tests::write_jar(d.path(), "a.jar", &[("a/B.class", &asks, true)]);
+        let found = uses(&path, &|| false).unwrap();
+        assert!(found.missed.is_none() && found.uses.names.contains("vault"));
+        assert_eq!(uses(&path, &|| true).unwrap_err(), "it was stopped");
+        assert!(uses(Path::new("/nonexistent.jar"), &|| false).is_err());
+        // It opens, and no read of it succeeds.
+        assert!(uses(d.path(), &|| false).is_err());
+        // What isn't a zip never will be one.
+        std::fs::write(&path, "no zip").unwrap();
+        let scan = uses(&path, &|| false).unwrap();
+        assert!(scan.missed.unwrap().contains("not a zip") && scan.uses == Uses::default());
     }
 }

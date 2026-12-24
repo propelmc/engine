@@ -2813,9 +2813,9 @@ pub struct Row {
     pub eligible: bool,
     /// The fields that make it ineligible here (`host` when this host can't be known).
     pub ineligible: Vec<String>,
-    /// Of a base: the plugins it is without.
+    /// It is a base.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_without: Option<Vec<String>>,
+    pub base: Option<crate::layers::BaseOf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -2856,7 +2856,7 @@ impl Row {
             remote: m.artifacts.mem.tiers.remote.as_ref().map(|r| r.state.clone()),
             eligible,
             ineligible,
-            base_without: crate::layers::base_without(m),
+            base: crate::layers::BaseOf::read(m),
             error: None,
         }
     }
@@ -2879,7 +2879,7 @@ impl Row {
             remote: None,
             eligible: false,
             ineligible: Vec::new(),
-            base_without: None,
+            base: None,
             error: Some(error),
         }
     }

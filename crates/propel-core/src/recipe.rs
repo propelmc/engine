@@ -36,6 +36,9 @@ pub const MAX_EXTRA_PORTS: usize = PORTS_PER_SLOT as usize - 1;
 /// `[vm]` defaults; the memory size is also the working set `--memory-backing auto` sizes for.
 pub const DEFAULT_MEMORY_MIB: u32 = 2048;
 pub const DEFAULT_VCPUS: u32 = 4;
+/// How long a server settles before its snapshot if no player's visit has had it do what it puts off: vanilla
+/// and Fabric save their world 2 s after the start.
+pub const SETTLE_UNVISITED: HumanDuration = HumanDuration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -895,10 +898,12 @@ impl Recipe {
     /// save it later, and Folia, which holds no chunks, has no command for it either.
     pub fn settle(&self) -> HumanDuration {
         let tidied = self.warmup_join() && self.server.kind.holds_chunks();
-        let default = if tidied { 500 } else { 3_000 };
-        self.snapshot
-            .settle
-            .unwrap_or(HumanDuration::from_millis(default))
+        let default = if tidied {
+            HumanDuration::from_millis(500)
+        } else {
+            SETTLE_UNVISITED
+        };
+        self.snapshot.settle.unwrap_or(default)
     }
 
     /// Structural validation; every problem is reported at once.

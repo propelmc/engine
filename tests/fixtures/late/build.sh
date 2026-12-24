@@ -49,5 +49,7 @@ plugin Later 'commands:
   later: {description: says what came}'
 plugin Shares 'commands:
   second: {description: another one}'
-for name in Quits Starts Plants Offers Breaks Halts Hangs; do plugin "$name"; done
+plugin Takes 'commands:
+  brig: {description: another one}'
+for name in Quits Starts Plants Offers Drops Hunts Misses Breaks Halts Hangs; do plugin "$name"; done
 echo "built $(cd "$out" && echo *.jar) in $out"

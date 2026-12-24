@@ -133,20 +133,20 @@ impl<R: Read + Seek> Jar<R> {
         self.copy_entry(&e, max, out).map(Some)
     }
 
-    /// The content of each entry whose name `wanted` says yes to, in directory order: `each` gets the name
-    /// too. As [`Jar::read`] otherwise.
+    /// The content of each entry whose name `wanted` says yes to, in directory order, or why it can't be read:
+    /// `each` gets the name too. As [`Jar::read`] otherwise.
     pub fn read_each(
         &mut self,
         wanted: impl Fn(&str) -> bool,
         max: u64,
-        mut each: impl FnMut(&str, &[u8]) -> Result<(), String>,
+        mut each: impl FnMut(&str, Result<&[u8], String>) -> Result<(), String>,
     ) -> Result<(), String> {
         let some: Vec<Entry> = self.entries.iter().filter(|e| wanted(&e.name)).cloned().collect();
         let mut body = Vec::new();
         for e in some {
             body.clear();
-            self.copy_entry(&e, max, &mut body)?;
-            each(&e.name, &body)?;
+            let copied = self.copy_entry(&e, max, &mut body);
+            each(&e.name, copied.map(|_| body.as_slice()))?;
         }
         Ok(())
     }
@@ -464,19 +464,18 @@ pub fn world_hook(path: &std::path::Path) -> Option<String> {
         match yaml_top_level(&doc, "load") {
             Yaml::Absent => {}
             Yaml::Unclear => return Some(format!("Propel can't read the load order in its {name}")),
-            Yaml::Value(v) => {
-                let order: String = unquote(&v)
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_')
-                    .collect::<String>()
-                    .to_uppercase();
-                if order == "STARTUP" {
-                    return Some(format!("its {name} says load: {v}"));
-                }
-            }
+            Yaml::Value(v) if is_startup(&v) => return Some(format!("its {name} says load: {v}")),
+            Yaml::Value(_) => {}
         }
     }
     (!found).then(|| "it has no plugin.yml or paper-plugin.yml".to_owned())
+}
+
+/// Whether `load: v` enables a plugin before the worlds are there, and before every plugin that doesn't say so.
+fn is_startup(v: &str) -> bool {
+    let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+    let order: String = unquote(v).chars().filter(is_word).collect();
+    order.to_uppercase() == "STARTUP"
 }
 
 /// What a plugin's jar says of itself, as far as [`crate::layers`] has to know it. Names are
@@ -491,6 +490,10 @@ pub struct PluginInfo {
     pub after: Vec<String>,
     /// Those that it wants to be loaded before.
     pub before: Vec<String>,
+    /// It is enabled before all that don't say `load: STARTUP` too.
+    pub is_early: bool,
+    /// What its log lines begin with, where that isn't its name.
+    pub prefix: Option<String>,
     /// Why only a starting server can load it.
     pub needs_start: Option<String>,
     /// Paper downloads libraries for it.
@@ -534,6 +537,11 @@ pub fn plugin_info(path: &std::path::Path) -> Result<PluginInfo, String> {
     let mut info = PluginInfo {
         name,
         package: package.unwrap_or_default(),
+        is_early: matches!(yaml_top_level(main, "load"), Yaml::Value(v) if is_startup(&v)),
+        prefix: match yaml_top_level(main, "prefix") {
+            Yaml::Value(prefix) => Some(unquote(&prefix).to_owned()),
+            _ => None,
+        },
         needs_start: world_hook(path),
         ..PluginInfo::default()
     };

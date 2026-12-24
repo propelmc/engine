@@ -375,7 +375,7 @@ pub fn control_error(e: ControlError) -> PropelError {
             remedy: None,
         },
         ControlErrorCode::FlushFailed => PropelError::FlushFailed { message: e.message },
-        ControlErrorCode::Unsupported | ControlErrorCode::Internal => {
+        ControlErrorCode::Unsupported | ControlErrorCode::NoRoom | ControlErrorCode::Internal => {
             PropelError::Internal(format!("guest: {e}"))
         }
     }

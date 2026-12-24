@@ -303,8 +303,14 @@ fn how_the_plugins_got_into_a_snapshot() {
 
     let mut s = propel_core::daemon::fake::snapshot();
     s.manifest.insert("name".into(), Value::Null);
-    s.manifest
-        .insert(layers::BASE_WITHOUT.into(), serde_json::json!(["A", "B"]));
+    let base = layers::BaseOf {
+        server: propel_core::digest::Digest([1; 32]),
+        with: vec![],
+        without: vec!["A".into(), "B".into()],
+        at_ready: false,
+        log_ready: 0,
+    };
+    s.manifest.extend(base.mark());
     let r = Row::from_api(&s);
     let ls = |verbose| ls_lines(std::slice::from_ref(&r), Style::PLAIN, verbose, now())[1].clone();
     assert!(ls(false).starts_with(&format!("{} (base)  ", crate::instances::short_id(&r.id))));

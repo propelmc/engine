@@ -1,8 +1,8 @@
 loaded	LuckPerms	5.5.71
 loaded	My_Plugin	1.0 "b"
-problem	[LuckPerms] no database
 unlike	My_Plugin	My_Plugin makes land
-unlike		Shop doesn't run
+off	Shop
+problem	[LuckPerms] no database
 ok
 unable	this server takes no plugins
 refused	A needs B	A

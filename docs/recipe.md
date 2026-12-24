@@ -812,8 +812,12 @@ gVisor.
   file. Anything else that changes makes it another server, which starts from the beginning: `server.properties`,
   a file outside `plugins/`, a file in `plugins/` that is in no plugin's folder, the memory.
 - **Everything that comes after a start comes after the plugins too**, as in any build: the warmup commands,
-  the warmup join with its ticks and its save, `settle`, `--fail-on-log`. At least three seconds lie between
-  the last plugin's `onEnable` and the snapshot.
+  the warmup join with its ticks and its save, `settle`. At least three seconds lie between the last plugin's
+  `onEnable` and the snapshot. `--fail-on-log` looks at what a start logs until it is ready: the lines of the
+  base's start, and those of the plugins as they load.
+- **With warmup commands the base is from before them**, taken as soon as its server was ready: they may be
+  about the plugins, or about the world from its first moment on. So the first visit of a player to a cold
+  server is in each layered build then, which takes some seconds longer.
 - **Recipes that differ in their plugins alone share a server**, as those of two branches do: a build of one
   doesn't count what the other has as changed, nor take its base away.
 
@@ -824,14 +828,16 @@ or where the running server or its log show that it isn't:
 |---|---|
 | `first_build` | This server wasn't built before. |
 | `no_base` | No base goes with these plugins. One is made after this build if that helps the next ones: if a plugin changed, and nothing else. |
-| `base_not_made` | There is none, as making one failed, or as it logged what `--fail-on-log` looks for; `detail` says what was seen. |
+| `base_not_made` | There is none, as making one failed, or as its start logs what `--fail-on-log` looks for; `detail` says what was seen. |
 | `no_room` | There is none, and no room to make one: the disk is nearly full, or the host is short of memory (it takes twice the server's). It is made once there is. |
-| `needs_start` | A plugin that changed only works if it starts with the server: it has a `paper-plugin.yml`, beside a `plugin.yml` too, as a start takes it by that, or `load: STARTUP` (a server that somebody uses [takes both](api-v1.md#post-v1instancesidplugins)), or a file that a running server can't take. Or it was loaded and came too late: it takes part in generating land (a `BlockPopulator`, or a handler of `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`), offers other plugins a service that isn't its own, as an economy plugin does for Vault, or has a command that a plugin in the base has too: a start gives it to either, unless one of the two loads after the other. |
+| `needs_start` | A plugin that changed only works if it starts with the server: it has a `paper-plugin.yml`, beside a `plugin.yml` too, as a start takes it by that, or `load: STARTUP` (a server that somebody uses [takes both](api-v1.md#post-v1instancesidplugins)), or a file that a running server can't take. Or it was loaded and came too late: it takes part in generating land (a `BlockPopulator`, or a handler of `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`), offers other plugins a service that isn't its own, as an economy plugin does for Vault, or has a command that a plugin in the base has too. Which of them has it after a start can only be told if both have it in their `plugin.yml` and one of the two loads after the other, or has it as an alias alone. |
 | `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. Or it was loaded, and the log shows that somebody but the server itself looked for a network. With `egress = "nat"` or `snapshot.bake = false` neither applies. Or the recipe has `snapshot.bake = true`. |
-| `load_failed` | The plugins didn't load into the running server, were off before the snapshot though a start has them running, or logged what `--fail-on-log` looks for. |
+| `load_failed` | The plugins didn't load into the running server, one was off before the snapshot, or one logged as it loaded what `--fail-on-log` looks for. |
 | `refused` | The server refused to load them, for example as one that they need isn't there. |
-| `failed_before` | A plugin didn't load into a running server before, or it was off after the last start. It is in the base from then on; `detail` says what was seen. |
-| `base_failed` | The base couldn't be restored, or its server didn't answer or had logged what `--fail-on-log` looks for. |
+| `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. |
+| `plugin_off` | A plugin was off after the last start, as one that turns itself off for want of a setting. Only a start shows whether it still is, beside what changed. So every build is whole until it runs, another version of it comes, or it goes; `detail` names it. |
+| `failed_before` | A plugin didn't do when it was loaded into a running server before. It is in the base from then on; `detail` says what was seen. |
+| `base_failed` | The base couldn't be restored, its server didn't answer, or its start had logged what `--fail-on-log` looks for. |
 | `snapshot_failed` | The plugins run, but the host couldn't make a snapshot of that server. |
 | `too_big` | The plugins that changed have more than 128 MiB or 500 files. |
 | `plugin_files` | A file in `plugins/` changed that is in no plugin's folder. |
@@ -840,13 +846,13 @@ or where the running server or its log show that it isn't:
 | `ready_log` | `snapshot.ready` waits for a line of the log, which only a start may write. |
 | `java_args` | `java.args` names a file in `plugins/`. |
 | `server_files` | The recipe has a `permissions.yml` or `help.yml`, which a server reads only once. |
-| `server_type` | It isn't Paper or Purpur. |
+| `server_type` | It isn't Paper or Purpur, or it says itself that it takes no plugins once it runs. |
 | `backend` | This host can't restore a server for a build. |
 | `disabled` | `snapshot.layers = false`, or `--no-layers`. |
 
 The build says so in a line (`whole build: …`), and the snapshot in [`layering`](api-v1.md#snapshots):
 which plugins were loaded late, into which base, and what of them may be otherwise than after a start: the
-errors that they logged, an order that came too late, a plugin that is off after a start too.
+errors that they logged, an order that came too late.
 `propel-engine snapshots inspect` shows it.
 
 **What didn't work is tried again**, after an hour, then after two if it still doesn't, and so on, once a day
@@ -869,10 +875,15 @@ What is different, and only told if it can be seen:
 - **Handlers of one event with the same priority** run in the order in which they were registered, so a late
   plugin's come last. Nothing says that two of them mind. If two of yours do, give them other priorities, or
   name one in the other's `softdepend`.
+- **Some more ticks pass before the first warmup command**, those in which the plugins load. A recipe that
+  stops the clock or the mobs by its first command gets a world that is a few seconds older.
 - **A plugin from the recipe's own directory has no network and one start.** A build that bakes gives it both a
   network, whatever the recipe's `egress`, and a second start: what it only writes as the server stops, or
   prepares on its first start for the next, isn't there. If it looks for a network and logs that there is
   none, the build is whole.
+- **The server's files may have less free room.** What the last bake didn't write, the late plugins' jars and
+  the world of a server that has no others among it, lies in the memory that `vm.run_mib` sets aside for changes,
+  as after a [single-boot build](#single-boot-builds).
 
 If a plugin doesn't bear one of these, set `snapshot.layers = false`.
 

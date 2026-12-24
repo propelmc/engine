@@ -96,7 +96,7 @@ struct FakeHv {
     gvisor: Cell<bool>,
     /// A bake boots a serving fake VM for its `during` (a pre-join).
     bake_serves: Cell<bool>,
-    /// What a clone's load agent answers: that it loaded every jar, without this.
+    /// What a clone's load agent answers: that it loaded every jar, without this. `unable` is any server's word.
     load_says: Cell<Option<&'static str>>,
     /// What a clone's server logs as it loads plugins.
     load_logs: Cell<Option<&'static str>>,
@@ -289,12 +289,13 @@ impl Hypervisor for FakeHv {
         }
         let vm = self.start(spec);
         let names = self.started_with(&spec.server_image);
+        let unable = self.load_says.get().filter(|s| s.starts_with("unable"));
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             assert!(
                 !dir.join("plugins").exists(),
                 "it is only asked which plugins run"
             );
-            loaded(&names) + "ok\n"
+            unable.map_or_else(|| loaded(&names) + "ok\n", str::to_owned)
         });
         Ok(Box::new(vm))
     }
@@ -338,7 +339,7 @@ impl Hypervisor for FakeHv {
             calls.lock().unwrap().loads.push(files);
             match says {
                 // The plugins run all the same.
-                Some(but) if but.starts_with("unlike") => all + but + "ok\n",
+                Some(but) if but.starts_with("unlike") || but.starts_with("off") => all + but + "ok\n",
                 Some(not) => not.to_owned(),
                 None => all + "problem\t[A] no database\nok\n",
             }
@@ -475,7 +476,7 @@ impl FakeHv {
             pid: 1,
             slot: 3,
             direct: game,
-            log_offset: 0,
+            log_offset: vm.guest.logs.end(),
             boot_ms: 1500.0,
             paper_done_secs: Some(1.0),
             // A log readiness never pinged: the warmup join pings for the protocol itself.

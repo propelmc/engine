@@ -122,8 +122,7 @@ fn snapshots_are_served_with_eligibility_hot_state_size_and_last_restore() {
     );
 
     // One of Propel's own is there for who asks.
-    m.extra
-        .insert(crate::layers::BASE_WITHOUT.into(), json!(["Mine"]));
+    m.extra.extend(crate::layers::tests::a_base(&["Mine"]).mark());
     snapshots::write_manifest(&store, &m).unwrap();
     assert_eq!(list(&store, &host, now, false).unwrap().len(), 1);
     assert_eq!(list(&store, &host, now, true).unwrap().len(), 2);

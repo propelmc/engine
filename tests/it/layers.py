@@ -8,13 +8,14 @@ the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/bu
 built over and over, as somebody would who works on a plugin: a new version of it, another config, one
 that others need, one that another's code asks for, one less. Another one has plugins that a running server
 may not do right by: each time it has to have what a start gives, however it was built. A third is built
-from two recipes in turn. Then one with four plugins from Modrinth, of which one changes as well.
+from two recipes in turn, whose snapshots run a command first. Then one with four plugins from Modrinth, of which one changes as well.
 The last line is JSON: how long the builds took, in seconds.
 
 `shared` is a part of IT-24 (shared.sh), for a daemon whose servers share memory: two at once of a layered
 snapshot. Its JSON has that one's id.
 """
 
+import glob
 import io
 import json
 import os
@@ -54,6 +55,10 @@ REAL = {
     "viaversion": ("kKCCUxhD", "viaversion", "ViaVersion 5.13.2"),
 }
 ESSENTIALS = {"2.22.0": "nY6VN1XH", "2.22.1": "B0EYVC8h"}
+WARMUP = """
+[snapshot]
+warmup = [{ line = "mine" }]
+"""
 CONFIG = """
 [[files]]
 src = "mine.yml"
@@ -64,9 +69,9 @@ dest = "plugins/Mine/config.yml"
 class Project:
     """The recipe's directory, and what was built of it."""
 
-    def __init__(self, e, scratch, jars, name="layers-it", egress="none", like=None, keeps=2):
-        self.keeps = keeps  # of the snapshots built
-        self.e, self.jars, self.name, self.recipe = e, jars, name, SERVER % egress
+    def __init__(self, e, scratch, jars, name="layers-it", egress="none", like=None, keeps=2, more=""):
+        self.keeps, self.began = keeps, time.time()  # so many of the snapshots built
+        self.e, self.jars, self.name, self.recipe = e, jars, name, SERVER % egress + more
         self.dir = os.path.join(scratch, name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(os.path.join(self.dir, "plugins"))
@@ -113,7 +118,8 @@ class Project:
     def build(self, *args):
         """How the build says that it was made, and how long it took."""
         began = time.monotonic()
-        snapshot = self.e.json("build", self.dir, "--name", self.name, *args, timeout=900)
+        r = self.e.run("--json", "build", self.dir, "--name", self.name, *args, timeout=900)
+        snapshot, self.said = json.loads(r.stdout), r.stderr
         took = round(time.monotonic() - began, 1)
         # The one before stays, for a change that is undone. More would fill the disk, and the memory.
         self.built = [s for s in self.built if s != snapshot["id"]] + [snapshot["id"]]
@@ -124,9 +130,9 @@ class Project:
         print(f"{self.name}: {took:6.1f} s  {', '.join(how.get('late', [])) if how['used'] else how['reason']}", flush=True)
         return how, took
 
-    def layered(self, *late):
+    def layered(self, *late, args=()):
         """A build that loads these."""
-        how, took = self.build()
+        how, took = self.build(*args)
         ok(how["used"] and sorted(how["late"]) == sorted(late), f"not {late} loaded late", how)
         ok(how["base"] in (b["id"] for b in self.bases()), "its base isn't there", how)
         return took
@@ -138,18 +144,30 @@ class Project:
 
     def bases(self):
         """Those of this server."""
-        return [b for b in self.e.json("snapshots", "ls", "--bases") if "base_without" in b and b["id"] not in self.others]
+        return [b for b in self.e.json("snapshots", "ls", "--bases") if "base" in b and b["id"] not in self.others]
 
     def await_base(self, *without):
         """Until there is a new base without these."""
         began, want = time.monotonic(), sorted(without)
-        is_it = lambda b: b["id"] not in self.awaited and sorted(b["base_without"]) == want
+        is_it = lambda b: b["id"] not in self.awaited and sorted(b["base"]["without"]) == want
         # As any build, but behind everything else that the host does.
         until(lambda: any(map(is_it, self.bases())), f"a base without {want}", 600, every=1)
         self.awaited.update(b["id"] for b in self.bases())
         took = round(time.monotonic() - began, 1)
         print(f"{self.name}: {took:6.1f} s  for a base without {', '.join(want)}", flush=True)
         return took
+
+    def await_refusal(self, why):
+        """Until Propel remembers `why` no such base came to be."""
+        records = os.path.join(self.e.home or "/var/lib/propel", "layers", "sha256-*.json")
+
+        def is_said():
+            for path in glob.glob(records):
+                with open(path) as f:
+                    if os.path.getmtime(path) > self.began and why in f.read():
+                        return True
+
+        until(is_said, f"remembered: {why}", 600, every=1)
 
     def runs(self):
         """A server of the last build has the recipe's plugins, as they are now, and no more."""
@@ -175,7 +193,7 @@ class Project:
 
     def clear(self):
         """Removes all of it. Propel keeps no more than two bases, whosever they are."""
-        bases = lambda: [s for s in self.e.json("snapshots", "ls", "--bases") if "base_without" in s]
+        bases = lambda: [s for s in self.e.json("snapshots", "ls", "--bases") if "base" in s]
         until(lambda: len(bases()) <= 2, "no more than two bases are left", 120, every=1)
         for snapshot in self.built:
             self.e.run("snapshots", "rm", snapshot)
@@ -245,7 +263,7 @@ def layers(e, scratch, jars):
     took["whole"] = p.whole("no_base")
     p.runs()
     took["base"] = p.await_base("Leans", "Mine")
-    ok(all("base_without" not in s for s in e.json("snapshots", "ls")), "a base is listed")
+    ok(all("base" not in s for s in e.json("snapshots", "ls")), "a base is listed")
     p.put("Mine", "3")
     p.layered("Leans", "Mine")
     p.runs()
@@ -255,6 +273,9 @@ def layers(e, scratch, jars):
         p.put("Mine", version)
         took["layered"].append(p.layered("Mine"))
         p.runs()
+    # One that looks for a line in the log, which isn't there.
+    p.put("Mine", "8")
+    p.layered("Mine", args=("--fail-on-log", "version 8 is broken"))
     # Its config alone, and that undone: the name means the snapshot before again.
     for greeting in ("hello", None, "good morning"):
         p.config(greeting)
@@ -270,7 +291,7 @@ def layers(e, scratch, jars):
     time.sleep(6)
     p.put("Second", "3")
     took["past_a_base"] = p.whole("no_base")
-    ok(took["past_a_base"] < 1.5 * took["whole"] + 15, "a build waited for a base", took)
+    ok("a base is being made" not in p.said, "a build waited for a base", p.said)
     p.await_base("Mine", "Second")
     p.put("Second", "4")
     p.layered("Mine", "Second")
@@ -281,7 +302,7 @@ def layers(e, scratch, jars):
     p.remove("Mine")
     p.layered("Second")
     p.runs()
-    p.put("Mine", "8")
+    p.put("Mine", "9")
     p.layered("Mine", "Second")
     p.runs()
 
@@ -315,18 +336,22 @@ def odd(e, scratch, jars):
     for name in ("First", "Second", "Whispers", "Quits"):
         p.put(name)
     p.whole("first_build")
-    # Nothing says that Whispers needs Mine. The first base shows it, as Whispers is off there and wasn't after
-    # a start. That takes twice the time of a whole build at most.
+    # Only a start shows whether Quits is still off beside what changed, so there is no base while it is here.
     change("2")
-    whole = p.whole("no_base")
-    time.sleep(2 * whole + 10)
-    of_this = [b for b in p.bases() if "Quits" in b["base_with"]]  # the last server's may come late
-    ok(not of_this, "a base where a plugin is off that runs after a start", of_this)
+    p.whole("plugin_off")
+    ok("Quits was off" in p.said, "nobody hears which one it is", p.said)
+    p.runs()
+    p.remove("Quits")
+    # Nothing says that Whispers needs Mine. The first base shows it, as Whispers is off there and wasn't after
+    # a start.
     change("3")
     p.whole("no_base")
-    p.await_base(*changing)
-    # Quits is off after a start too, and keeps nobody from a base.
+    p.await_refusal("Whispers was off in a server without")
+    ok(not p.bases(), "a base where a plugin is off that runs after a start", p.bases())
     change("4")
+    p.whole("no_base")
+    p.await_base(*changing)
+    change("5")
     p.layered(*changing)
     p.runs()
 
@@ -346,7 +371,7 @@ def odd(e, scratch, jars):
     p.whole("failed_before")
     p.runs()
     p.remove("Starts")
-    change("5")
+    change("6")
     p.layered(*changing)
     p.runs()
 
@@ -358,9 +383,10 @@ def odd(e, scratch, jars):
 
 
 def two(e, scratch, jars):
-    """Two recipes of one server, built in turn, as of two branches: neither takes the other's base away."""
-    a = Project(e, scratch, jars, "layers-two-a-it", keeps=1)
-    b = Project(e, scratch, jars, "layers-two-b-it", like=a, keeps=1)
+    """Two recipes of one server, built in turn, as of two branches: neither takes the other's base away. The
+    command that runs before their snapshots is the changed plugin's own: a base is from before it."""
+    a = Project(e, scratch, jars, "layers-two-a-it", keeps=1, more=WARMUP)
+    b = Project(e, scratch, jars, "layers-two-b-it", like=a, keeps=1, more=WARMUP)
     for p, more in ((a, "Second"), (b, "Later")):
         for name in ("First", "Mine", more):
             p.put(name)
@@ -373,6 +399,10 @@ def two(e, scratch, jars):
         p.put("Mine", version)
         how, _ = p.build()
         ok(how["used"] and "Mine" in how["late"], "whole, with another recipe built in between", how)
+        p.e.spawn(p.name, p.name)
+        ran = p.e.shell(p.name, "grep -o '\\[Mine\\] version [0-9]*' /srv/server/logs/latest.log")
+        ok(ran == f"[Mine] version {version}", "the warmup command didn't run once, in this version", ran)
+        p.e.run("kill", p.name)
         p.runs()
     a.clear()
     b.clear()

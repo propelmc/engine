@@ -146,8 +146,7 @@ fn a_checkpoint_manifest_is_its_parent_with_new_memory_lineage_and_age() {
     );
     // One of a base is nobody's base, and what a layered one's image is stays known.
     let mut base = parent;
-    base.extra
-        .insert(crate::layers::BASE_WITHOUT.into(), json!(["Mine"]));
+    base.extra.extend(crate::layers::tests::a_base(&["Mine"]).mark());
     base.extra
         .insert(crate::layers::LAYERING.into(), json!({"used": true}));
     let m = manifest(&base, captured(hot, BTreeMap::new())).unwrap();

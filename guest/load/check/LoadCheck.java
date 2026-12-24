@@ -34,9 +34,9 @@ final class LoadCheck {
         // Guest init's own test reads the same file.
         String said = Answer.loaded("LuckPerms", "5.5.71")
                 + Answer.loaded("My_Plugin", "1.0\n\"b\"")
-                + Answer.problem("[LuckPerms] no database")
                 + Answer.unlike("My_Plugin", "My_Plugin makes land")
-                + Answer.unlike(null, "Shop doesn't run")
+                + Answer.off("Shop")
+                + Answer.problem("[LuckPerms] no database")
                 + Answer.OK
                 + Answer.line(Answer.UNABLE, "this server takes no plugins")
                 + Answer.line(Answer.REFUSED, "A needs B", "A")

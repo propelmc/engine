@@ -3071,8 +3071,11 @@ fn into_base(fx: &Fx, m: &Manifest, memory_mib: u32) -> Manifest {
     m.fingerprint.recipe_hash = r.recipe_hash();
     m.fingerprint_hash = m.fingerprint.hash().unwrap();
     m.name = None;
-    m.extra.insert(crate::layers::BASE_WITHOUT.into(), json!(["A"]));
-    m.extra.insert(crate::layers::BASE_WITH.into(), json!([]));
+    let base = crate::layers::BaseOf {
+        server: crate::layers::server_key(&r),
+        ..crate::layers::tests::a_base(&["A"])
+    };
+    m.extra.extend(base.mark());
     let dir = fx.store.recipe_dir(&m.fingerprint.recipe_hash);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(store::RECIPE_JSON), serde_json::to_vec(&r).unwrap()).unwrap();

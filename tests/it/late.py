@@ -125,9 +125,9 @@ def fails(e, name, jars, why, log, timeout_ms=60000):
 
 def own(e, server, base, plugins):
     """The fixture's plugins find in a running server what a start gives them."""
-    first, second, plants, offers, breaks, halts, hangs = (
+    first, second, takes, plants, offers, drops, hunts, misses, breaks, halts, hangs = (
         {"sha256": upload(e, open(os.path.join(plugins, f"{name}.jar"), "rb").read()), "file_name": f"{name}.jar"}
-        for name in ("First", "Second", "Plants", "Offers", "Breaks", "Halts", "Hangs")
+        for name in ("First", "Second", "Takes", "Plants", "Offers", "Drops", "Hunts", "Misses", "Breaks", "Halts", "Hangs")
     )
     e.spawn(base, "own")
     names, ms = loaded(e, "own", [second, first], problems=["[Second] no database, going on without"])
@@ -147,12 +147,27 @@ def own(e, server, base, plugins):
     aliases = "aliases FormattedCommandAlias FormattedCommandAlias"
     for line in ("tab [one, two]", "tab of brig [blue, red]", "permission op", "topics true true", aliases):
         ok(line in got, line, got)
-    # They run, and came too late for what they do.
-    loaded(e, "own", [plants, offers], problems=[
+    # They run, and came too late for what they do. An item is neither land nor a mob.
+    unheard = "%s didn't hear of the land around the spawn, nor of the mobs there"
+    loaded(e, "own", [plants, offers, drops, hunts, misses], problems=[
         "Offers offers Runnable to plugins that have looked for it already",
         "Plants adds something to new land in world, and the land around the spawn is there already",
-        "Plants didn't hear of the land around the spawn, nor of the mobs there",
+        *(unheard % name for name in ("Plants", "Hunts", "Misses")),
     ])
+    # At a start First's would come last and stay, as its commands are Paper's kind. Here whichever comes last
+    # has it. Whose /second it would be there depends on the directory.
+    loaded(e, "own", [takes], problems=[
+        "Takes has a command /brig, which it took from First",
+        "Takes has a command /second, and so has Second",
+    ])
+    says(e, "own", "brig red", "not First's brig")
+    says(e, "own", "second a", "second a")
+    says(e, "own", "takes:second a", "not Second's takes:second")
+    e.run("reset", "own")
+    loaded(e, "own", [takes])
+    says(e, "own", "brig red", "not First's brig")
+    loaded(e, "own", [first], problems=["First has a command /brig, which it took from Takes"])
+    says(e, "own", "brig red", "brig red")
     e.run("reset", "own")
     fails(e, "own", [breaks], "no commands today", "no commands today")
     fails(e, "own", [first, hangs], "after 1.5s", "Enabling Hangs", timeout_ms=1500)

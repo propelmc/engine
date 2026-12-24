@@ -9,15 +9,16 @@
 //! 5. Its reply is a [`LoadPluginsResult`].
 //!
 //! Two things matter of a load that came to nothing, and [`NotLoaded`] says both: whether the server is
-//! still what it was, and whether it is the plugins' doing. Only both together are for good: the files
-//! were looked at, and no such server takes them. That plugins failed, or ended the server, says no more
+//! still what it was, and whether it is the plugins' doing. Only both together are in the nature of the
+//! plugins: the files were looked at, and no such server takes them. That plugins failed, or ended the server, says no more
 //! than whom to look at first; an outage may be behind it, or a guest short of memory. An error reply, at
 //! whatever step, means that nothing was changed and that it isn't the plugins: no agent, no room, a
 //! damaged file.
 //!
-//! A server that runs them isn't always the one that a start with them would have given. What the agent
-//! sees of that are [`Loaded::problems`]; for some a caller may rather start the server anew
-//! ([`Loaded::unlike`]).
+//! A server that runs them isn't always the one that a start with them would have given. The agent says
+//! what it sees of that, in three lists that have nothing in common: for some of it a caller may rather
+//! start the server anew ([`Loaded::unlike`]), some is about plugins from before ([`Loaded::off`]), and
+//! the rest are [`Loaded::problems`].
 //!
 //! An empty list of files loads nothing. It asks which plugins run: they are the [`Loaded::plugins`].
 
@@ -70,9 +71,13 @@ pub struct Loaded {
     /// What may be otherwise than after a start with them, a line each: the errors they logged as they
     /// loaded, orders between plugins that came too late, and what they do that comes too late now.
     pub problems: Vec<String>,
-    /// Those of the problems that make it another server than the one of a start.
+    /// What makes it another server than the one of a start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlike: Vec<Unlike>,
+    /// The plugins from before that don't run, by name. They didn't before either, but may at a start with
+    /// the new ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
     /// From the last byte received to the tick after the plugins were enabled.
     pub load_ms: u64,
 }
@@ -80,9 +85,8 @@ pub struct Loaded {
 /// Why a server isn't the one that a start with the plugins gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unlike {
-    /// Whose doing it is, by name. `None`: not the new plugins', the server was so before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<String>,
+    /// Which of the new ones it is about, by name.
+    pub plugin: String,
     pub what: String,
 }
 

@@ -551,7 +551,7 @@ pub fn manifest(parent: &Manifest, c: Captured<'_>) -> Result<Manifest> {
                "metadata_version": c.metadata_version}),
     );
     // Of a base it is somebody's snapshot like any other, not one of Propel's own.
-    m.extra.remove(crate::layers::BASE_WITHOUT);
+    crate::layers::BaseOf::unmark(&mut m);
     if had_disk {
         crate::snapshots::mark_disk_pending(&mut m);
     }

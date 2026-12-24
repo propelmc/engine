@@ -14,8 +14,10 @@
 //!   because it was off in a server without it. The others found their server as a start gives it.
 //! - Some plugins only a starting server can load, and some may want a network that only a bake has
 //!   ([`Plugin::stays`]). They belong in the base, with whatever they come after.
-//! - So does one that is off after a start too: it is off in the base as well, and nothing is lost.
 //! - And so, for a while, does one that didn't do when it was loaded late ([`Record::failed`]).
+//! - All plugins run in a base, and in what is made of one. Whether a plugin that is off after a start would be
+//!   off after the next one, beside another version of a plugin, only that start can show
+//!   ([`Record::is_off`]). So as long as there is such a one every build is whole, and looks again.
 //!
 //! What a store remembers of a server ([`Record`]) is what its builds have shown, whichever recipes and
 //! branches of it they were of: which version of each plugin was the last, whether that ran, and what didn't
@@ -23,8 +25,14 @@
 //! so on, each day at the latest. Once it works, that is forgotten.
 //!
 //! Which base is made ([`Choice::wanted`]) follows from that: one without the plugins that changed in the last
-//! [`KEEPS_CHANGING`] builds. The first build of a server has nothing to go by, so a server that is built once
-//! never gets one.
+//! [`KEEPS_CHANGING`] builds, if none does or [`TOO_MANY`] are loaded into that for nothing: making one takes a
+//! whole build. The first build of a server has nothing to go by, so a server that is built once never gets
+//! one.
+//!
+//! A recipe's warmup lines are for the late plugins as much as for the server, so a base goes without them, and
+//! the build that makes a snapshot of it sends them. What such a line says may matter from the first tick on
+//! (`gamerule doMobSpawning false`). So a base for a recipe with some is taken as soon as it is ready
+//! ([`base_recipe`]), and serves no recipe without.
 
 use crate::digest::{Digest, Sha256Hex};
 use crate::jar::uses::Uses;
@@ -37,10 +45,16 @@ use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::Layering;
 use propel_proto::plugins::{self, LoadedPlugin, MAX_BYTES, MAX_FILES};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// For how many builds a plugin that changed is left out of a base.
 pub const KEEPS_CHANGING: u64 = 5;
+/// How many plugins that don't change any more have to be loaded late before another base is worth it.
+const TOO_MANY: usize = 3;
+/// Of how many sets of plugins a store remembers how they ran: those of a server's recipes, and of some that
+/// somebody tries out.
+const RUNS_KEPT: usize = 8;
 /// How long what didn't work isn't tried again: it may have been an outage's doing. Each time that it doesn't
 /// work again it is twice as long, up to [`LONGEST`].
 const FIRST_FOR: SignedDuration = SignedDuration::from_hours(1);
@@ -57,26 +71,52 @@ pub const RECORD_KEPT: std::time::Duration = std::time::Duration::from_secs(30 *
 /// Files outside `plugins/` that a server reads once, when all its plugins run.
 const READ_AFTER_PLUGINS: [&str; 2] = ["permissions.yml", "help.yml"];
 
-/// The key in a manifest's `extra` that marks a base; its value names the plugins it is without.
-pub const BASE_WITHOUT: &str = "base_without";
-/// The key there of the plugins that a base has. Another one with the same plugins, and without the same, takes
-/// its place.
-pub const BASE_WITH: &str = "base_with";
+/// The key in a manifest's `extra` that makes it a base's ([`BaseOf`]).
+const BASE: &str = "base";
 /// The key there of how a build made the snapshot ([`Layering`]).
 pub const LAYERING: &str = "layering";
 
-/// Whether `m` is a base: Propel's own, made for the next builds and removed when they don't need it.
+/// What a base is one of: Propel's own snapshot, made for the next builds and removed when they don't need it.
+/// Another one with the same `server`, `with`, `without` and `at_ready` takes its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseOf {
+    /// Whose it is ([`server_key`]).
+    pub server: Digest,
+    /// The names of the plugins that it has, all of which run in it.
+    pub with: Vec<String>,
+    /// Those of the plugins that a build is to load into it.
+    pub without: Vec<String>,
+    /// It was taken as soon as it was ready ([`is_taken_at_ready`]).
+    pub at_ready: bool,
+    /// Where its log stood when it was ready.
+    pub log_ready: u64,
+}
+
+impl BaseOf {
+    /// `m`'s, if it is a base.
+    pub fn read(m: &Manifest) -> Option<BaseOf> {
+        serde_json::from_value(m.extra.get(BASE)?.clone()).ok()
+    }
+
+    /// What is to be in the `extra` of a base's manifest.
+    pub fn mark(&self) -> Map<String, Value> {
+        Map::from_iter([(BASE.to_owned(), json!(self))])
+    }
+
+    /// Makes `m` what somebody asked for themselves, which was made of a base.
+    pub fn unmark(m: &mut Manifest) {
+        m.extra.remove(BASE);
+    }
+
+    /// The same for all bases of which a store needs one.
+    fn kind(&self) -> Digest {
+        digest(&(&self.server, &self.with, &self.without, self.at_ready))
+    }
+}
+
+/// Whether `m` is a base ([`BaseOf`]).
 pub fn is_base(m: &Manifest) -> bool {
-    m.extra.contains_key(BASE_WITHOUT)
-}
-
-/// The plugins that `m` is without, if it is a base.
-pub fn base_without(m: &Manifest) -> Option<Vec<String>> {
-    names_in(m, BASE_WITHOUT)
-}
-
-fn names_in(m: &Manifest, mark: &str) -> Option<Vec<String>> {
-    serde_json::from_value(m.extra.get(mark)?.clone()).ok()
+    m.extra.contains_key(BASE)
 }
 
 /// How a build made `m`, if that says so.
@@ -101,6 +141,8 @@ pub enum Reason {
     NeedsBake,
     LoadFailed,
     Refused,
+    WarmupFailed,
+    PluginOff,
     FailedBefore,
     BaseFailed,
     SnapshotFailed,
@@ -117,7 +159,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 21] = [
+    pub const ALL: [Reason; 23] = [
         Reason::FirstBuild,
         Reason::NoBase,
         Reason::BaseNotMade,
@@ -126,6 +168,8 @@ impl Reason {
         Reason::NeedsBake,
         Reason::LoadFailed,
         Reason::Refused,
+        Reason::WarmupFailed,
+        Reason::PluginOff,
         Reason::FailedBefore,
         Reason::BaseFailed,
         Reason::SnapshotFailed,
@@ -151,6 +195,8 @@ impl Reason {
             Reason::NeedsBake => "needs_bake",
             Reason::LoadFailed => "load_failed",
             Reason::Refused => "refused",
+            Reason::WarmupFailed => "warmup_failed",
+            Reason::PluginOff => "plugin_off",
             Reason::FailedBefore => "failed_before",
             Reason::BaseFailed => "base_failed",
             Reason::SnapshotFailed => "snapshot_failed",
@@ -202,6 +248,11 @@ impl Whole {
         }
     }
 
+    /// Somebody wants it so.
+    pub fn disabled() -> Whole {
+        Whole::new(Reason::Disabled, "snapshot.layers is false")
+    }
+
     pub fn layering(&self) -> Layering {
         Layering {
             reason: Some(self.reason.as_str().into()),
@@ -244,10 +295,15 @@ impl Plugin {
         } else if self.needs.iter().any(|n| other.is_called(n)) {
             Some("it was off in a server without")
         } else {
-            self.uses.asks_for(&other.info).then_some("its code asks for")
+            self.asks_for(other).then_some("its code asks for")
         }
     }
 
+    fn asks_for(&self, other: &Plugin) -> bool {
+        self.uses.asks_for(&other.info, &other.uses)
+    }
+
+    /// Its version.
     fn digest(&self) -> Digest {
         digest(&self.files)
     }
@@ -269,8 +325,8 @@ pub struct Plugins {
 pub trait Jars {
     /// What the jar with this content says of itself.
     fn info(&self, jar: &Sha256Hex) -> Result<PluginInfo, String>;
-    /// Which plugins its code asks for: none, where that can't be read.
-    fn uses(&self, jar: &Sha256Hex) -> Uses;
+    /// Which plugins its code asks for, as far as the jar shows it; or why it can't be read now.
+    fn uses(&self, jar: &Sha256Hex) -> Result<Uses, String>;
     fn bytes(&self, file: &Sha256Hex) -> u64;
     /// Whether the jar is somebody else's: the recipe has it from the net, not from its own directory.
     fn is_from_afar(&self, jar: &Sha256Hex) -> bool;
@@ -295,16 +351,15 @@ impl Plugins {
                 rest.insert(a.dest.clone(), a.sha256);
                 continue;
             }
-            let info = jars
-                .info(&a.sha256)
-                .map_err(|e| Whole::new(Reason::UnclearPlugin, format!("{name}: {e}")))?;
+            let unclear = |e| Whole::new(Reason::UnclearPlugin, format!("{name}: {e}"));
+            let info = jars.info(&a.sha256).map_err(unclear)?;
             let key = plugin_key(&info.name);
             let plugin = Plugin {
                 info,
                 files: BTreeMap::from([(a.dest.clone(), a.sha256)]),
                 bytes: 0,
                 stays: None,
-                uses: jars.uses(&a.sha256),
+                uses: jars.uses(&a.sha256).map_err(unclear)?,
                 needs: BTreeSet::new(),
             };
             if list.insert(key, plugin).is_some() {
@@ -393,24 +448,74 @@ impl Plugins {
         self.list.keys().filter(is_off).cloned().collect()
     }
 
-    /// Of the plugins called `late`, those whose code asks for one that isn't, though neither says so, and
-    /// what that means, in a sentence each. They find it running, always.
+    /// Whom a starting server enables before the plugin called `key`, whatever their files are called: because
+    /// one says so, or one of those in between; or as they come before the worlds, and that one after.
+    fn enabled_before(&self, key: &str) -> BTreeSet<&str> {
+        let mut before = BTreeSet::new();
+        let mut open = vec![&self.list[key]];
+        while let Some(p) = open.pop() {
+            let direct = self.list.iter().filter(|(_, other)| other.goes_before(p));
+            for (k, other) in direct {
+                if before.insert(k.as_str()) {
+                    open.push(other);
+                }
+            }
+        }
+        if !self.list[key].info.is_early {
+            let early = self.list.iter().filter(|(_, p)| p.info.is_early);
+            before.extend(early.map(|(k, _)| k.as_str()));
+        }
+        before
+    }
+
+    /// Of the plugins called `late`, those whose code asks for one that isn't, though nothing says that this one
+    /// comes first at a start; and what that means, in a sentence each. They find it running, always.
     pub fn undeclared(&self, late: &BTreeSet<String>) -> Vec<String> {
-        let earlier = || {
-            self.list
-                .iter()
-                .filter(|(k, _)| !late.contains(*k))
-                .map(|(_, p)| p)
-        };
-        let asks = |p: &Plugin, e: &Plugin| p.uses.asks_for(&e.info) && !e.goes_before(p);
-        late.iter()
-            .map(|k| &self.list[k])
-            .flat_map(|p| earlier().filter(move |e| asks(p, e)).map(move |e| (p, e)))
-            .map(|(p, e)| {
+        let mut all = Vec::new();
+        for k in late {
+            let (p, before) = (&self.list[k], self.enabled_before(k));
+            let earlier = self.list.iter().filter(|(e, _)| !late.contains(*e));
+            for (_, e) in earlier.filter(|(k, e)| !before.contains(k.as_str()) && p.asks_for(e)) {
                 let (p, e) = (&p.info.name, &e.info.name);
-                format!("{p} uses {e}, which its plugin.yml doesn't name: at a start {p} may come first")
-            })
-            .collect()
+                all.push(format!(
+                    "{p} uses {e}, which its plugin.yml doesn't name: at a start {p} may come first"
+                ));
+            }
+        }
+        all
+    }
+
+    /// The keys of those that may have logged `entry`, a message with the lines of its stack trace: whose
+    /// logger it is, else whom the message names, else whose code the trace goes through first. None: that
+    /// can't be told.
+    pub fn logged_by(&self, entry: &[String]) -> BTreeSet<&str> {
+        let who = |is_one: &dyn Fn(&Plugin) -> bool| -> BTreeSet<&str> {
+            let some = self.list.iter().filter(|(_, p)| is_one(p));
+            some.map(|(k, _)| k.as_str()).collect()
+        };
+        let message = entry.first().map_or("", |l| l.as_str());
+        // `[12:00:00 WARN]: [Shop] it says`
+        let logger = message
+            .split_once("]: [")
+            .and_then(|(_, rest)| rest.split_once(']'));
+        let is_its = |p: &Plugin| {
+            let name = p.info.prefix.as_deref().unwrap_or(&p.info.name);
+            logger.is_some_and(|(l, _)| l == name || p.uses.has_class(l))
+        };
+        let is_word = |c: char| c.is_alphanumeric() || "_.-".contains(c);
+        let is_named = |p: &Plugin| message.split(|c| !is_word(c)).any(|w| w == p.info.name);
+        // `at Shop-1.0.jar//com.shop.Shop.onEnable(Shop.java:12)`
+        let through = |line: &String| {
+            let (jar, _) = line.trim_start().strip_prefix("at ")?.split_once("//")?;
+            let jar = format!("{}{jar}", plugins::DIR);
+            let its = who(&|p| p.files.contains_key(&jar));
+            (!its.is_empty()).then_some(its)
+        };
+        [who(&is_its), who(&is_named)]
+            .into_iter()
+            .find(|some| !some.is_empty())
+            .or_else(|| entry.iter().find_map(through))
+            .unwrap_or_default()
     }
 
     /// The same for all recipes with these plugins, in whichever versions, and for no other.
@@ -488,6 +593,11 @@ fn stays(p: &Plugin, r: &ResolvedRecipe, jars: &dyn Jars) -> Option<Whole> {
     })
 }
 
+/// That a server takes no plugins once it runs, for what it says itself.
+pub fn takes_none(why: &str) -> String {
+    format!("this server takes no plugins once it runs: {why}")
+}
+
 /// Why no build of `r` is layered, whatever its plugins.
 pub fn refusal(r: &ResolvedRecipe) -> Option<Whole> {
     let kind = &r.server.kind;
@@ -522,18 +632,30 @@ pub fn refusal(r: &ResolvedRecipe) -> Option<Whole> {
     })
 }
 
+/// Whether a base for `r` is taken as soon as it is ready: a player's visit, the ticks after it and the settle
+/// are for a server that has had the warmup lines.
+pub fn is_taken_at_ready(r: &ResolvedRecipe) -> bool {
+    !r.snapshot.warmup.is_empty()
+}
+
 /// The recipe of a base for `r` without the plugins that `late` are the files of. Its warmup lines may
-/// be a late plugin's commands: whoever gives it its plugins sends them then.
+/// be a late plugin's commands: whoever gives it its plugins sends them then, and does all that comes after.
 pub fn base_recipe(r: &ResolvedRecipe, late: &BTreeMap<String, Sha256Hex>) -> ResolvedRecipe {
     let mut base = r.clone();
     base.artifacts.retain(|a| !late.contains_key(&a.dest));
-    base.snapshot.warmup.clear();
+    if is_taken_at_ready(r) {
+        base.snapshot.warmup.clear();
+        base.snapshot.warmup_join = false;
+        base.snapshot.settle_ms = 0;
+    }
     base
 }
 
 /// What bases and records go by: `r` but for its plugins and its warmup lines.
 pub fn server_key(r: &ResolvedRecipe) -> Digest {
-    base_recipe(&r.without_plugins(), &BTreeMap::new()).recipe_hash()
+    let mut server = r.without_plugins();
+    server.snapshot.warmup.clear();
+    server.recipe_hash()
 }
 
 /// A base in the store.
@@ -549,8 +671,7 @@ pub struct Base {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Kept {
     id: String,
-    /// The digest of whose it is ([`server_key`]) and of the names of the plugins that it is with and without,
-    /// if a build can use it at all.
+    /// [`BaseOf::kind`], if a build can use it at all.
     of: Option<Digest>,
     made: Timestamp,
     used: Timestamp,
@@ -566,10 +687,7 @@ pub fn surplus(
     now: Timestamp,
     short: bool,
 ) -> Vec<(String, &'static str)> {
-    let of = |m: &Manifest| {
-        let r = crate::build::recorded_recipe(store, &m.fingerprint.recipe_hash).ok()?;
-        usable(m).then(|| digest(&(server_key(&r), names_in(m, BASE_WITH), names_in(m, BASE_WITHOUT))))
-    };
+    let of = |m: &Manifest| BaseOf::read(m).filter(|_| usable(m)).map(|b| b.kind());
     let kept = |m: &Manifest| Kept {
         id: m.id.clone(),
         of: of(m),
@@ -618,12 +736,18 @@ pub struct Record {
     /// Its plugins, by their keys, and the files in `plugins/` that are nobody's, by where they go: each as
     /// the last build had it that had it at all.
     seen: BTreeMap<String, Seen>,
+    /// How its plugins ran, the last of each [`Plugins::line_up`], the newest last: [`RUNS_KEPT`] at most.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<Run>,
     /// What didn't work, by what it is about: a plugin loaded late ([`late`]) or in a base without another
-    /// ([`in_a_base`]), or a base, by its id or its recipe's hash.
+    /// ([`in_a_base`]), a base, by its id or its recipe's hash, or the server itself ([`SERVER`]).
     trouble: BTreeMap<String, Trouble>,
     /// The runtime that it didn't work with: another one may do better.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assets: Option<Digest>,
+    /// What the build that asks looks for in the log ([`Record::look_for`]).
+    #[serde(skip)]
+    looks_for: Option<Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,10 +759,18 @@ struct Seen {
     /// The last build that had it, and when that was.
     build: u64,
     at: Timestamp,
-    /// Whether this version ran in the last server that a build made of each [`Plugins::line_up`]: beside
-    /// other plugins it may do otherwise.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    ran: BTreeMap<Digest, bool>,
+}
+
+/// How the plugins ran in a build's server, just before its snapshot. Only a whole build has some that are off
+/// in one: that is what a start gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Run {
+    /// [`Plugins::line_up`]: beside other plugins one may do otherwise.
+    line_up: Digest,
+    /// The version of each.
+    plugins: BTreeMap<String, Digest>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    off: BTreeSet<String>,
 }
 
 /// Something that didn't work, and isn't tried again for a while.
@@ -667,7 +799,16 @@ pub enum Fault {
     Unfit,
 }
 
-/// What [`Record::trouble`] has of the plugin called `key`, as it was loaded late. No key has a space.
+/// What [`Record::trouble`] has of a server that takes no plugins once it runs.
+const SERVER: &str = "server";
+
+/// What it has of `about` for the builds alone that look for the same in the log: to others the line that was
+/// found there is as good as any.
+fn in_the_log(about: &str, looks_for: &Digest) -> String {
+    format!("{about} log {looks_for}")
+}
+
+/// What it has of the plugin called `key`, as it was loaded late. No key has a space.
 fn late(key: &str) -> String {
     format!("late {key}")
 }
@@ -678,29 +819,36 @@ fn in_a_base(key: &str) -> String {
 }
 
 impl Record {
+    /// Whoever asks looks for certain lines in the log (`--fail-on-log`), by the digest `patterns`.
+    pub fn look_for(&mut self, patterns: Option<Digest>) {
+        self.looks_for = patterns;
+    }
+
     /// A build of the server with these plugins has succeeded. `off`: those that didn't run in it, if anybody
     /// has looked.
     pub fn built(&mut self, now: &Plugins, off: Option<&BTreeSet<String>>, t: Timestamp) {
-        let (changed, line_up) = (self.changed(now), now.line_up());
+        let changed = self.changed(now);
         self.builds += 1;
         for (what, digest) in now.digests() {
-            let before = self.seen.get(what);
-            let same = before.filter(|s| s.digest == digest);
-            let mut ran = same.map(|s| s.ran.clone()).unwrap_or_default();
-            if let Some(off) = off.filter(|_| now.list.contains_key(what)) {
-                ran.insert(line_up, !off.contains(what));
-            }
+            let before = self.seen.get(what).and_then(|s| s.changed);
             let seen = Seen {
                 digest,
-                changed: changed
-                    .contains(what)
-                    .then_some(self.builds)
-                    .or(before.and_then(|s| s.changed)),
+                changed: changed.contains(what).then_some(self.builds).or(before),
                 build: self.builds,
                 at: t,
-                ran,
             };
             self.seen.insert(what.to_owned(), seen);
+        }
+        if let Some(off) = off {
+            let run = Run {
+                line_up: now.line_up(),
+                plugins: now.list.iter().map(|(k, p)| (k.clone(), p.digest())).collect(),
+                off: off.clone(),
+            };
+            self.runs.retain(|r| r.line_up != run.line_up);
+            self.runs.push(run);
+            let too_many = self.runs.len().saturating_sub(RUNS_KEPT);
+            self.runs.drain(..too_many);
         }
         let (builds, long) = GONE_FOR;
         self.seen
@@ -729,13 +877,24 @@ impl Record {
     /// plugins (`line_up`), if any did.
     pub fn ran(&self, line_up: &Digest, some: &Plugins, key: &str) -> Option<bool> {
         let version = some.list[key].digest();
-        let seen = self.seen.get(key).filter(|s| s.digest == version)?;
-        seen.ran.get(line_up).copied()
+        let run = self.runs.iter().find(|r| r.line_up == *line_up)?;
+        (run.plugins.get(key) == Some(&version)).then(|| !run.off.contains(key))
+    }
+
+    /// Whether the plugin called `key`, as it is in `now`, was off after the last start: that of these plugins,
+    /// or of others if there was none of these yet.
+    fn is_off(&self, now: &Plugins, key: &str) -> bool {
+        let of_others = || {
+            let line_ups = self.runs.iter().rev().map(|r| &r.line_up);
+            line_ups.into_iter().find_map(|l| self.ran(l, now, key))
+        };
+        self.ran(&now.line_up(), now, key).or_else(of_others) == Some(false)
     }
 
     /// The plugins `loaded` of the server `now` didn't do in a base, because of `whose`, if anybody knows.
     /// Else of those that changed since the last build, as the others have done before, or of all if that is
     /// none of them. A start of the server showed which are `off` anyway: that isn't for having come late.
+    /// `is_in_the_log`: all that is wrong is a line that this build looks for.
     #[allow(clippy::too_many_arguments)]
     pub fn failed(
         &mut self,
@@ -744,6 +903,7 @@ impl Record {
         whose: Option<&str>,
         why: &str,
         fault: Fault,
+        is_in_the_log: bool,
         off: Option<&BTreeSet<String>>,
         t: Timestamp,
     ) {
@@ -755,9 +915,10 @@ impl Record {
         }
         blamed.retain(|k| off.is_none_or(|off| !off.contains(k)));
         for k in blamed {
-            let is_first = !self.trouble.contains_key(&late(&k));
+            let about = self.about(&late(&k), is_in_the_log);
+            let is_first = !self.trouble.contains_key(&about);
             let version = (fault == Fault::Failed && is_first).then(|| now.list[&k].digest());
-            self.is_trouble(late(&k), version, why, BTreeSet::new(), t);
+            self.is_trouble(about, version, why, BTreeSet::new(), t);
         }
     }
 
@@ -783,9 +944,20 @@ impl Record {
         }
     }
 
-    /// The base called `id` didn't do, or no other of the recipe `id` would.
-    pub fn broken(&mut self, id: &str, why: &str, t: Timestamp) {
-        self.is_trouble(id.to_owned(), None, why, BTreeSet::new(), t);
+    /// The base called `id` didn't do, or no other of the recipe `id` would. `is_in_the_log` as for
+    /// [`Record::failed`].
+    pub fn broken(&mut self, id: &str, why: &str, is_in_the_log: bool, t: Timestamp) {
+        self.is_trouble(self.about(id, is_in_the_log), None, why, BTreeSet::new(), t);
+    }
+
+    /// The server takes no plugins once it runs, whichever they are.
+    pub fn takes_none(&mut self, why: &str, t: Timestamp) {
+        self.is_trouble(SERVER.to_owned(), None, why, BTreeSet::new(), t);
+    }
+
+    fn about(&self, what: &str, is_in_the_log: bool) -> String {
+        let looks_for = self.looks_for.as_ref().filter(|_| is_in_the_log);
+        looks_for.map_or(what.to_owned(), |p| in_the_log(what, p))
     }
 
     fn is_trouble(
@@ -797,7 +969,8 @@ impl Record {
         t: Timestamp,
     ) {
         // For as long as the next time would still be one more in a row.
-        self.trouble.retain(|_, u| later(u.until, LONGEST) > t);
+        self.trouble
+            .retain(|_, u| later(u.until, LONGEST) > t && !u.is_ahead(t));
         let times = self.trouble.get(&about).map_or(1, |u| u.times + 1);
         let lasts = FIRST_FOR.saturating_mul(1 << (times - 1).min(10)).min(LONGEST);
         let trouble = Trouble {
@@ -813,7 +986,9 @@ impl Record {
     /// The plugins called `loaded` did what they should in a base.
     pub fn loaded(&mut self, loaded: &BTreeSet<String>) {
         for k in loaded {
-            self.trouble.remove(&late(k));
+            for is_in_the_log in [true, false] {
+                self.trouble.remove(&self.about(&late(k), is_in_the_log));
+            }
         }
     }
 
@@ -831,38 +1006,47 @@ impl Record {
         }
     }
 
-    /// All may be tried again: somebody wants to see it.
+    /// All may be tried again: somebody wants to see it. Which plugins were off stays: it only ever leads to a
+    /// start, which looks again.
     pub fn forget_trouble(&mut self) {
         self.trouble.clear();
     }
 
     /// `now` with what is known of these plugins from before.
     fn told(&self, now: &Plugins, t: Timestamp) -> Plugins {
-        let (mut told, line_up) = (now.clone(), now.line_up());
+        let mut told = now.clone();
         for (k, p) in &mut told.list {
             let version = p.digest();
             if let Some(u) = self.trouble_with(&in_a_base(k), &version, t) {
                 p.needs.clone_from(&u.without);
             }
-            let name = &p.info.name;
-            let why = if let Some(u) = self.trouble_with(&late(k), &version, t) {
-                format!(
-                    "{name} isn't loaded into a running server for now. The last time: {}",
-                    u.why
-                )
-            } else if self.ran(&line_up, now, k) == Some(false) {
-                format!("{name} was off in the last build's server, and so isn't loaded into a running one")
-            } else {
-                continue;
-            };
-            p.stays.get_or_insert(Whole::new(Reason::FailedBefore, why));
+            if let Some(u) = self.trouble_with(&late(k), &version, t) {
+                let (name, why) = (&p.info.name, &u.why);
+                let why = format!("{name} isn't loaded into a running server for now. The last time: {why}");
+                p.stays.get_or_insert(Whole::new(Reason::FailedBefore, why));
+            }
         }
         told
     }
 
+    /// Why no build of `now` is layered for now, whatever bases there are.
+    pub fn refusal(&self, now: &Plugins, t: Timestamp) -> Option<Whole> {
+        if let Some(u) = self.trouble_now(SERVER, t).next() {
+            return Some(Whole::new(Reason::ServerType, takes_none(&u.why)));
+        }
+        let off: BTreeSet<_> = now.list.keys().filter(|k| self.is_off(now, k)).cloned().collect();
+        (!off.is_empty()).then(|| {
+            let detail = format!(
+                "{} was off after the last start, and only another one shows whether it still is",
+                now.names(&off).join(", ")
+            );
+            Whole::new(Reason::PluginOff, detail)
+        })
+    }
+
     /// Why `id` is [`Record::broken`], if it is.
     pub fn is_broken(&self, id: &str, t: Timestamp) -> Option<&str> {
-        self.trouble.get(id).filter(|u| u.until > t).map(|u| &*u.why)
+        self.trouble_now(id, t).next().map(|u| &*u.why)
     }
 
     /// Whether `b` can be restored, as far as is known.
@@ -871,8 +1055,24 @@ impl Record {
     }
 
     fn trouble_with(&self, about: &str, version: &Digest, t: Timestamp) -> Option<&Trouble> {
-        let u = self.trouble.get(about).filter(|u| u.until > t)?;
-        u.version.is_none_or(|v| v == *version).then_some(u)
+        let is_its = |u: &&Trouble| u.version.is_none_or(|v| v == *version);
+        self.trouble_now(about, t).find(is_its)
+    }
+
+    /// What didn't work of `about` and isn't tried again yet, for the build that asks.
+    fn trouble_now(&self, about: &str, t: Timestamp) -> impl Iterator<Item = &Trouble> {
+        let entries = [false, true].map(|is_in_the_log| self.trouble.get(&self.about(about, is_in_the_log)));
+        entries
+            .into_iter()
+            .flatten()
+            .filter(move |u| u.until > t && !u.is_ahead(t))
+    }
+}
+
+impl Trouble {
+    /// Whether it is of a time to come: the clock was ahead, and nobody waits for that.
+    fn is_ahead(&self, t: Timestamp) -> bool {
+        self.until > later(t, LONGEST)
     }
 }
 
@@ -937,6 +1137,12 @@ pub fn choose(now: &Plugins, record: &Record, bases: &[Base], t: Timestamp) -> C
             .filter(|(_, late)| now.fit_one_request(late))
             .min_by_key(|(_, late)| late.len())
     };
+    if let Some(why) = record.refusal(now, t) {
+        return Choice {
+            how: Err(why),
+            wanted: None,
+        };
+    }
     let untold = now;
     let now = &record.told(now, t);
     let best = best_for(now);
@@ -951,7 +1157,8 @@ pub fn choose(now: &Plugins, record: &Record, bases: &[Base], t: Timestamp) -> C
     let late = now.with_dependents(may_be_late);
     // What stays has to be in the base, so there is no point in one while that is changing.
     let is_settled = !rest_changed && changed.iter().all(|k| late.contains(k));
-    let is_better = best.as_ref().is_none_or(|(_, l)| !l.is_subset(&late));
+    let for_nothing = best.as_ref().map(|(_, l)| l.difference(&late).count());
+    let is_better = for_nothing.is_none_or(|n| n >= TOO_MANY);
     let fits = now.fit_one_request(&late);
     let wanted = (is_settled && is_better && fits && !late.is_empty()).then(|| late.clone());
 
@@ -1008,4 +1215,4 @@ fn no_base(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

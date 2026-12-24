@@ -840,25 +840,27 @@ pub fn require_native(m: &MacFacts, vms: bool) -> crate::Result<()> {
 /// What a server or two take of the disk.
 const SERVERS_DISK: u64 = 4 << 30;
 
-/// What Propel's own VMs need of a Mac ([`native_requirements`]), and what they have here: where
-/// `mke2fs` is, the disk of the daemon's home, its runtime assets. The CLI adds the daemon's own row.
+/// What Propel's own VMs need of a Mac ([`native_requirements`]), and what they have here: the
+/// e2fsprogs, the disk of the daemon's home, its runtime assets. The CLI adds the daemon's own row.
 pub fn macos_native_report(
     m: &MacFacts,
     vms: bool,
-    mke2fs: Option<&std::path::Path>,
+    e2fsprogs: Option<&crate::tool::Source>,
     disk: Option<crate::snapshots::hot::FsSpace>,
     assets: AssetsStatus,
 ) -> DoctorReport {
     let mut checks = Vec::from(native_requirements(m, vms));
-    checks.push(match mke2fs {
-        Some(p) => check("e2fsprogs", "e2fsprogs", Status::Pass, "installed").detail(p.display().to_string()),
+    checks.push(match e2fsprogs {
+        Some(s) => {
+            check("e2fsprogs", "e2fsprogs", Status::Pass, s.to_string()).detail(s.dir().display().to_string())
+        }
         None => check(
             "e2fsprogs",
             "e2fsprogs",
             Status::Fail,
-            "not installed: servers' disks are made with it",
+            "none: servers' disks are made with them",
         )
-        .fix(crate::tool::E2FSPROGS_FIX),
+        .fix(NATIVE_SETUP),
     });
     if let Some(s) = disk {
         // With less, a server's saved memory is dropped to make room before long.

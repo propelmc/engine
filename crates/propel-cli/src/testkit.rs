@@ -988,8 +988,7 @@ impl AssetProvider for FakeProvider {
     ) -> Result<(RuntimeAssets, DownloadStats)> {
         self.0.fetch_add(1, Ordering::SeqCst);
         p.step("Downloading the fakes");
-        let put = |rel: &str, body: &[u8]| {
-            let path = store.runtime.join(rel);
+        let put = |path: std::path::PathBuf, body: &[u8]| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();
             InstalledFile::record(&path)
@@ -1000,18 +999,29 @@ impl AssetProvider for FakeProvider {
                 assets_hash: hash,
                 // A gVisor plan: runsc instead of Firecracker and its kernel.
                 firecracker: match plan.backend {
-                    propel_proto::api::BackendId::Firecracker => Some(put("firecracker/fc", b"fc")?),
+                    propel_proto::api::BackendId::Firecracker => Some(put(
+                        store.firecracker(&plan.firecracker_version, plan.arch),
+                        b"fc",
+                    )?),
                     _ => None,
                 },
                 kernel: match plan.gvisor {
-                    None => Some(put("kernel/vmlinux", b"kernel")?),
+                    None => Some(put(store.kernel(&plan.kernel_version, plan.arch), b"kernel")?),
                     Some(_) => None,
                 },
                 runsc: match plan.gvisor {
-                    Some(_) => Some(put("gvisor/runsc", b"runsc")?),
+                    Some(_) => Some(put(store.runsc("1", plan.arch), b"runsc")?),
                     None => None,
                 },
-                rootfs: put("rootfs/root.ext4", b"rootfs")?,
+                e2fsprogs: plan.e2fsprogs.as_ref().map(|pin| {
+                    propel_core::assets::installed::InstalledE2fsprogs {
+                        version: pin.version.clone(),
+                        sha256: pin.sha256,
+                        programs: Vec::new(),
+                        missing: None,
+                    }
+                }),
+                rootfs: put(store.rootfs(&hash), b"rootfs")?,
             },
             DownloadStats {
                 downloads: 4,

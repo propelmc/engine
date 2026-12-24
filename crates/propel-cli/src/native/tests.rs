@@ -56,6 +56,7 @@ fn install_as(ctx: &Ctx, version: &str) -> InstalledAssets {
         firecracker: None,
         kernel: Some(file("kernel")),
         runsc: None,
+        e2fsprogs: None,
         rootfs: file("rootfs"),
     };
     std::fs::create_dir_all(AssetStore::new(&ctx.propel_home).runtime).unwrap();

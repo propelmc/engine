@@ -229,7 +229,7 @@ pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
     let mut r = propel_core::doctor::macos_native_report(
         m,
         propel_core::macos::hypervisor(),
-        propel_core::tool::e2fsprogs("mke2fs").ok().as_deref(),
+        propel_core::tool::Source::find().as_ref(),
         home.and_then(propel_core::snapshots::hot::fs_space),
         crate::host::assets_status(ctx, Arch::Aarch64, BackendId::Hvf),
     );

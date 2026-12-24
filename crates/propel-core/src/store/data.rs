@@ -101,6 +101,7 @@ const RUNTIME: Kept = Kept {
     dirs: &[
         (".build", |_| true),
         ("dl", |n| is_hex(n, 64)),
+        ("e2fsprogs", crate::assets::is_e2fsprogs),
         ("firecracker", |n| n.starts_with('v')),
         ("gvisor", |_| true),
         ("kernel", |n| n.starts_with("vmlinux-")),
@@ -370,12 +371,21 @@ mod tests {
             a.rootfs(&key),
             a.runtime.join("rootfs/.tmp-1-2.ext4"),
             a.build_dir().join("x/y"),
+            a.e2fsprogs("1.47.4-1").join("mke2fs"),
             a.runtime.join(".lock"),
             crate::fsx::temp_sibling(&a.installed_lock_for(propel_proto::api::BackendId::Hvf)),
             a.installed_lock_for(propel_proto::api::BackendId::Hvf),
         ];
         put(&run);
         put(&runtime);
+        // (Windows makes no links, and installs none of these.)
+        #[cfg(unix)]
+        for link in [
+            a.current_e2fsprogs(),
+            crate::fsx::temp_sibling(&a.current_e2fsprogs()),
+        ] {
+            crate::fsx::symlink("1.47.4-1", &link).unwrap();
+        }
         assert_eq!(s.remove_run().unwrap().len(), 7);
         assert_eq!(std::fs::read_dir(&s.run).unwrap().count(), 0);
         assert!(a.remove().unwrap() && !a.runtime.exists());
@@ -387,6 +397,7 @@ mod tests {
             s.run.join("instances/mine/options.txt"),
             s.run.join("instances/bake-off/options.txt"),
             a.runtime.join("java/release"),
+            a.runtime.join("e2fsprogs/mke2fs.conf"),
         ];
         put(&theirs);
         put(&run);

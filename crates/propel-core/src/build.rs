@@ -100,15 +100,13 @@ impl ImageOps for E2fs {
     }
 
     fn shrink(&self, img: &Path, slack_mib: u64) -> Result<u64> {
-        let resize = crate::tool::e2fsprogs("resize2fs")?;
-        let dump = crate::tool::e2fsprogs("dumpe2fs")?;
         let path = img.display().to_string();
-        crate::tool::run(&resize, &["-M".into(), path.clone()], &[0])?;
-        let out = crate::tool::run(&dump, &["-h".into(), path.clone()], &[0])?;
+        crate::tool::e2fs("resize2fs", &["-M".into(), path.clone()], &[0])?;
+        let out = crate::tool::e2fs("dumpe2fs", &["-h".into(), path.clone()], &[0])?;
         let min = fs_bytes(&String::from_utf8_lossy(&out.stdout))
             .ok_or_else(|| PropelError::Internal(format!("dumpe2fs -h {path}: no block count/size")))?;
         let target = (min + (slack_mib << 20)).div_ceil(1 << 20) << 20;
-        crate::tool::run(&resize, &[path.clone(), format!("{}M", target >> 20)], &[0])?;
+        crate::tool::e2fs("resize2fs", &[path.clone(), format!("{}M", target >> 20)], &[0])?;
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(img)
@@ -120,10 +118,9 @@ impl ImageOps for E2fs {
     }
 
     fn extract(&self, img: &Path, dir: &str, out: &Path) -> Result<()> {
-        let debugfs = crate::tool::e2fsprogs("debugfs")?;
         std::fs::create_dir_all(out).map_err(|e| PropelError::io("create", out, e))?;
-        crate::tool::run(
-            &debugfs,
+        crate::tool::e2fs(
+            "debugfs",
             &[
                 "-R".into(),
                 format!("rdump /{dir} {}", out.display()),

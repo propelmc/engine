@@ -3,12 +3,14 @@
 //! (spec §2.4).
 
 use super::download::{
-    Expected, Http, Transport, VerifyError, download_failed, fetch_verified, is_verified, write_verified,
+    Expected, Fail, Http, Transport, VerifyError, download_failed, fetch_verified, is_verified,
+    write_verified,
 };
-use super::installed::InstalledFile;
+use super::installed::{InstalledAssets, InstalledE2fsprogs, InstalledFile};
 use super::rootfs::{self, TarMapping};
 use super::{
-    AssetPlan, AssetProvider, AssetStore, DownloadStats, Layer, Progress, ProviderKind, RuntimeAssets, oci,
+    AssetPlan, AssetProvider, AssetStore, DownloadStats, E2fsprogsAsset, Layer, Progress, ProviderKind,
+    RuntimeAssets, oci,
 };
 use crate::{PropelError, fsx};
 use propel_proto::api::BackendId;
@@ -25,6 +27,8 @@ pub struct LocalBuildProvider {
     pub preserve_owner: bool,
     /// Packs the staged tree into an image (`mke2fs -d`; tests substitute a recorder).
     pub pack: Pack,
+    /// The e2fsprogs there are without a download (tests: none, or made up).
+    pub e2fsprogs: fn() -> Option<crate::tool::Source>,
 }
 
 /// `(tree, image, assets_hash) → image MiB`.
@@ -36,6 +40,7 @@ impl LocalBuildProvider {
             http: Http::new(transport),
             preserve_owner: crate::is_root(),
             pack: rootfs::mke2fs,
+            e2fsprogs: crate::tool::Source::find,
         }
     }
 }
@@ -153,6 +158,74 @@ impl LocalBuildProvider {
             }
         }
         Ok(inputs.iter().map(|i| store.dl(&i.want.sha256)).collect())
+    }
+
+    /// The e2fsprogs `pin` names, installed and in use. Where they can't be had, the ones there are do
+    /// instead, and the answer says why; without any it is `download_failed`. An archive that isn't the
+    /// pinned one always is.
+    fn ensure_e2fsprogs(
+        &self,
+        store: &AssetStore,
+        plan: &AssetPlan,
+        pin: &E2fsprogsAsset,
+        stats: &mut DownloadStats,
+        p: &dyn Progress,
+    ) -> crate::Result<InstalledE2fsprogs> {
+        let recorded = InstalledAssets::read_for(store, plan.backend).and_then(|i| i.e2fsprogs);
+        if let Some(i) = recorded.filter(|i| i.sha256 == pin.sha256 && !i.programs.is_empty()) {
+            let mut whole = true;
+            for f in &i.programs {
+                whole = whole && is_verified(&f.path, &f.sha256)?;
+            }
+            if whole {
+                return Ok(i);
+            }
+        }
+        let mut done = InstalledE2fsprogs {
+            version: pin.version.clone(),
+            sha256: pin.sha256,
+            programs: Vec::new(),
+            missing: None,
+        };
+        let tgz = store.dl(&pin.sha256);
+        if is_verified(&tgz, &pin.sha256)? {
+            stats.cached += 1;
+        } else {
+            p.step(&format!("Fetching e2fsprogs {}", pin.version));
+            let got = self
+                .http
+                .download(&pin.url, &[], &Expected::sha256(pin.sha256), &tgz);
+            let why = match got {
+                Ok(n) => {
+                    stats.downloads += 1;
+                    stats.bytes += n;
+                    None
+                }
+                Err(Fail::Status(r)) => Some(format!("HTTP {}", r.status)),
+                Err(Fail::Exhausted(why)) => Some(why),
+                Err(Fail::Fatal(e)) => return Err(e),
+            };
+            if let Some(why) = why {
+                let failed = |why: String| download_failed(&pin.url, why);
+                let Some(others) = (self.e2fsprogs)() else {
+                    return Err(failed(format!(
+                        "{why}. Servers' disks are made with these programs, and no other e2fsprogs are installed here: try again later, or run `{}` first",
+                        crate::tool::E2FSPROGS_INSTALL
+                    )));
+                };
+                let why = failed(why).to_string();
+                p.step(&format!("Going on with {others}: {why}"));
+                done.missing = Some(why);
+                return Ok(done);
+            }
+        }
+        p.step(&format!("Installing e2fsprogs {}", pin.version));
+        install_e2fsprogs(&tgz, pin, store)?;
+        for name in crate::tool::E2FSPROGS {
+            done.programs
+                .push(InstalledFile::record(&store.current_e2fsprogs().join(name))?);
+        }
+        Ok(done)
     }
 
     /// Steps 2–5: extracts the layers, the JDK and the fonts, overlays the payload, `mke2fs -d`,
@@ -321,6 +394,42 @@ pub fn install_gvisor(
     result
 }
 
+/// Unpacks the verified archive `tgz` beside other versions and switches to it. What is run meanwhile is
+/// the one or the other.
+fn install_e2fsprogs(tgz: &Path, pin: &E2fsprogsAsset, store: &AssetStore) -> crate::Result<()> {
+    let scratch = Scratch(store.build_dir().join(op_id()));
+    let new = scratch.0.join("e2fsprogs");
+    fs::create_dir_all(&new).map_err(|e| PropelError::io("mkdir", &new, e))?;
+    rootfs::apply_tar(
+        &new,
+        gunzip(tgz)?,
+        &TarMapping {
+            strip: Some(&pin.strip),
+            prefix: None,
+            whiteouts: false,
+            preserve_owner: false,
+        },
+    )?;
+    for name in crate::tool::E2FSPROGS {
+        let f = fs::File::open(new.join(name))
+            .map_err(|_| download_failed(&pin.url, format!("the archive has no {}/{name}", pin.strip)))?;
+        fsx::fsync(&f).map_err(|e| PropelError::io("sync", &new.join(name), e))?;
+    }
+    let dir = store.e2fsprogs(&pin.version);
+    let parent = fsx::parent_dir(&dir);
+    fs::create_dir_all(parent).map_err(|e| PropelError::io("mkdir", parent, e))?;
+    fsx::remove_any(&dir)?;
+    fs::rename(&new, &dir).map_err(|e| PropelError::io("rename", &dir, e))?;
+    let current = store.current_e2fsprogs();
+    let link = fsx::temp_sibling(&current);
+    fsx::symlink(&pin.version, &link)
+        .and_then(|()| fs::rename(&link, &current))
+        .map_err(|e| {
+            let _ = fs::remove_file(&link);
+            PropelError::io("link", &current, e)
+        })
+}
+
 /// Publishes the verified file `src` at `dst` with `mode`: a hard link when both share a
 /// filesystem (the download cache and the runtime do), a copy otherwise.
 fn install_verified(src: &Path, dst: &Path, mode: u32) -> crate::Result<()> {
@@ -355,6 +464,12 @@ impl AssetProvider for LocalBuildProvider {
         fs::create_dir_all(&store.runtime).map_err(|e| PropelError::io("mkdir", &store.runtime, e))?;
         let _lock = install_lock(store)?;
         sweep_leftovers(store);
+        let mut stats = DownloadStats::default();
+        // First: the rootfs is packed with them.
+        let e2fsprogs = match &plan.e2fsprogs {
+            Some(pin) => Some(self.ensure_e2fsprogs(store, plan, pin, &mut stats, p)?),
+            None => None,
+        };
 
         let hash = plan.assets_hash();
         let gvisor = plan.gvisor.as_ref();
@@ -367,7 +482,7 @@ impl AssetProvider for LocalBuildProvider {
             size: None,
             mode: 0o755,
         };
-        // A gVisor plan installs neither Firecracker nor its kernel, one for macOS only the kernel.
+        // A gVisor plan installs neither Firecracker nor its kernel, one for macOS the kernel.
         let has_fc = plan.backend == BackendId::Firecracker;
         let has_kernel = plan.backend != BackendId::Gvisor;
         let need_fc = has_fc && !is_verified(&fc, &fc_bin.sha256)?;
@@ -423,7 +538,6 @@ impl AssetProvider for LocalBuildProvider {
                 },
             }));
         }
-        let mut stats = DownloadStats::default();
         let mut fetched = self.fetch_all(store, plan, &inputs, &mut stats, p)?.into_iter();
 
         if need_fc {
@@ -466,6 +580,7 @@ impl AssetProvider for LocalBuildProvider {
                     (Some((_, g)), Some(r)) => Some(InstalledFile::verified(r, g.binary_sha256)?),
                     _ => None,
                 },
+                e2fsprogs,
                 rootfs: InstalledFile::record(&img)?,
             },
             stats,

@@ -71,7 +71,12 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    run_term(args, ui::Term::detect(), Ctx::from_env, out, err)
+    let ctx = || {
+        let ctx = Ctx::from_env()?;
+        propel_core::tool::look_in(&propel_core::assets::AssetStore::new(&ctx.propel_home));
+        Ok(ctx)
+    };
+    run_term(args, ui::Term::detect(), ctx, out, err)
 }
 
 /// [`run`] against an injected machine (`ctx` is built only once the arguments parse), with
@@ -331,7 +336,7 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
     // What only reads or ends instances never wakes a sleeping macOS VM: none run in it.
     let awake = |p, err: &mut dyn Write| client::connect_awake(ctx, host, p, o, err);
     match &cli.cmd {
-        Cmd::Version => version(o, out),
+        Cmd::Version => version(ctx, o, out),
         Cmd::Connect(a) => connect::run(ctx, a, host, o, out, err),
         Cmd::Uninstall(a) => uninstall::run(ctx, a, host, o, out, err),
         Cmd::Init(a) => init(a, o, out),
@@ -391,10 +396,13 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
     }
 }
 
-fn version(o: Out, out: &mut dyn Write) -> Result<()> {
+fn version(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
+    // Only a Mac set up without a VM makes disks itself.
+    let e2fsprogs = ctx.native.then(propel_core::tool::Source::find).flatten();
     let v = propel_proto::api::VersionInfo {
         linux_aarch64_sha256: bridge::Payload::embedded().sha256.map(str::to_owned),
         linux_x86_64_sha256: bridge::Payload::embedded_x86_64().sha256.map(str::to_owned),
+        e2fsprogs: e2fsprogs.as_ref().map(|s| s.dir().display().to_string()),
         ..propel_core::version_info(env!("PROPEL_BUILD_ID_RESOLVED"))
     };
     if o.json {
@@ -418,6 +426,13 @@ fn version(o: Out, out: &mut dyn Write) -> Result<()> {
         ),
         (None, false) => Ok(()),
     }?;
+    if ctx.native {
+        let which = e2fsprogs.map_or_else(
+            || format!("none (`{}` installs them)", propel_core::doctor::NATIVE_SETUP),
+            |s| s.to_string(),
+        );
+        line(out, format!("  e2fsprogs   {which}"))?;
+    }
     match (&v.linux_x86_64_sha256, cfg!(windows)) {
         (Some(s), _) => line(out, format!("  wsl-vm      {s} (linux-x86_64 daemon)")),
         (None, true) => line(

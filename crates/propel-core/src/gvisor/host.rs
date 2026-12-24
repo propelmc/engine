@@ -166,9 +166,8 @@ pub fn restore_image(dir: &Path, vmstate: &Path, pages_meta: &Path, hot: &Path) 
 
 /// `debugfs rdump` of image `img`'s root into the existing directory `out`.
 fn rdump(img: &Path, out: &Path) -> Result<()> {
-    let debugfs = crate::tool::e2fsprogs("debugfs")?;
-    let o = crate::tool::run(
-        &debugfs,
+    let o = crate::tool::e2fs(
+        "debugfs",
         &[
             "-R".into(),
             format!("rdump / {}", out.display()),

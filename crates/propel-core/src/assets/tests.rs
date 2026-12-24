@@ -85,6 +85,47 @@ fn a_lock_without_fonts_gets_the_embedded_ones() {
     assert_eq!(lock, AssetLock::embedded());
 }
 
+/// What is built, what is downloaded and what the notice says are the same release.
+#[test]
+fn the_e2fsprogs_are_the_ones_third_party_builds() {
+    let pin = include_str!("../../../../third_party/e2fsprogs/pin.env");
+    let of = |key: &str| pin.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+    let version = format!("{}-{}", of("VERSION="), of("REVISION="));
+    let l = AssetLock::embedded().e2fsprogs;
+    let release = format!("e2fsprogs-{version}");
+    assert_eq!((&l.version, &l.strip), (&version, &release));
+    assert_eq!(
+        l.url,
+        format!(
+            "https://github.com/propelmc/engine/releases/download/{release}/{release}-aarch64-apple-darwin.tar.gz"
+        )
+    );
+    let notice = include_str!("../../../../third_party/e2fsprogs/NOTICE");
+    for name in crate::tool::E2FSPROGS.into_iter().chain([release.as_str()]) {
+        assert!(notice.contains(name), "{name}");
+    }
+}
+
+#[test]
+fn only_macos_own_vms_take_e2fsprogs_and_no_hash_covers_them() {
+    let lock = AssetLock::embedded();
+    let plan = |lock: &AssetLock, b| AssetPlan::for_backend(lock, Arch::Aarch64, payload(), b).unwrap();
+    for b in [BackendId::Firecracker, BackendId::Gvisor] {
+        assert_eq!(plan(&lock, b).e2fsprogs, None);
+    }
+    let own = plan(&lock, BackendId::Hvf);
+    assert_eq!(own.e2fsprogs.as_ref(), Some(&lock.e2fsprogs));
+    assert!(!own.hash_inputs().to_string().contains("e2fsprogs"));
+    let mut newer = lock.clone();
+    newer.e2fsprogs.sha256 = Sha256Hex::of(b"newer");
+    assert_eq!(plan(&newer, BackendId::Hvf).assets_hash(), own.assets_hash());
+    // A lock from before there were any.
+    let (before, rest) = EMBEDDED_LOCK.split_once("\n[e2fsprogs]\n").unwrap();
+    let after = &rest[rest.find("\n[").unwrap()..];
+    let old = AssetLock::parse(&format!("{before}{after}"), "old.toml").unwrap();
+    assert_eq!(old, lock);
+}
+
 #[test]
 fn lock_validation_errors_name_the_problem() {
     let base = EMBEDDED_LOCK;
@@ -106,6 +147,10 @@ fn lock_validation_errors_name_the_problem() {
                 "https://github.com/dejavu-fonts",
                 "http://github.com/dejavu-fonts",
             ),
+            "is not an https:// URL",
+        ),
+        (
+            base.replace("https://github.com/propelmc", "http://github.com/propelmc"),
             "is not an https:// URL",
         ),
         (
@@ -369,6 +414,7 @@ fn installed_record_round_trips_and_detects_drift() {
         firecracker: Some(file("fc")),
         kernel: Some(file("k")),
         runsc: None,
+        e2fsprogs: None,
         rootfs: file("r"),
     };
     let rec = InstalledAssets::new(&p, ProviderKind::LocalBuild, &rt);

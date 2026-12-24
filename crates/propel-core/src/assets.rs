@@ -94,6 +94,18 @@ pub struct FontsAsset {
     pub strip: String,
 }
 
+/// The e2fsprogs for macOS' own VMs, on Apple silicon: a tarball of [`crate::tool::E2FSPROGS`] and
+/// their notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2fsprogsAsset {
+    pub version: String,
+    pub url: String,
+    pub sha256: Sha256Hex,
+    /// The tarball's top-level directory.
+    pub strip: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrySource {
@@ -165,6 +177,9 @@ pub struct AssetLock {
     /// install Firecracker.
     #[serde(default)]
     pub gvisor: Option<PerArch<GvisorAsset>>,
+    /// A lock without them (written before Propel had its own) gets the embedded lock's.
+    #[serde(default = "embedded_e2fsprogs")]
+    pub e2fsprogs: E2fsprogsAsset,
     pub jdk: PerArch<JdkAsset>,
     /// A lock without them (written before the image had fonts) gets the embedded lock's.
     #[serde(default = "embedded_fonts")]
@@ -176,6 +191,10 @@ pub const LOCK_SCHEMA: u32 = 1;
 
 fn embedded_fonts() -> FontsAsset {
     AssetLock::embedded().fonts
+}
+
+fn embedded_e2fsprogs() -> E2fsprogsAsset {
+    AssetLock::embedded().e2fsprogs
 }
 
 const GZIP_LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
@@ -228,6 +247,7 @@ impl AssetLock {
                 lock.gvisor.as_ref().map(|g| &g.get(arch).url),
                 Some(&lock.jdk.get(arch).url),
                 Some(&lock.fonts.url),
+                Some(&lock.e2fsprogs.url),
             ];
             if let Some(u) = urls.into_iter().flatten().find(|u| !u.starts_with("https://")) {
                 return Err(invalid(format!("{u:?} is not an https:// URL")));
@@ -292,6 +312,8 @@ pub struct AssetPlan {
     pub kernel: FileAsset,
     /// The gVisor release (`backend: gvisor` only).
     pub gvisor: Option<(String, GvisorAsset)>,
+    /// The programs that make disks (`backend: hvf` only). No input of `assets_hash`.
+    pub e2fsprogs: Option<E2fsprogsAsset>,
     pub jdk_version: String,
     pub jdk: JdkAsset,
     pub fonts: FontsAsset,
@@ -308,6 +330,7 @@ impl AssetPlan {
         AssetPlan {
             backend: BackendId::Firecracker,
             gvisor: None,
+            e2fsprogs: None,
             arch,
             rootfs_build: lock.rootfs_build,
             firecracker_version: lock.firecracker.version.clone(),
@@ -326,7 +349,7 @@ impl AssetPlan {
     }
 
     /// The plan for `backend`; gVisor needs the lock's `[gvisor]` (`env_unsupported` without), and
-    /// macOS' own VMs take the kernel and no Firecracker.
+    /// macOS' own VMs take the kernel and e2fsprogs, and no Firecracker.
     pub fn for_backend(
         lock: &AssetLock,
         arch: Arch,
@@ -341,13 +364,17 @@ impl AssetPlan {
             })?;
             plan.gvisor = Some((g.version.clone(), g.get(arch).clone()));
         }
+        if backend == BackendId::Hvf {
+            plan.e2fsprogs = Some(lock.e2fsprogs.clone());
+        }
         plan.backend = backend;
         Ok(plan)
     }
 
     /// The canonical object `assets_hash` is the JCS digest of. Inputs only: every upstream
     /// sha256, the guest payload digests, the rootfs build version and layout — no URLs, no
-    /// provider. A gVisor plan covers `runsc` instead of Firecracker and the kernel, one for macOS
+    /// provider. Nor e2fsprogs, which decide nothing of what a guest finds: a snapshot outlives a newer
+    /// one, as it does on Linux, where they are the system's. A gVisor plan covers `runsc` instead of Firecracker and the kernel, one for macOS
     /// no Firecracker (each a schema of its own, so the hashes never collide).
     pub fn hash_inputs(&self) -> Value {
         if let Some((version, g)) = &self.gvisor {
@@ -444,6 +471,13 @@ pub(crate) const FIRECRACKER_RECORD: &str = "assets.lock.json";
 pub(crate) const GVISOR_RECORD: &str = "gvisor.lock.json";
 pub(crate) const HVF_RECORD: &str = "hvf.lock.json";
 
+const CURRENT: &str = "current";
+
+/// Whether `name` is one in `runtime/e2fsprogs/`: a version or [`AssetStore::current_e2fsprogs`].
+pub(crate) fn is_e2fsprogs(name: &str) -> bool {
+    name == CURRENT || name.starts_with(|c: char| c.is_ascii_digit())
+}
+
 /// `$PROPEL_HOME/runtime/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetStore {
@@ -510,6 +544,17 @@ impl AssetStore {
         self.runtime.join("gvisor").join("roots")
     }
 
+    /// `e2fsprogs/<version>/`: the programs and their notice.
+    pub fn e2fsprogs(&self, version: &str) -> PathBuf {
+        self.runtime.join("e2fsprogs").join(version)
+    }
+
+    /// `e2fsprogs/current`: a link to the version in use, by which they are run ([`crate::tool`]). It
+    /// is switched at once, under whoever runs them.
+    pub fn current_e2fsprogs(&self) -> PathBuf {
+        self.e2fsprogs(CURRENT)
+    }
+
     pub fn build_dir(&self) -> PathBuf {
         self.runtime.join(".build")
     }
@@ -541,6 +586,9 @@ pub struct RuntimeAssets {
     /// `runsc` (the gVisor backend); its sidecars sit next to it in `gvisor-bin/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runsc: Option<installed::InstalledFile>,
+    /// The programs that make disks (macOS' own VMs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2fsprogs: Option<installed::InstalledE2fsprogs>,
     pub rootfs: installed::InstalledFile,
 }
 

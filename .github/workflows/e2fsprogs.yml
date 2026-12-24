@@ -1,0 +1,110 @@
+# The e2fsprogs programs that `propel-engine setup --backend hvf` brings to a Mac, built from the
+# source that third_party/e2fsprogs/pin.env names, once per version rather than with every engine
+# release. A pull request that changes how they are built leaves the files as an artifact:
+#
+#   e2fsprogs-<version>-<revision>-aarch64-apple-darwin.tar.gz   the programs, their notice and licences
+#   e2fsprogs-<version>.tar.xz                                   the unmodified source
+#   build.sh, pin.env, NOTICE                                    what builds the one from the other
+#   SHA256SUMS                                                   of all of these
+#
+# The archive's sha256 goes into `[e2fsprogs]` of assets/assets.lock.toml. Run by hand with `draft`,
+# this makes a DRAFT release of the same files, tagged e2fsprogs-<version>-<revision>, if the archive is
+# the one pinned there. A maintainer reviews and publishes it. All the files stay together: the
+# programs are under the GPL, version 2, which wants their source and what builds them beside them.
+#
+# The release is a prerelease, which GitHub never makes the latest one: the installers and
+# setup-engine download from `releases/latest`, which has to stay the engine's. Its tag starts no
+# release.yml, whose tags are `v*`.
+name: e2fsprogs
+
+on:
+  pull_request:
+    paths:
+      - "third_party/e2fsprogs/**"
+      - ".github/workflows/e2fsprogs.yml"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Make a draft release of the files
+        type: boolean
+        default: false
+
+concurrency:
+  group: e2fsprogs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Not `macos-latest`: another Xcode makes other bytes.
+    runs-on: macos-15
+    timeout-minutes: 20
+    outputs:
+      release: ${{ steps.build.outputs.release }}
+      pinned: ${{ steps.build.outputs.pinned }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: build
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          archive=$(third_party/e2fsprogs/build.sh "$RUNNER_TEMP/release")
+          sha=$(shasum -a 256 "$archive" | cut -d ' ' -f 1)
+          pinned=false
+          if grep -qxF "sha256 = \"$sha\"" assets/assets.lock.toml; then pinned=true; fi
+          name=$(basename "$archive")
+          { echo "release=${name%-aarch64-apple-darwin.tar.gz}"; echo "pinned=$pinned"; } >> "$GITHUB_OUTPUT"
+          {
+            echo "\`$name\`"
+            echo
+            echo "sha256 \`$sha\` (pinned in assets.lock.toml: $pinned)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.release }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.release }}
+          path: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ needs.build.outputs.release }}
+          PINNED: ${{ needs.build.outputs.pinned }}
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum -c SHA256SUMS
+          if [ "$PINNED" != true ]; then
+            echo "::error::assets.lock.toml pins another archive: setup would refuse this one. Pin the sha256 in SHA256SUMS first (or, if the runner has a newer Xcode since, that of this run)"
+            exit 1
+          fi
+          # A published one's files never change: raise REVISION in pin.env.
+          if gh release view "$RELEASE" > /dev/null 2>&1; then
+            echo "::error::there is a release or a draft $RELEASE already"
+            exit 1
+          fi
+          cat > ../notes.md <<NOTES
+          The e2fsprogs programs that \`propel-engine setup --backend hvf\` downloads on a Mac (macOS on Apple silicon). They are not a part of Propel: e2fsprogs is under the GNU General Public License, version 2, and some of its libraries are under the LGPL, version 2, or BSD- and MIT-style licences. \`NOTICE\` in the archive has the texts.
+
+          Beside the programs are their unmodified source and what builds them (\`build.sh\`, \`pin.env\`, \`NOTICE\`). Whoever offers the programs elsewhere has to offer these there as well.
+          NOTES
+          gh release create "$RELEASE" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "$RELEASE for macOS" --notes-file ../notes.md ./*

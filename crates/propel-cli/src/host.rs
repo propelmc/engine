@@ -416,6 +416,14 @@ impl Assets {
         InstalledAssets::read_for(&self.store, self.plan.backend).is_none_or(|i| i.outdated(&self.plan))
     }
 
+    /// Whether others stand in for Propel's own e2fsprogs, which couldn't be had when they were to be
+    /// installed.
+    fn lacks_e2fsprogs(&self) -> bool {
+        InstalledAssets::read_for(&self.store, self.plan.backend)
+            .and_then(|i| i.e2fsprogs)
+            .is_some_and(|e| e.missing.is_some())
+    }
+
     /// Installs them unless they are there (or `force`); `starts` is called before the first of
     /// `progress`.
     pub fn ensure(
@@ -429,7 +437,7 @@ impl Assets {
         let installed = (!force)
             .then(|| InstalledAssets::read_for(store, plan.backend))
             .flatten()
-            .filter(|i| i.mismatch(plan).is_none());
+            .filter(|i| i.mismatch(plan).is_none() && !i.outdated(plan));
         if let Some(i) = installed {
             return Ok(Ensured {
                 runtime: i.runtime(),
@@ -465,7 +473,8 @@ impl Assets {
             sp.borrow_mut()
                 .set_phase("Installing runtime assets", &self.summary())
         };
-        let done = self.ensure(ctx, a.force, &SpinnerProgress { sp: &sp }, starts)?;
+        let force = a.force || self.lacks_e2fsprogs();
+        let done = self.ensure(ctx, force, &SpinnerProgress { sp: &sp }, starts)?;
         sp.borrow_mut().finish_phase(None);
         Ok(SetupResult {
             schema: "propel.setup/v1",
@@ -501,7 +510,7 @@ fn native_setup(
     let mut r = crate::native::doctor(ctx, m);
     // What this installs, and brings up to date.
     r.checks
-        .retain(|c| c.status != Status::Skip && !matches!(c.id.as_str(), "assets" | "daemon"));
+        .retain(|c| c.status != Status::Skip && !matches!(c.id.as_str(), "e2fsprogs" | "assets" | "daemon"));
     show_host(out, &r, o)?;
     let mut result = Assets::plan(ctx, a.assets_lock.as_deref(), Arch::Aarch64, BackendId::Hvf)?
         .install(ctx, a, o, err)?;
@@ -515,10 +524,19 @@ fn native_setup(
     if o.quiet {
         return Ok(());
     }
-    let rows = vec![
-        ("Runtime assets", assets_row(&result, assets_secs)),
-        ("Daemon", daemon),
-    ];
+    let mut rows = vec![("Runtime assets", assets_row(&result, assets_secs))];
+    if let Some(e) = &result.runtime.e2fsprogs {
+        let which = propel_core::tool::Source::find().map(|s| s.to_string());
+        let which = which.unwrap_or_else(|| format!("Propel's own ({})", e.version));
+        rows.push(match &e.missing {
+            None => ("e2fsprogs", which),
+            Some(why) => (
+                "e2fsprogs",
+                format!("{which}, not Propel's own {}: {why}", e.version),
+            ),
+        });
+    }
+    rows.push(("Daemon", daemon));
     render_rows(
         out,
         &rows,

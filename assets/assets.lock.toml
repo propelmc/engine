@@ -53,6 +53,17 @@ url = "https://storage.googleapis.com/gvisor/releases/release/20261207.3/aarch64
 sha256 = "b5eb766639dff6594dc1f86d995891f677c6dff0cf7bb09a4879dd6c03260d63"
 binary_sha256 = "86e03ece2b8cb066475e15402f05d0d7cdfb2d439760771d9ccaaf3d547a669e"
 
+[e2fsprogs]
+# The programs that make and check servers' disks on a Mac with Apple silicon (`--backend hvf`; Linux
+# has its system's): built by third_party/e2fsprogs, published by e2fsprogs.yml as a release of its
+# own. Not in any `assets_hash`: the images they make are the same as any e2fsprogs'.
+# PROVISIONAL sha256: of an archive built on a developer's Mac. Before the release is published it is
+# replaced by that of the archive e2fsprogs.yml built, which another version of Xcode makes different.
+version = "1.47.4-1"
+url = "https://github.com/propelmc/engine/releases/download/e2fsprogs-1.47.4-1/e2fsprogs-1.47.4-1-aarch64-apple-darwin.tar.gz"
+sha256 = "861c6177debcf136e60efbda7a5a20c728639a7197e012c219bd27f0aa66ff78"
+strip = "e2fsprogs-1.47.4-1"
+
 [jdk]
 # Stock Temurin, the same build `cargo xtask agent` compiles the guard agent with.
 version = "25.0.5.1+2"

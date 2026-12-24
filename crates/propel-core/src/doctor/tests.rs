@@ -586,7 +586,10 @@ fn what_propels_own_vms_need_of_a_mac() {
         summary: "the assets".into(),
         detail: None,
     };
-    let tool = std::path::Path::new("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs");
+    let own = crate::tool::Source::Own {
+        version: "1.2-3".into(),
+        dir: "/h/runtime/e2fsprogs/1.2-3".into(),
+    };
     let disk = |free: u64, total: u64| {
         Some(crate::snapshots::hot::FsSpace {
             free: free << 30,
@@ -596,7 +599,7 @@ fn what_propels_own_vms_need_of_a_mac() {
     let good = macos_native_report(
         &facts("Apple M1", "15.0"),
         true,
-        Some(tool),
+        Some(&own),
         disk(100, 1000),
         assets(AssetsState::Installed),
     );
@@ -604,6 +607,25 @@ fn what_propels_own_vms_need_of_a_mac() {
     assert!(good.failure().is_none() && good.macos.is_some());
     assert!(good.checks.iter().all(|c| c.status == Status::Pass), "{good:?}");
     assert!(good.checks.iter().all(|c| c.id != "lima"));
+    // It says whose e2fsprogs those are, and where.
+    let homebrew = crate::tool::Source::Installed("/opt/e2/sbin".into());
+    for (s, summary, dir) in [
+        (&own, "Propel's own (1.2-3)", "/h/runtime/e2fsprogs/1.2-3"),
+        (&homebrew, "the installed ones (/opt/e2/sbin)", "/opt/e2/sbin"),
+    ] {
+        let r = macos_native_report(
+            &facts("Apple M1", "15.0"),
+            true,
+            Some(s),
+            None,
+            assets(AssetsState::Installed),
+        );
+        let row = r.checks.iter().find(|c| c.id == "e2fsprogs").unwrap();
+        assert_eq!(
+            (row.status, row.summary.as_str(), row.detail.as_deref()),
+            (Status::Pass, summary, Some(dir))
+        );
+    }
     // Everything that can be missing, each with its remedy.
     let bad = macos_native_report(
         &facts("Intel(R) Core(TM) i9", "14.7"),
@@ -621,12 +643,7 @@ fn what_propels_own_vms_need_of_a_mac() {
             "update macOS",
         ),
         ("hypervisor", Status::Fail, "runs no virtual machines", "hosts it"),
-        (
-            "e2fsprogs",
-            Status::Fail,
-            "not installed",
-            crate::tool::E2FSPROGS_FIX,
-        ),
+        ("e2fsprogs", Status::Fail, "none", NATIVE_SETUP),
         ("assets", Status::Fail, "not installed", NATIVE_SETUP),
     ] {
         let c = bad.checks.iter().find(|c| c.id == id).unwrap();
@@ -655,7 +672,7 @@ fn what_propels_own_vms_need_of_a_mac() {
         (facts("Apple M1", "15.0"), false, "hypervisor"),
     ] {
         let e = require_native(&m, vms).unwrap_err();
-        let row = macos_native_report(&m, vms, Some(tool), None, assets(AssetsState::Installed));
+        let row = macos_native_report(&m, vms, Some(&own), None, assets(AssetsState::Installed));
         let row = row.checks.iter().find(|c| c.id == id).unwrap();
         let crate::PropelError::EnvUnsupported { message, remedy } = e else {
             panic!("{e}");
@@ -757,6 +774,7 @@ fn assets_status_evaluation() {
         firecracker: Some(f("fc")),
         kernel: Some(f("k")),
         runsc: None,
+        e2fsprogs: None,
         rootfs: f("r"),
     };
     InstalledAssets::new(&plan, lock.provider, &rt)

@@ -1,11 +1,15 @@
 //! Host tools Propel shells out to: e2fsprogs (`mke2fs`, `e2fsck`, `debugfs`) and `cp`.
 //!
+//! On Linux the e2fsprogs are the system's; on a Mac those that `setup` installed ([`look_in`]), else
+//! the ones there are, Homebrew's. All run by [`e2fs`], which no variable of the user's gets past.
+//!
 //! An image packed by a user who isn't root (macOS) has its files handed to root afterwards
 //! ([`mke2fs`]): in the guest it is the same as one root packed.
 
 use crate::PropelError;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Where e2fsprogs may be besides `PATH`: the sbin directories `sudo` leaves out; on macOS
@@ -18,24 +22,107 @@ const E2FSPROGS_DIRS: &[&str] = if cfg!(target_os = "macos") {
 } else {
     &["/usr/sbin", "/sbin"]
 };
-/// How it is installed here.
-pub const E2FSPROGS_FIX: &str = if cfg!(target_os = "macos") {
+/// How the system's are installed here.
+pub const E2FSPROGS_INSTALL: &str = if cfg!(target_os = "macos") {
     "brew install e2fsprogs"
 } else {
     "sudo apt-get install e2fsprogs"
 };
 
 /// What Propel uses of e2fsprogs.
-const E2FSPROGS: [&str; 5] = ["mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs"];
+pub const E2FSPROGS: [&str; 5] = ["mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs"];
 
-/// An e2fsprogs binary from `PATH`, or from where it is known to be otherwise.
+/// Which e2fsprogs Propel uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Those `setup` installed, of this version, in this directory.
+    Own { version: String, dir: PathBuf },
+    /// Those the system or the user installed, in this directory.
+    Installed(PathBuf),
+}
+
+impl Source {
+    pub fn find() -> Option<Source> {
+        Source::find_in(OWN.get().map(PathBuf::as_path))
+    }
+
+    fn find_in(own: Option<&Path>) -> Option<Source> {
+        let whole = own.filter(|d| E2FSPROGS.iter().all(|t| d.join(t).is_file()));
+        if let Some(dir) = whole.and_then(|link| std::fs::canonicalize(link).ok()) {
+            let version = dir.file_name().unwrap_or_default().to_string_lossy();
+            return Some(Source::Own {
+                version: version.into_owned(),
+                dir,
+            });
+        }
+        let mke2fs = installed("mke2fs")?;
+        Some(Source::Installed(crate::fsx::parent_dir(&mke2fs).to_owned()))
+    }
+
+    pub fn dir(&self) -> &Path {
+        match self {
+            Source::Own { dir, .. } | Source::Installed(dir) => dir,
+        }
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::Own { version, .. } => write!(f, "Propel's own ({version})"),
+            Source::Installed(dir) => write!(f, "the installed ones ({})", dir.display()),
+        }
+    }
+}
+
+/// `runtime/e2fsprogs/current` of this process's home ([`look_in`]).
+static OWN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Has every use of e2fsprogs in this process look first for those `setup` installs in `store`. A process
+/// has one home: the first call counts.
+pub fn look_in(store: &crate::assets::AssetStore) {
+    let dir = store.current_e2fsprogs();
+    let _ = OWN.set(std::path::absolute(&dir).unwrap_or(dir));
+}
+
+/// Where the e2fsprogs binary `name` is. To run it, use [`e2fs`].
 pub fn e2fsprogs(name: &str) -> crate::Result<PathBuf> {
+    // By the link, which a newer version may be behind by the time it is run.
+    let own = OWN
+        .get()
+        .filter(|_| matches!(Source::find(), Some(Source::Own { .. })));
+    let own = own
+        .filter(|_| E2FSPROGS.contains(&name))
+        .map(|dir| dir.join(name));
+    own.or_else(|| installed(name))
+        .ok_or_else(|| PropelError::EnvUnsupported {
+            message: format!("{name} not found"),
+            remedy: Some(if cfg!(target_os = "macos") {
+                format!("`{}` or `{E2FSPROGS_INSTALL}`", crate::doctor::NATIVE_SETUP)
+            } else {
+                format!("install e2fsprogs (`{E2FSPROGS_INSTALL}`)")
+            }),
+        })
+}
+
+/// Runs an e2fsprogs binary as [`run`] does, but with `PATH` and `LC_ALL=C` for its whole environment:
+/// they take configuration files, options and the time from others (`MKE2FS_CONFIG`, `E2FSCK_CONFIG`,
+/// `SOURCE_DATE_EPOCH`, ...), and a disk is to be the same whoever makes it.
+pub fn e2fs(name: &str, args: &[String], ok: &[i32]) -> crate::Result<Output> {
+    let bin = e2fsprogs(name)?;
+    let mut cmd = Command::new(&bin);
+    cmd.env_clear().env("LC_ALL", "C");
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    output(&mut cmd, &bin, args, ok)
+}
+
+/// An installed e2fsprogs binary, from `PATH` or from where it is known to be otherwise.
+fn installed(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::env::split_paths(&path).chain(E2FSPROGS_DIRS.iter().map(PathBuf::from));
-    e2fsprogs_in(dirs, name, cfg!(target_os = "macos")).ok_or_else(|| PropelError::EnvUnsupported {
-        message: format!("{name} not found"),
-        remedy: Some(format!("install e2fsprogs (`{E2FSPROGS_FIX}`)")),
-    })
+    e2fsprogs_in(dirs, name, cfg!(target_os = "macos"))
 }
 
 /// `name` in the first of `dirs` that has it; with `whole`, has all of [`E2FSPROGS`]. On a Mac a lone
@@ -49,11 +136,7 @@ fn e2fsprogs_in(dirs: impl Iterator<Item = PathBuf>, name: &str, whole: bool) ->
 /// Packs the tree `dir` into the new image `img` of `size_mib` MiB, made with `options`: its files
 /// are root's in it, whoever runs this.
 pub fn mke2fs(options: &[String], dir: &Path, img: &Path, size_mib: u64) -> crate::Result<()> {
-    run(
-        &e2fsprogs("mke2fs")?,
-        &mke2fs_args(options, dir, img, size_mib),
-        &[0],
-    )?;
+    e2fs("mke2fs", &mke2fs_args(options, dir, img, size_mib), &[0])?;
     if crate::is_root() {
         return Ok(());
     }
@@ -64,7 +147,7 @@ pub fn mke2fs(options: &[String], dir: &Path, img: &Path, size_mib: u64) -> crat
     let args: Vec<String> = args
         .chain([script.display().to_string(), img.display().to_string()])
         .collect();
-    run(&e2fsprogs("debugfs")?, &args, &[0]).map(drop)
+    e2fs("debugfs", &args, &[0]).map(drop)
 }
 
 /// `mke2fs`'s arguments for [`mke2fs`].
@@ -106,7 +189,11 @@ fn owned_by_root(dir: &Path) -> crate::Result<String> {
 
 /// Runs `bin args` to completion; its output when the exit code is one of `ok`.
 pub fn run(bin: &Path, args: &[String], ok: &[i32]) -> crate::Result<Output> {
-    let out = Command::new(bin)
+    output(&mut Command::new(bin), bin, args, ok)
+}
+
+fn output(cmd: &mut Command, bin: &Path, args: &[String], ok: &[i32]) -> crate::Result<Output> {
+    let out = cmd
         .args(args)
         .output()
         .map_err(|e| PropelError::io("run", bin, e))?;
@@ -206,6 +293,88 @@ mod tests {
         assert_eq!(find("lsattr", true), None);
     }
 
+    /// What `setup` installed goes first, by its link, and only whole.
+    #[cfg(unix)]
+    #[test]
+    fn propels_own_e2fsprogs_go_before_installed_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::assets::AssetStore::new(d.path());
+        let (dir, link) = (store.e2fsprogs("1.2-3"), store.current_e2fsprogs());
+        let elsewhere = Source::find_in(None);
+        assert!(!matches!(elsewhere, Some(Source::Own { .. })));
+        assert_eq!(Source::find_in(Some(&link)), elsewhere, "not there");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::fsx::symlink("1.2-3", &link).unwrap();
+        for t in E2FSPROGS {
+            assert_eq!(Source::find_in(Some(&link)), elsewhere, "not whole");
+            std::fs::write(dir.join(t), b"").unwrap();
+        }
+        let own = Source::find_in(Some(&link)).unwrap();
+        assert_eq!(own.to_string(), "Propel's own (1.2-3)");
+        assert_eq!(own.dir(), dir.canonicalize().unwrap());
+        if let Some(s) = elsewhere {
+            assert!(s.to_string().starts_with("the installed ones (/"), "{s}");
+            assert!(s.dir().join("mke2fs").is_file());
+        }
+    }
+
+    /// `mke2fs` makes other disks by a configuration file, and all of them go by the time they are told.
+    /// Run again with those variables set, as a process' own can't be changed beside other tests.
+    #[cfg(unix)]
+    #[test]
+    fn e2fsprogs_heed_no_variable_of_the_users() {
+        const INSIDE: &str = "PROPEL_TEST_E2FSPROGS_ENV";
+        if e2fsprogs("mke2fs").is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        if std::env::var_os(INSIDE).is_none() {
+            let conf = d.path().join("mke2fs.conf");
+            std::fs::write(&conf, "[defaults]\n\tinode_size = 128\n\tbase_features = none\n").unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tool::tests::e2fsprogs_heed_no_variable_of_the_users"])
+                .env(INSIDE, "1")
+                .env("MKE2FS_CONFIG", &conf)
+                .envs(["SOURCE_DATE_EPOCH", "E2FSPROGS_FAKE_TIME"].map(|v| (v, "86400")))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let (tree, img) = (d.path().join("tree"), d.path().join("i.ext4"));
+        std::fs::create_dir(&tree).unwrap();
+        mke2fs(&["-q", "-F", "-t", "ext4"].map(str::to_owned), &tree, &img, 8).unwrap();
+        let at = img.display().to_string();
+        let out = e2fs("dumpe2fs", &["-h".into(), at.clone()], &[0]).unwrap();
+        let header = String::from_utf8_lossy(&out.stdout).into_owned();
+        let of = |key: &str| {
+            let v = header.lines().find_map(|l| l.strip_prefix(key));
+            v.unwrap_or_else(|| panic!("no {key} in {header}"))
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(of("Inode size:"), "256");
+        assert!(of("Filesystem features:").contains("metadata_csum"), "{header}");
+        assert!(!of("Filesystem created:").contains("1970"), "{header}");
+        // That is what they would have made of it.
+        let bin = e2fsprogs("mke2fs").unwrap();
+        run(
+            &bin,
+            &["-q", "-F", "-t", "ext4", &at, "8M"].map(str::to_owned),
+            &[0],
+        )
+        .unwrap();
+        let out = e2fs("dumpe2fs", &["-h".into(), at], &[0]).unwrap();
+        let theirs = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            theirs
+                .lines()
+                .any(|l| l.starts_with("Inode size:") && l.ends_with("128")),
+            "{theirs}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_image_is_roots_whoever_packs_it() {
@@ -230,7 +399,7 @@ mod tests {
         mke2fs(&["-q", "-F", "-t", "ext4"].map(str::to_owned), &tree, &img, 8).unwrap();
         for p in ["/", "/a dir/f", "/link"] {
             let args = ["-R".to_owned(), format!("stat \"{p}\""), at.clone()];
-            let out = run(&e2fsprogs("debugfs").unwrap(), &args, &[0]).unwrap();
+            let out = e2fs("debugfs", &args, &[0]).unwrap();
             let out = String::from_utf8_lossy(&out.stdout).into_owned();
             let line = out.lines().find(|l| l.starts_with("User:")).unwrap();
             let ids: Vec<&str> = line.split_whitespace().collect();

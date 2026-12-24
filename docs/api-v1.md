@@ -58,6 +58,7 @@ The daemon serves the same router on two listeners.
 | | |
 |---|---|
 | Path | `/run/propel/propel.sock` (`propel-engine serve --listen unix:PATH` to change it) |
+| Daemons | one per Linux host, whatever `PROPEL_HOME` and `PROPEL_RUN_DIR` say: another `serve` ends with `in_use` before it touches anything |
 | Owner / mode | `root:propel`, `0660`. Access control is the file mode: root and members of the `propel` group can connect |
 | Auth | none beyond the file mode |
 | Logging | each connection's peer credentials are logged: `propel-engine serve: connection from pid P uid U gid G` |
@@ -644,7 +645,7 @@ is refused with `invalid_argument` (exit 2). A second run finds nothing to remov
   refuses with `env_unsupported` (exit 8), before anything is stopped, a directory that is a
   mount point or a symlink itself, one with anything else mounted inside it, or a host whose
   `/proc/self/mountinfo` can't be read (mounts are matched by the directory's path and its
-  resolved one). Not root: `env_unsupported` (exit 8). Without `--purge`, the human output says
+  resolved one). A daemon that was started by hand is to be ended first (`in_use`, exit 2). Not root: `env_unsupported` (exit 8). Without `--purge`, the human output says
   the data was kept when `/var/lib/propel` exists.
 - **macOS**: refused with `in_use` (exit 2, hint `propel-engine
   uninstall --force`) while the daemon is busy; else the daemon is stopped, and once it has saved its

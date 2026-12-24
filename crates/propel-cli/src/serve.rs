@@ -6,8 +6,10 @@ use crate::cli::{BackendArg, HttpListen, MemoryBackingArg, ServeArgs};
 use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
 use propel_core::backing::{self, BackingDecision, BackingInput, BackingRequest};
 use propel_core::probe::{self, HostFacts};
+use propel_core::store::{CLAIM_WAIT, Daemon, DaemonLock};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{BackendId, HostSummary};
+use std::path::{Path, PathBuf};
 
 pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
     match a {
@@ -18,10 +20,35 @@ pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
     }
 }
 
+/// Takes the daemon's locks, and says in them whose they are: from here on what this process finds in its
+/// directories, and on Linux on the host (whose lock is in `host`), is an earlier daemon's. `in_use` while
+/// another one runs.
+fn claim(ctx: &Ctx, a: &ServeArgs, host: Option<&Path>) -> Result<DaemonLock> {
+    let store = ctx.store();
+    let mut lock = match host {
+        Some(host) => store.claim_host(host, CLAIM_WAIT)?,
+        None => store.claim(CLAIM_WAIT)?,
+    };
+    lock.sign(&Daemon::new(std::process::id(), &store, &socket(ctx, a)?));
+    Ok(lock)
+}
+
+/// What [`decide`] found.
+#[derive(Debug)]
+pub struct Decided {
+    pub facts: Box<HostFacts>,
+    pub backing: BackingDecision,
+    pub backend: BackendId,
+    /// This host is this daemon's. `None` without root, which it needs.
+    pub lock: Option<DaemonLock>,
+}
+
 /// The host, the backend and the backing every restore will use, decided before anything
 /// starts: a host or request with no safe backing is refused (spec §6.2, IT-12). `--backend
 /// auto` runs Firecracker where KVM works, else gVisor when `propel-engine setup` installed it.
-pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecision, BackendId)> {
+/// As root it takes the daemon's locks once the backend is known: trying out how far the huge page pool
+/// grows, and making room in it, is for the host's one daemon alone.
+pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
     let req = backing_request(a.memory_backing);
     let not_linux = || PropelError::EnvUnsupported {
         message: "`propel-engine serve` runs Firecracker microVMs or gVisor sandboxes, which need Linux"
@@ -57,6 +84,11 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
         }
         (_, r) => r?,
     };
+    let lock = || {
+        ctx.is_root
+            .then(|| claim(ctx, a, Some(&ctx.host_run())))
+            .transpose()
+    };
     if backend == BackendId::Gvisor {
         if req != BackingRequest::Auto {
             return Err(PropelError::InvalidArgument(
@@ -72,27 +104,38 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<(Box<HostFacts>, BackingDecisi
             reason: reason.to_owned(),
             warnings: Vec::new(),
         };
-        return Ok((quick, d, backend));
+        return Ok(Decided {
+            facts: quick,
+            backing: d,
+            backend,
+            lock: lock()?,
+        });
     }
     // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
     let depth = match req {
         BackingRequest::Auto | BackingRequest::Hugetlb => ProbeDepth::Backing,
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
+    let lock = lock()?;
     let HostSnapshot::Linux(mut f) = ctx.probe(depth) else {
         return Err(not_linux());
     };
     if depth == ProbeDepth::Backing
-        && ctx.is_root
+        && let Some(held) = &lock
         && let Some((free, want)) = headroom_short(&f)
-        && !make_headroom(ctx, free, want).is_empty()
+        && !make_headroom(ctx, held, free, want).is_empty()
         && let HostSnapshot::Linux(again) = ctx.probe(depth)
     {
         f = again;
     }
     let c = probe::classify(&f);
     let d = backing::decide(req, &BackingInput::from_facts(&f, &c))?;
-    Ok((f, d, backend))
+    Ok(Decided {
+        facts: f,
+        backing: d,
+        backend,
+        lock,
+    })
 }
 
 /// `(free, want)` when the probe's trial could free fewer pages than one instance needs
@@ -113,13 +156,14 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
 /// Evicts the oldest hot tiers that have a ready disk tier until `want` pages are free
 /// ([`propel_core::snapshots::make_hot_headroom`]), so Propel's own hot cache never keeps the
 /// daemon (or an instance) from starting; each is re-warmed from its disk tier on demand.
-/// Only while no other daemon runs (its lock, held meanwhile); best effort: a start
-/// still short after it is logged.
-pub fn make_headroom(ctx: &Ctx, free: u64, want: u64) -> Vec<propel_core::snapshots::Evictable> {
+/// For the daemon that holds the host alone; best effort: a start still short after it is logged.
+pub fn make_headroom(
+    ctx: &Ctx,
+    _: &DaemonLock,
+    free: u64,
+    want: u64,
+) -> Vec<propel_core::snapshots::Evictable> {
     let store = ctx.store();
-    let Ok(Ok(_daemon)) = store.try_claim() else {
-        return Vec::new();
-    };
     #[cfg(target_os = "linux")]
     // Eviction only removes: no hot file is created through it.
     let env = propel_core::snapshots::hot::SystemHot {
@@ -177,19 +221,23 @@ pub fn max_instances(a: &ServeArgs) -> u32 {
         .unwrap_or_else(|| a.slots.min(DEFAULT_MAX_INSTANCES))
 }
 
+/// The Unix socket it listens on.
+fn socket(ctx: &Ctx, a: &ServeArgs) -> Result<PathBuf> {
+    match &a.listen {
+        None => Ok(ctx.run_dir.join(propel_core::daemon::listen::SOCKET_FILE)),
+        Some(crate::cli::Host::Unix(p)) => Ok(p.clone()),
+        Some(_) => Err(PropelError::InvalidArgument("--listen takes unix:PATH".into())),
+    }
+}
+
 /// Where the daemon listens.
 pub fn listen_config(
     ctx: &Ctx,
     a: &ServeArgs,
     group: Option<u32>,
 ) -> Result<propel_core::daemon::listen::ListenConfig> {
-    let unix = match &a.listen {
-        None => ctx.run_dir.join(propel_core::daemon::listen::SOCKET_FILE),
-        Some(crate::cli::Host::Unix(p)) => p.clone(),
-        Some(_) => return Err(PropelError::InvalidArgument("--listen takes unix:PATH".into())),
-    };
     Ok(propel_core::daemon::listen::ListenConfig {
-        unix,
+        unix: socket(ctx, a)?,
         http: match a.http {
             HttpListen::Off => None,
             HttpListen::On(addr) => Some(addr),
@@ -203,7 +251,7 @@ pub fn listen_config(
     })
 }
 
-/// What a daemon starts with, decided before anything is touched.
+/// What a daemon starts with, decided before anything that runs here is touched.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct Plan {
     pub backend: BackendId,
@@ -215,18 +263,25 @@ pub struct Plan {
     pub summary: HostSummary,
     pub assets: propel_core::assets::installed::InstalledAssets,
     pub listen: propel_core::daemon::listen::ListenConfig,
+    pub lock: DaemonLock,
 }
 
-/// Every check that needs no VM, in order: arguments, the backing guard, root, the runtime
-/// assets.
+/// Every check that needs no VM, in order: arguments, the backing guard (which takes the daemon's
+/// locks), root, the runtime assets.
 pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     a.validate().map_err(PropelError::InvalidArgument)?;
+    socket(ctx, a)?;
     // A store URL or credentials that can't work are refused before anything starts.
     let remote = remote_config(a, &|k| std::env::var(k).ok())?;
     if let HostSnapshot::Macos(m) = ctx.probe(ProbeDepth::Quick) {
         return plan_mac(ctx, a, &m, remote.is_some());
     }
-    let (facts, decision, backend) = decide(ctx, a)?;
+    let Decided {
+        facts,
+        backing: decision,
+        backend,
+        lock,
+    } = decide(ctx, a)?;
     if backend == BackendId::Gvisor && remote.is_some() {
         return Err(PropelError::EnvUnsupported {
             message: "remote tiers (--remote-url) are not supported on the gVisor backend".into(),
@@ -235,7 +290,7 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
             ),
         });
     }
-    if !ctx.is_root {
+    let Some(lock) = lock else {
         return Err(PropelError::EnvUnsupported {
             message: "`propel-engine serve` needs root (it runs microVMs or sandboxes in network namespaces)"
                 .into(),
@@ -243,7 +298,7 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
                 "sudo systemctl start propel.socket (installed by `sudo propel-engine setup`)".into(),
             ),
         });
-    }
+    };
     let input = BackingInput::from_facts(&facts, &probe::classify(&facts));
     let uffd = backend == BackendId::Firecracker && input.uffd != backing::UffdUse::Unavailable;
     Ok(Plan {
@@ -254,6 +309,7 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
         summary: summary(&facts),
         listen: listen_config(ctx, a, propel_core::daemon::listen::propel_gid())?,
         decision,
+        lock,
     })
 }
 
@@ -294,6 +350,7 @@ fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: 
         },
         assets: crate::snapshots::installed_assets_for(ctx, backend)?,
         listen: listen_config(ctx, a, None)?,
+        lock: claim(ctx, a, None)?,
     })
 }
 
@@ -376,9 +433,8 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
     let store = ctx.store();
     let remote = remote(ctx, a, &store)?;
     let store = store.with_remote(remote.as_ref().map(|r| r.cfg.store_id()));
-    let sup = Supervisor::start(DaemonConfig {
+    let cfg = DaemonConfig {
         store,
-        socket: p.listen.unix.clone(),
         backend: p.backend,
         vmm: match p.backend {
             BackendId::Hvf => ctx.exe.clone(),
@@ -405,6 +461,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         huge_blocks: p.huge_blocks,
         remote,
         prewarm: !a.no_prewarm,
-    })?;
+    };
+    let sup = Supervisor::start(cfg, p.lock)?;
     propel_core::daemon::listen::run(Arc::new(sup), &p.listen)
 }

@@ -1112,6 +1112,18 @@ fn no_kvm(name: &str) -> HostSnapshot {
     HostSnapshot::Linux(Box::new(f))
 }
 
+/// What `serve` with `args` runs and how, its locks given back.
+fn decided(
+    h: &Host,
+    args: &[&str],
+) -> (
+    propel_proto::api::BackendId,
+    propel_core::backing::BackingDecision,
+) {
+    let d = crate::serve::decide(&h.ctx(), &serve_args(args)).unwrap();
+    (d.backend, d.backing)
+}
+
 fn serve_args(argv: &[&str]) -> crate::cli::ServeArgs {
     use clap::Parser;
     let cli =
@@ -1188,7 +1200,7 @@ fn setup_and_doctor_pass_on_gvisor_without_kvm() {
     assert_eq!(v["memory_backing"]["mode"], "memfd");
 
     // serve decides gVisor on its own, its backing memfd.
-    let (_, d, b) = crate::serve::decide(&h.ctx(), &serve_args(&[])).unwrap();
+    let (b, d) = decided(&h, &[]);
     assert_eq!(b, propel_proto::api::BackendId::Gvisor);
     assert_eq!(d.mode, propel_proto::api::MemoryBacking::Memfd);
     assert_eq!(d.reason, propel_core::gvisor::SUMMARY);
@@ -1242,11 +1254,11 @@ fn a_forced_gvisor_setup_sticks_on_a_kvm_host() {
     assert!(r.out.contains("gVisor release-20261207.3"), "{}", r.out);
     let unit = std::fs::read_to_string(h.sysroot().join(propel_core::setup::SERVICE_PATH)).unwrap();
     assert!(unit.contains(" serve --backend gvisor\n"), "{unit}");
-    let (_, d, b) = crate::serve::decide(&h.ctx(), &serve_args(&["--backend", "gvisor"])).unwrap();
+    let (b, d) = decided(&h, &["--backend", "gvisor"]);
     assert_eq!(b, propel_proto::api::BackendId::Gvisor);
     assert_eq!(d.reason, propel_core::gvisor::FORCED);
     // Auto still picks Firecracker here: its assets are what it needs.
-    let (_, _, b) = crate::serve::decide(&h.ctx(), &serve_args(&[])).unwrap();
+    let (b, _) = decided(&h, &[]);
     assert_eq!(b, propel_proto::api::BackendId::Firecracker);
     // Doctor checks what it is asked: auto (Firecracker) lacks its assets, gVisor passes.
     let r = h.run(&["doctor", "--json"]);

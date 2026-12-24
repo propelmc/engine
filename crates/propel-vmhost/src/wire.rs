@@ -23,8 +23,6 @@ pub struct Spec {
     pub ports: Vec<u16>,
     /// Whether the guest reaches the internet.
     pub egress: bool,
-    /// The other guests it reaches, whatever `egress` says ([`Request::Backends`]).
-    pub backends: Vec<Backend>,
 }
 
 /// The game port of another VM's guest, for this one's to connect to. No port of this machine is ever
@@ -67,7 +65,8 @@ pub enum Request {
     /// Writes the paused guest to two files: a new one, and the memory's, which may have been made ahead
     /// (empty, its room taken).
     Snapshot { vmstate: PathBuf, mem: PathBuf },
-    /// The guest reaches these from now on, instead of those it did ([`Spec::backends`]).
+    /// The guest reaches these from now on, whatever [`Spec::egress`] says, instead of those it did: none,
+    /// at first.
     Backends(Vec<Backend>),
 }
 
@@ -106,21 +105,21 @@ mod tests {
             }],
             ports: vec![25565],
             egress: true,
-            backends: vec![Backend {
-                at: "172.16.1.1:25565".parse().unwrap(),
-                vsock: "../b/v.sock".into(),
-            }],
         };
         let line = serde_json::to_string(&s).unwrap();
         assert_eq!(
             line,
-            r#"{"start":{"restore":{"vmstate":"/s/vmstate","mem":"/s/mem"}},"disks":[{"path":"vol.ext4","read_only":false}],"ports":[25565],"egress":true,"backends":[{"at":"172.16.1.1:25565","vsock":"../b/v.sock"}]}"#
+            r#"{"start":{"restore":{"vmstate":"/s/vmstate","mem":"/s/mem"}},"disks":[{"path":"vol.ext4","read_only":false}],"ports":[25565],"egress":true}"#
         );
         assert_eq!(serde_json::from_str::<Spec>(&line).unwrap(), s);
         assert_eq!(serde_json::to_string(&Request::Pause).unwrap(), r#""pause""#);
+        let b = Backend {
+            at: "172.16.1.1:25565".parse().unwrap(),
+            vsock: "../b/v.sock".into(),
+        };
         assert_eq!(
-            serde_json::to_string(&Request::Backends(vec![])).unwrap(),
-            r#"{"backends":[]}"#
+            serde_json::to_string(&Request::Backends(vec![b])).unwrap(),
+            r#"{"backends":[{"at":"172.16.1.1:25565","vsock":"../b/v.sock"}]}"#
         );
         let r = Reply::Ready { ports: vec![1] };
         assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"ready":{"ports":[1]}}"#);

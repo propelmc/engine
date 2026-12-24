@@ -17,7 +17,7 @@
 //! [`Rules`] knows what is up. A change rewrites only the netns whose links changed, and the host
 //! chain by rule.
 
-use crate::net::slots::{HostRule, Slot, SlotManager, SlotNet};
+use crate::net::slots::{HostRule, Slot, SlotManager, SlotNet, chain_op, run, s};
 use crate::setup::Runner;
 use crate::{PropelError, Result};
 use propel_proto::guest::GAME_PORT;
@@ -40,36 +40,6 @@ pub struct Link {
     pub service: Ipv4Addr,
 }
 
-fn s(v: &[&str]) -> Vec<String> {
-    v.iter().map(|x| (*x).to_owned()).collect()
-}
-
-fn run(r: &dyn Runner, argv: &[String]) -> Result<()> {
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    r.run(&refs)
-}
-
-fn ns_iptables(slot: &Slot, table: &str, rest: &[&str]) -> Vec<String> {
-    let mut v = s(&[
-        "ip",
-        "netns",
-        "exec",
-        &slot.netns(),
-        "iptables",
-        "-w",
-        "-t",
-        table,
-    ]);
-    v.extend(s(rest));
-    v
-}
-
-fn ns_route(slot: &Slot, rest: &[&str]) -> Vec<String> {
-    let mut v = s(&["ip", "-n", &slot.netns(), "route"]);
-    v.extend(s(rest));
-    v
-}
-
 /// The host rules for `l`: the proxy's connections to the backend's game port, interface-bound
 /// and from the proxy slot's own address alone (what its netns masquerades to), then their
 /// replies. Nothing else passes between the two slots ([`crate::net::slots::host_filter_rules`]).
@@ -78,11 +48,7 @@ pub fn host_rules(net: &SlotNet, l: &Link) -> Result<[HostRule; 2]> {
     let (pa, ba) = (format!("{}/32", p.direct_ip()), format!("{}/32", b.direct_ip()));
     let (pv, bv) = (p.host_veth(), b.host_veth());
     let port = GAME_PORT.to_string();
-    let rule = |spec: &[&str]| HostRule {
-        table: "filter",
-        chain: HOST_CHAIN,
-        spec: s(spec),
-    };
+    let rule = |spec: &[&str]| HostRule::new("filter", HOST_CHAIN, spec);
     Ok([
         rule(&[
             "-i",
@@ -134,22 +100,14 @@ pub fn unlink_plan(net: &SlotNet, l: &Link) -> Result<Vec<Vec<String>>> {
     let (p, b) = (slot(net, l.proxy)?, slot(net, l.backend)?);
     let (pa, ba) = (p.direct_ip().to_string(), b.direct_ip().to_string());
     let port = GAME_PORT.to_string();
-    let ct = |ns: Option<&Slot>, rest: &[&str]| {
-        let mut v = match ns {
-            Some(x) => s(&["ip", "netns", "exec", &x.netns()]),
-            None => vec![],
-        };
-        v.extend(s(&["conntrack", "-D", "-p", "tcp"]));
-        v.extend(s(rest));
-        v
-    };
+    fn ct<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+        [&["conntrack", "-D", "-p", "tcp"], rest].concat()
+    }
+    let svc = l.service.to_string();
     Ok(vec![
-        ct(None, &["-s", &pa, "-d", &ba, "--dport", &port]),
-        ct(
-            Some(&p),
-            &["-d", &l.service.to_string(), "--dport", &port, "-r", &ba],
-        ),
-        ct(Some(&b), &["-s", &pa, "--dport", &port]),
+        s(&ct(&["-s", &pa, "-d", &ba, "--dport", &port])),
+        p.ns(&ct(&["-d", &svc, "--dport", &port, "-r", &ba])),
+        b.ns(&ct(&["-s", &pa, "--dport", &port])),
     ])
 }
 
@@ -163,9 +121,9 @@ pub fn netns_plan(net: &SlotNet, n: u16, links: &[Link]) -> Result<Vec<Vec<Strin
     let me = slot(net, n)?;
     let port = GAME_PORT.to_string();
     let mut v = vec![
-        ns_iptables(&me, "nat", &["-F", CHAIN]),
-        ns_iptables(&me, "filter", &["-F", CHAIN]),
-        ns_route(&me, &["flush", "proto", ROUTE_PROTO]),
+        me.ns_iptables(&["-t", "nat", "-F", CHAIN]),
+        me.ns_iptables(&["-t", "filter", "-F", CHAIN]),
+        me.ip_ns(&["route", "flush", "proto", ROUTE_PROTO]),
     ];
     for l in links {
         if l.proxy == n {
@@ -173,71 +131,63 @@ pub fn netns_plan(net: &SlotNet, n: u16, links: &[Link]) -> Result<Vec<Vec<Strin
             let to = format!("{}:{port}", b.direct_ip());
             let svc = format!("{}/32", l.service);
             let dst = format!("{}/32", b.direct_ip());
-            v.push(ns_iptables(
-                &me,
+            v.push(me.ns_iptables(&[
+                "-t",
                 "nat",
-                &[
-                    "-A",
-                    CHAIN,
-                    "-d",
-                    &svc,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    &port,
-                    "-j",
-                    "DNAT",
-                    "--to-destination",
-                    &to,
-                ],
-            ));
-            v.push(ns_iptables(
-                &me,
+                "-A",
+                CHAIN,
+                "-d",
+                &svc,
+                "-p",
+                "tcp",
+                "--dport",
+                &port,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                &to,
+            ]));
+            v.push(me.ns_iptables(&[
+                "-t",
                 "filter",
-                &[
-                    "-A",
-                    CHAIN,
-                    "-d",
-                    &dst,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    &port,
-                    "-m",
-                    "conntrack",
-                    "--ctstate",
-                    "DNAT",
-                    "--ctorigdst",
-                    &svc,
-                    "-j",
-                    "ACCEPT",
-                ],
-            ));
-            v.push(ns_route(
-                &me,
-                &[
-                    "replace",
-                    &dst,
-                    "via",
-                    &me.host_ip().to_string(),
-                    "proto",
-                    ROUTE_PROTO,
-                ],
-            ));
+                "-A",
+                CHAIN,
+                "-d",
+                &dst,
+                "-p",
+                "tcp",
+                "--dport",
+                &port,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "DNAT",
+                "--ctorigdst",
+                &svc,
+                "-j",
+                "ACCEPT",
+            ]));
+            v.push(me.ip_ns(&[
+                "route",
+                "replace",
+                &dst,
+                "via",
+                &me.host_ip().to_string(),
+                "proto",
+                ROUTE_PROTO,
+            ]));
         } else if l.backend == n {
             let p = slot(net, l.proxy)?;
             let back = format!("{}/32", p.direct_ip());
-            v.push(ns_route(
-                &me,
-                &[
-                    "replace",
-                    &back,
-                    "via",
-                    &me.host_ip().to_string(),
-                    "proto",
-                    ROUTE_PROTO,
-                ],
-            ));
+            v.push(me.ip_ns(&[
+                "route",
+                "replace",
+                &back,
+                "via",
+                &me.host_ip().to_string(),
+                "proto",
+                ROUTE_PROTO,
+            ]));
         }
     }
     Ok(v)
@@ -247,12 +197,12 @@ pub fn netns_plan(net: &SlotNet, n: u16, links: &[Link]) -> Result<Vec<Vec<Strin
 const JUMPS: [(&str, &str); 2] = [("nat", "PREROUTING"), ("filter", "FORWARD")];
 
 /// Applies group rules through a [`Runner`].
-pub struct GroupManager<'a> {
+pub struct GroupManager {
     pub net: SlotNet,
-    pub runner: &'a dyn Runner,
+    pub runner: Arc<dyn Runner + Send + Sync>,
 }
 
-impl std::fmt::Debug for GroupManager<'_> {
+impl std::fmt::Debug for GroupManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GroupManager")
             .field("net", &self.net)
@@ -260,7 +210,11 @@ impl std::fmt::Debug for GroupManager<'_> {
     }
 }
 
-impl GroupManager<'_> {
+impl GroupManager {
+    fn run(&self, argv: &[String]) -> Result<()> {
+        run(&*self.runner, argv)
+    }
+
     /// Rewrites slot `n`'s netns for `links` (its own). A slot that is some link's proxy gets
     /// its chains and their jumps first (kept once made: empty, they match nothing); flushing
     /// a chain that was never made is fine on a slot that is no proxy.
@@ -270,22 +224,22 @@ impl GroupManager<'_> {
         if proxy {
             for (table, builtin) in JUMPS {
                 // `-N` fails when the chain exists, which is fine.
-                let _ = run(self.runner, &ns_iptables(&me, table, &["-N", CHAIN]));
+                let _ = self.run(&me.ns_iptables(&["-t", table, "-N", CHAIN]));
                 let link = self.net.link.name();
-                let jump = |op| ns_iptables(&me, table, &[op, builtin, "-i", link, "-j", CHAIN]);
+                let jump = |op| me.ns_iptables(&["-t", table, op, builtin, "-i", link, "-j", CHAIN]);
                 // `-I` puts it first: ahead of the slot-range drop.
-                if run(self.runner, &jump("-C")).is_err() {
-                    run(self.runner, &jump("-I"))?;
+                if self.run(&jump("-C")).is_err() {
+                    self.run(&jump("-I"))?;
                 }
             }
         }
         for (i, c) in netns_plan(&self.net, n, links)?.iter().enumerate() {
-            let r = run(self.runner, c);
+            let r = self.run(c);
             // The two flushes (0, 1) fail on a netns that never was a proxy: fine when its chain
             // indeed isn't there, an error when it is (a former proxy's rules would stay up).
             if i < 2 && !proxy && r.is_err() {
                 let table = JUMPS[i].0;
-                if run(self.runner, &ns_iptables(&me, table, &["-S", CHAIN])).is_err() {
+                if self.run(&me.ns_iptables(&["-t", table, "-S", CHAIN])).is_err() {
                     continue;
                 }
             }
@@ -302,8 +256,8 @@ impl GroupManager<'_> {
     pub fn sync_host(&self, old: &[HostRule], new: &[HostRule]) -> (Vec<HostRule>, Result<()>) {
         let mut now: Vec<HostRule> = old.iter().filter(|r| new.contains(r)).cloned().collect();
         for r in old.iter().filter(|r| !new.contains(r)) {
-            if let Err(e) = run(self.runner, &r.argv("-D"))
-                && run(self.runner, &r.argv("-C")).is_ok()
+            if let Err(e) = self.run(&r.argv("-D"))
+                && self.run(&r.argv("-C")).is_ok()
             {
                 crate::logln!("propel-engine serve: network groups: host rule stays up: {e}");
                 now.push(r.clone());
@@ -313,14 +267,14 @@ impl GroupManager<'_> {
         if !added.is_empty() {
             let host = SlotManager {
                 net: self.net,
-                runner: self.runner,
+                runner: &*self.runner,
             };
             if let Err(e) = host.ensure_host_nat() {
                 return (now, Err(e));
             }
         }
         for r in added {
-            if let Err(e) = run(self.runner, &r.argv("-A")) {
+            if let Err(e) = self.run(&r.argv("-A")) {
                 return (now, Err(e));
             }
             now.push(r.clone());
@@ -331,23 +285,20 @@ impl GroupManager<'_> {
     /// Forgets `l`'s connections (best effort, see [`unlink_plan`]).
     pub fn unlink(&self, l: &Link) {
         for c in unlink_plan(&self.net, l).unwrap_or_default() {
-            let _ = run(self.runner, &c);
+            let _ = self.run(&c);
         }
     }
 
     /// Empties the host chain (best effort): a daemon's start and end.
     pub fn flush_host(&self) {
-        let _ = run(
-            self.runner,
-            &s(&["iptables", "-w", "-t", "filter", "-F", HOST_CHAIN]),
-        );
+        let _ = self.run(&chain_op("-F", HOST_CHAIN));
     }
 }
 
 /// The links that are up, and what put them there.
+#[derive(Debug)]
 pub struct Rules {
-    net: SlotNet,
-    runner: Arc<dyn Runner + Send + Sync>,
+    mgr: GroupManager,
     /// The links each slot's netns holds now (slots with none are absent; `None`: unknown, a
     /// rewrite failed).
     netns: BTreeMap<u16, Option<Vec<Link>>>,
@@ -357,21 +308,10 @@ pub struct Rules {
     live: Vec<Link>,
 }
 
-impl std::fmt::Debug for Rules {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rules")
-            .field("net", &self.net)
-            .field("netns", &self.netns)
-            .field("live", &self.live)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Rules {
     pub fn new(net: SlotNet, runner: Arc<dyn Runner + Send + Sync>) -> Rules {
         Rules {
-            net,
-            runner,
+            mgr: GroupManager { net, runner },
             netns: BTreeMap::new(),
             host: Vec::new(),
             live: Vec::new(),
@@ -379,7 +319,7 @@ impl Rules {
     }
 
     /// Whether slot `n`'s netns holds rules, or may.
-    pub fn touch(&self, n: u16) -> bool {
+    pub fn may_hold(&self, n: u16) -> bool {
         self.netns.contains_key(&n)
     }
 
@@ -394,10 +334,6 @@ impl Rules {
         }
         let mut first = None;
         let slots: BTreeSet<u16> = want.keys().chain(self.netns.keys()).copied().collect();
-        let mgr = GroupManager {
-            net: self.net,
-            runner: &*self.runner,
-        };
         for n in slots {
             let new = want.remove(&n).unwrap_or_default();
             let same = match self.netns.get(&n) {
@@ -408,7 +344,7 @@ impl Rules {
             if same {
                 continue;
             }
-            match mgr.sync_netns(n, &new) {
+            match self.mgr.sync_netns(n, &new) {
                 Ok(()) if new.is_empty() => {
                     self.netns.remove(&n);
                 }
@@ -425,10 +361,10 @@ impl Rules {
         }
         let host: Vec<HostRule> = links
             .iter()
-            .filter_map(|l| host_rules(&self.net, l).ok())
+            .filter_map(|l| host_rules(&self.mgr.net, l).ok())
             .flatten()
             .collect();
-        let (now, r) = mgr.sync_host(&self.host, &host);
+        let (now, r) = self.mgr.sync_host(&self.host, &host);
         self.host = now;
         if let Err(e) = r {
             crate::logln!("propel-engine serve: network groups: host: {e}");
@@ -436,7 +372,7 @@ impl Rules {
         }
         // Only once its rules are down: nothing can bring a forgotten connection back.
         for l in self.live.iter().filter(|l| !links.contains(l)) {
-            mgr.unlink(l);
+            self.mgr.unlink(l);
         }
         self.live = links;
         first.map_or(Ok(()), Err)
@@ -448,10 +384,6 @@ impl Rules {
         self.netns.clear();
         self.host.clear();
         self.live.clear();
-        let mgr = GroupManager {
-            net: self.net,
-            runner: &*self.runner,
-        };
-        mgr.flush_host();
+        self.mgr.flush_host();
     }
 }

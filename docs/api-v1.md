@@ -1857,10 +1857,14 @@ killed member leaves its network; the other backends keep their service addresse
 On Linux a link is a few firewall rules and routes. On `hvf` it is an entry in the list that the
 proxy's own VM process has of whom its guest may reach: the process connects to the backend's, which
 hands the connection to its guest. No port of the Mac is opened for it or named in it, a backend's
-process isn't told of it, and a server outside any group costs nothing extra. There a proxy whose process
-doesn't take a change of its list within 10 s is stopped, as nobody could take a link from it any more;
-and a service address whose backend's server has stopped listening, its VM still up, accepts a connection
-and ends it, instead of refusing it.
+process isn't told of it, and a server outside any group costs nothing measurable. Three things are its own:
+
+- A proxy whose process doesn't take a change of its list within 10 s is stopped, as nobody could take a
+  link from it any more. That is a crash like any other, whose `error` says that this is why.
+- A backend has room for 512 connections from proxies, counted apart from the 512 from the Mac itself
+  (players who join it directly, pings): neither takes the other's. One more is closed at once.
+- A service address whose backend's server has stopped listening, its VM still up, accepts a connection and
+  ends it, instead of refusing it.
 
 Networks live as long as the daemon: a restart forgets them (and its start removes any rules a
 previous daemon left), so create them again after one. While any network exists, an idle-exit

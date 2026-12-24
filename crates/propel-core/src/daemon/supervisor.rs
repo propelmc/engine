@@ -1987,7 +1987,7 @@ impl Inner {
     fn busy(&self) -> bool {
         let live = guard(&self.table).live.len() + self.wakes_in_flight.load(Ordering::SeqCst);
         let builds = guard(&self.builds).len();
-        super::busy_with(live, builds, self.background_jobs()) || !self.groups.is_empty()
+        super::busy_with(live, builds, self.background_jobs(), !self.groups.is_empty())
     }
 
     /// Disk tiers being written, pushes to do, and transfers running inside their request.
@@ -2645,8 +2645,7 @@ impl Backend for Supervisor {
         });
         spec.metadata = metadata;
         spec.metadata_version = spec.metadata_version.max(version + 1);
-        // Its network group's member is the successor from now on: the old one's links come down here,
-        // and go up again once the new one is ready.
+        // Its network group's member is the successor from now on, whose links go up once it is ready.
         inner.groups.rename(&l.id, &spec.id);
         let held = inner.hold_for_successor(&spec);
         let _replacing = inner.replacing(&l);

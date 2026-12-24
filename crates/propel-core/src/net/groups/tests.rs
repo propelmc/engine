@@ -1,6 +1,5 @@
 use super::rules::*;
 use super::*;
-use crate::setup::RecordingRunner;
 use propel_proto::api::NetworkMemberSpec;
 
 /// Records every command; a line containing any of `fail` fails.
@@ -35,6 +34,17 @@ impl Fake {
     fn fail(&self, v: &[&str]) {
         *self.fail.lock().unwrap() = v.iter().map(|x| (*x).to_owned()).collect();
     }
+}
+
+/// What puts rules up, and its commands: one that contains any of `fail` fails.
+fn manager(fail: &[&str]) -> (GroupManager, Arc<Fake>) {
+    let runner = Arc::new(Fake::default());
+    runner.fail(fail);
+    let m = GroupManager {
+        net: NET,
+        runner: runner.clone(),
+    };
+    (m, runner)
 }
 
 fn link(proxy: u16, backend: u16, k: u8) -> Link {
@@ -128,10 +138,9 @@ fn a_proxy_netns_dnats_service_addresses_and_a_backend_routes_replies_back() {
 
 #[test]
 fn a_proxy_netns_gets_its_chains_and_jumps_once() {
-    let r = RecordingRunner::failing(&[" -C "]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, r) = manager(&[" -C "]);
     m.sync_netns(3, &[link(3, 7, 1)]).unwrap();
-    let log = r.lines();
+    let log = r.take();
     assert_eq!(
         log[..6],
         [
@@ -146,37 +155,30 @@ fn a_proxy_netns_gets_its_chains_and_jumps_once() {
     assert_eq!(log.len(), 6 + 6);
 
     // Jumps in place (the `-N` failing: the chains exist): checked, not inserted again.
-    let r = RecordingRunner::failing(&[" -N "]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, r) = manager(&[" -N "]);
     m.sync_netns(3, &[link(3, 7, 1)]).unwrap();
-    assert!(!r.lines().iter().any(|l| l.contains(" -I ")));
+    assert!(!r.take().iter().any(|l| l.contains(" -I ")));
 
     // A proxy's failures are errors: an insert, a flush, a rule, a route.
     for needle in [" -I ", " -F ", " -A ", "route replace", "route flush"] {
-        let r = RecordingRunner::failing(&[" -C ", needle]);
-        let m = GroupManager { net: NET, runner: &r };
+        let (m, _) = manager(&[" -C ", needle]);
         assert!(m.sync_netns(3, &[link(3, 7, 1)]).is_err(), "{needle}");
     }
 
     // A backend (or a slot whose links are gone) never made the chains: its flushes may fail,
     // as long as the chain indeed isn't there.
-    let r = RecordingRunner::failing(&[" -F ", " -S "]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, r) = manager(&[" -F ", " -S "]);
     m.sync_netns(7, &[link(3, 7, 1)]).unwrap();
     m.sync_netns(7, &[]).unwrap();
-    assert!(!r.lines().iter().any(|l| l.contains(" -N ")));
-    assert!(
-        r.lines()
-            .contains(&"ip netns exec propel-s7 iptables -w -t nat -S PROPEL-GROUP".to_owned())
-    );
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.contains(" -N ")));
+    assert!(log.contains(&"ip netns exec propel-s7 iptables -w -t nat -S PROPEL-GROUP".to_owned()));
     // A former proxy's chain is there: a failed flush would leave its rules up, an error.
     for needle in ["-t nat -F", "-t filter -F"] {
-        let r = RecordingRunner::failing(&[needle]);
-        let m = GroupManager { net: NET, runner: &r };
+        let (m, _) = manager(&[needle]);
         assert!(m.sync_netns(3, &[]).is_err(), "{needle}");
     }
-    let r = RecordingRunner::failing(&["route"]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, _) = manager(&["route"]);
     assert!(m.sync_netns(7, &[]).is_err());
     assert!(m.sync_netns(400, &[]).is_err());
 }
@@ -185,12 +187,11 @@ fn a_proxy_netns_gets_its_chains_and_jumps_once() {
 fn the_host_chain_moves_rule_by_rule() {
     let [a, _] = host_rules(&NET, &link(1, 2, 1)).unwrap();
     let [b, _] = host_rules(&NET, &link(1, 3, 2)).unwrap();
-    let r = RecordingRunner::failing(&[]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, r) = manager(&[]);
     let (now, res) = m.sync_host(std::slice::from_ref(&a), &[a.clone(), b.clone()]);
     res.unwrap();
     assert_eq!(now, [a.clone(), b.clone()]);
-    let log = r.lines();
+    let log = r.take();
     // Something to add: the isolation chains first (all present: checks only).
     assert!(log.iter().any(|l| l.contains("-N PROPEL-GROUPS")));
     assert_eq!(log.last().unwrap(), &b.argv("-A").join(" "));
@@ -198,37 +199,33 @@ fn the_host_chain_moves_rule_by_rule() {
 
     // Removing only: no set-up, one `-D`; a failing `-D` of a rule `-C` no longer finds
     // (already gone) is fine, and the rule is forgotten.
-    let r = RecordingRunner::failing(&[" -D ", " -C "]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, r) = manager(&[" -D ", " -C "]);
     let (now, res) = m.sync_host(&[a.clone(), b.clone()], std::slice::from_ref(&b));
     res.unwrap();
     assert_eq!(now, std::slice::from_ref(&b));
-    assert_eq!(r.lines(), [a.argv("-D").join(" "), a.argv("-C").join(" ")]);
+    assert_eq!(r.take(), [a.argv("-D").join(" "), a.argv("-C").join(" ")]);
 
     // A `-D` that failed while the rule is still there: it stays listed, to be retried.
-    let r = RecordingRunner::failing(&[" -D "]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, _) = manager(&[" -D "]);
     let (now, res) = m.sync_host(&[a.clone(), b.clone()], std::slice::from_ref(&b));
     res.unwrap();
     assert_eq!(now, [b.clone(), a.clone()]);
 
     // An append or the set-up failing is an error; only what went in is listed.
     for needle in [" -A PROPEL-GROUPS", "ip_forward"] {
-        let r = RecordingRunner::failing(&[needle]);
-        let m = GroupManager { net: NET, runner: &r };
+        let (m, _) = manager(&[needle]);
         let (now, res) = m.sync_host(&[], &[a.clone(), b.clone()]);
         assert!(res.is_err(), "{needle}");
         assert!(now.is_empty(), "{needle}");
     }
-    let r = RecordingRunner::failing(&["-o pvh3"]);
-    let m = GroupManager { net: NET, runner: &r };
+    let (m, _) = manager(&["-o pvh3"]);
     let (now, res) = m.sync_host(&[], &[a.clone(), b.clone()]);
     assert!(res.is_err());
     assert_eq!(now, std::slice::from_ref(&a));
 
-    let r = RecordingRunner::failing(&["PROPEL-GROUPS"]);
-    GroupManager { net: NET, runner: &r }.flush_host();
-    assert_eq!(r.lines(), ["iptables -w -t filter -F PROPEL-GROUPS"]);
+    let (m, r) = manager(&["PROPEL-GROUPS"]);
+    m.flush_host();
+    assert_eq!(r.take(), ["iptables -w -t filter -F PROPEL-GROUPS"]);
 }
 
 // ---- the registry ------------------------------------------------------------------------------
@@ -605,6 +602,4 @@ fn networks_are_found_by_id_prefix_or_name() {
     assert!(matches!(g.get("net_"), Err(PropelError::NotFound { .. })));
     assert!(matches!(g.get("zz"), Err(PropelError::NotFound { .. })));
     assert!(format!("{g:?}").contains("Groups"));
-    let r = RecordingRunner::failing(&[]);
-    assert!(format!("{:?}", GroupManager { net: NET, runner: &r }).contains("GroupManager"));
 }

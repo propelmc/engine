@@ -65,10 +65,24 @@ impl std::fmt::Debug for Patience<'_> {
     }
 }
 
-impl Patience<'_> {
-    /// Whether to wait on, `since` when it began.
-    fn lasts(&self, since: Instant) -> bool {
-        since.elapsed() <= self.most && (self.wanted)()
+/// Somebody who waits, `since` when they began.
+#[derive(Clone, Copy)]
+struct Wait<'a> {
+    since: Instant,
+    p: Patience<'a>,
+}
+
+impl Wait<'_> {
+    fn new(p: Patience<'_>) -> Wait<'_> {
+        Wait {
+            since: Instant::now(),
+            p,
+        }
+    }
+
+    /// Whether to wait on.
+    fn lasts(&self) -> bool {
+        self.since.elapsed() <= self.p.most && (self.p.wanted)()
     }
 }
 
@@ -178,12 +192,12 @@ impl Host {
     }
 
     /// The conversation, once whoever has it is done.
-    fn talk(&self, since: Instant, p: Patience<'_>) -> Result<MutexGuard<'_, Talk>, Error> {
+    fn talk(&self, w: Wait<'_>) -> Result<MutexGuard<'_, Talk>, Error> {
         loop {
             match self.talk.try_lock() {
                 Ok(t) => return Ok(t),
                 Err(TryLockError::Poisoned(t)) => return Ok(t.into_inner()),
-                Err(TryLockError::WouldBlock) if p.lasts(since) => std::thread::sleep(LOOK / 10),
+                Err(TryLockError::WouldBlock) if w.lasts() => std::thread::sleep(LOOK / 10),
                 Err(TryLockError::WouldBlock) => return Err(Error::GaveUp),
             }
         }
@@ -191,13 +205,7 @@ impl Host {
 
     /// Says all of `line`, as fast as the host takes it. The inner error is the pipe's: a host that ended
     /// meanwhile takes nothing (EPIPE), but what it said last still counts.
-    fn say(
-        &self,
-        to: &mut ChildStdin,
-        line: &str,
-        since: Instant,
-        p: Patience<'_>,
-    ) -> Result<io::Result<()>, Error> {
+    fn say(&self, to: &mut ChildStdin, line: &str, w: Wait<'_>) -> Result<io::Result<()>, Error> {
         let line = format!("{line}\n");
         let mut left = line.as_bytes();
         while !left.is_empty() {
@@ -208,7 +216,7 @@ impl Host {
                     if self.ended().is_some() {
                         return Ok(Err(e));
                     }
-                    if !p.lasts(since) {
+                    if !w.lasts() {
                         return Err(Error::GaveUp);
                     }
                     ready(to.as_raw_fd(), libc::POLLOUT, LOOK);
@@ -220,17 +228,17 @@ impl Host {
     }
 
     fn exchange(&self, line: &str, p: Patience<'_>) -> Result<Reply, Error> {
-        let since = Instant::now();
-        self.exchange_in(&mut *self.talk(since, p)?, line, since, p)
+        let w = Wait::new(p);
+        self.exchange_in(&mut *self.talk(w)?, line, w)
     }
 
-    /// Asks in conversation `t`, begun at `since`.
-    fn exchange_in(&self, t: &mut Talk, line: &str, since: Instant, p: Patience<'_>) -> Result<Reply, Error> {
+    /// Asks in conversation `t`.
+    fn exchange_in(&self, t: &mut Talk, line: &str, w: Wait<'_>) -> Result<Reply, Error> {
         let Talk { say, hear, owes } = t;
         if std::mem::replace(owes, true) {
             return Err(self.ended().map_or(Error::GaveUp, |s| Error::Ended(Some(s))));
         }
-        let said = self.say(say, line, since, p)?;
+        let said = self.say(say, line, w)?;
         while hear.buffer().is_empty() {
             // Not only the end of its output tells that it ended: another process may have got a copy.
             let ended = self.ended();
@@ -240,7 +248,7 @@ impl Host {
             if ended.is_some() {
                 return Err(Error::Ended(ended));
             }
-            if !p.lasts(since) {
+            if !w.lasts() {
                 return Err(Error::GaveUp);
             }
         }
@@ -281,19 +289,17 @@ impl Host {
     /// nobody any more, so its host isn't asked: a snapshot of it may take a while.
     pub fn link(&self, backends: Vec<Backend>, p: Patience<'_>) -> Result<(), Error> {
         let line = serde_json::to_string(&Request::Backends(backends)).map_err(io::Error::other)?;
-        let since = Instant::now();
+        let w = Wait::new(p);
         let paused = || self.paused.load(Ordering::SeqCst);
-        let t = self.talk(
-            since,
-            Patience {
-                most: p.most,
-                wanted: &|| !paused() && (p.wanted)(),
-            },
-        );
+        let until_paused = Patience {
+            most: p.most,
+            wanted: &|| !paused() && (p.wanted)(),
+        };
+        let t = self.talk(Wait { p: until_paused, ..w });
         if paused() {
             return Ok(());
         }
-        match self.exchange_in(&mut *t?, &line, since, p)? {
+        match self.exchange_in(&mut *t?, &line, w)? {
             Reply::Linked => Ok(()),
             r => Err(unexpected(&r)),
         }
@@ -368,7 +374,6 @@ mod tests {
             disks: vec![],
             ports: vec![1, 2],
             egress: false,
-            backends: vec![],
         }
     }
 
@@ -471,13 +476,22 @@ mod tests {
         let h = host(r#"read s; echo '{"ready":{"ports":[]}}'; exec sleep 60"#).unwrap();
         std::thread::scope(|s| {
             let first = s.spawn(|| h.pause(YES));
-            std::thread::sleep(Duration::from_millis(100));
+            until_busy(&h);
             let t = Instant::now();
             assert!(matches!(h.pause(Patience { most, ..YES }), Err(Error::GaveUp)));
             assert!(t.elapsed() < Duration::from_secs(1));
             h.kill();
             assert!(matches!(first.join().unwrap(), Err(Error::Ended(Some(_)))));
         });
+    }
+
+    /// Waits until somebody else has asked `h` something.
+    fn until_busy(h: &Host) {
+        let end = Instant::now() + YES.most;
+        while h.talk.try_lock().is_ok() {
+            assert!(Instant::now() < end, "nobody asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn backends(n: usize) -> Vec<Backend> {
@@ -503,7 +517,7 @@ mod tests {
         std::thread::scope(|s| {
             // Busy with a snapshot, for as long as that takes: nobody waits to tell it.
             let snap = s.spawn(|| h.snapshot("a".into(), "b".into(), YES));
-            std::thread::sleep(Duration::from_millis(100));
+            until_busy(&h);
             let t = Instant::now();
             h.link(backends(1), YES).unwrap();
             assert!(t.elapsed() < Duration::from_secs(1));

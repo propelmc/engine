@@ -27,14 +27,14 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A VM. Dropped, its program is killed and reaped, and nothing of it is left.
 #[derive(Debug)]
 pub struct Vm {
     /// Its network group may have it too, for as long as its slot is taken ([`Vm::network`]).
-    host: Arc<Host>,
+    host: Arc<Network>,
     dir: PathBuf,
     /// The guest's ports, as [`Host::ports`] are in order.
     ports: Vec<u16>,
@@ -43,6 +43,21 @@ pub struct Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.host.kill();
+    }
+}
+
+/// A VM's program, which is its guest's network.
+#[derive(Debug)]
+struct Network {
+    host: Host,
+    /// Why its network group ended it, if it did.
+    ended: OnceLock<String>,
+}
+
+impl std::ops::Deref for Network {
+    type Target = Host;
+    fn deref(&self) -> &Host {
+        &self.host
     }
 }
 
@@ -57,7 +72,7 @@ fn backends(all: &[Backend]) -> Vec<wire::Backend> {
         .collect()
 }
 
-impl Program for Host {
+impl Program for Network {
     fn reach(&self, all: &[Backend]) -> Result<()> {
         // Whoever asks may be a server that is being stopped: this one's proxy is to hear of it all the same.
         let p = Patience {
@@ -70,7 +85,9 @@ impl Program for Host {
         }
     }
 
-    fn end(&self) {
+    fn end(&self, why: String) {
+        // Said before anybody can see that it ended.
+        let _ = self.ended.set(why);
         self.kill();
     }
 }
@@ -123,14 +140,16 @@ impl Vm {
             disks,
             ports: p.ports.to_vec(),
             egress: p.egress == LaunchEgress::Nat,
-            backends: backends(p.backends),
         };
         let at = Instant::now();
         // Who holds the VM sees its end at once.
         let host = Host::start(c, &spec, patience(most), crate::bell::ring).map_err(|e| failed(&e))?;
         started(host.pid());
         let vm = Vm {
-            host: Arc::new(host),
+            host: Arc::new(Network {
+                host,
+                ended: OnceLock::new(),
+            }),
             dir: p.dir.to_path_buf(),
             ports: p.ports.to_vec(),
         };
@@ -229,9 +248,10 @@ impl Vm {
         None
     }
 
-    /// Never, as [`Vm::failed`].
+    /// That its network group ended it, and why.
     pub fn cause(&self) -> Option<PropelError> {
-        None
+        let why = self.host.ended.get()?;
+        Some(boot_failure(why.clone(), &self.dir, &[]))
     }
 
     /// Not counted: the kernel serves them.
@@ -606,6 +626,39 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["vm-host"]);
+    }
+
+    #[test]
+    fn a_vm_that_its_group_ended_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Command::new("sh");
+        c.args(["-c", r#"read s; echo '{"ready":{"ports":[]}}'; exec sleep 60"#]);
+        let spec = Spec {
+            start: Start::Restore {
+                vmstate: "v".into(),
+                mem: "m".into(),
+            },
+            disks: vec![],
+            ports: vec![],
+            egress: false,
+        };
+        let host = Host::start(c, &spec, patience(API_TIMEOUT), || ()).unwrap();
+        let mut vm = Vm {
+            host: Arc::new(Network {
+                host,
+                ended: OnceLock::new(),
+            }),
+            dir: d.path().into(),
+            ports: vec![],
+        };
+        assert!(vm.running() && vm.cause().is_none());
+        let group = vm.network().unwrap();
+        group.end("it hung".into());
+        assert!(vm.exited().is_some());
+        let e = vm.cause().unwrap();
+        assert!(e.to_string().contains("it hung"), "{e}");
+        // Nobody has to tell it anything any more.
+        group.reach(&[]).unwrap();
     }
 
     #[test]

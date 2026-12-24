@@ -7,7 +7,6 @@
 //! everything that is said to the guest ([`crate::boot::host`], [`crate::instance::host`]).
 
 use crate::boot::{boot_failure, stop_message, stop_requested};
-use crate::net::groups::Backend;
 use crate::net::slots::Slot;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
@@ -45,9 +44,6 @@ pub struct Place<'a> {
     pub egress: LaunchEgress,
     /// The guest ports the host reaches ([`Vm::direct`]), the game port first.
     pub ports: &'a [u16],
-    /// The other guests it reaches from its first moment, as a proxy of its network group. Later ones
-    /// its program is told of ([`Vm::network`]). None on Linux, where the slot has rules for that.
-    pub backends: &'a [Backend],
 }
 
 /// How long the parts of a start took.

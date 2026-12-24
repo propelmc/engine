@@ -19,7 +19,7 @@ use crate::boot::{boot_failure, ms, retire_sockets, stop_requested};
 use crate::fc::config;
 use crate::mc::slp;
 use crate::net::forward::Forwarder;
-use crate::net::groups::{Backend, Groups};
+use crate::net::groups::Groups;
 use crate::net::slots::{Slot, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
 use crate::store::{hot_lock_path, instances_dir};
@@ -313,19 +313,13 @@ impl Prepared {
         }
     }
 
-    /// Starts `spec`'s VM as `start` does, which is given the backends that its guest reaches from its first
-    /// moment; what changes from then on its program hears from the groups, until the slot is released.
-    fn start(
-        &self,
-        spec: &SpawnSpec,
-        start: impl FnOnce(&[Backend]) -> Result<(Vm, Started)>,
-    ) -> Result<(Vm, Started)> {
-        let backends = self.groups.starting(&spec.id);
-        let (vm, started) = start(&backends)?;
-        if let Some(program) = vm.network() {
-            self.groups.started(&spec.id, self.slot.n, program, backends);
+    /// `spec`'s `vm` runs: from here on, and until the slot is released, its guest reaches whom its network
+    /// group says, where that is its program's matter.
+    fn started(&self, spec: &SpawnSpec, vm: &Vm) -> Result<()> {
+        match vm.network() {
+            Some(program) => self.groups.started(&spec.id, self.slot.n, program),
+            None => Ok(()),
         }
-        Ok((vm, started))
     }
 
     /// Adds its times to `t` (its queue to what the spawn queued before).
@@ -466,7 +460,7 @@ fn take(p: &mut Prepared, dir: &Path, recorder: &Recorder, most: Duration) -> (H
     (held, record)
 }
 
-fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot, backends: &'a [Backend]) -> Place<'a> {
+fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot) -> Place<'a> {
     Place {
         id: &spec.id,
         dir,
@@ -475,7 +469,6 @@ fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot, backends: &'a [
         cgroup: spec.cgroup,
         egress: spec.egress,
         ports: &spec.ports,
-        backends,
     }
 }
 
@@ -505,14 +498,13 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     if let Some(disk) = &spec.volume_disk {
         link_volume(dir, disk)?;
     }
-    let (vm, started) = p.start(spec, |backends| {
-        Vm::restore(
-            &place(spec, dir, &slot, backends),
-            spec,
-            &mut tell(&mut held.admission, &mut record, recorder),
-        )
-    })?;
+    let (vm, started) = Vm::restore(
+        &place(spec, dir, &slot),
+        spec,
+        &mut tell(&mut held.admission, &mut record, recorder),
+    )?;
     let vm = held.vm.insert(vm);
+    p.started(spec, vm)?;
     // A sandbox's clock is the host's.
     if spec.gvisor.is_none() {
         let t = Instant::now();
@@ -614,15 +606,13 @@ pub fn cold_boot(
         mem_mib: spec.mem_mib,
         fast_boot: false,
     };
-    let (vm, started) = p.start(spec, |backends| {
-        Vm::boot(
-            &place(spec, dir, &slot, backends),
-            &cfg,
-            None,
-            &mut tell(&mut held.admission, &mut record, recorder),
-        )
-    })?;
-    held.vm = Some(vm);
+    let (vm, started) = Vm::boot(
+        &place(spec, dir, &slot),
+        &cfg,
+        None,
+        &mut tell(&mut held.admission, &mut record, recorder),
+    )?;
+    p.started(spec, held.vm.insert(vm))?;
     Ok(Live::new(spec, held, record, recorder, &started, timeout, None))
 }
 
@@ -799,9 +789,8 @@ impl Live {
                     (None, Some(e)) => format!("the UFFD handler failed: {e}"),
                     (None, None) => unreachable!(),
                 };
-                let e = vm
-                    .cause()
-                    .unwrap_or_else(|| relabel(boot_failure(why, vm.dir(), &[]), guest_crashed));
+                let e = vm.cause().unwrap_or_else(|| boot_failure(why, vm.dir(), &[]));
+                let e = relabel(e, guest_crashed);
                 self.refresh_stats();
                 self.record.instance.state = InstanceState::Crashed;
                 self.record.instance.error = Some(e.to_object());

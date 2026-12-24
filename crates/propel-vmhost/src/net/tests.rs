@@ -1,5 +1,5 @@
 use super::card::{FEATURES, HEADER};
-use super::flow::{Far, cut, socket};
+use super::flow::{Far, cut, set, socket};
 use super::frame::{
     ETHERNET, GATEWAY, GUEST, Key, LARGEST_DATAGRAM, MTU, Wants, datagram, introduction, wants,
 };
@@ -11,6 +11,7 @@ use crate::mem::GuestMem;
 use crate::queue::Queue;
 use crate::queue::testkit::{Driver, START, buf, mem};
 use crate::vsock::{self, Vsock};
+use crate::wire::Backend;
 use crate::{lock, ready};
 use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -175,6 +176,21 @@ impl Bench {
             step(&mut self.stack);
         }
     }
+    /// [`Bench::until`] `told` has something.
+    fn answer<T>(&mut self, what: &str, told: &Receiver<T>) -> T {
+        let mut got = None;
+        self.until(what, |_| {
+            got = told.try_recv().ok();
+            got.is_some()
+        });
+        got.unwrap()
+    }
+}
+
+/// The guest's ports whose connections `s` is about to refuse (the last byte of each).
+fn resets(s: &Stack) -> Vec<u8> {
+    let all = s.cable.tx.iter().filter(|f| f[23] == 6 && f[47] & 4 != 0);
+    all.map(|f| f[37]).collect()
 }
 
 /// One step that doesn't wait.
@@ -197,7 +213,6 @@ fn rig(egress: bool) -> (Shared, Arc<GuestMem>, Setup) {
         ports: ports.into(),
         egress,
         off_limits: |ip| !ip.is_loopback(),
-        backends: vec![],
     };
     (dev, m, setup)
 }
@@ -342,18 +357,7 @@ fn run(mut nic: Nic, asked: &Receiver<Ask>, raw: &Sender<Vec<u8>>, late: bool) {
 
 /// Gives `s` one of its buffers, of a size that macOS then doesn't change by itself.
 fn buffer(s: &impl AsRawFd, which: libc::c_int) {
-    let size: libc::c_int = 64 << 10;
-    // SAFETY: an open socket and a live int with its size.
-    let r = unsafe {
-        libc::setsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            which,
-            (&raw const size).cast(),
-            size_of_val(&size) as libc::socklen_t,
-        )
-    };
-    assert_eq!(r, 0);
+    set::<libc::c_int>(s.as_raw_fd(), which, &(64 << 10)).unwrap();
 }
 
 fn connect(port: u16) -> TcpStream {
@@ -621,12 +625,7 @@ fn a_connection_the_guest_gave_up_is_nobodys() {
     for i in 0..5 {
         let (tell, told) = channel();
         ask.send(Ask::Fetch(at, vec![b'a', b'0' + i], tell)).unwrap();
-        let mut got = None;
-        s.until("an answer", |_| {
-            got = told.try_recv().ok();
-            got.is_some()
-        });
-        assert_eq!(got, Some(Some(vec![b'0' + i, b'a'])));
+        assert_eq!(s.answer("an answer", &told), Some(vec![b'0' + i, b'a']));
     }
     s.until("the others are over", |s| {
         s.flows.is_empty() && s.dialing.is_empty()
@@ -644,8 +643,7 @@ fn a_connection_the_guest_gave_up_is_nobodys() {
     });
     assert_eq!(s.stack.cable.rx.len(), 1);
     s.stack.poll();
-    let resets = s.stack.cable.tx.iter().filter(|f| f[23] == 6 && f[47] & 4 != 0);
-    assert_eq!(resets.map(|f| f[37]).collect::<Vec<_>>(), [(7000 % 256) as u8]);
+    assert_eq!(resets(&s.stack), [(7000 % 256) as u8]);
 }
 
 #[test]
@@ -659,19 +657,24 @@ fn a_guest_that_does_not_answer_costs_its_own_clients_only() {
         let _client = TcpStream::connect(port).unwrap();
         let c = until("a client", || s.setup.ports[0].0.accept().ok());
         s.client(c.0.into(), 80);
+        s.client(Far::Vm(UnixStream::pair().unwrap().0), 80);
     }
-    assert_eq!(s.flows.len(), FLOWS, "the others were hung up on");
+    // The others were hung up on; a proxy's players and this machine's clients take no room from each other.
+    let of_vm = |s: &Stack| s.flows.iter().filter(|f| f.vm).count();
+    assert_eq!((s.flows.len(), of_vm(&s)), (2 * FLOWS, FLOWS));
     // Its own connections still have all their room.
     s.take(syn(server(), 7000));
     assert_eq!(s.dialing.len(), 1);
     step(&mut s);
-    assert_eq!(s.flows.iter().filter(|f| f.out.is_none()).count(), FLOWS);
+    let clients = |s: &Stack| s.flows.iter().filter(|f| f.out.is_none()).count();
+    assert_eq!(clients(&s), 2 * FLOWS);
     for f in &mut s.flows {
         f.since -= ANSWER;
     }
     step(&mut s);
-    // They are over for their clients; the guest may still hear of it, for as long again.
-    let clients = |s: &Stack| s.flows.iter().filter(|f| f.out.is_none()).count();
+    // They are over for their clients, and still counted as before; the guest may hear of it for as long
+    // again.
+    assert_eq!(of_vm(&s), FLOWS);
     assert!(s.flows.iter().all(|f| f.out.is_some() || f.host.is_none()));
     for f in &mut s.flows {
         f.since -= ANSWER;
@@ -905,11 +908,7 @@ fn a_reset_waits_until_there_is_room_for_it() {
         d.set_queue(0, &queue);
         d.dev.waiting.clear();
     }
-    let mut heard = None;
-    s.until("the guest hears of it", |_| {
-        heard = told.try_recv().ok();
-        heard.is_some()
-    });
+    s.answer("the guest hears of it", &told);
     s.until("nothing is left", |s| s.flows.is_empty());
     assert_eq!(s.stack.socks.iter().count(), 0);
 }
@@ -988,12 +987,7 @@ fn a_guest_that_reads_again_is_heard_even_if_its_word_is_lost() {
     until("it says so", || (!lock(&sent.sent).is_empty()).then_some(()));
     sleep(Duration::from_millis(20));
     lock(&sent.sent).clear();
-    let mut got = None;
-    s.until("everything", |_| {
-        got = told.try_recv().ok();
-        got.is_some()
-    });
-    assert!(got.unwrap() == vec![5; ALL]);
+    assert!(s.answer("everything", &told) == vec![5; ALL]);
     s.until("nothing is left", |s| s.flows.is_empty());
     t.join().unwrap();
 }
@@ -1112,7 +1106,7 @@ fn a_connection_lives_as_long_as_its_backend_is_in_the_list() {
     s.stack.reach(list(&[(1, &a), (2, &b)]));
     let far = TcpListener::bind("127.0.0.1:0").unwrap();
     let out = SocketAddrV4::new(Ipv4Addr::LOCALHOST, far.local_addr().unwrap().port());
-    let mut told = [at(1), at(2), out].map(|to| {
+    let told = [at(1), at(2), out].map(|to| {
         let (tell, told) = channel();
         s.guest.ask.send(Ask::Fetch(to, b"?".into(), tell)).unwrap();
         told
@@ -1131,12 +1125,8 @@ fn a_connection_lives_as_long_as_its_backend_is_in_the_list() {
     });
     // The first one's place is another VM's now, say after a reset; one more joined; the second one stays.
     s.stack.reach(list(&[(2, &b), (1, &c), (3, &a)]));
-    let mut got = None;
-    s.until("its guest hears of the end", |_| {
-        got = told[0].try_recv().ok();
-        got.is_some()
-    });
-    assert!(b"half of".starts_with(&got.unwrap().unwrap()));
+    let got = s.answer("its guest hears of the end", &told[0]).unwrap();
+    assert!(b"half of".starts_with(&got));
     let mut rest = Vec::new();
     one.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"?", "so does the old backend");
@@ -1144,13 +1134,8 @@ fn a_connection_lives_as_long_as_its_backend_is_in_the_list() {
     two.write_all(b"on").unwrap();
     web.write_all(b"line").unwrap();
     drop((two, web));
-    for (t, words) in told[1..].iter_mut().zip([&b"on"[..], b"line"]) {
-        let mut got = None;
-        s.until("an answer", |_| {
-            got = t.try_recv().ok();
-            got.is_some()
-        });
-        assert_eq!(got.unwrap().unwrap(), words);
+    for (t, words) in told[1..].iter().zip([&b"on"[..], b"line"]) {
+        assert_eq!(s.answer("an answer", t).unwrap(), words);
     }
     s.until("no connection", |s| s.flows.is_empty());
     // One that was just being made ends as well: the guest is refused.
@@ -1161,8 +1146,7 @@ fn a_connection_lives_as_long_as_its_backend_is_in_the_list() {
     s.stack.reach(list(&[(3, &a)]));
     assert_eq!(s.stack.dialing.len(), 1);
     s.stack.poll();
-    let resets = s.stack.cable.tx.iter().filter(|f| f[23] == 6 && f[47] & 4 != 0);
-    assert_eq!(resets.map(|f| f[37]).collect::<Vec<_>>(), [(7000 % 256) as u8]);
+    assert_eq!(resets(&s.stack), [(7000 % 256) as u8]);
     assert_eq!(c.next().unwrap().read(&mut [0; 1]).unwrap(), 0);
 }
 

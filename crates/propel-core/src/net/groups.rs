@@ -10,10 +10,11 @@
 //! [`Groups`] is the daemon's registry, the same on every system: which networks there are, who may
 //! be in one, and which of them run. It holds networks in memory (a daemon restart forgets
 //! them), and the slot each ready instance runs in: [`Groups::attach`] when an instance is ready,
-//! [`Groups::detach_slot`] before its slot goes back to the pool. Every change re-derives the links
-//! between proxies and backends that are ready, and brings what is up in line with them. That part
-//! differs: [`rules`] on Linux, whose slots have a network namespace each, [`lists`] on macOS, where
-//! a VM's own program is its network.
+//! [`Groups::detach_slot`] before its slot goes back to the pool. An instance is in one network at
+//! most, so every change is one network's: it re-derives the links between that one's proxies and
+//! backends that are ready, and brings what is up in line with them. That part differs: [`rules`] on
+//! Linux, whose slots have a network namespace each, [`lists`] on macOS, where a VM's own program is
+//! its network.
 
 pub mod lists;
 pub mod rules;
@@ -62,6 +63,21 @@ struct Net {
     created_at: String,
 }
 
+impl Net {
+    fn is_proxy(&self, instance: &str) -> bool {
+        let is = |m: &Member| m.role == NetworkRole::Proxy && m.instance == instance;
+        self.members.iter().any(is)
+    }
+}
+
+/// Which networks there are, and which of their members run.
+#[derive(Debug, Default)]
+struct Registry {
+    nets: BTreeMap<String, Net>,
+    /// Ready instances and their slots.
+    attached: BTreeMap<String, u16>,
+}
+
 /// How the links are put up here.
 #[derive(Debug)]
 enum Ways {
@@ -71,17 +87,14 @@ enum Ways {
 
 #[derive(Debug)]
 struct State {
-    nets: BTreeMap<String, Net>,
-    /// Ready instances and their slots.
-    attached: BTreeMap<String, u16>,
+    reg: Registry,
     ways: Ways,
 }
 
-impl State {
+impl Registry {
     /// The ready backends of proxy `id`: service address, instance and slot. None if it isn't a proxy.
     fn ready_backends(&self, id: &str) -> impl Iterator<Item = (Ipv4Addr, &str, u16)> {
-        let is_proxy = |m: &Member| m.role == NetworkRole::Proxy && m.instance == id;
-        let net = self.nets.values().find(|n| n.members.iter().any(is_proxy));
+        let net = self.nets.values().find(|n| n.is_proxy(id));
         net.into_iter().flat_map(|n| &n.members).filter_map(|m| {
             let slot = self.attached.get(&m.instance)?;
             Some((service_ip(m.k?), m.instance.as_str(), *slot))
@@ -183,8 +196,7 @@ impl Groups {
         };
         Groups {
             state: Mutex::new(State {
-                nets: BTreeMap::new(),
-                attached: BTreeMap::new(),
+                reg: Registry::default(),
                 ways,
             }),
         }
@@ -194,16 +206,16 @@ impl Groups {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Brings the links that are up in line with the state, and returns once they are. The first
-    /// failure (each is logged) is returned after everything was tried.
-    fn sync(&self, mut st: MutexGuard<'_, State>) -> Result<()> {
-        let links = st.links();
-        if let Ways::Rules(r) = &mut st.ways {
-            return r.sync(links);
-        }
-        let concerned = st.concerned();
+    /// Brings the links that are up in line with the state, in which `net` changed, and returns once they
+    /// are. The first failure (each is logged) is returned after everything was tried.
+    fn sync(&self, mut st: MutexGuard<'_, State>, net: &Net) -> Result<()> {
+        let State { reg, ways } = &mut *st;
+        let proxies = match ways {
+            Ways::Rules(r) => return r.sync(reg.links()),
+            Ways::Lists(l) => l.proxies(net),
+        };
         drop(st);
-        concerned.iter().map(|r| self.tell(r)).fold(Ok(()), Result::and)
+        self.tell(&proxies)
     }
 
     /// `POST /v1/networks`. `resolve` turns a member's `instance` argument into a running
@@ -270,13 +282,13 @@ impl Groups {
             });
         }
         let mut st = self.lock();
-        if st.nets.values().any(|n| n.name == req.name) {
+        if st.reg.nets.values().any(|n| n.name == req.name) {
             return Err(PropelError::NameConflict {
                 name: req.name.clone(),
             });
         }
         for m in &members {
-            if let Some(n) = st.network_of(&m.instance) {
+            if let Some(n) = st.reg.network_of(&m.instance) {
                 return Err(PropelError::InUse {
                     kind: "instance".into(),
                     id: m.instance.clone(),
@@ -290,14 +302,14 @@ impl Groups {
             members,
             created_at: jiff::Timestamp::now().to_string(),
         };
-        let id = net.id.clone();
-        let view = st.view(&net);
-        st.nets.insert(id.clone(), net);
-        self.sync(st).inspect_err(|_| {
+        let view = st.reg.view(&net);
+        st.reg.nets.insert(net.id.clone(), net.clone());
+        self.sync(st, &net).inspect_err(|_| {
             // All or nothing: the links that did go up come down again.
             let mut st = self.lock();
-            st.nets.remove(&id);
-            let _ = self.sync(st);
+            if let Some(net) = st.reg.nets.remove(&net.id) {
+                let _ = self.sync(st, &net);
+            }
         })?;
         Ok(view)
     }
@@ -305,34 +317,33 @@ impl Groups {
     /// `GET /v1/networks`, oldest first.
     pub fn list(&self) -> Vec<Network> {
         let st = self.lock();
-        st.nets.values().map(|n| st.view(n)).collect()
+        st.reg.nets.values().map(|n| st.reg.view(n)).collect()
     }
 
     /// `GET /v1/networks/{id}`: by id, id prefix or name.
     pub fn get(&self, arg: &str) -> Result<Network> {
         let st = self.lock();
-        let n = st.find(arg)?;
-        Ok(st.view(n))
+        Ok(st.reg.view(st.reg.find(arg)?))
     }
 
     /// `DELETE /v1/networks/{id}`: its links come down, and the connections over them end (a failure to
     /// remove a rule is logged and retried on the next change; the network is gone either way).
     pub fn delete(&self, arg: &str) -> Result<Network> {
         let mut st = self.lock();
-        let id = st.find(arg)?.id.clone();
-        let view = st.view(&st.nets[&id]);
-        st.nets.remove(&id);
-        let _ = self.sync(st);
+        let net = st.reg.find(arg)?.clone();
+        let view = st.reg.view(&net);
+        st.reg.nets.remove(&net.id);
+        let _ = self.sync(st, &net);
         Ok(view)
     }
 
     /// Instance `id` is ready in slot `n`: its group's links go up (failures are logged).
     pub fn attach(&self, id: &str, n: u16) {
         let mut st = self.lock();
-        st.attached.retain(|_, s| *s != n);
-        st.attached.insert(id.to_owned(), n);
-        if st.network_of(id).is_some() {
-            let _ = self.sync(st);
+        st.reg.attached.retain(|_, s| *s != n);
+        st.reg.attached.insert(id.to_owned(), n);
+        if let Some(net) = st.reg.network_of(id).cloned() {
+            let _ = self.sync(st, &net);
         }
     }
 
@@ -341,33 +352,41 @@ impl Groups {
     /// (a rewrite failed), so the pool must rebuild it before its next lease.
     pub fn detach_slot(&self, n: u16) -> bool {
         let mut st = self.lock();
-        let gone: Vec<String> = st.attached.extract_if(.., |_, s| *s == n).map(|x| x.0).collect();
-        let concerned = match &mut st.ways {
-            Ways::Rules(r) => !gone.is_empty() || r.touch(n),
+        let State { reg, ways } = &mut *st;
+        let gone = reg.attached.extract_if(.., |_, s| *s == n).last();
+        match ways {
+            Ways::Rules(r) => {
+                if gone.is_some() || r.may_hold(n) {
+                    let _ = r.sync(reg.links());
+                }
+                !r.may_hold(n)
+            }
             Ways::Lists(l) => {
                 l.forget(n);
-                gone.iter().any(|id| st.network_of(id).is_some())
+                if let Some(net) = gone.and_then(|(id, _)| reg.network_of(&id)).cloned() {
+                    let _ = self.sync(st, &net);
+                }
+                true
             }
-        };
-        if concerned {
-            let _ = self.sync(st);
-            st = self.lock();
         }
-        !matches!(&st.ways, Ways::Rules(r) if r.touch(n))
     }
 
-    /// Instance `new` replaces `old` (a reset's or a checkpoint's successor) in its network.
+    /// Instance `new` replaces `old` (a reset's or a checkpoint's successor), whose VM is about to end or has,
+    /// in its network. It is reached once it is ready ([`Groups::attach`]), `old` no more once its VM is gone.
+    ///
+    /// On Linux `old`'s rules come down here, since `new` gets its slot. On macOS nobody has to be told of
+    /// this, and nobody is: whoever replaces an instance holds up every other spawn, and has no time for a
+    /// proxy that doesn't answer. Its list has a VM that is gone until it hears of the next one.
     pub fn rename(&self, old: &str, new: &str) {
         let mut st = self.lock();
-        let mut hit = false;
-        for n in st.nets.values_mut() {
-            for m in n.members.iter_mut().filter(|m| m.instance == old) {
-                m.instance = new.to_owned();
-                hit = true;
-            }
-        }
-        if hit {
-            let _ = self.sync(st);
+        let State { reg, ways } = &mut *st;
+        let mut members = reg.nets.values_mut().flat_map(|n| &mut n.members);
+        let Some(m) = members.find(|m| m.instance == old) else {
+            return;
+        };
+        m.instance = new.to_owned();
+        if let Ways::Rules(r) = ways {
+            let _ = r.sync(reg.links());
         }
     }
 
@@ -375,35 +394,34 @@ impl Groups {
     /// its network, whose other members stay (with their service addresses).
     pub fn forget(&self, id: &str) {
         let mut st = self.lock();
-        st.attached.remove(id);
-        let mut hit = false;
-        for n in st.nets.values_mut() {
+        st.reg.attached.remove(id);
+        let mut nets = st.reg.nets.values_mut();
+        let net = nets.find_map(|n| {
             let before = n.members.len();
             n.members.retain(|m| m.instance != id);
-            hit |= n.members.len() != before;
-        }
-        if hit {
-            let _ = self.sync(st);
+            (n.members.len() != before).then(|| n.clone())
+        });
+        if let Some(net) = net {
+            let _ = self.sync(st, &net);
         }
     }
 
     /// Whether any network exists: an idle-exit daemon stays up while one does (networks live
     /// in memory, so an exit would forget them).
     pub fn is_empty(&self) -> bool {
-        self.lock().nets.is_empty()
+        self.lock().reg.nets.is_empty()
     }
 
     /// The network instance `id` is a member of.
     pub fn network_of(&self, id: &str) -> Option<String> {
-        self.lock().network_of(id).map(|n| n.name.clone())
+        self.lock().reg.network_of(id).map(|n| n.name.clone())
     }
 
     /// A daemon's start or end: no network, no instance, and no rules on the host (a previous
     /// daemon's included).
     pub fn clear(&self) {
         let mut st = self.lock();
-        st.nets.clear();
-        st.attached.clear();
+        st.reg = Registry::default();
         match &mut st.ways {
             Ways::Rules(r) => r.clear(),
             Ways::Lists(l) => *l = Lists::default(),

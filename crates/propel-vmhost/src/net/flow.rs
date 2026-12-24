@@ -61,6 +61,10 @@ impl Far {
         Ok(s)
     }
 
+    pub fn is_vm(&self) -> bool {
+        matches!(self, Far::Vm(_))
+    }
+
     /// Makes it one that nobody waits for and that takes as much as it can.
     pub fn prepare(&self) -> io::Result<()> {
         match self {
@@ -69,10 +73,10 @@ impl Far {
                 s.set_nonblocking(true)
             }
             Far::Vm(s) => {
-                // 8 KiB, for want of a better idea.
+                // macOS gives a Unix socket 8 KiB each way, which would hold up a chunk stream.
                 let room = BUFFER as libc::c_int;
-                set(s.as_raw_fd(), libc::SO_SNDBUF, &room);
-                set(s.as_raw_fd(), libc::SO_RCVBUF, &room);
+                let _ = set(s.as_raw_fd(), libc::SO_SNDBUF, &room);
+                let _ = set(s.as_raw_fd(), libc::SO_RCVBUF, &room);
                 s.set_nonblocking(true)
             }
         }
@@ -116,17 +120,21 @@ impl Far {
     }
 }
 
-/// Sets the option `name` of the socket `fd`, if it has it.
-pub fn set<T>(fd: RawFd, name: libc::c_int, value: &T) {
+/// Sets the option `name` of the socket `fd`.
+pub fn set<T>(fd: RawFd, name: libc::c_int, value: &T) -> io::Result<()> {
     // SAFETY: a live value with its size; a file that isn't open, or no socket, is an error.
-    unsafe {
+    let r = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             name,
             std::ptr::from_ref(value).cast(),
             size_of::<T>() as libc::socklen_t,
-        );
+        )
+    };
+    match r {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -166,7 +174,7 @@ pub fn cut(s: TcpStream) {
         l_onoff: 1,
         l_linger: 0,
     };
-    set(s.as_raw_fd(), libc::SO_LINGER, &l);
+    let _ = set(s.as_raw_fd(), libc::SO_LINGER, &l);
 }
 
 /// The two sides of a connection. It ends when both said goodbye and everything arrived, or when either
@@ -176,6 +184,8 @@ pub struct Flow {
     pub guest: SocketHandle,
     /// The host's side; `None` once it is gone, while the guest's hears of that.
     pub host: Option<Far>,
+    /// Whether that is, or was, another VM's program.
+    pub vm: bool,
     /// `None`: a client's, into the guest.
     pub out: Option<Key>,
     /// Since when the guest is to answer: the connection, then its reset.
@@ -199,6 +209,7 @@ impl Flow {
     pub fn new(guest: SocketHandle, host: Far, out: Option<Key>) -> Flow {
         Flow {
             guest,
+            vm: host.is_vm(),
             host: Some(host),
             out,
             since: Instant::now(),

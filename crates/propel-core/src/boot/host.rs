@@ -257,7 +257,6 @@ impl Instance {
             cgroup: spec.cgroup,
             egress: spec.egress,
             ports: &guest_ports,
-            backends: &[],
         };
         let cfg = BootConfig {
             kernel: spec.kernel.clone(),

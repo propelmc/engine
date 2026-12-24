@@ -208,7 +208,6 @@ fn start(s: Spec, end: Sender<End>) -> Result<(Arc<Machine>, Vec<u16>), String> 
         ports,
         egress: s.egress,
         off_limits: net::off_limits,
-        backends: s.backends,
     };
     net::start(m.card.clone(), setup).map_err(|e| failed("the network", e))?;
     let (dev, net) = (m.vsock.clone(), m.link.clone());

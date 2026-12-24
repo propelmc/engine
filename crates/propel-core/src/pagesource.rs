@@ -39,14 +39,14 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
 
     /// [`Self::read_at`] for as long as the block is wanted: a source that may take several requests for it
     /// asks `wanted` before each. `false`: it wasn't any more, and `dst` is as it may be. `ahead`: the guest
-    /// doesn't wait for the block yet ([`Self::awaited`]).
+    /// doesn't wait for the block yet ([`Self::guest_waits`]).
     fn read_while(&self, off: u64, dst: &mut [u8], _ahead: bool, _wanted: &dyn Fn() -> bool) -> Result<bool> {
         self.read_at(off, dst).map(|()| true)
     }
 
     /// The guest waits for the block at `off` by now, which is being read ahead. The source may hear of it
     /// more than once: whoever reads it says so again when asked whether it is `wanted`.
-    fn awaited(&self, _off: u64) {}
+    fn guest_waits(&self, _off: u64) {}
 
     /// The bytes at `off..off + len` without a copy, when the source lives in memory.
     fn mapped(&self, _off: u64, _len: usize) -> Option<&[u8]> {
@@ -77,9 +77,8 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     /// fast as seven, as each huge page is made with Firecracker's address space to itself.
     fn helpers(&self) -> usize {
         // Asked for before each block, and to count them is a system call and more.
-        static CPUS: OnceLock<usize> = OnceLock::new();
-        let count = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        CPUS.get_or_init(count).saturating_sub(1).min(3)
+        static LESS_ONE: OnceLock<usize> = OnceLock::new();
+        *LESS_ONE.get_or_init(|| crate::chunks::threads_for(4, u64::MAX) - 1)
     }
 
     /// Whether whoever loads a block mostly waits for a network. Then the guest's faults are shared among the
@@ -603,6 +602,7 @@ mod tests {
         src.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, v[..8192]);
         assert_eq!(src.chunk_stats(None).unwrap().1.requests, 1);
+        assert!(!src.over_network() && !m.over_network());
     }
 
     #[test]

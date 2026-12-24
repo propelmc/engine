@@ -923,7 +923,8 @@ impl Inner {
     }
 
     /// Hibernates `live` (spec §2.4). An error with the VM handed back left it `ready` (refused, its
-    /// flush failed, its server is busy, or it was called off); one without came after the pause.
+    /// flush failed, its server is busy, or it was called off), or its memory is lost
+    /// ([`Vm::memory_failure`]), and its own loop ends it; one without came after the pause.
     fn hibernate_live(
         &self,
         mut live: Vm,

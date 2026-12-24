@@ -53,6 +53,7 @@ fn pages_in_the_image_byte_for_byte_one_range_per_stored_page() {
     let (m, src) = remote(quick());
     assert_eq!(src.len(), testkit::image().len() as u64);
     assert_eq!(src.key(), KEY);
+    assert!(src.over_network(), "or a wake answers one fault after the other");
     assert_eq!(read_all(&src).unwrap(), testkit::image());
     let (index, _) = testkit::chunks();
     let want: Vec<(u64, u64)> = index.pages.iter().map(|e| (e.off, e.len)).collect();
@@ -294,7 +295,7 @@ fn only_a_quicker_answer_changes_the_quickest() {
     let pace = Pace::default();
     let after = |ms| {
         pace.answered(MS(ms));
-        pace.now().quickest
+        pace.counted().quickest
     };
     assert_eq!(
         [90, 200, 60, 900].map(after),
@@ -306,7 +307,7 @@ fn only_a_quicker_answer_changes_the_quickest() {
 fn half_the_helpers_stop_for_each_half_second_on_a_full_link() {
     let (_m, src) = remote(quick());
     let after = |ms| {
-        src.pace.now().crowded = MS(ms);
+        src.pace.counted().crowded = MS(ms);
         src.helpers()
     };
     assert_eq!([0, 499, 500, 1000, 1500, 2000].map(after), [16, 16, 8, 4, 2, 1]);
@@ -347,7 +348,7 @@ fn a_far_store_keeps_its_helpers() {
     assert!(first >= MS(20), "nothing was known of it yet");
     wake(&src, 8);
     assert_eq!(src.helpers(), HELPERS);
-    let p = src.pace.now();
+    let p = src.pace.counted();
     assert_eq!((p.crowded, p.spent), (MS(0), first));
 }
 
@@ -369,17 +370,17 @@ fn a_load_ahead_counts_once_the_guest_waits_for_it() {
     assert_eq!(src.pace.spent(), MS(0), "nobody waited for it");
     assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 1);
 
-    let since = || src.pace.now().under_way[0].awaited;
+    let since = || src.pace.counted().under_way[0].awaited;
     let load = src.pace.begin(3, true);
-    src.awaited(2 * PAGE);
+    src.guest_waits(2 * PAGE);
     assert_eq!(since(), None, "another chunk");
-    src.awaited(3 * PAGE);
+    src.guest_waits(3 * PAGE);
     let first = since();
     assert!(first.is_some());
-    src.awaited(3 * PAGE);
+    src.guest_waits(3 * PAGE);
     assert_eq!(since(), first, "a second fault there began to wait later");
     drop(load);
-    assert!(src.pace.now().under_way.is_empty());
+    assert!(src.pace.counted().under_way.is_empty());
 }
 
 #[test]
@@ -412,7 +413,7 @@ fn a_store_that_is_slow_for_many_loads_at_once_spends_the_budget_once() {
     });
     assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 16);
     assert!(src.pace.spent() >= MS(400));
-    assert!(src.pace.now().under_way.is_empty());
+    assert!(src.pace.counted().under_way.is_empty());
     src.read_at(20 * PAGE, &mut [0; 4]).unwrap();
 }
 

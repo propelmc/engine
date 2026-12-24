@@ -42,23 +42,23 @@
 //!
 //! **Ahead of the guest.** A waking server asks for hundreds of chunks before it answers, and one
 //! thread that serves them in turn is busy with nothing else for all of that time (650 of 660 ms). So
-//! helping threads load what it is known to ask for ([`ahead`]) before it does. Each block is placed by the one thread that claimed it: a fault in a block another one is
-//! placing needs no answer, as that one wakes whoever waits for the block once it is there. How many
-//! help is the source's to say ([`PageSource::helpers`](crate::pagesource::PageSource::helpers)): from
-//! the local disk three are as fast as seven, as each collapse has Firecracker's address space to
-//! itself; from an object store they mostly wait for the network, so there are more. Those take a share of
-//! the faults too, and one more takes nothing else, for a fault not to wait until another is answered
-//! ([`PageSource::over_network`](crate::pagesource::PageSource::over_network)). From the disk the thread that
-//! reads a fault answers it.
+//! helping threads load what it is known to ask for ([`ahead`]) before it does. Each block is placed by
+//! the one thread that claimed it: a fault in a block another one is placing needs no answer, as that one
+//! wakes whoever waits for the block once it is there. How many help is the source's to say
+//! ([`PageSource::helpers`](crate::pagesource::PageSource::helpers)). From the local disk three are as
+//! fast as seven, as each collapse has Firecracker's address space to itself, and the thread that reads a
+//! fault answers it. From an object store helpers mostly wait for the network, so there are more; they take
+//! a share of the faults too, and one more takes nothing else, so that no fault waits until another is
+//! answered ([`PageSource::over_network`](crate::pagesource::PageSource::over_network)).
 //!
 //! A block that is loaded ahead is only as good as the wish for it. While nobody waits for it, one that
 //! can't be read is left for when the guest asks, and one that isn't wanted any more, as fewer helpers are,
 //! is given up before its next request. From the moment the guest waits for it, it is read as for any
 //! fault: to the end, which it is for the guest too if that fails.
 //!
-//! **Lifecycle.** One thread per instance and its helpers, which sleep once there is nothing to do;
-//! [`linux::UffdServer`] stops and joins them on drop (a pipe wakes the `poll`), closing the uffd and
-//! the socket. A fatal error, a helper's too, is recorded for the instance's supervisor where it arises,
+//! **Lifecycle.** One thread per instance and its helpers, which end once there is nothing left to load
+//! ahead (from an object store a few stay for the faults). [`linux::UffdServer`] stops and joins them on
+//! drop (a pipe wakes the `poll`), closing the uffd and the socket. A fatal error, a helper's too, is recorded for the instance's supervisor where it arises,
 //! and the supervisor kills the VM rather than leaving a frozen guest. A stop and an error end all loads
 //! alike: none is begun and no request is sent any more, so only those under way are waited for.
 

@@ -262,7 +262,8 @@ impl Drop for DiskAfter {
 
 impl Inner {
     /// The instance thread's side: the job run on its VM. An error with the VM handed back left
-    /// it `ready` (its clients let in again); one without came after the pause.
+    /// it `ready` (its clients let in again), or its memory is lost ([`Vm::memory_failure`]), and its own
+    /// loop ends it; one without came after the pause.
     pub(super) fn capture(
         &self,
         live: Vm,

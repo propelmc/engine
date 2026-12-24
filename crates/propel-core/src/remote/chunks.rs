@@ -159,7 +159,7 @@ struct Load<'a> {
 impl Pace {
     /// Counted up to now, as whatever is about to change (who waits, what is under way) decides how the
     /// time from here on counts.
-    fn now(&self) -> MutexGuard<'_, Paced> {
+    fn counted(&self) -> MutexGuard<'_, Paced> {
         let mut p = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         p.count(Instant::now());
         p
@@ -167,7 +167,7 @@ impl Pace {
 
     /// `ahead`: the guest doesn't wait for `chunk`.
     fn begin(&self, chunk: u64, ahead: bool) -> Load<'_> {
-        let mut p = self.now();
+        let mut p = self.counted();
         let id = p.begun;
         p.begun += 1;
         let awaited = p.until.filter(|_| !ahead);
@@ -176,8 +176,8 @@ impl Pace {
     }
 
     /// The guest waits for `chunk` from now on. One that isn't under way just begins or just ended.
-    fn awaited(&self, chunk: u64) {
-        let mut p = self.now();
+    fn guest_waits(&self, chunk: u64) {
+        let mut p = self.counted();
         let now = p.until;
         for l in p.under_way.iter_mut().filter(|l| l.chunk == chunk) {
             l.awaited = l.awaited.or(now);
@@ -186,17 +186,17 @@ impl Pace {
 
     /// An answer took `d` to begin.
     fn answered(&self, d: Duration) {
-        let mut p = self.now();
+        let mut p = self.counted();
         p.quickest = Some(p.quickest.map_or(d, |q| q.min(d)));
     }
 
     /// What is taken from the stall budget.
     fn spent(&self) -> Duration {
-        self.now().spent
+        self.counted().spent
     }
 
     fn helpers(&self) -> usize {
-        self.now().helpers()
+        self.counted().helpers()
     }
 }
 
@@ -227,7 +227,7 @@ impl Paced {
 
 impl Drop for Load<'_> {
     fn drop(&mut self) {
-        self.pace.now().under_way.retain(|l| l.id != self.id);
+        self.pace.counted().under_way.retain(|l| l.id != self.id);
     }
 }
 
@@ -541,8 +541,8 @@ impl PageSource for RemoteChunks {
         })
     }
 
-    fn awaited(&self, off: u64) {
-        self.pace.awaited(off / self.index.page_bytes);
+    fn guest_waits(&self, off: u64) {
+        self.pace.guest_waits(off / self.index.page_bytes);
     }
 
     fn block_size(&self) -> u64 {

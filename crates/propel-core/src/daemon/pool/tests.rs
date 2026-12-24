@@ -1,4 +1,5 @@
 use super::*;
+use crate::net::forward::testutil::wait_until;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -80,7 +81,8 @@ fn port_base_of(k: u16) -> u16 {
 /// Ports that only this fixture has, for as long as it lives: not another one's in this process nor in a test
 /// run beside it, which the lock keeps off, nor those of a server or a daemon on this machine.
 fn ports() -> (u16, crate::fsx::FileLock) {
-    let free = |port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+    // (The pool's own look, so that it waits for a copy of these.)
+    let free = |port| forward::is_free(Ipv4Addr::LOCALHOST, port);
     // (Another user's file in a shared directory can't be opened.)
     #[cfg(unix)]
     // SAFETY: no preconditions.
@@ -180,6 +182,17 @@ fn req(id: &str) -> LeaseRequest<'_> {
     }
 }
 
+/// `port`, open in a program that isn't Propel. (Right after the fixture's own look at it, a program that
+/// another test starts may still have a copy.)
+fn somebody_elses(port: u16) -> std::net::TcpListener {
+    let mut l = None;
+    wait_until(|| {
+        l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok();
+        l.is_some()
+    });
+    l.unwrap()
+}
+
 /// Whether something listens on slot `n`'s host port `i`.
 fn listens(fx: &Fx, n: u16, i: u16) -> bool {
     let at = (Ipv4Addr::LOCALHOST, fx.net.slot(n).unwrap().host_port(i));
@@ -192,7 +205,7 @@ fn the_pool_skips_slots_held_elsewhere_and_locks_the_rest() {
     // Slot 0 is a build's; slot 1's first host port is someone else's.
     let s0 = fx.net.slot(0).unwrap().lock(&fx.lock_dir).unwrap();
     let s1 = fx.net.slot(1).unwrap();
-    let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, s1.host_port(0))).unwrap();
+    let busy = somebody_elses(s1.host_port(0));
     let pool = fx.open(2);
     assert_eq!(pool.slots(), vec![2, 3]);
     assert_eq!((pool.size(), pool.free()), (2, 2));
@@ -210,6 +223,8 @@ fn a_slots_ports_are_open_only_while_an_instance_has_it() {
     let fx = Fx::new();
     let pool = fx.open_with(1, 1);
     let open = || [0, 1, 2].map(|i| listens(&fx, 0, i));
+    // (A program that another test starts may have a copy for a moment.)
+    let closed = || wait_until(|| open() == [false; 3]);
     assert_eq!(open(), [false; 3]);
     let two = LeaseRequest {
         ports: 2,
@@ -217,21 +232,22 @@ fn a_slots_ports_are_open_only_while_an_instance_has_it() {
     };
     let a = pool.lease(&two).unwrap();
     assert_eq!(open(), [true, true, false], "the ones it asked for");
+    // Unused, it closes them.
     drop(a);
-    assert_eq!(open(), [false; 3], "unused, it closes them");
+    closed();
     // Between a reset's two VMs they stay open, and close if the second never comes.
     let a = pool.lease(&two).unwrap();
     let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
     end_vm(a);
     assert_eq!(open(), [true, true, false]);
     drop(r);
-    assert_eq!(open(), [false; 3]);
+    closed();
     // So they do while an instance keeps the slot asleep.
     let a = pool.lease(&LeaseRequest { keep: true, ..two }).unwrap();
     end_vm(a);
     assert_eq!(open(), [true, true, false]);
     pool.unkeep(0, "ins_a");
-    assert_eq!(open(), [false; 3]);
+    closed();
 }
 
 #[test]
@@ -242,7 +258,7 @@ fn a_pool_that_opens_ports_ahead_has_them_all_open_as_long_as_it_has_the_slot() 
     };
     let last = crate::net::slots::PORTS_PER_SLOT - 1;
     // It takes no slot with a port that something else has.
-    let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, fx.net.slot(0).unwrap().host_port(last)));
+    let busy = somebody_elses(fx.net.slot(0).unwrap().host_port(last));
     let pool = fx.open_with(1, 1);
     assert_eq!(pool.slots(), vec![1]);
     drop(busy);
@@ -253,15 +269,13 @@ fn a_pool_that_opens_ports_ahead_has_them_all_open_as_long_as_it_has_the_slot() 
     end_vm(a);
     assert_eq!(open(), [true; 2]);
     pool.teardown();
-    assert_eq!(open(), [false; 2]);
+    wait_until(|| open() == [false; 2]);
 }
 
 #[test]
 fn a_lease_passes_over_slots_whose_ports_something_else_opened() {
     let fx = Fx::new();
-    let taken = |n: u16, i: u16| {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, fx.net.slot(n).unwrap().host_port(i))).unwrap()
-    };
+    let taken = |n: u16, i: u16| somebody_elses(fx.net.slot(n).unwrap().host_port(i));
     let pool = fx.open_with(2, 1);
     let two = |id| LeaseRequest { ports: 2, ..req(id) };
     let _busy = (taken(0, 0), taken(1, 1));
@@ -913,7 +927,7 @@ fn a_restarted_daemon_adopts_the_slots_its_sleepers_had() {
     pool.adopt(5, "ins_b", 3).unwrap(); // with one more port
     assert!(listens(&fx, 5, 0) && listens(&fx, 5, 2));
     // One whose port something else has says so.
-    let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, fx.net.slot(6).unwrap().host_port(0)));
+    let busy = somebody_elses(fx.net.slot(6).unwrap().host_port(0));
     let e = pool.adopt(6, "ins_c", 1).unwrap_err();
     assert!(
         e.to_string().contains("whatever holds one of its host ports"),

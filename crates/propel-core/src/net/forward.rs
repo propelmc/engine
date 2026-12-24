@@ -396,36 +396,80 @@ fn served_by_another(at: SocketAddrV4) -> bool {
         }
 }
 
-/// How long a port that this process has just closed may still look taken: a program that it starts at that
-/// moment holds a copy of the listener until it has begun (2 ms at most, measured).
-const JUST_CLOSED: Duration = Duration::from_millis(20);
+/// How long a port that this process closed may still be taken by a copy of its own listener: a program it
+/// is starting at that moment (another server's VM) has all its open files from the `fork` until the
+/// `exec`, 4 ms at most in a measurement with four threads that start programs all the time. On macOS a
+/// program started between a socket's making and its close-on-exec flag has it until it closes what it
+/// inherited, which is the first thing the VM program does.
+const COPY_LIVES: Duration = Duration::from_millis(250);
 
-fn bind(at: SocketAddrV4) -> io::Result<TcpListener> {
-    let until = Instant::now() + JUST_CLOSED;
-    loop {
-        match TcpListener::bind(at) {
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            bound => return bound,
-        }
+/// When this process last closed which address, for as long as [`COPY_LIVES`].
+static CLOSED: Mutex<Vec<(SocketAddr, Instant)>> = Mutex::new(Vec::new());
+
+fn closed() -> MutexGuard<'static, Vec<(SocketAddr, Instant)>> {
+    let mut c = CLOSED.lock().unwrap_or_else(|p| p.into_inner());
+    c.retain(|(_, at)| at.elapsed() < COPY_LIVES);
+    c
+}
+
+/// A listener of ours. Once it is closed, its port still counts as ours for a moment ([`COPY_LIVES`]).
+struct Listener {
+    // Dropped in this order: the port is closed before that is noted.
+    socket: TcpListener,
+    _noted: NoteClosed,
+}
+
+struct NoteClosed(SocketAddr);
+
+impl Drop for NoteClosed {
+    fn drop(&mut self) {
+        closed().push((self.0, Instant::now()));
     }
 }
 
-fn listener(at: SocketAddrV4) -> io::Result<TcpListener> {
-    let l = if served_by_another(at) {
-        Err(io::ErrorKind::AddrInUse.into())
-    } else {
-        bind(at)
-    };
-    let l = l.map_err(|e| io::Error::new(e.kind(), format!("bind {at}: {e}")))?;
-    l.set_nonblocking(true)?;
-    Ok(l)
+impl std::ops::Deref for Listener {
+    type Target = TcpListener;
+
+    fn deref(&self) -> &TcpListener {
+        &self.socket
+    }
+}
+
+impl Listener {
+    /// A port that is taken is waited for if this process had it a moment ago; somebody else's never is.
+    fn open(at: SocketAddrV4) -> io::Result<Listener> {
+        let copy_until = closed()
+            .iter()
+            .filter(|(a, _)| *a == at.into())
+            .map(|(_, closed)| *closed + COPY_LIVES)
+            .max();
+        // Longer each time: on macOS every look is a connection to whoever has the port.
+        let mut pause = Duration::from_millis(1);
+        let socket = loop {
+            let taken = match served_by_another(at) {
+                true => io::ErrorKind::AddrInUse.into(),
+                false => match TcpListener::bind(at) {
+                    Ok(l) => break l,
+                    Err(e) => e,
+                },
+            };
+            if taken.kind() != io::ErrorKind::AddrInUse || copy_until.is_none_or(|t| Instant::now() >= t) {
+                return Err(io::Error::new(taken.kind(), format!("bind {at}: {taken}")));
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(16));
+        };
+        socket.set_nonblocking(true)?;
+        Ok(Listener {
+            _noted: NoteClosed(socket.local_addr()?),
+            socket,
+        })
+    }
 }
 
 /// Whether nothing else listens on `port` right now.
 pub fn is_free(ip: Ipv4Addr, port: u16) -> bool {
-    listener(SocketAddrV4::new(ip, port)).is_ok()
+    Listener::open(SocketAddrV4::new(ip, port)).is_ok()
 }
 
 impl std::ops::Deref for Forwarder {
@@ -456,7 +500,7 @@ impl Forwarder {
     pub fn listen(gate: &GateHandle, ip: Ipv4Addr, ports: &[u16]) -> io::Result<Forwarder> {
         let listeners = ports
             .iter()
-            .map(|&p| listener(SocketAddrV4::new(ip, p)))
+            .map(|&p| Listener::open(SocketAddrV4::new(ip, p)))
             .collect::<io::Result<Vec<_>>>()?;
         let addrs = listeners
             .iter()
@@ -712,7 +756,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(5);
 
 /// See the Unix variant: the listeners are non-blocking, so this polls them.
 #[cfg(not(unix))]
-fn accept_loop(sh: &Arc<Shared>, stop: &AtomicBool, listeners: &[TcpListener], _woken: &UnixStream) {
+fn accept_loop(sh: &Arc<Shared>, stop: &AtomicBool, listeners: &[Listener], _woken: &UnixStream) {
     while !stop.load(Ordering::SeqCst) {
         let mut any = false;
         for (i, l) in listeners.iter().enumerate() {
@@ -743,8 +787,8 @@ fn pollfd(fd: &impl AsRawFd) -> libc::pollfd {
 #[cfg(unix)]
 /// Polls every listener plus the wake socket; no timeout, so a dropped forwarder's ports stop
 /// listening the moment it is dropped, and a wake socket leaves no TIME_WAIT behind.
-fn accept_loop(sh: &Arc<Shared>, stop: &AtomicBool, listeners: &[TcpListener], woken: &UnixStream) {
-    let mut fds: Vec<libc::pollfd> = listeners.iter().map(pollfd).collect();
+fn accept_loop(sh: &Arc<Shared>, stop: &AtomicBool, listeners: &[Listener], woken: &UnixStream) {
+    let mut fds: Vec<libc::pollfd> = listeners.iter().map(|l| pollfd(&**l)).collect();
     fds.push(pollfd(woken));
     let nfds = libc::nfds_t::try_from(fds.len()).expect("a few dozen fds");
     while !stop.load(Ordering::SeqCst) {

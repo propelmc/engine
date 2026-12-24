@@ -871,7 +871,7 @@ impl Builder<'_> {
         let marks = layers.marks();
         let subject = self.boot(r, &image, eff, timings, progress)?;
         self.warm(r, &subject, timings, progress)?;
-        self.see_who_is_off(&mut layers, &subject);
+        self.see_who_is_off(&mut layers, &subject, timings);
         let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
             manifest,

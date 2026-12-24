@@ -311,6 +311,11 @@ fn what_does_not_load_is_built_whole_and_not_tried_again() {
             other: "failed_before",
             ..failed()
         },
+        // The server itself does so too, whatever its plugins, and tries again for as long as it runs.
+        Case {
+            logs: Some("Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"),
+            ..Case::default()
+        },
         // The base's doing, and this one's alone.
         Case {
             fail: Some(Fail::Restore),

@@ -12,8 +12,9 @@
 //!
 //! Of a load that comes to nothing two facts matter, and [`LoadError`] has both: whether the server is
 //! still what it was, and whether it is the plugins' doing. The rest follows from these: what the API
-//! answers, whether the server is of any use, and what a build may remember. That is a refusal, which is
-//! for good ([`LoadError::is_refusal`]). A failure isn't: plugins that found no network fail too.
+//! answers, whether the server is of any use, and what a build remembers of whom
+//! ([`crate::layers::Fault`]): a refusal ([`LoadError::is_refusal`]) is in the nature of the plugins. A
+//! failure needn't be, as plugins that found no network fail too.
 //!
 //! What a guest says is for a terminal in the end, and a plugin may have had a hand in it: it is text here,
 //! without anything that a terminal would act on.

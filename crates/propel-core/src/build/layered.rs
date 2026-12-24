@@ -5,7 +5,7 @@
 //!   So the late plugins go through all that they would there: the recipe's warmup, a player's visit, the
 //!   ticks and the save after it, and the settle ([`Builder::warm`]). After that the server is looked at. The
 //!   agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a
-//!   bake would have given it, is in the log ([`OFFLINE`]); and no plugin may be off that a start has
+//!   bake would have given it, is in the log ([`misses_network`]); and no plugin may be off that a start has
 //!   running. Nor may one in a base ([`Builder::make_base`]). Which are off after a start, each whole build
 //!   asks its server ([`Builder::see_who_is_off`]).
 //! - **No build is lost to this, and none is slower for its want of a base.** Whatever goes wrong here,
@@ -60,6 +60,18 @@ static OFFLINE: LazyLock<regex::RegexSet> = LazyLock::new(|| {
     ])
     .expect("constant patterns")
 });
+
+/// Whom the server itself asks, again and again while it finds no network: Mojang's list of services, and
+/// whether there is a newer build of it.
+static SERVERS_OWN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\b(discovery\.minecraftservices\.com|(fill|api)\.papermc\.io|api\.purpurmc\.org)\b")
+        .expect("a constant pattern")
+});
+
+/// Whether a plugin looked for a network, says this line of the log.
+fn misses_network(line: &str) -> bool {
+    OFFLINE.is_match(line) && !SERVERS_OWN.is_match(line)
+}
 
 /// What a layered build restores a base from ([`Builder::clones`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,15 +514,22 @@ impl Builder<'_> {
     }
 
     /// Notes which plugins don't run in the subject's server, which has been warmed up, if that says so.
-    pub(super) fn see_who_is_off(&self, layers: &mut Layers, subject: &Subject) {
+    pub(super) fn see_who_is_off(
+        &self,
+        layers: &mut Layers,
+        subject: &Subject,
+        timings: &mut BTreeMap<String, f64>,
+    ) {
         let Some(Server { plugins, .. }) = layers.server.as_ref().filter(|s| !s.plugins.is_empty()) else {
             return;
         };
         let abort = || boot::stop_checkpoint("while its plugins were looked at");
+        let t = Instant::now();
         match late_plugins::running(&subject.vm.handle().vsock(), abort) {
             Ok(running) => layers.off = Some(plugins.off(&running)),
             Err(e) => crate::logln!("layers: which plugins run after a start isn't known: {e}"),
         }
+        timings.insert("checks".to_owned(), ms_since(t));
     }
 
     /// The build of `r` has succeeded, as `layers` says: remembers that, and what went wrong on the way.
@@ -625,7 +644,7 @@ impl Builder<'_> {
         let mut subject = self.restore(r, eff, &layer.base.id, timings, progress)?;
         let vsock = subject.vm.handle().vsock();
         // A base is made without anybody's `--fail-on-log`.
-        if let Some(line) = logged(&vsock, 0, &eff.fail_on_log).map_err(Failure::snapshot)? {
+        if let Some(line) = unwanted(&vsock, 0, eff).map_err(Failure::snapshot)? {
             let what = format!("its server logged: {}", line.text);
             return Err(Failure::seen(Reason::BaseFailed, Of::Server, what));
         }
@@ -686,14 +705,13 @@ impl Builder<'_> {
         from: u64,
         names: &[String],
     ) -> std::result::Result<(), Failure> {
-        let logged = |patterns| logged(vsock, from, patterns).map_err(Failure::snapshot);
-        if let Some(line) = logged(&eff.fail_on_log)? {
+        if let Some(line) = unwanted(vsock, from, eff).map_err(Failure::snapshot)? {
             let what = format!("the server logged: {}", line.text);
             let of = Of::Late(Fault::Failed, None);
             return Err(Failure::seen(Reason::LoadFailed, of, what));
         }
         if r.only_a_bake_is_online()
-            && let Some(line) = logged(&OFFLINE)?
+            && let Some(line) = logged(vsock, from, misses_network).map_err(Failure::snapshot)?
         {
             let what = format!(
                 "{} found no network, which a bake would have given: {}",
@@ -990,16 +1008,22 @@ fn tell(layering: &mut Layering, problems: Vec<String>, progress: &mut dyn FnMut
     layering.problems.extend(problems);
 }
 
-/// The first line that the server at `vsock` logged from `from` on and one of `patterns` matches.
-fn logged(vsock: &Path, from: u64, patterns: &regex::RegexSet) -> Result<Option<LogLine>> {
+/// The first line from `from` on that `--fail-on-log` looks for.
+fn unwanted(vsock: &Path, from: u64, eff: &Effective) -> Result<Option<LogLine>> {
+    let patterns = &eff.fail_on_log;
     if patterns.is_empty() {
         return Ok(None);
     }
+    logged(vsock, from, |l| patterns.is_match(l))
+}
+
+/// The first line that the server at `vsock` logged from `from` on and that `is_it`.
+fn logged(vsock: &Path, from: u64, is_it: impl Fn(&str) -> bool) -> Result<Option<LogLine>> {
     let (mut ctl, _) = Control::connect(vsock, super::CONTROL_TIMEOUT)?;
     let mut found = None;
     ctl.drain_logs(from, super::CONTROL_TIMEOUT, |mut l| {
         l.text = crate::console::strip_ansi(&l.text);
-        if found.is_none() && patterns.is_match(&l.text) {
+        if found.is_none() && is_it(&l.text) {
             found = Some(l);
         }
         Ok(())

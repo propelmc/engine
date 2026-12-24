@@ -61,7 +61,8 @@ dest = "plugins/Mine/config.yml"
 class Project:
     """The recipe's directory, and what was built of it."""
 
-    def __init__(self, e, scratch, jars, name="layers-it", egress="none", like=None):
+    def __init__(self, e, scratch, jars, name="layers-it", egress="none", like=None, keeps=2):
+        self.keeps = keeps  # of the snapshots built
         self.e, self.jars, self.name, self.recipe = e, jars, name, SERVER % egress
         self.dir = os.path.join(scratch, name)
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -111,11 +112,11 @@ class Project:
         began = time.monotonic()
         snapshot = self.e.json("build", self.dir, "--name", self.name, *args, timeout=900)
         took = round(time.monotonic() - began, 1)
-        # The one before stays, for a change that is undone. More would fill the disk.
+        # The one before stays, for a change that is undone. More would fill the disk, and the memory.
         self.built = [s for s in self.built if s != snapshot["id"]] + [snapshot["id"]]
-        for old in self.built[:-2]:
+        for old in self.built[:-self.keeps]:
             self.e.run("snapshots", "rm", old)
-        self.built = self.built[-2:]
+        self.built = self.built[-self.keeps:]
         how = snapshot["layering"]
         print(f"{self.name}: {took:6.1f} s  {', '.join(how.get('late', [])) if how['used'] else how['reason']}", flush=True)
         return how, took
@@ -159,7 +160,8 @@ class Project:
             ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
         for plugin, command, says in (
             ("Mine", "mine", f"version {self.version}, {self.greeting}"),
-            ("Second", "second is there", "second is there"),
+            # At a start it is chance which of the two has the command.
+            ("Second", "second is there", "second is there" + ("|not Second's second" if self.has("Shares") else "")),
             ("Leans", "leans", "leans on Mine"),
             ("Whispers", "whispers", "heard Mine"),
         ):
@@ -324,7 +326,7 @@ def odd(e, scratch, jars):
     p.layered(*changing)
     p.runs()
 
-    # A new one, with a command that Second has. At a start the first one gets it, and the late one is the last.
+    # A new one, with a command that Second has too. A start gives it to either, and here Shares is the last.
     p.put("Shares")
     p.whole("needs_start")
     p.runs()
@@ -353,8 +355,8 @@ def odd(e, scratch, jars):
 
 def two(e, scratch, jars):
     """Two recipes of one server, built in turn, as of two branches: neither takes the other's base away."""
-    a = Project(e, scratch, jars, "layers-two-a-it")
-    b = Project(e, scratch, jars, "layers-two-b-it", like=a)
+    a = Project(e, scratch, jars, "layers-two-a-it", keeps=1)
+    b = Project(e, scratch, jars, "layers-two-b-it", like=a, keeps=1)
     for p, more in ((a, "Second"), (b, "Later")):
         for name in ("First", "Mine", more):
             p.put(name)

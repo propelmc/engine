@@ -44,7 +44,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:1d07d04500ed2b2788c31823dc6d891eb857a0584f3f6ada405ce22525dd64c5";
+const GOLDEN_RECIPE_HASH: &str = "sha256:32dfbd6b035a3f4134251b29ff72835ebf72fe0c33b40a7afe2df470f3defec3";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -232,6 +232,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
             "-Dsun.net.inetaddr.ttl=0",
             "-Djava.security.properties=/opt/propel/java.security.override",
             "-DPaper.WorkerThreadCount=3",
+            "-XX:CICompilerCount=2",
             "-XX:-G1UseAdaptiveIHOP",
             "-XX:InitiatingHeapOccupancyPercent=85",
             "-XX:MaxNewSize=128M"
@@ -297,19 +298,22 @@ fn a_server_gets_a_chunk_worker_for_each_cpu_but_one() {
 }
 
 #[test]
-fn a_server_with_4_cpus_compiles_with_as_many_threads_as_one_with_2() {
+fn up_to_4_cpus_the_jvm_compiles_with_2_threads() {
     let on = |vcpus, extra: &[String]| {
         let args = jvm_args(GuestServer::Paper, BackendId::Firecracker, vcpus, 1024, extra);
         let mine = args.into_iter().filter(|a| a.starts_with("-XX:CICompilerCount="));
         mine.collect::<Vec<_>>()
     };
-    assert_eq!(on(4, &[]), ["-XX:CICompilerCount=2"]);
-    // The JVM takes 2 of its own accord up to 3 CPUs. More than 4 weren't measured.
-    for vcpus in [1, 2, 3, 5, 8] {
-        assert!(on(vcpus, &[]).is_empty(), "{vcpus}");
+    for vcpus in [1, 2, 4] {
+        assert_eq!(on(vcpus, &[]), ["-XX:CICompilerCount=2"], "{vcpus}");
     }
+    assert!(on(5, &[]).is_empty(), "the JVM's own choice");
     let own = "-XX:CICompilerCount=3".to_owned();
-    assert_eq!(on(4, std::slice::from_ref(&own)).last(), Some(&own), "the recipe's comes last");
+    assert_eq!(
+        on(4, std::slice::from_ref(&own)).last(),
+        Some(&own),
+        "the recipe's comes last"
+    );
 }
 
 #[test]

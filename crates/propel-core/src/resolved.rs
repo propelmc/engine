@@ -340,9 +340,10 @@ pub fn jvm_args(
         // chunks 1.6 times as fast; with 6, 5 are another 12 % faster.
         format!("-DPaper.WorkerThreadCount={}", vcpus.saturating_sub(1).max(3)),
     ]);
-    // From 4 CPUs on the JVM takes a third compiler thread. Snapshots built with it tick 0.8 ms slower with 320
-    // cows (measured on an M3 Pro, 10 to 14 snapshots each), and are built no sooner.
-    if vcpus == 4 {
+    // The JVM takes 2 compiler threads up to 3 CPUs and a third with 4. Snapshots built with that one tick 0.8 ms
+    // slower with 320 cows (measured on an M3 Pro, 10 to 14 snapshots each), and are built no sooner. With more
+    // CPUs it wasn't measured. Said for fewer too, so that the image is the same with 2 CPUs and with 4.
+    if vcpus <= 4 {
         args.push("-XX:CICompilerCount=2".to_owned());
     }
     if lean {

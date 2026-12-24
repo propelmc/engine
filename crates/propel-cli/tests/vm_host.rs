@@ -426,13 +426,17 @@ fn end(c: &mut Child) -> std::process::ExitStatus {
 }
 
 fn start(exe: &Path, start: Start, disks: Vec<Disk>) -> Result<Vm, Error> {
+    start_as(exe, start, disks, false)
+}
+
+fn start_as(exe: &Path, start: Start, disks: Vec<Disk>, behind: bool) -> Result<Vm, Error> {
     let dir = tempfile::tempdir().unwrap();
     let spec = Spec {
         start,
         disks,
         ports: vec![25565],
         egress: false,
-        behind: false,
+        behind,
     };
     let clone = matches!(spec.start, Start::Restore { .. });
     let host = Host::start(command(exe, dir.path()), &spec, WAIT, || ())?;
@@ -752,6 +756,52 @@ fn a_vm_is_told_whom_its_guest_reaches_until_it_is_paused() {
     vm.numbers(20);
     vm.host.pause(WAIT).unwrap();
     vm.host.link(all, WAIT).unwrap();
+}
+
+/// How the system ranks the threads of `pid`, the highest first.
+fn priorities(pid: u32) -> Vec<u32> {
+    let ps = Command::new("ps")
+        .args(["-M", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(ps.stdout).unwrap();
+    // `37T`: whose policy it is comes after the number.
+    let rank = |l: &str| {
+        l.split_whitespace()
+            .find_map(|w| w.strip_suffix('T')?.parse().ok())
+    };
+    let mut all: Vec<u32> = text.lines().skip(1).filter_map(rank).collect();
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all
+}
+
+#[test]
+fn a_vm_in_the_background_is_brought_forward() {
+    let Some(exe) = program() else { return };
+    let k = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(k.path(), counting()).unwrap();
+    let b = Start::Boot {
+        kernel: k.path().into(),
+        cmdline: "quiet".into(),
+        cpus: 2,
+        mem_mib: 64,
+    };
+    let vm = start_as(exe, b, vec![], true).unwrap();
+    vm.numbers(20);
+    let slow = || {
+        let all = priorities(vm.host.pid());
+        all.iter().filter(|&&p| p <= 20).count()
+    };
+    let before = slow();
+    assert!(before >= 2, "its CPUs are among {before}");
+    vm.host.hurry(WAIT).unwrap();
+    // On a busy Mac a thread that has run a lot ranks lower for a while, whatever its class.
+    let until = Instant::now() + Duration::from_secs(10);
+    while slow() + 2 != before {
+        assert!(Instant::now() < until, "its CPUs still wait for others");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    vm.numbers(40);
 }
 
 #[test]

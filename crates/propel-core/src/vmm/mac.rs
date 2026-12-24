@@ -8,6 +8,7 @@
 //! ([`read_ahead`]).
 
 use super::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, fresh_logs, restore_failure, snapshot_timeout};
+use crate::behind::Running;
 use crate::boot::{boot_failure, ms, stop_message, stop_requested};
 use crate::fc::config::BootConfig;
 use crate::fsx::RemoveOnDrop;
@@ -29,6 +30,9 @@ use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+/// How long a program may take to hear that somebody waits for its guest.
+const HURRY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A VM. Dropped, its program is killed and reaped, and nothing of it is left.
 #[derive(Debug)]
@@ -92,6 +96,24 @@ impl Program for Network {
     }
 }
 
+impl Running for Network {
+    fn end(&self) {
+        self.kill();
+    }
+
+    fn hurry(&self) {
+        // One that is busy with a snapshot has nothing else to do any more.
+        let p = Patience {
+            most: HURRY_TIMEOUT,
+            wanted: &|| true,
+        };
+        match self.host.hurry(p) {
+            Ok(()) | Err(Error::Ended(_) | Error::GaveUp) => {}
+            Err(e) => crate::logln!("propel-engine serve: a base goes on in the background: {e}"),
+        }
+    }
+}
+
 fn disks(drives: &[Drive]) -> Vec<Disk> {
     let disk = |d: &Drive| Disk {
         path: d.path.clone(),
@@ -140,7 +162,7 @@ impl Vm {
             disks,
             ports: p.ports.to_vec(),
             egress: p.egress == LaunchEgress::Nat,
-            behind: p.behind,
+            behind: p.behind.is_some(),
         };
         let at = Instant::now();
         // Who holds the VM sees its end at once.
@@ -154,6 +176,9 @@ impl Vm {
             dir: p.dir.to_path_buf(),
             ports: p.ports.to_vec(),
         };
+        if let Some(b) = p.behind {
+            b.runs(vm.host.clone());
+        }
         Ok((vm, Started::at_once(at)))
     }
 

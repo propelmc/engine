@@ -19,7 +19,6 @@ pub fn collect() -> MacFacts {
 }
 
 /// A sysctl's string.
-#[cfg(any(target_os = "macos", test))]
 fn text(b: Vec<u8>) -> Option<String> {
     let s = String::from_utf8(b).ok()?;
     let s = s.trim_end_matches('\0').trim();
@@ -27,8 +26,23 @@ fn text(b: Vec<u8>) -> Option<String> {
 }
 
 /// The string the sysctl `name` has.
-#[cfg(target_os = "macos")]
 fn sysctl(name: &str) -> Option<String> {
+    text(value(name)?)
+}
+
+/// Whether the system is short of memory, as it says itself: it compresses what programs hold, and writes
+/// it to the disk.
+pub fn is_short_of_memory() -> bool {
+    const NORMAL: i32 = 1;
+    let level = value("kern.memorystatus_vm_pressure_level");
+    level
+        .and_then(|b| b.try_into().ok())
+        .is_some_and(|b| i32::from_ne_bytes(b) > NORMAL)
+}
+
+/// What the sysctl `name` has.
+#[cfg(target_os = "macos")]
+fn value(name: &str) -> Option<Vec<u8>> {
     let name = std::ffi::CString::new(name).ok()?;
     let mut value = vec![0u8; 256];
     let mut len = value.len();
@@ -43,12 +57,12 @@ fn sysctl(name: &str) -> Option<String> {
         )
     };
     value.truncate(len);
-    (r == 0).then(|| text(value)).flatten()
+    (r == 0).then_some(value)
 }
 
 /// Only a Mac has these.
 #[cfg(not(target_os = "macos"))]
-fn sysctl(_: &str) -> Option<String> {
+fn value(_: &str) -> Option<Vec<u8>> {
     None
 }
 

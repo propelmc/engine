@@ -24,6 +24,7 @@
 use crate::balloon::Balloon;
 use crate::blk::Blk;
 use crate::board::{self, GICD, GICR, MOST_CPUS, MOST_MEMORY_MIB, RAM, RTC, SERIAL, SLOT, VIRTIO};
+use crate::class::Raised;
 use crate::cpu::{self, Regs};
 use crate::device::{Irq, Mmio, Virtio};
 use crate::hv::{self, Hv, Object, Vcpu, check};
@@ -37,6 +38,7 @@ use crate::vsock::Vsock;
 use crate::{lock, wait_while};
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::thread::JoinHandleExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -90,6 +92,8 @@ struct Cpus {
     offset: Option<u64>,
     /// Why one couldn't start.
     failed: Option<String>,
+    /// Their threads, which run as long as the process.
+    threads: Vec<libc::pthread_t>,
     /// [`Machine::pause`] worked: nothing runs any more.
     paused: bool,
 }
@@ -325,8 +329,8 @@ impl Machine {
         // controller's state.
         for i in 0..cpus {
             let (made, wait) = std::sync::mpsc::channel();
-            let m = m.clone();
-            std::thread::Builder::new()
+            let (m, all) = (m.clone(), &m.cpus);
+            let thread = std::thread::Builder::new()
                 .name(format!("cpu{i}"))
                 .stack_size(256 << 10)
                 .spawn(move || match cpu::create(m.hv, i, behind) {
@@ -341,6 +345,7 @@ impl Machine {
                     Err(e) => drop(made.send(Err(e))),
                 })
                 .map_err(|e| format!("start a CPU's thread: {e}"))?;
+            lock(all).threads.push(thread.as_pthread_t());
             wait.recv().map_err(|_| "a CPU didn't start")??;
         }
         Ok(m)
@@ -356,6 +361,14 @@ impl Machine {
         let on = |c: &mut Cpus| c.any_starting() && c.failed.is_none();
         let mut c = wait_while(&self.changed, c, Duration::MAX, on);
         c.failed.take().map_or(Ok(()), Err)
+    }
+
+    /// Has the CPUs give way to nothing any more ([`Parts::behind`]).
+    pub fn hurry(&self) {
+        for t in &lock(&self.cpus).threads {
+            // For good.
+            std::mem::forget(Raised::of(*t));
+        }
     }
 
     /// Stops the guest for good (see the module's docs). If that fails it goes on.

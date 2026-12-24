@@ -20,6 +20,7 @@
 
 pub mod assets;
 pub mod backing;
+pub mod behind;
 pub mod bell;
 pub mod boot;
 pub mod build;

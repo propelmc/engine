@@ -473,7 +473,7 @@ fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot) -> Place<'a> {
         slot,
         program: &spec.program,
         cgroup: spec.cgroup,
-        behind: false,
+        behind: None,
         egress: spec.egress,
         ports: &spec.ports,
     }

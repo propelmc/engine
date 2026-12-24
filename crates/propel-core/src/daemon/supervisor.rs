@@ -1374,7 +1374,7 @@ impl Inner {
             net: self.cfg.net,
             instances: crate::store::instances_dir(self.run()),
             cgroup: self.cfg.cgroup,
-            behind: false,
+            behind: None,
             gvisor: self.cfg.gvisor.clone(),
         }
     }
@@ -2478,6 +2478,8 @@ impl Backend for Supervisor {
             return inner.prune_remote(req);
         }
         inner.yield_prewarm(None);
+        // Before the disk tiers: a base is made of one.
+        inner.bases.give_way();
         inner.disk.cancel_all();
         // Background pushes read what the prune may remove: stopped for it, and started again
         // for whatever it kept.
@@ -3109,8 +3111,14 @@ impl Backend for Supervisor {
                 .0;
         }
         drop(b);
+        // Its VM has ended, so only something odd keeps it. That goes with the process.
         if let Some(h) = guard(&inner.base_maker).take() {
-            let _ = h.join();
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
         // Every instance is gone: nothing here depends on a remote lease any more.
         if let Some(r) = &inner.cfg.remote {

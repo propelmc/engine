@@ -305,6 +305,14 @@ impl Host {
         }
     }
 
+    /// Its CPUs give way to nothing any more ([`Request::Hurry`]).
+    pub fn hurry(&self, p: Patience<'_>) -> Result<(), Error> {
+        match self.ask(&Request::Hurry, p)? {
+            Reply::Hurried => Ok(()),
+            r => Err(unexpected(&r)),
+        }
+    }
+
     /// Writes the paused guest to two files ([`Request::Snapshot`]); how many bytes of memory it had to
     /// keep.
     pub fn snapshot(
@@ -525,6 +533,20 @@ mod tests {
             h.kill();
             assert!(snap.join().unwrap().is_err());
         });
+    }
+
+    #[test]
+    fn a_host_is_told_that_somebody_waits() {
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'; read b; [ "$b" = '"hurry"' ] || exit 9
+            echo '"hurried"'; read b; echo '"paused"'; read s; exec sleep 60"#,
+        )
+        .unwrap();
+        h.hurry(YES).unwrap();
+        let e = h.hurry(YES).unwrap_err().to_string();
+        assert!(e.contains("another question: Paused"), "{e}");
+        h.kill();
+        assert!(matches!(h.hurry(YES), Err(Error::Ended(_))));
     }
 
     #[test]

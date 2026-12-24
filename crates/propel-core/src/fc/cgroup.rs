@@ -1,8 +1,10 @@
 //! Per-instance cgroup v2 placement (spec §3.2), optional: without a writable cgroup2 hierarchy
 //! Propel degrades to PDEATHSIG + PID tracking.
 //!
-//! Instances live in `<root>/propel/instances/<id>`. Cleanup is `cgroup.kill` (Linux ≥ 5.14),
-//! falling back to SIGKILL of every pid in `cgroup.procs`, then `rmdir` once the cgroup is empty.
+//! Instances live in `<root>/propel/instances/<id>`, the VM of a base that is being made in
+//! `<root>/propel-bases/<id>`, behind everything else on the host ([`behind`]). Cleanup is `cgroup.kill`
+//! (Linux ≥ 5.14), falling back to SIGKILL of every pid in `cgroup.procs`, then `rmdir` once the cgroup is
+//! empty.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,34 +14,37 @@ pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const BASE: &str = "propel/instances";
 /// The background disk tiers' cgroup, beside the instances' ([`IdleCgroup`]).
 pub const DISK: &str = "propel/disk";
+/// Where the VMs of bases are ([`behind`]). `cpu.idle` only counts among siblings: beside the instances' it
+/// would put them behind other VMs, and not behind whatever else the host does.
+pub const BASES: &str = "propel-bases";
 
 /// A cgroup whose processes only get CPU no other cgroup wants (`cpu.idle = 1`, Linux ≥ 5.15):
-/// the daemon's background compression runs there, beside the instances' cgroups. `nice` and
-/// `SCHED_IDLE` only order threads within one cgroup — across sibling cgroups the scheduler
-/// weighs the groups, so a reniced thread in the daemon's cgroup still takes ~0.9 CPU from
-/// saturated VMs; one in an idle cgroup takes ~0.01.
+/// the daemon's background compression runs there, beside the instances' cgroups, and what makes a
+/// base ([`BASES`]). `nice` and `SCHED_IDLE` only order threads within one cgroup — across sibling
+/// cgroups the scheduler weighs the groups, so a reniced thread in the daemon's cgroup still takes
+/// ~0.9 CPU from saturated VMs; one in an idle cgroup takes ~0.01.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdleCgroup {
     pub path: PathBuf,
 }
 
 impl IdleCgroup {
-    /// Makes `<root>/propel/disk` with `cpu.idle = 1`: the cpu controller enabled for the root's
-    /// and `propel`'s children first where it isn't. An `Err` (no cgroup2 mount, no cpu
-    /// controller, a kernel without `cpu.idle`, no permission) means "renice instead".
-    pub fn create(root: &Path) -> io::Result<IdleCgroup> {
+    /// Makes `<root>/<name>` with `cpu.idle = 1`: the cpu controller enabled for the children of the root
+    /// and of all in between, where it isn't. An `Err` (no cgroup2 mount, no cpu controller, a kernel
+    /// without `cpu.idle`, no permission) means "renice instead".
+    pub fn create(root: &Path, name: &str) -> io::Result<IdleCgroup> {
         if !root.join("cgroup.controllers").is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("{} is not a cgroup2 mount", root.display()),
             ));
         }
-        let parent = root.join("propel");
-        std::fs::create_dir_all(&parent)?;
-        enable_cpu(root)?;
-        enable_cpu(&parent)?;
-        let path = root.join(DISK);
-        std::fs::create_dir_all(&path)?;
+        let mut path = root.to_owned();
+        for part in Path::new(name) {
+            enable_cpu(&path)?;
+            path.push(part);
+            std::fs::create_dir_all(&path)?;
+        }
         let idle = path.join("cpu.idle");
         if !idle.is_file() {
             return Err(io::Error::new(
@@ -103,12 +108,6 @@ impl InstanceCgroup {
         }
     }
 
-    /// Its processes only get CPU that no other cgroup wants from now on (`cpu.idle = 1`), as long as the
-    /// cpu controller is on for it ([`IdleCgroup::create`]).
-    pub fn set_idle(&self) -> io::Result<()> {
-        std::fs::write(self.path.join("cpu.idle"), "1")
-    }
-
     pub fn procs(&self) -> Vec<i32> {
         std::fs::read_to_string(self.path.join("cgroup.procs"))
             .unwrap_or_default()
@@ -141,12 +140,22 @@ impl InstanceCgroup {
     }
 }
 
-/// Every leftover instance cgroup (reconcile: a crashed daemon's VMs).
+/// A cgroup for the VM `id` that gives way to everything else on the host, and the idle one it is in: that
+/// has a normal weight while somebody waits for the VM ([`IdleCgroup::set_idle`]), and is idle again for the
+/// next one.
+pub fn behind(root: &Path, id: &str) -> io::Result<(IdleCgroup, InstanceCgroup)> {
+    let idle = IdleCgroup::create(root, BASES)?;
+    let path = idle.path.join(id);
+    std::fs::create_dir_all(&path)?;
+    Ok((idle, InstanceCgroup { path }))
+}
+
+/// Every leftover VM's cgroup (reconcile: a crashed daemon's VMs).
 pub fn leftovers(root: &Path) -> Vec<InstanceCgroup> {
-    let Ok(rd) = std::fs::read_dir(root.join(BASE)) else {
-        return vec![];
-    };
-    let mut v: Vec<_> = rd
+    let mut v: Vec<_> = [BASE, BASES]
+        .into_iter()
+        .filter_map(|dir| std::fs::read_dir(root.join(dir)).ok())
+        .flatten()
         .flatten()
         .filter(|e| e.path().is_dir())
         .map(|e| InstanceCgroup { path: e.path() })
@@ -207,16 +216,17 @@ mod tests {
     #[test]
     fn an_idle_cgroup_is_made_beside_the_instances() {
         let d = tempfile::tempdir().unwrap();
-        let e = IdleCgroup::create(d.path()).unwrap_err();
+        let create = || IdleCgroup::create(d.path(), DISK);
+        let e = create().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         std::fs::write(d.path().join("cgroup.controllers"), "cpu memory").unwrap();
         // No subtree_control at the root: refused.
-        assert!(IdleCgroup::create(d.path()).is_err());
+        assert!(create().is_err());
         std::fs::write(d.path().join("cgroup.subtree_control"), "memory").unwrap();
         std::fs::create_dir_all(d.path().join("propel")).unwrap();
         std::fs::write(d.path().join("propel/cgroup.subtree_control"), "cpu").unwrap();
         // No `cpu.idle` (Linux < 5.15): unsupported.
-        let e = IdleCgroup::create(d.path()).unwrap_err();
+        let e = create().unwrap_err();
         assert!(e.to_string().contains("cpu.idle"), "{e}");
         // The root had no cpu for its children: it was asked for it; `propel` had it already.
         assert_eq!(
@@ -228,13 +238,35 @@ mod tests {
             "cpu"
         );
         std::fs::write(d.path().join(DISK).join("cpu.idle"), "0").unwrap();
-        let cg = IdleCgroup::create(d.path()).unwrap();
+        let cg = create().unwrap();
         assert_eq!(cg.path, d.path().join("propel/disk"));
         assert_eq!(std::fs::read_to_string(cg.path.join("cpu.idle")).unwrap(), "1");
         assert_eq!(cg.procs_file(), d.path().join("propel/disk/cgroup.procs"));
         // A `cpu.idle` that doesn't take the value.
         std::fs::remove_file(cg.path.join("cpu.idle")).unwrap();
         std::fs::create_dir(cg.path.join("cpu.idle")).unwrap();
-        assert!(IdleCgroup::create(d.path()).is_err());
+        assert!(create().is_err());
+    }
+
+    /// Its VM is found by the next daemon as any other is.
+    #[test]
+    fn a_base_is_made_beside_everything_else() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("cgroup.controllers"), "cpu").unwrap();
+        std::fs::write(d.path().join("cgroup.subtree_control"), "cpu").unwrap();
+        assert!(behind(d.path(), "build-a").is_err(), "no `cpu.idle`");
+        assert!(leftovers(d.path()).is_empty());
+        let cpu = d.path().join("propel-bases/cpu.idle");
+        std::fs::write(&cpu, "0").unwrap();
+        let (idle, vm) = behind(d.path(), "build-a").unwrap();
+        assert_eq!(vm.path, d.path().join("propel-bases/build-a"));
+        assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "1");
+        idle.set_idle(false).unwrap();
+        assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "0");
+        behind(d.path(), "build-b").unwrap();
+        assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "1", "for the next one");
+        InstanceCgroup::create(d.path(), "ins_a").unwrap();
+        let left = leftovers(d.path());
+        assert!(left.len() == 3 && left.contains(&vm), "{left:?}");
     }
 }

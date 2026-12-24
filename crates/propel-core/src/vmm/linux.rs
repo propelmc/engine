@@ -2,9 +2,10 @@
 //! either one in the instance directory; Firecracker then takes its orders over its API socket.
 
 use super::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, fresh_logs, restore_failure, snapshot_timeout};
+use crate::behind::{Running, renice};
 use crate::boot::{boot_failure, ms, stop_checkpoint, stop_requested};
 use crate::fc::api::{FcApi, FcError};
-use crate::fc::cgroup::{self, InstanceCgroup};
+use crate::fc::cgroup::{self, IdleCgroup, InstanceCgroup};
 use crate::fc::config::{self, BootConfig};
 use crate::fc::spawner::{SpawnSpec as Fork, Spawner};
 use crate::first::First;
@@ -24,6 +25,7 @@ use crate::{PropelError, Result};
 use propel_proto::api::{MemoryBacking, UffdStats};
 use std::fs::File;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::sync::Arc;
@@ -60,6 +62,8 @@ pub struct Vm {
     /// A gVisor sandbox's host side (its netns, state, image dir).
     sandbox: Option<Sandbox>,
     cgroup: Option<InstanceCgroup>,
+    /// The one around it that is idle, if it gives way to others ([`Place::behind`]).
+    idle: Option<IdleCgroup>,
     spawner: Option<Spawner>,
 }
 
@@ -81,14 +85,24 @@ impl Vm {
     /// VM runs without one ([`Vm::cgroup`]).
     fn new(p: &Place<'_>) -> Result<(Vm, File)> {
         let (_, serial) = fresh_logs(p.dir)?;
-        let cgroup = match p.cgroup {
-            true => InstanceCgroup::create(Path::new(cgroup::CGROUP_ROOT), p.id).ok(),
-            false => None,
-        };
-        // Without one, or on a kernel that doesn't know this, its nice value alone says so: its starter's.
-        if let Some(cg) = cgroup.as_ref().filter(|_| p.behind) {
-            let _ = cg.set_idle();
-        }
+        let root = Path::new(cgroup::CGROUP_ROOT);
+        let (idle, own) = p
+            .behind
+            .filter(|_| p.cgroup)
+            .and_then(|_| {
+                let made = cgroup::behind(root, p.id);
+                made.inspect_err(|e| {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    // Its starter's nice value alone says it then.
+                    ONCE.call_once(|| {
+                        crate::logln!("propel-engine serve: bases are made at nice 19 (no idle cgroup: {e})");
+                    });
+                })
+                .ok()
+            })
+            .unzip();
+        let usual = || InstanceCgroup::create(root, p.id).ok();
+        let cgroup = own.or_else(|| p.cgroup.then(usual).flatten());
         let vm = Vm {
             pid: 0,
             dir: p.dir.to_path_buf(),
@@ -98,6 +112,7 @@ impl Vm {
             uffd: None,
             sandbox: None,
             cgroup,
+            idle,
             spawner: None,
         };
         Ok((vm, serial))
@@ -145,6 +160,11 @@ impl Vm {
             serial,
             started,
         )?;
+        if let Some(b) = p.behind {
+            let process = Process::of(self.pid, self.idle.clone());
+            let process = process.map_err(|e| PropelError::Internal(format!("pidfd_open: {e}")))?;
+            b.runs(Arc::new(process));
+        }
         Ok(self
             .api(API_TIMEOUT)
             .wait_listening(API_TIMEOUT, || self.running() && !stop_requested()))
@@ -487,6 +507,68 @@ impl Vm {
     }
 }
 
+/// A Firecracker that is somebody else's, who may have reaped it.
+#[derive(Debug)]
+struct Process {
+    pid: u32,
+    pidfd: OwnedFd,
+    idle: Option<IdleCgroup>,
+}
+
+impl Process {
+    /// `pid` is a child that isn't reaped yet.
+    fn of(pid: u32, idle: Option<IdleCgroup>) -> std::io::Result<Process> {
+        // SAFETY: pidfd_open takes a pid and flags, and returns an fd that is this value's.
+        let pidfd = unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid.cast_signed(), 0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(RawFd::try_from(fd).map_err(std::io::Error::other)?)
+        };
+        Ok(Process { pid, pidfd, idle })
+    }
+
+    /// Sends it `signal` (0: none). Whether it is there.
+    fn signal(&self, signal: i32) -> bool {
+        // SAFETY: an open pidfd, and no information to go with the signal.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        r == 0
+    }
+}
+
+impl Running for Process {
+    fn end(&self) {
+        self.signal(libc::SIGKILL);
+    }
+
+    fn hurry(&self) {
+        if !self.signal(0) {
+            return;
+        }
+        // Its threads count among themselves in a cgroup of their own, and among others without one.
+        let threads = std::fs::read_dir(format!("/proc/{}/task", self.pid));
+        for t in threads.into_iter().flatten().flatten() {
+            if let Some(id) = t.file_name().to_str().and_then(|n| n.parse().ok()) {
+                renice(id);
+            }
+        }
+        if let Some(cg) = &self.idle
+            && let Err(e) = cg.set_idle(false)
+        {
+            crate::logln!("propel-engine serve: {}: cpu.idle: {e}", cg.path.display());
+        }
+    }
+}
+
 // ---- what a previous daemon left --------------------------------------------------------------
 
 /// The process names an instance's VMM runs as: Firecracker, or the foreground `runsc` whose
@@ -523,14 +605,14 @@ pub fn settle(program: &Path, _: &Path) -> Result<PathBuf> {
     Ok(program.to_path_buf())
 }
 
-/// Whether anything a previous daemon ran still does: in an instance cgroup, or in a directory
+/// Whether anything a previous daemon ran still does: in a VM's cgroup, or in a directory
 /// under `instances`.
 pub fn any_left(instances: &Path) -> bool {
     let mut cgroups = cgroup::leftovers(Path::new(cgroup::CGROUP_ROOT)).into_iter();
     cgroups.any(|c| !c.procs().is_empty()) || !stray_firecrackers(instances).is_empty()
 }
 
-/// Kills whatever runs in an instance cgroup, a VM whose directory is already gone included; how
+/// Kills whatever runs in a VM's cgroup, one whose directory is already gone included; how
 /// many processes that were.
 pub fn end_known() -> u32 {
     cgroup::leftovers(Path::new(cgroup::CGROUP_ROOT))
@@ -614,6 +696,54 @@ mod tests {
         assert!(!running(pid));
     }
 
+    /// A child that sleeps, behind everything else.
+    fn asleep() -> std::process::Child {
+        let mut c = std::process::Command::new("nice");
+        c.args(["-n", "19", "sleep", "60"]).spawn().unwrap()
+    }
+
+    fn nice(pid: u32) -> i32 {
+        // SAFETY: it reads that of a child that isn't reaped.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) }
+    }
+
+    #[test]
+    fn a_vm_in_the_background_ends_or_goes_on_like_any_other() {
+        let d = tempfile::tempdir().unwrap();
+        for file in ["cgroup.controllers", "cgroup.subtree_control"] {
+            std::fs::write(d.path().join(file), "cpu").unwrap();
+        }
+        std::fs::create_dir(d.path().join("propel-bases")).unwrap();
+        std::fs::write(d.path().join("propel-bases/cpu.idle"), "0").unwrap();
+        let (idle, _own) = cgroup::behind(d.path(), "ins_a").unwrap();
+        let cpu_idle = || std::fs::read_to_string(idle.path.join("cpu.idle")).unwrap();
+        assert_eq!(cpu_idle(), "1");
+        let mut c = asleep();
+        let t = Instant::now();
+        while nice(c.id()) != 19 {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let p = Process::of(c.id(), Some(idle.clone())).unwrap();
+        p.hurry();
+        assert_eq!(cpu_idle(), "0");
+        // SAFETY: no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        assert_eq!(nice(c.id()), if is_root { 0 } else { 19 });
+        p.end();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&c.wait().unwrap()),
+            Some(9)
+        );
+
+        // It is gone, and its number may be another's: neither does anything.
+        idle.set_idle(true).unwrap();
+        p.end();
+        p.hurry();
+        assert_eq!(cpu_idle(), "1");
+        assert!(Process::of(u32::MAX, None).is_err());
+    }
+
     #[test]
     fn only_an_instances_own_firecracker_is_killed_by_pid() {
         let d = tempfile::tempdir().unwrap();
@@ -654,6 +784,7 @@ mod tests {
             uffd: Some(uffd),
             sandbox: None,
             cgroup: None,
+            idle: None,
             spawner: None,
         });
         let api = std::os::unix::net::UnixListener::bind(d.path().join(config::API_SOCK)).unwrap();

@@ -388,6 +388,17 @@ pub fn cancelled() -> bool {
     })
 }
 
+/// How the message of a boot begins that wasn't ready by its deadline.
+const NOT_IN_TIME: &str = "not ready in time";
+
+/// Whether `e` says no more than that something took longer than it may, as it does on a busy host.
+pub fn took_too_long(e: &crate::PropelError) -> bool {
+    match e {
+        crate::PropelError::BootFailed { message, .. } => message.starts_with(NOT_IN_TIME),
+        e => e.code() == propel_proto::ErrorCode::Timeout,
+    }
+}
+
 /// Asks every long operation in this process to stop, as SIGINT/SIGTERM does (the daemon's
 /// shutdown).
 pub fn request_stop() {

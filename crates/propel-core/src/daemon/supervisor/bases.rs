@@ -1,6 +1,7 @@
 //! The thread that makes the bases of layered builds ([`crate::build::layered`]), when
-//! [`crate::daemon::bases`] says so. Its VM and its own work give way to every other, and what it needs is
-//! never made by evicting something: without room there is no base.
+//! [`crate::daemon::bases`] says so. Its VM and its own work give way to every other ([`crate::behind`]), and
+//! what it needs is never made by evicting something, nor by writing its memory to a disk that is there for
+//! want of RAM: without room there is no base.
 
 use super::super::bases::Turn;
 use super::super::keeper::{Limits, Memory};
@@ -19,16 +20,27 @@ const TIDY_AGAIN: Duration = Duration::from_secs(1);
 
 impl Bases for Inner {
     fn make_way(&self, fits: &dyn Fn(&WantedBase) -> bool, waits: &mut dyn FnMut()) -> bool {
-        self.bases.make_way(fits, waits)
+        // While somebody waits for the base, nor does its memory's compression give way.
+        let mut hurry = None;
+        self.bases.make_way(fits, &mut || {
+            waits();
+            hurry = Some(self.disk.hurry());
+        })
     }
 
-    /// Unless plenty of room is left with that memory taken from it.
+    /// Unless plenty of room is left with what a base takes: on the disk for its memory, and in the RAM for
+    /// that of its VM, beside which the dump of it is written.
     fn no_room(&self, mem: u64) -> Option<&'static str> {
-        let is_short = |(limits, now): (Limits, Memory)| limits.short_by(now.without(mem)) > 0;
-        if self.disk_room().is_some_and(is_short) {
+        let is_short = |(limits, now): (Limits, Memory), takes| limits.short_by(now.without(takes)) > 0;
+        if self.disk_room().is_some_and(|r| is_short(r, mem)) {
             return Some("the disk is nearly full");
         }
-        let is_short = !self.keeps_all() && self.cache_room().is_some_and(is_short);
+        let is_short = if self.cfg.backing.hot_kind().takes_ram() {
+            let takes = 2 * mem + crate::instance::VMSTATE_ROOM;
+            self.cache_room().is_some_and(|r| is_short(r, takes))
+        } else {
+            crate::macos::is_short_of_memory()
+        };
         is_short.then_some("the host is short of memory")
     }
 }
@@ -61,12 +73,17 @@ impl Inner {
 
     /// Until the shutdown.
     fn make_bases(&self) {
-        super::super::disk::set_priority(false);
         while let Some(mut turn) = self.bases.next() {
             let without = turn.what.without.join(", ");
+            if let Some(full) = self.no_room(u64::from(turn.what.recipe.vm.memory_mib) << 20) {
+                if turn.no_room() {
+                    crate::logln!("propel-engine serve: no base without {without} for now: {full}");
+                }
+                continue;
+            }
             let t = Instant::now();
-            let made = crate::boot::with_cancel(turn.cancel.clone(), || self.make_base(&turn));
-            let gave_way = turn.cancel.load(std::sync::atomic::Ordering::SeqCst);
+            let made = crate::boot::with_cancel(turn.work.cancel.clone(), || self.make_base(&turn));
+            let gave_way = turn.work.is_ended();
             if matches!(made, Ok(Some(_))) {
                 turn.made();
             }
@@ -91,15 +108,12 @@ impl Inner {
         }
     }
 
-    /// Makes the base whose turn it is. It is there once a build can restore it.
+    /// Makes the base whose turn it is.
     fn make_base(&self, turn: &Turn<'_, WantedBase>) -> Result<Option<String>> {
         let want = &*turn.what;
-        if let Some(full) = self.no_room(u64::from(want.recipe.vm.memory_mib) << 20) {
-            return Err(PropelError::Internal(full.into()));
-        }
         let http = crate::assets::download::Http::new(self.cfg.transport.clone());
         let hv = HostVms {
-            behind: true,
+            behind: Some(turn.work.clone()),
             ..self.hypervisor()
         };
         let env = SystemHot {
@@ -112,13 +126,14 @@ impl Inner {
         let Some(m) = made else {
             return Ok(None);
         };
-        self.disk.start(&m.id);
         if self.clones() == Some(CloneFrom::Chunks) {
             // Only its disk tier is of use.
             let used = snapshots::last_used(&self.cfg.store, &m);
             guard(&self.unwanted).insert(m.id.clone(), used);
-            turn.nearly_made();
-            self.disk.wait_for(&m.id, crate::boot::stop_requested);
+            self.disk
+                .rush(std::slice::from_ref(&m.id), Duration::from_secs(600));
+        } else {
+            self.disk.start(&m.id);
         }
         Ok(Some(m.id))
     }

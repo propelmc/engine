@@ -3,6 +3,7 @@
 //! it (no forwarder, no metadata). A snapshot is written by the paused VM, which is then killed. There
 //! is no call that moves a VM back to running.
 
+use crate::behind::Behind;
 use crate::boot::host::{BootSpec, Held, Instance};
 use crate::boot::{boot_failure, ms};
 use crate::gvisor::GvisorBoot;
@@ -19,6 +20,7 @@ use crate::{PropelError, Result};
 use propel_proto::api::MemoryBacking;
 use propel_proto::guest::{GAME_PORT, GuestMode};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a bake's guest gets to stop Paper and power off.
@@ -34,8 +36,8 @@ pub struct HostVms {
     /// Instance dirs live under it (`/run/propel/instances`).
     pub instances: PathBuf,
     pub cgroup: bool,
-    /// Its VMs give way to every other ([`crate::vmm::Place::behind`]).
-    pub behind: bool,
+    /// Whose VMs they are, if they give way to everything else ([`crate::vmm::Place::behind`]).
+    pub behind: Option<Arc<Behind>>,
     /// gVisor instead: sandboxes from this runtime (`program`, `kernel` and `rootfs`
     /// unused).
     pub gvisor: Option<crate::gvisor::Runtime>,
@@ -60,7 +62,7 @@ impl HostVms {
             dir: self.instances.join(&s.id),
             id: s.id.clone(),
             cgroup: self.cgroup,
-            behind: self.behind,
+            behind: self.behind.clone(),
             ready_timeout: s.ready_timeout,
             forward: false,
             ready_log: match &s.ready {
@@ -122,7 +124,7 @@ impl HostVms {
             slot: &slot,
             program: &self.program,
             cgroup: self.cgroup,
-            behind: self.behind,
+            behind: self.behind.as_ref(),
             egress: s.egress,
             ports: &spec.ports,
         };
@@ -455,7 +457,7 @@ mod tests {
             net: SlotNet::default(),
             instances: "/run/propel/instances".into(),
             cgroup: true,
-            behind: false,
+            behind: None,
             gvisor: None,
         };
         let spec = VmSpec {

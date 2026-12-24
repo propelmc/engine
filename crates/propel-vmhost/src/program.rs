@@ -159,6 +159,10 @@ fn reply(m: &Machine, line: &str) -> Reply {
             m.link.reach(b);
             Ok(Reply::Linked)
         }
+        Ok(Request::Hurry) => {
+            m.hurry();
+            Ok(Reply::Hurried)
+        }
         Ok(Request::Snapshot { vmstate, mem }) => {
             m.snapshot(&vmstate, &mem).map(|bytes| Reply::Saved { bytes })
         }

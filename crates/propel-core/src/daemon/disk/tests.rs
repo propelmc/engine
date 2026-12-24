@@ -56,7 +56,7 @@ fn a_pending_disk_tier_is_written_in_the_background() {
     }));
     jobs.start(A);
     jobs.start(A); // already running (or done): no second job
-    jobs.wait_for(A, || false);
+    jobs.wait();
     assert_eq!(jobs.pending(), 0);
     assert_eq!(
         written.load(std::sync::atomic::Ordering::SeqCst),

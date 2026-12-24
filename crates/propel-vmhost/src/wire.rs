@@ -71,6 +71,8 @@ pub enum Request {
     /// The guest reaches these from now on, whatever [`Spec::egress`] says, instead of those it did: none,
     /// at first.
     Backends(Vec<Backend>),
+    /// Somebody waits for the guest now: its CPUs give way to nothing any more ([`Spec::behind`]).
+    Hurry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,7 @@ pub enum Reply {
     },
     /// The guest reaches those backends, and its connections to any others are over.
     Linked,
+    Hurried,
     /// It didn't work. As an answer to the spec, the host ends too.
     Failed(String),
 }
@@ -117,6 +120,8 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Spec>(&line).unwrap(), s);
         assert_eq!(serde_json::to_string(&Request::Pause).unwrap(), r#""pause""#);
+        assert_eq!(serde_json::to_string(&Request::Hurry).unwrap(), r#""hurry""#);
+        assert_eq!(serde_json::to_string(&Reply::Hurried).unwrap(), r#""hurried""#);
         let b = Backend {
             at: "172.16.1.1:25565".parse().unwrap(),
             vsock: "../b/v.sock".into(),

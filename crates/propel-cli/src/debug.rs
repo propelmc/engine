@@ -336,7 +336,7 @@ fn hold(
         dir: dir.to_path_buf(),
         id: id.to_owned(),
         cgroup: !a.no_cgroup,
-        behind: false,
+        behind: None,
         ready_timeout: dur(a.timeout),
         forward: true,
         ready_log: None,

@@ -372,6 +372,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `step_failed` | 500 `*` | 9 | no | — |
 | `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance; `PUT …/wake` on an instance without a volume; a volume for a Folia or Velocity snapshot) |
 | `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate, a kill or a `replace`; the instance stays `ready`) |
+| `plugin_load_failed` | 422 | 9 | no | `{log_tail}` when there is one (a plugin didn't load into a running server, or the server crashed or hung as it did) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
 | `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |

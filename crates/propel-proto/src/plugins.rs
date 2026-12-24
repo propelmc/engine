@@ -1,0 +1,220 @@
+//! `load_plugins`: plugins for a server that runs already, on a control connection of its own.
+//!
+//! 1. The host asks ([`crate::control::Op::LoadPlugins`]) with the list of files.
+//! 2. The guest checks the list and answers [`crate::control::Event::Send`], or refuses.
+//! 3. The host sends the files' bytes in the list's order, with nothing between or after them.
+//! 4. The guest checks every sha256, has the agent in the server's JVM load them (`guest/load`), and
+//!    replies: [`LoadPluginsResult`], or an error.
+//!
+//! [`ControlErrorCode::PluginsRefused`] says that the server is as it was. After any other error since
+//! step 2 it may have a part of the plugins, and is no use.
+//!
+//! [`ControlErrorCode::PluginsRefused`]: crate::control::ControlErrorCode::PluginsRefused
+
+use serde::{Deserialize, Serialize};
+
+/// The most that one request may carry: the files stay in the guest's RAM.
+pub const MAX_BYTES: u64 = 128 << 20;
+/// The longest destination.
+pub const MAX_DEST: usize = 255;
+/// Where a server's plugins and their files are, relative to its directory.
+pub const DIR: &str = "plugins/";
+
+/// One file of a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginFile {
+    /// Relative to the server's directory: `plugins/Foo.jar` is a plugin, `plugins/Foo/config.yml` a
+    /// file for one ([`dest_problem`] checks it).
+    pub dest: String,
+    pub bytes: u64,
+    /// 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+/// One plugin that runs now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedPlugin {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPluginsResult {
+    /// In the order they were enabled in.
+    pub loaded: Vec<LoadedPlugin>,
+    /// From the last byte received to the tick after the plugins were enabled.
+    pub load_ms: u64,
+}
+
+/// Whether `dest` is a plugin's jar rather than a file for one: Paper only looks for those directly
+/// in `plugins/`.
+pub fn is_jar(dest: &str) -> bool {
+    dest.strip_prefix(DIR)
+        .is_some_and(|name| !name.contains('/') && ends_with_jar(name))
+}
+
+fn ends_with_jar(name: &str) -> bool {
+    name.len() > 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|e| e.eq_ignore_ascii_case(".jar"))
+}
+
+/// Why a running server can't be given a file at `dest`, if so.
+pub fn dest_problem(dest: &str) -> Option<String> {
+    let problem = |why: &str| Some(format!("{dest:?} {why}"));
+    let Some(rest) = dest.strip_prefix(DIR) else {
+        return problem("isn't in plugins/");
+    };
+    let plain = !rest.contains('\\')
+        && !rest.chars().any(char::is_control)
+        && rest.split('/').all(|c| !matches!(c, "" | "." | ".."));
+    if !plain || dest.len() > MAX_DEST {
+        return problem("isn't a plain path");
+    }
+    if rest
+        .split('/')
+        .next()
+        .is_some_and(|d| d.eq_ignore_ascii_case("update"))
+    {
+        return problem("is something only a starting server takes");
+    }
+    // Paper takes `.jar` as it stands there and no other spelling.
+    if is_jar(dest) && !dest.ends_with(".jar") {
+        return problem("has to end in .jar");
+    }
+    None
+}
+
+/// Why `files` can't be one request, if so.
+pub fn request_problem(files: &[PluginFile]) -> Option<String> {
+    if !files.iter().any(|f| is_jar(&f.dest)) {
+        return Some("there is no plugin to load".into());
+    }
+    // The list has to fit one control line.
+    if crate::control::encoded_len(files) > crate::control::REPLY_BUDGET {
+        return Some(format!(
+            "{} files are more than a running server takes at once",
+            files.len()
+        ));
+    }
+    if let Some(p) = files.iter().find_map(|f| dest_problem(&f.dest)) {
+        return Some(p);
+    }
+    let mut dests: Vec<&str> = files.iter().map(|f| f.dest.as_str()).collect();
+    dests.sort_unstable();
+    for (i, d) in dests.iter().enumerate() {
+        let inside = |later: &&str| {
+            later
+                .strip_prefix(*d)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        };
+        if let Some(other) = dests[i + 1..].iter().find(|l| inside(l)) {
+            return Some(format!("{d:?} and {other:?} can't both be there"));
+        }
+    }
+    let total = files.iter().fold(0u64, |n, f| n.saturating_add(f.bytes));
+    if total > MAX_BYTES {
+        return Some(format!(
+            "{} MiB of plugins and files are more than the {} MiB a running server takes",
+            total.div_ceil(1 << 20),
+            MAX_BYTES >> 20
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(dest: &str, bytes: u64) -> PluginFile {
+        PluginFile {
+            dest: dest.into(),
+            bytes,
+            sha256: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn a_jar_directly_in_plugins_is_a_plugin() {
+        for yes in ["plugins/A.jar", "plugins/a b-1.0.jar", "plugins/A.JAR"] {
+            assert!(is_jar(yes), "{yes}");
+        }
+        for no in [
+            "plugins/A/lib.jar",
+            "plugins/A/config.yml",
+            "A.jar",
+            "plugins/.jar",
+            "plugins/é.yml",
+        ] {
+            assert!(!is_jar(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_destination_is_a_plain_path_in_plugins() {
+        for ok in [
+            "plugins/A.jar",
+            "plugins/A/config.yml",
+            "plugins/A/libs/x.jar",
+            "plugins/updates/x",
+            "plugins/.x/y",
+        ] {
+            assert_eq!(dest_problem(ok), None);
+        }
+        for (bad, why) in [
+            ("config/x.yml", "isn't in plugins/"),
+            ("/plugins/A.jar", "isn't in plugins/"),
+            ("plugins/", "plain path"),
+            ("plugins//A.jar", "plain path"),
+            ("plugins/../paper.jar", "plain path"),
+            ("plugins/./A.jar", "plain path"),
+            ("plugins/A\\b.jar", "plain path"),
+            ("plugins/A\n.jar", "plain path"),
+            ("plugins/update/A.jar", "only a starting server"),
+            ("plugins/A.Jar", "has to end in .jar"),
+        ] {
+            let p = dest_problem(bad).unwrap();
+            assert!(p.contains(why) && p.contains(&format!("{bad:?}")), "{p}");
+        }
+        let long = format!("plugins/{}", "x".repeat(MAX_DEST));
+        assert!(dest_problem(&long).unwrap().contains("plain path"));
+    }
+
+    #[test]
+    fn a_request_has_a_plugin_and_fits() {
+        let jar = file("plugins/A.jar", 5);
+        assert_eq!(
+            request_problem(&[jar.clone(), file("plugins/A/config.yml", 1)]),
+            None
+        );
+        for (files, why) in [
+            (vec![], "no plugin"),
+            (vec![file("plugins/A/config.yml", 1)], "no plugin"),
+            (vec![jar.clone(), file("x.yml", 1)], "isn't in plugins/"),
+            (vec![jar.clone(), jar.clone()], "can't both"),
+            (
+                vec![
+                    jar.clone(),
+                    file("plugins/A", 1),
+                    file("plugins/A-b", 1),
+                    file("plugins/A/config.yml", 1),
+                ],
+                "\"plugins/A\" and \"plugins/A/config.yml\" can't both",
+            ),
+            (vec![jar.clone(), file("plugins/B.jar", MAX_BYTES)], "129 MiB"),
+            (
+                vec![jar.clone(), file("plugins/B.jar", u64::MAX)],
+                "MiB a running server takes",
+            ),
+        ] {
+            let p = request_problem(&files).unwrap();
+            assert!(p.contains(why), "{p}");
+        }
+        let many: Vec<_> = (0..10_000)
+            .map(|i| file(&format!("plugins/{i}.jar"), 1))
+            .collect();
+        assert!(request_problem(&many).unwrap().contains("10000 files"));
+    }
+}

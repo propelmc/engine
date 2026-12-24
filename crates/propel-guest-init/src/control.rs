@@ -1,6 +1,6 @@
 //! The control channel on vsock port 52, NDJSON v1 (spec §4.5). One connection serves many
 //! requests in order; `logs.follow` turns the connection into a stream until the JVM is gone
-//! and its log drained, or the host hangs up.
+//! and its log drained, or the host hangs up; `load_plugins` takes its files off it.
 
 use crate::java::Java;
 use crate::logstore::{LogStore, MAX_READ};
@@ -13,6 +13,7 @@ use propel_proto::control::{
 };
 use propel_proto::guest::{FlushMechanism, GuestServer, LaunchConfig};
 use propel_proto::line::{Line, read_line};
+use propel_proto::plugins::{LoadPluginsResult, PluginFile};
 use serde::Serialize;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -105,6 +106,8 @@ pub struct Paths {
     pub server_dir: PathBuf,
     /// Where the renew agent in the JVM listens.
     pub renew_socket: PathBuf,
+    /// Where the load agent does.
+    pub load_socket: PathBuf,
 }
 
 impl Default for Paths {
@@ -118,6 +121,7 @@ impl Default for Paths {
             jcmd: propel_proto::guest::JCMD.into(),
             server_dir: propel_proto::guest::SERVER_DIR.into(),
             renew_socket: propel_proto::guest::RENEW_SOCKET.into(),
+            load_socket: propel_proto::guest::LOAD_SOCKET.into(),
         }
     }
 }
@@ -170,6 +174,8 @@ pub struct Guest {
     pub shutdown: Arc<Shutdown>,
     /// The metadata service's state: `mds_set` writes it, the HTTP server reads it.
     pub mds: Arc<crate::mds::Mds>,
+    /// Held while plugins are loaded: one request at a time.
+    pub loading: Mutex<()>,
 }
 
 /// `MemTotal`/`MemFree`/`MemAvailable` in bytes.
@@ -696,7 +702,9 @@ impl Guest {
                     .map_err(|e| (Code::BadRequest, format!("mds_set: {e}"))),
             ),
             Op::RenewRandom => reply(id, self.renew_random()),
-            Op::LogsFollow { .. } => Reply::err(id, Code::Internal, "logs.follow is a stream"),
+            Op::LogsFollow { .. } | Op::LoadPlugins { .. } => {
+                Reply::err(id, Code::Internal, format!("{} is a stream", req.op.name()))
+            }
         }
     }
 
@@ -740,6 +748,62 @@ impl Guest {
         }
     }
 
+    /// `load_plugins` ([`crate::load`]): `send`, the files, and the reply when the server has them.
+    /// `Err` when the host has gone.
+    fn load_plugins(
+        &self,
+        id: u64,
+        files: &[PluginFile],
+        timeout: Duration,
+        r: &mut impl Read,
+        w: &mut UnixStream,
+    ) -> io::Result<Reply> {
+        let deadline = Instant::now() + timeout;
+        let ready = || {
+            if !self.server().loads_plugins_late() {
+                let what = format!("a running {:?} server can't load plugins", self.server());
+                return Err((Code::Unsupported, what));
+            }
+            self.java_running()?;
+            let one = self.loading.try_lock().map_err(|_| {
+                let why = "the server is loading other plugins";
+                (Code::PluginsRefused, why.to_owned())
+            })?;
+            crate::load::check(&self.paths.server_dir, files)?;
+            Ok((one, crate::load::Staging::new(&self.paths.server_dir)?))
+        };
+        let (_one, staging) = match ready() {
+            Ok(r) => r,
+            Err(e) => return Ok(reply(id, Err::<(), _>(e))),
+        };
+        let event = Event::Send {
+            log_offset: self.logs.end(),
+        };
+        w.write_all(GuestFrame::Event { id, event }.encode().as_bytes())?;
+        let received = staging.receive(r, files)?;
+        let t = Instant::now();
+        let loaded = received.and_then(|()| {
+            crate::load::load(&self.paths.load_socket, staging.dir(), deadline).map_err(|e| {
+                // A connection may break off because there is no JVM any more.
+                let broke_off = e.0 == Code::Internal;
+                match broke_off
+                    .then(|| self.java.wait_exit(Duration::from_millis(200)))
+                    .flatten()
+                {
+                    Some(code) => (Code::JavaNotRunning, format!("the server exited {code}: {}", e.1)),
+                    None => e,
+                }
+            })
+        });
+        Ok(reply(
+            id,
+            loaded.map(|loaded| LoadPluginsResult {
+                loaded,
+                load_ms: t.elapsed().as_millis() as u64,
+            }),
+        ))
+    }
+
     /// Serves one connection until the host closes it.
     pub fn serve(&self, stream: UnixStream) -> io::Result<()> {
         let mut w = stream.try_clone()?;
@@ -773,7 +837,12 @@ impl Guest {
                 continue;
             }
             let shutdown = matches!(req.op, Op::Shutdown { .. });
-            let reply = self.answer(&req);
+            let reply = match &req.op {
+                Op::LoadPlugins { files, timeout_ms } => {
+                    self.load_plugins(req.id, files, Duration::from_millis(*timeout_ms), &mut r, &mut w)?
+                }
+                _ => self.answer(&req),
+            };
             let ok = matches!(reply, Reply::Ok { .. });
             w.write_all(reply.encode().as_bytes())?;
             w.flush()?;
@@ -1355,6 +1424,143 @@ mod tests {
         let g2 = fixture(true, false);
         let mut h2 = Host::connect(&g2.guest);
         assert_eq!(h2.fail(Op::RenewRandom).code, Code::JavaNotRunning);
+    }
+
+    /// A `load_plugins` request for one plugin whose jar is `body`.
+    fn one_plugin(body: &[u8], timeout_ms: u64) -> Op {
+        use sha2::Digest;
+        Op::LoadPlugins {
+            files: vec![PluginFile {
+                dest: "plugins/A.jar".into(),
+                bytes: body.len() as u64,
+                sha256: sha2::Sha256::digest(body)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            }],
+            timeout_ms,
+        }
+    }
+
+    impl Host {
+        /// Sends `op` and, once the guest asks for them, `bytes`.
+        fn load(&mut self, op: Op, bytes: &[u8]) -> Reply {
+            self.send(Request { id: 9, op }.encode().trim_end());
+            match self.frame() {
+                GuestFrame::Reply(r) => return r,
+                GuestFrame::Event { id, event } => {
+                    assert_eq!(id, 9);
+                    assert!(matches!(event, Event::Send { .. }), "{event:?}");
+                }
+            }
+            self.w.write_all(bytes).unwrap();
+            match self.frame() {
+                GuestFrame::Reply(r) => r,
+                f => panic!("{f:?}"),
+            }
+        }
+    }
+
+    fn code(r: Reply) -> Code {
+        r.into_result::<serde_json::Value>().unwrap_err().code
+    }
+
+    #[test]
+    fn load_plugins_takes_the_files_and_asks_the_agent() {
+        let f = fixture(true, true);
+        let mut h = Host::connect(&f.guest);
+        std::fs::create_dir(f.dir.join("server")).unwrap();
+        let staging = f.dir.join("server").join(crate::load::STAGING);
+        // Nobody listens in this JVM.
+        assert_eq!(code(h.load(one_plugin(b"jar", 5000), b"jar")), Code::Internal);
+        assert!(!staging.exists());
+
+        let there = staging.clone();
+        let asked = crate::testkit::load_agent(&f.guest.paths.load_socket, move |dir| {
+            assert_eq!(dir, there);
+            match std::fs::read(dir.join("plugins/A.jar")).unwrap().as_slice() {
+                b"good" => "loaded\tA\t1.0\nok\n".into(),
+                b"bad" => "failed\tA did not enable\n".into(),
+                b"slow" => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    String::new()
+                }
+                _ => "refused\tA.jar has no plugin.yml\n".into(),
+            }
+        });
+        let r: LoadPluginsResult = h.load(one_plugin(b"good", 5000), b"good").into_result().unwrap();
+        assert_eq!(
+            (r.loaded[0].name.as_str(), r.loaded[0].version.as_str()),
+            ("A", "1.0")
+        );
+        assert_eq!(
+            code(h.load(one_plugin(b"bad", 5000), b"bad")),
+            Code::PluginsFailed
+        );
+        assert_eq!(
+            code(h.load(one_plugin(b"else", 5000), b"else")),
+            Code::PluginsRefused
+        );
+        assert_eq!(code(h.load(one_plugin(b"slow", 50), b"slow")), Code::Timeout);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        // Damaged on its way: the agent isn't asked, and the connection goes on.
+        assert_eq!(
+            code(h.load(one_plugin(b"good", 5000), b"goof")),
+            Code::PluginsRefused
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert!(!staging.exists());
+        let _: HealthResult = h.ok(Op::Health);
+
+        let direct = f.guest.answer(&Request {
+            id: 1,
+            op: one_plugin(b"", 1),
+        });
+        assert_eq!(code(direct), Code::Internal);
+    }
+
+    #[test]
+    fn load_plugins_is_refused_before_the_files() {
+        let f = fixture(true, true);
+        let mut h = Host::connect(&f.guest);
+        let none = Op::LoadPlugins {
+            files: vec![],
+            timeout_ms: 5000,
+        };
+        assert_eq!(h.fail(none).code, Code::PluginsRefused);
+        {
+            let _other = f.guest.loading.lock().unwrap();
+            let e = h.fail(one_plugin(b"jar", 5000));
+            assert_eq!(
+                (e.code, e.message.contains("other plugins")),
+                (Code::PluginsRefused, true)
+            );
+        }
+        let stopped = fixture(true, false);
+        let mut h = Host::connect(&stopped.guest);
+        assert_eq!(h.fail(one_plugin(b"jar", 5000)).code, Code::JavaNotRunning);
+
+        let mut folia = fixture(true, false);
+        let g = Arc::get_mut(&mut folia.guest).unwrap();
+        g.launch.as_mut().unwrap().server = GuestServer::Folia;
+        let e = Host::connect(&folia.guest).fail(one_plugin(b"jar", 5000));
+        assert_eq!(e.code, Code::Unsupported);
+        assert!(e.message.contains("Folia"), "{e}");
+    }
+
+    #[test]
+    fn load_plugins_reports_a_server_that_ended() {
+        let f = fixture(true, true);
+        std::fs::create_dir(f.dir.join("server")).unwrap();
+        let java = f.guest.java.clone();
+        crate::testkit::load_agent(&f.guest.paths.load_socket, move |_| {
+            java.console("stop").unwrap();
+            java.wait_exit(Duration::from_secs(10)).unwrap();
+            "half an ans".into()
+        });
+        let mut h = Host::connect(&f.guest);
+        let r = h.load(one_plugin(b"jar", 5000), b"jar");
+        assert_eq!(code(r), Code::JavaNotRunning);
     }
 
     #[test]

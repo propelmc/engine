@@ -387,6 +387,7 @@ pub fn run() -> ! {
         paths: Paths::default(),
         shutdown: shutdown.clone(),
         mds: mds.clone(),
+        loading: std::sync::Mutex::new(()),
     });
     start_control_thread(g, gvisor);
     // Before the JVM, so a plugin finds it at once (it answers 503 / version 0 until the host's

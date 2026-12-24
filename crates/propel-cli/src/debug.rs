@@ -153,9 +153,13 @@ fn control(ctx: &Ctx, a: &DebugControlArgs, out: &mut dyn Write) -> Result<()> {
         PropelError::InvalidArgument(format!("{:?} is not a control request: {e}", a.request))
     })?;
     if op.is_stream() {
-        return Err(PropelError::InvalidArgument(
-            "logs.follow streams: use `propel-engine debug logs --follow`".into(),
-        ));
+        return Err(PropelError::InvalidArgument(match op {
+            Op::LogsFollow { .. } => "logs.follow streams: use `propel-engine debug logs --follow`".into(),
+            op => format!(
+                "{} takes more than one line: it is part of the API only",
+                op.name()
+            ),
+        }));
     }
     let (mut c, _) = Control::connect(&uds(ctx, &a.instance)?, dur(a.timeout))?;
     let v: Value = c.call(op, dur(a.timeout))?;

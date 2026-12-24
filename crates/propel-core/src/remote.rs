@@ -372,6 +372,10 @@ pub const OPTIONAL: [(&str, u64); 2] = [
 /// What an object that is read whole may take (a manifest, `mem.index.json`, a lease).
 pub const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
 
+/// Why a base is neither pushed nor pulled ([`crate::layers::is_base`]).
+const IS_A_BASE: &str = "it is a base that builds made for themselves, which only they use and remove. Push a \
+                         snapshot that was built";
+
 /// The server image of a snapshot that brings it along ([`image_of`]).
 pub const SERVER_IMAGE: &str = "server.ext4";
 

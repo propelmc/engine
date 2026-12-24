@@ -183,6 +183,12 @@ pub fn fetch_manifest(os: &dyn ObjectStore, src: &Source, id: &str) -> Result<(M
             format!("records the id {:?}", m.id),
         ));
     }
+    if crate::layers::is_base(&m) {
+        let why = super::IS_A_BASE;
+        return Err(PropelError::InvalidArgument(format!(
+            "snapshot {id} can't be pulled: {why}"
+        )));
+    }
     let tier = crate::eligibility::remote_ready(&m)
         .cloned()
         .ok_or_else(|| mismatch(src, store::MANIFEST, "has no ready remote tier".into()))?;

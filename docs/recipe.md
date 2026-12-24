@@ -889,8 +889,9 @@ If a plugin doesn't bear one of these, set `snapshot.layers = false`.
 
 Propel keeps at most two bases, whichever servers they are of. A newer one takes the place of one with the
 same plugins, in whichever versions, and without the same. One that no build used for three days goes, and
-when the memory or the disk runs short they all go before anything of yours does, but for one that a build is
-using. `propel-engine snapshots ls --bases` lists them. No snapshot needs its base once it is made.
+when the disk runs short they all go before anything of yours does, but for one that a build is using. They
+take no memory while none does. `propel-engine snapshots ls --bases` lists them. No snapshot needs its base
+once it is made, and a base is never pushed to another host, whose builds make their own.
 
 A layered snapshot has the server image of its base. A volume made of it gets one with every plugin, which
 is made when it is first needed. A `snapshots push` uploads the base's image with the snapshot; to make a

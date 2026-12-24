@@ -611,6 +611,64 @@ fn a_layered_snapshot_brings_its_server_image() {
     assert!(!bad.images_dir().exists() && snapshots::load(&bad, ID).is_err());
 }
 
+/// An older Propel pushed it, which knows of no image that goes with a snapshot.
+#[test]
+fn a_push_brings_the_image_that_is_missing() {
+    let (_d, first) = testkit::store();
+    let m = testkit::commit_layered(&first);
+    let os = MemStore::new();
+    let push = |s: &Store| {
+        crate::remote::push::push(s, &testkit::cfg(), &os, ID, &no())
+            .unwrap()
+            .1
+    };
+    push(&first);
+    let key = format!("{}/server.ext4", pushed(&m).prefix);
+    let (_d, second) = testkit::store();
+    testkit::commit_layered(&second);
+    // The host that pushed it, by what it knows, and another one that has it too.
+    for (host, already) in [(&first, false), (&second, false), (&first, true)] {
+        if !already {
+            os.delete(&key).unwrap();
+        }
+        let r = push(host);
+        let image: &[&str] = if already { &[] } else { &["server.ext4"] };
+        assert_eq!(
+            (r.already, r.uploaded),
+            (already, image.iter().map(|n| (*n).to_owned()).collect())
+        );
+        assert!(os.head(&key).unwrap().is_some());
+    }
+}
+
+/// The host that has it makes and removes them as its builds go, and no other could use it for one.
+#[test]
+fn a_base_stays_where_it_was_made() {
+    let (_d, other) = testkit::store();
+    let mut m = testkit::commit_layered(&other);
+    let os = MemStore::new();
+    let push = || crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no());
+    // One that got there all the same.
+    m.extra.extend(crate::layers::tests::a_base(&["A"]).mark());
+    let (up, _) = push().unwrap();
+    let mut up = crate::remote::push::remote_manifest(&up, up.artifacts.mem.tiers.remote.clone().unwrap());
+    up.extra.clone_from(&m.extra);
+    let src = pushed(&m);
+    let key = format!("{}/manifest.json", src.prefix);
+    os.delete(&key).unwrap();
+    crate::remote::put_bytes(&os, &key, &up.to_json_pretty()).unwrap();
+    let (_d, here) = testkit::store();
+    let e = pull(&here, &os, &src, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("can't be pulled: it is a base"), "{e}");
+    assert!(snapshots::load(&here, ID).is_err());
+
+    snapshots::write_manifest(&other, &m).unwrap();
+    let e = push().unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("can't be pushed: it is a base"), "{e}");
+}
+
 /// Whoever pushes writes the manifest: one that calls its image as a build here would call its own doesn't get
 /// it there.
 #[test]

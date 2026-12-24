@@ -115,8 +115,12 @@ pub fn push(
         key_prefix: prefix.clone(),
         ..PushReport::default()
     };
+    if crate::layers::is_base(&m) {
+        return Err(not_pushable(&m, super::IS_A_BASE));
+    }
     if pushed_to(&m, cfg) {
-        report.already = true;
+        upload_missing_image(os, &m, &prefix, cancel, &mut report)?;
+        report.already = report.uploaded.is_empty();
         return Ok((m, report));
     }
     // Pushed, it would lose the mark that keeps it from being restored (and reach other hosts
@@ -168,6 +172,7 @@ pub fn push(
                 ));
             }
             report.skipped.push(store::MANIFEST.into());
+            upload_missing_image(os, &m, &prefix, cancel, &mut report)?;
         }
         Ok(None) => {
             let mut sent = Vec::new();
@@ -216,6 +221,29 @@ pub fn push(
     snapshots::write_manifest(store, &now)?;
     report.ms = crate::boot::ms(t.elapsed());
     Ok((now, report))
+}
+
+/// Uploads the image that goes with `m` ([`super::image_of`]) if its manifest is there without it: an older
+/// Propel knows of none, and nobody can pull the snapshot like that.
+fn upload_missing_image(
+    os: &dyn ObjectStore,
+    m: &Manifest,
+    prefix: &str,
+    cancel: &AtomicBool,
+    report: &mut PushReport,
+) -> Result<()> {
+    let Some(image) = super::image_of(m) else {
+        return Ok(());
+    };
+    let (name, path) = (super::SERVER_IMAGE, Path::new(&image.path));
+    let key = format!("{prefix}/{name}");
+    let there = os
+        .head(&key)
+        .map_err(|e| store_err(e, &format!("checking {key}")))?;
+    if there.is_none() {
+        upload(os, m, path, &key, name, cancel, report)?;
+    }
+    Ok(())
 }
 
 fn cancelled(id: &str) -> PropelError {

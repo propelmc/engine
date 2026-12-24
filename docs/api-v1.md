@@ -1248,7 +1248,7 @@ snapshots/<fingerprint_hash as sha256-…>/<id>/vmstate
                                             /mem.chunks       propel.chunks/v1, the disk tier's bytes
                                             /boot.log         optional
                                             /mem.first.json   optional: what a server from it asks for first
-                                            /server.ext4      only of a base or what was made of one: its server image
+                                            /server.ext4      only of what was made of a base: its server image
                                             /manifest.json    uploaded last
 leases/<id>/<host_id>                       {"expires_at", "snapshot", "host"}
 ```
@@ -1304,8 +1304,8 @@ Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks`, a
 `mem.first.json` if it has them, then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
 tier still being written; a snapshot without one (`store: "memory"`) is `400`. A host that restores
 it needs the same server image, which isn't uploaded, but for a [layered](recipe.md#layered-builds)
-snapshot's, a base's and those of their checkpoints: that is the base's, so no other host has it. Pushing a snapshot that is already there uploads only what is
-missing; a different snapshot under the same id is refused. A public snapshot pulled without
+snapshot's and that of its checkpoints: that is its base's, so no other host has it. Pushing a snapshot that is already there uploads only what is
+missing, that image too. A base itself is `400`: it is of use to the builds of its own host alone, and a pull refuses one as well. A different snapshot under the same id is refused. A public snapshot pulled without
 `trust_publisher` is `400` (pushed, it would reach other hosts as this store's own): pull it
 again with `trust_publisher` first.
 

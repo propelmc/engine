@@ -62,10 +62,11 @@
 # netem` 4 Gbit / 1.5 ms each way: wake → Play of one volume from a local disk tier, lazily from
 # the store (Range GETs through userfaultfd) and after a whole download, 10 rounds each, lazy's
 # median at most 0.9 of the download's; then a corrupt chunk (an ephemeral instance crashes naming it, a
-# volume's instance stops and its next wake cold-boots the world), an outage mid-session, a
-# missing chunk file or index refused before the fork (still asleep, generation kept), the lease
-# a lazy instance holds, and `snapshots prune --remote`; then wakes from a store with 50 and 120 ms
-# added to every request, and over 100 Mbit.
+# volume's instance stops and its next wake cold-boots the world), an outage mid-session, one while
+# a server is snapped or put to sleep (which fails with it at once), a missing chunk file or index
+# refused before the fork (still asleep, generation kept), the lease a lazy instance holds, and
+# `snapshots prune --remote`; then wakes from a store with 50 and 120 ms added to every request, from
+# one 120 ms away, and over 100 Mbit.
 #
 # The `upgrade` job is IT-upgrade: the upgrade sequence (wsl/install.sh's: `reset-failed`,
 # `propel-engine setup`, start) over a daemon that was killed, which leaves its 2 GiB hot snapshot
@@ -1544,7 +1545,7 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19b ') }}
         run: tests/it/run.sh it19b
 
-      - name: IT-19c wakes from a far store (50 and 120 ms per request) and over a slow link
+      - name: IT-19c wakes from a far store (50 and 120 ms per request, 120 ms away) and over a slow link
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it19c ') }}
         run: tests/it/run.sh it19c
 

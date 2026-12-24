@@ -69,10 +69,11 @@
 #                                #   tier, lazily from an S3 store (4 Gbit, 1.5 ms) and after a whole
 #                                #   download, N rounds; lazy's median ≤ 0.9 × the download's
 #   run.sh it19b                 # remote failures: a corrupt chunk crashes (ephemeral) or stops (a
-#                                #   volume, then a cold boot), an outage mid-session, a pre-fork
-#                                #   failure keeps it asleep; leases; prune --remote
-#   run.sh it19c [N]             # wakes from a far store (50 and 120 ms per request) and over a slow
-#                                #   link (100 Mbit), N of each
+#                                #   volume, then a cold boot), an outage mid-session or while its
+#                                #   memory is saved, a pre-fork failure keeps it asleep; leases;
+#                                #   prune --remote
+#   run.sh it19c [N]             # wakes from a far store (50 and 120 ms per request, and 120 ms away)
+#                                #   and over a slow link (100 Mbit), N of each
 #   run.sh it21 [N] [RB]         # the gVisor backend (tests/it/gvisor.sh): N restores with the
 #                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
 #                                #   control, a zero-kick reset with a player, RB rollbacks, the
@@ -2892,7 +2893,7 @@ cmd_summary() {
     echo "  local fault wait p50 ms $(jq -r 'select(.it == "it19a" and .arm == "local") | .uffd.disk.fault_wait_ms_p50 // empty' "$r" | stats)"
   fi
   if grep -q '"it":"it19c"' "$r"; then
-    for arm in 50ms 120ms 120ms-unknown 100mbit; do
+    for arm in 50ms 120ms 120ms-unknown 120ms-away 100mbit; do
       echo "it19c store at $arm: wake → Play ms $(jq -r --arg a "$arm" 'select(.it == "it19c" and .arm == $a) | .wall_ms // empty' "$r" | stats)"
     done
   fi
@@ -3001,7 +3002,7 @@ deadline() {
     it14fabric) echo $((900 + ${n:-10} * 120)) ;;
     it19a) echo $((600 + ${n:-${IT19_RUNS:-10}} * 3 * 90)) ;;
     it19b) echo 1800 ;;
-    it19c) echo $((600 + ${n:-3} * 4 * 150)) ;;
+    it19c) echo $((600 + ${n:-3} * 5 * 150)) ;;
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
     it6) echo 2400 ;;

@@ -18,12 +18,15 @@
 #                      populated, and lazy's median at most 0.9 of dtr's (0.70 on the CI runners).
 #   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
 #                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
-#                      the world; a store outage mid-session → the same; a missing chunk file or
-#                      index → refused before the fork (asleep, generation kept); the lease while
-#                      an instance pages from the store, gone after; remote GC keeps leased and
-#                      committed snapshots and removes expired and superseded ones.
+#                      the world; a store outage mid-session → the same, and one while a server is
+#                      snapped or put to sleep → that fails with it within 20 s, what was saved
+#                      before still there; a missing chunk file or index → refused before the fork
+#                      (asleep, generation kept); the lease while an instance pages from the store,
+#                      gone after; remote GC keeps leased and committed snapshots and removes expired
+#                      and superseded ones.
 #   run.sh it19c [N]   a store that isn't near: N lazy wakes each with 50 and with 120 ms added to every
-#                      request, with 120 ms and no list of what the server asks for first, and over a
+#                      request, with 120 ms and no list of what the server asks for first, from 120 ms
+#                      away (60 each way: a new connection takes several times that), and over a
 #                      link of 100 Mbit, which 16 loads at once more than fill. None fails, and from
 #                      the far store no median is what one chunk after the other would take.
 
@@ -157,6 +160,45 @@ lease_gone() {
   done
   s3ls "leases/$1/" >&2
   die "$1: a lease outlived its instance"
+}
+
+# `lease_drop TAG ID`: once the store is back: the lease of an instance that ended while it was away couldn't
+# be deleted. It lapses within the lease TTL (5 min), but what follows wants the snapshot judged on its own.
+lease_drop() {
+  if [ "$(s3ls "leases/$2/" | jq length)" != 0 ]; then
+    log "$1: the lease on $2 outlived the outage (it lapses within 5 min); removing it"
+    sudo rm -rf "$S3_DIR/data/$S3_BUCKET/$S3_PREFIX/leases/$2"
+  fi
+}
+
+# `remote_quiet ID`: waits (≤ 120 s) until the guest of ID has asked the store for nothing for 3 s: what is
+# still only there is what nobody but a dump asks for.
+remote_quiet() {
+  local n='' m same=0 _
+  for _ in $(seq 1 120); do
+    m=$(inst_json "$1" | jq .uffd.remote.requests)
+    if [ "$m" = "$n" ]; then same=$((same + 1)); else same=0; fi
+    [ "$same" -lt 3 ] || return 0
+    n=$m
+    sleep 1
+  done
+  die "$1 still asks the store for memory"
+}
+
+# `without_store TAG OUT_PREFIX CMD…`: the store goes away, and CMD, which saves a server's whole memory, must
+# fail with remote_fetch_failed as soon as that is known, not once its patience with the guest or with
+# the dump ends (a minute and more). The VM goes with it.
+without_store() {
+  local tag=$1 out=$2 t0 took
+  shift 2
+  s3ctl 'set?outage=reset' > /dev/null
+  t0=$(mono_ms)
+  refused_code "$tag" 10 remote_fetch_failed "$out" "$@"
+  took=$(($(mono_ms) - t0))
+  s3ctl 'set?outage=off' > /dev/null
+  [ "$took" -le 20000 ] || die "$tag: it took $took ms to fail"
+  [ "$(fc_n)" = 0 ] || die "$tag: a VM outlived it"
+  log "$tag: failed after $took ms; $(sudo journalctl -u propel.service -n 200 -o cat | grep -E 'refused|failed after the pause' | tail -n 1)"
 }
 
 # `await_play FILE SECS`: waits (polling every 20 ms) for mcjoin.py's Play in FILE.
@@ -383,6 +425,16 @@ cmd_it19b() {
   health | jq -e '.remote.leases == 0' > /dev/null || die "IT-19b: health still counts a lease"
   log "IT-19b (5): lease leases/$sid/$hid while the lazy instance lived, removed with it"
 
+  # (7) The store goes away while a server is snapped whose memory is still partly there: the dump asks for
+  # all of it. The snapshot it runs from is as good as before: (1) spawns from it.
+  f=$IT/it19b-snapped.json
+  spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
+  id=$(id_of "$f")
+  remote_quiet "$id"
+  without_store "IT-19b (7) snap" "$IT/it19b-snap" sudo "$P" --json snap "$id"
+  inst_json "$id" | jq -e '.state == "failed" and .error.code == "remote_fetch_failed"' > /dev/null \
+    || { inst_json "$id" >&2; die "IT-19b (7): the snapped instance isn't listed with its error"; }
+
   # (1) Every chunk corrupt after ready: the first fault's frame is fetched twice (the retry from
   # the origin), then the instance crashes with remote_fetch_failed naming that chunk.
   f=$IT/it19b-corrupt.json
@@ -458,12 +510,7 @@ cmd_it19b() {
   jq -e '.error.code == "remote_fetch_failed"' "$IT/it19b-outage.json" > /dev/null \
     || { jq .error "$IT/it19b-outage.json" >&2; die "IT-19b (3): stopped without remote_fetch_failed"; }
   s3ctl "set?outage=off" > /dev/null
-  # Its lease couldn't be deleted while the store was down: it lapses within the lease TTL (5 min);
-  # (6) wants $s2 judged on its own, so it goes now.
-  if [ "$(s3ls "leases/$s2/" | jq length)" != 0 ]; then
-    log "IT-19b (3): the lease on $s2 outlived the outage (it lapses within 5 min); removing it"
-    sudo rm -rf "$S3_DIR/data/$S3_BUCKET/$S3_PREFIX/leases/$s2"
-  fi
+  lease_drop "IT-19b (3)" "$s2"
   w=$IT/it19b-w4.json
   wake_into "$w" "$id"
   woke_cold "$w" || { jq . "$w" >&2; die "IT-19b (3): the wake after the outage didn't cold-boot"; }
@@ -495,6 +542,20 @@ cmd_it19b() {
   sudo test -s "/var/lib/propel/snapshots/$s3/mem.index.json" || die "IT-19b (4): the index wasn't fetched again"
   [ "$(markers "$id")" = "b1 b2 b3 b4" ] || die "IT-19b (4): markers after the restore: $(markers "$id")"
   log "IT-19b (4): a missing chunk file or index → refused before the fork, asleep at generation $gen; restored once back"
+
+  # (7) The same while a server is put to sleep: stopped, with all that its volume has. Its last snapshot
+  # isn't restored again, as after any wake, but stays until there is a new one.
+  sp exec "$id" --shell -- sh -c 'echo b5 >> /srv/server/propel-it-marker.txt; sync' > /dev/null || die "IT-19b (7): marker b5"
+  remote_quiet "$id"
+  without_store "IT-19b (7) hibernate" "$IT/it19b-hibernate" sudo "$P" --json hibernate "$id"
+  state_within "$id" stopped 10
+  inst_json "$id" | jq -e '.error.code == "remote_fetch_failed"' > /dev/null || die "IT-19b (7): stopped without remote_fetch_failed"
+  s3ls snapshots/ | jq -e --arg id "$s3" 'any(.[].key; contains("/" + $id + "/"))' > /dev/null || die "IT-19b (7): $s3 is gone"
+  lease_drop "IT-19b (7)" "$s3"
+  w=$IT/it19b-w6.json
+  wake_into "$w" "$id"
+  woke_cold "$w" || { jq . "$w" >&2; die "IT-19b (7): the wake after the failed hibernate didn't cold-boot"; }
+  [ "$(markers "$id")" = "b1 b2 b3 b4 b5" ] || die "IT-19b (7): markers after the cold boot: $(markers "$id")"
 
   # (6) Remote GC: a leased snapshot and a committed one stay; expired and superseded ones go.
   h=$IT/it19b-h4.json
@@ -547,7 +608,7 @@ cmd_it19c() {
   local n=${1:-3} vol=it19c-world f id h w c s i arm snap t0 wall
   # The medians may take this long (ms): about twice what they do. With one chunk after the other it is
   # 27 s and more from a far store. Over the slow link the server has to live, no more: 200 MB take 16 s.
-  local -A most=([50ms]=8000 [120ms]=13000 [120ms-unknown]=18000 [100mbit]=60000)
+  local -A most=([50ms]=8000 [120ms]=13000 [120ms-unknown]=18000 [120ms-away]=20000 [100mbit]=60000)
   local host=''
   # shellcheck disable=SC2034 # client() and stop_clients() use it
   local -a pids=()
@@ -566,7 +627,7 @@ cmd_it19c() {
   client Far0 "$IT/it19c-c-0.client" --no-transfer
   await_play "$IT/it19c-c-0.client" 120
   stop_clients "$IT/it19c-c-0.client"
-  for arm in 50ms 120ms 120ms-unknown 100mbit; do
+  for arm in 50ms 120ms 120ms-unknown 120ms-away 100mbit; do
     : > "$IT/it19c-$arm.ms"
     for i in $(seq 1 "$n"); do
       h=$IT/it19c-h-$arm-$i.json
@@ -583,6 +644,7 @@ cmd_it19c() {
           s3ctl 'set?delay=120' > /dev/null
           sudo rm "/var/lib/propel/snapshots/$snap/mem.first.json"
           ;;
+        120ms-away) s3_shape delay 60ms rate 4gbit limit 100000 ;;
         100mbit) s3_shape delay 1.5ms rate 100mbit limit 100000 ;;
       esac
       t0=$(mono_ms)
@@ -602,10 +664,18 @@ cmd_it19c() {
       log "IT-19c $arm #$i: wake → Play ${wall} ms; $(jq -c '.uffd | {demand_faults, remote}' "$s")"
     done
   done
+  # Put to sleep that far away, right after a wake: the dump asks the store for all that the server didn't.
+  hibernate_into "$IT/it19c-h-near.json" "$id"
+  drop_local "$(jq -r .snapshot "$IT/it19c-h-near.json")"
+  s3_shape delay 60ms rate 4gbit limit 100000
+  wake_into "$IT/it19c-w-far.json" "$id"
+  hibernate_into "$IT/it19c-h-far.json" "$id"
+  s3_shape "${S3_SHAPE[@]}"
+  log "IT-19c: put to sleep 120 ms away: $(jq -c .timings_ms "$IT/it19c-h-far.json")"
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
   trap - EXIT
-  for arm in 50ms 120ms 120ms-unknown 100mbit; do log "IT-19c $arm wake → Play ms $(stats < "$IT/it19c-$arm.ms")"; done
+  for arm in 50ms 120ms 120ms-unknown 120ms-away 100mbit; do log "IT-19c $arm wake → Play ms $(stats < "$IT/it19c-$arm.ms")"; done
   for arm in "${!most[@]}"; do
     wall=$(median "$IT/it19c-$arm.ms")
     [ "${wall%.*}" -le "${most[$arm]}" ] || die "IT-19c $arm: a wake takes $wall ms (median), more than ${most[$arm]}"

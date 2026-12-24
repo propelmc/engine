@@ -1887,7 +1887,8 @@ mod tests {
         wait_for(|| srv.failed().is_some() || asks.iter().all(JoinHandle::is_finished));
         assert_eq!(srv.failed(), None);
         assert_eq!(asks.map(|a| a.join().unwrap()), [1, 2]);
-        assert_eq!(srv.served(), (2, 3));
+        // A load is counted once whoever waits for it has it.
+        wait_for(|| srv.served() == (2, 3));
     }
 
     /// A handler without helpers gives its buffer back once nothing was asked for in a while, and serves on.

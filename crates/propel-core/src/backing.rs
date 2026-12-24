@@ -75,6 +75,13 @@ pub fn hugetlb_required(env: EnvClass) -> bool {
     env == EnvClass::AppleVzNested
 }
 
+/// Whether a guest on 4 KiB pages is slow here: where KVM is nested, the first touch of each may trap to
+/// the hypervisor below, all of which together can take minutes (`thp`'s module doc). Hyper-V is the
+/// exception: a guest's start takes 0.3 s with small pages there, and 0.5 s with huge ones.
+pub fn small_pages_slow(env: EnvClass) -> bool {
+    !matches!(env, EnvClass::BareMetal | EnvClass::HypervNested)
+}
+
 /// What the probe learned about the pool's capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolMeasure {
@@ -95,11 +102,10 @@ pub enum UffdUse {
     Unavailable,
 }
 
-/// The pages a guest's own memory gets where KVM is nested. Each 4 KiB one of it costs a trap to the
-/// hypervisor below at its first touch there, which together can take minutes (`thp`'s module doc).
+/// The pages a guest's own memory gets where it matters ([`small_pages_slow`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestPages {
-    /// KVM isn't nested, or this isn't known.
+    /// It doesn't, or this isn't known.
     Any,
     /// 2 MiB, as far as the host has memory free in one piece.
     Huge,
@@ -112,10 +118,18 @@ pub const THP_FIX: &str = "echo always | sudo tee /sys/kernel/mm/transparent_hug
 
 impl GuestPages {
     pub fn of(f: &HostFacts, env: EnvClass) -> GuestPages {
-        if env == EnvClass::BareMetal {
+        if !small_pages_slow(env) {
             return GuestPages::Any;
         }
         match (f.thp_aligned, f.thp_collapse) {
+            _ if f.thp_size.is_some_and(|s| s != HUGEPAGE_MIB << 20) => GuestPages::Small {
+                why: "a huge page of this kernel isn't 2 MiB",
+                fix: "run a kernel with pages of 4 KiB on this machine, or Propel on one that isn't a VM",
+            },
+            (None, Some(false)) if f.thp.is_none() => GuestPages::Small {
+                why: "this kernel has no transparent huge pages",
+                fix: "run one that has (CONFIG_TRANSPARENT_HUGEPAGE), or Propel on a machine that isn't a VM",
+            },
             (Some(false), _) => GuestPages::Small {
                 why: "this kernel puts a guest's memory on no 2 MiB boundary (Linux does since 6.7)",
                 fix: "run Linux 6.7 or newer on this machine, or Propel on one that isn't a VM",
@@ -173,12 +187,9 @@ impl BackingInput {
     }
 
     /// Whether a restore through userfaultfd gets its memory in blocks of 2 MiB, each a huge page: where
-    /// KVM is nested and the kernel can make them. Not under Hyper-V: small pages do well there, and
-    /// whole blocks would only make every start 0.2 s longer (0.3 s without them).
+    /// small ones are slow and the kernel can make huge ones.
     pub fn huge_blocks(&self) -> bool {
-        self.uffd != UffdUse::Unavailable
-            && self.guest_pages == GuestPages::Huge
-            && self.env != EnvClass::HypervNested
+        self.uffd != UffdUse::Unavailable && self.guest_pages == GuestPages::Huge
     }
 }
 
@@ -296,7 +307,7 @@ pub fn hugetlb_verdict(i: &BackingInput) -> HugetlbVerdict {
 pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, PropelError> {
     let ok = |mode, mut reason: String, mut warnings: Vec<String>| {
         if let GuestPages::Small { why, fix } = i.guest_pages {
-            reason.push_str("; boots and wakes get only 4 KiB pages, which nested KVM is slow with");
+            reason.push_str("; boots and wakes get only small pages, which nested KVM is slow with");
             warnings.push(format!("starts can take minutes: KVM is nested and {why}; {fix}"));
         }
         Ok(BackingDecision {

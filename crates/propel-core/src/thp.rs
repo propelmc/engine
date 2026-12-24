@@ -18,36 +18,37 @@
 //! hands it over ([`Handover`]). A boot has no such moment: Firecracker maps the memory and runs the
 //! guest in one step, and the guest's kernel writes to all of it in the first second (`init_on_free=1`).
 //! So Firecracker is held there until it is done ([`Pages::of_boot`]): 0.1–0.3 s for 2 GiB, most of
-//! which the guest then saves, and at most what small pages would cost it at the least ([`hold_max`]).
+//! which the guest then saves, and at most [`hold_max`].
 //!
 //! **What misses is tried again** ([`Pages`]), while the guest runs. On a host whose free memory is in
 //! small pieces the kernel says no to most blocks at first, a hundred in a row, each in well under a
 //! millisecond, and yes to the same ones a moment later, once the attempts between have moved enough
 //! out of the way: 2 GiB took 2–4 s there. Giving up after a few misses left a guest on small pages for
-//! good.
+//! good. The guest may wait for each such attempt, so they take a fifth of the time at most ([`REST`]),
+//! and end before its memory is written down.
 //!
 //! **Where it can't.** Before Linux 6.1 there is no such advice, where a huge page isn't 2 MiB (aarch64
 //! with pages of 16 KiB: 32 MiB) it isn't asked for, and KVM maps a huge page as one only if the guest's
 //! memory begins on a 2 MiB boundary, which it does since Linux 6.7. The guest then runs on 4 KiB pages:
-//! correct, and slow where KVM is nested. [`collapses`] and [`aligns`] are what `doctor` says about it.
+//! correct, and slow where KVM is nested. [`collapses`], [`aligns`] and [`size`] are what `doctor` says
+//! about it.
 
 use crate::uffd::{HUGE, MADV_COLLAPSE};
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// What a huge page is here, in bytes. A kernel without them has no such file.
 const PMD_SIZE: &str = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size";
 
-/// Why there are no 2 MiB pages here, if so.
-fn pmd_is_2m() -> Result<(), String> {
-    let size = std::fs::read_to_string(PMD_SIZE).map_err(|e| format!("{PMD_SIZE}: {e}"))?;
-    if size.trim() != HUGE.to_string() {
-        return Err(format!("a huge page is {} bytes here", size.trim()));
-    }
-    Ok(())
+/// What a huge page is here, in bytes; `None`: the kernel has none, or doesn't say.
+pub fn size() -> Option<u64> {
+    std::fs::read_to_string(PMD_SIZE).ok()?.trim().parse().ok()
 }
 
 /// Makes 2 MiB blocks of another process's memory huge pages.
@@ -61,7 +62,9 @@ impl Huge {
     /// For the process `pid`, or why there can be none: the kernel, its huge pages' size, the rights
     /// this process has over that one (`CAP_SYS_NICE`).
     pub fn of(pid: u32) -> Result<Huge, String> {
-        pmd_is_2m()?;
+        if let Some(size) = size().filter(|&s| s != HUGE) {
+            return Err(format!("a huge page is {size} bytes here"));
+        }
         if collapses() == Some(false) {
             return Err("the kernel makes none on request (Linux does since 6.1)".into());
         }
@@ -158,27 +161,33 @@ const MISSES_MAX: Duration = Duration::from_millis(250);
 /// Huge pages for a guest that is handed its memory block by block, and waits for each.
 #[derive(Debug)]
 pub struct Handover {
-    huge: Huge,
-    /// What all misses so far took.
-    lost: Duration,
+    huge: Arc<Huge>,
+    /// What all misses so far took, in microseconds.
+    lost: AtomicU64,
     later: Pages,
 }
 
 impl Handover {
     /// For the process `pid`, or why there can be none. `became` is told of each block that
-    /// [`Handover::later`] was right about. The log calls the guest `who`.
-    pub fn of(who: &str, pid: u32, became: impl Fn() + Send + 'static) -> Result<Handover, String> {
-        let (huge, again) = (Huge::of(pid)?, Huge::of(pid)?);
-        let who = who.to_owned();
+    /// [`Handover::later`] was right about. No block is tried any more once `over` is set. The log calls
+    /// the guest `who`.
+    pub fn of(
+        who: &str,
+        pid: u32,
+        over: Arc<AtomicBool>,
+        became: impl Fn() + Send + 'static,
+    ) -> Result<Handover, String> {
+        let huge = Arc::new(Huge::of(pid)?);
+        let (who, again) = (who.to_owned(), huge.clone());
         Ok(Handover {
             huge,
-            lost: Duration::ZERO,
-            later: Pages::start(move |more| {
+            lost: AtomicU64::new(0),
+            later: Pages::start(over, move |orders| {
                 keep_at_it(
                     &who,
                     &|at| again.collapse(at),
                     Vec::new(),
-                    &more,
+                    &orders,
                     &became,
                     RETRY_FOR,
                 );
@@ -187,14 +196,16 @@ impl Handover {
     }
 
     /// Makes the block at `at` a huge page now, unless the guest waited too long for others already.
-    pub fn collapse(&mut self, at: u64) -> bool {
-        if self.lost >= MISSES_MAX {
+    pub fn collapse(&self, at: u64) -> bool {
+        let max = MISSES_MAX.as_micros() as u64;
+        if self.lost.load(Ordering::Relaxed) >= max || self.later.over.load(Ordering::Relaxed) {
             return false;
         }
         let t = Instant::now();
         let done = self.huge.collapse(at);
         if !done {
-            self.lost += t.elapsed();
+            let took = t.elapsed().as_micros() as u64;
+            self.lost.fetch_add(took.max(1), Ordering::Relaxed);
         }
         done
     }
@@ -205,58 +216,77 @@ impl Handover {
     }
 }
 
-/// How often a booting Firecracker is asked whether it has mapped its guest's memory.
+/// How often a booting Firecracker is asked whether it has mapped its guest's memory, and for how long:
+/// it does so before anything else.
 const MAPPED_POLL: Duration = Duration::from_millis(1);
-/// It is then held for at most this for each block, a third of the least that 512 small pages take a
-/// guest where they are slow, and let go sooner once no block became a huge page for [`HOLD_STUCK`].
-const HOLD_BLOCK: Duration = Duration::from_millis(4);
+const MAPPED_WITHIN: Duration = crate::vmm::API_TIMEOUT;
+/// It is then held for at most this for each block: where small pages are slow
+/// ([`crate::backing::small_pages_slow`]), a third of the least that 512 of them take a guest; elsewhere
+/// they cost it next to nothing.
+const HOLD_BLOCK_SLOW: Duration = Duration::from_millis(4);
+const HOLD_BLOCK: Duration = Duration::from_millis(1);
+/// And let go once no block became a huge page for this long.
 const HOLD_STUCK: Duration = Duration::from_secs(1);
 
-/// How long a Firecracker that boots a guest of `bytes` may be held: its API answers that much later.
-pub fn hold_max(bytes: u64) -> Duration {
-    HOLD_BLOCK * u32::try_from(bytes / HUGE).unwrap_or(u32::MAX)
+/// How long a Firecracker that boots a guest of `bytes` may be held, where small pages are slow or not:
+/// its API answers that much later.
+pub fn hold_max(bytes: u64, slow: bool) -> Duration {
+    let block = if slow { HOLD_BLOCK_SLOW } else { HOLD_BLOCK };
+    block * u32::try_from(bytes / HUGE).unwrap_or(u32::MAX)
 }
 
 /// The pause after a round in which no block became a huge page: at first, doubled each time, at most.
 const RETRY: Duration = Duration::from_millis(10);
 const RETRY_MAX: Duration = Duration::from_secs(10);
-/// How long they are tried: as long as a cold boot may take ([`crate::durable::COLD_BOOT_READY`]).
+/// After each attempt the guest is left alone for this many times as long as it took.
+const REST: u32 = 4;
+/// How long a block is tried: as long as a cold boot may take ([`crate::durable::COLD_BOOT_READY`]).
 const RETRY_FOR: Duration = crate::durable::COLD_BOOT_READY;
 
 /// The thread that makes blocks of a running guest's memory huge pages: each it is given, until it is
-/// one. The guest never waits for it. Stopped and joined on drop.
+/// one. Stopped and joined on drop.
 #[derive(Debug)]
 pub struct Pages {
     more: Option<Sender<u64>>,
+    over: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Pages {
-    fn start(run: impl FnOnce(Receiver<u64>) + Send + 'static) -> Pages {
+    fn start(over: Arc<AtomicBool>, run: impl FnOnce(Orders) + Send + 'static) -> Pages {
         let (more, blocks) = channel();
+        let orders = Orders {
+            more: blocks,
+            over: over.clone(),
+        };
         Pages {
             more: Some(more),
+            over,
             thread: std::thread::Builder::new()
                 .name("huge-pages".into())
-                .spawn(move || run(blocks))
+                .spawn(move || run(orders))
                 .ok(),
         }
     }
 
     /// All the memory of the VM `id`, whose Firecracker `pid` is about to map `bytes` of it and boot:
     /// what a guest may use is reserved for it before it starts. Firecracker is held until all of it is
-    /// in huge pages, or no more of it for now, or [`hold_max`].
-    pub fn of_boot(id: &str, pid: u32, bytes: u64) -> Pages {
+    /// in huge pages, or no more of it for now, or for `max`.
+    pub fn of_boot(id: &str, pid: u32, bytes: u64, max: Duration) -> Pages {
+        // Asked here: the guest is about to boot.
+        let huge = Huge::of(pid);
         let id = id.to_owned();
-        Pages::start(move |more| {
-            let ready = Huge::of(pid).and_then(|huge| {
-                let all = blocks(&await_memory(pid, bytes, &more)?)?;
-                let left = while_held(&id, &huge, all, &more, hold_max(bytes)).ok_or("it was stopped")?;
+        Pages::start(Arc::default(), move |orders| {
+            let ready = huge.and_then(|huge| {
+                let all = blocks(&await_memory(pid, bytes, &orders, MAPPED_WITHIN)?)?;
+                let left = while_held(&id, &huge, all, &orders, max).ok_or("it was stopped")?;
                 Ok((huge, left))
             });
             match ready {
-                Ok((huge, left)) => keep_at_it(&id, &|at| huge.collapse(at), left, &more, &|| (), RETRY_FOR),
-                Err(_) if more.try_recv() == Err(TryRecvError::Disconnected) => {}
+                Ok((huge, left)) => {
+                    keep_at_it(&id, &|at| huge.collapse(at), left, &orders, &|| (), RETRY_FOR);
+                }
+                Err(_) if orders.over() => {}
                 Err(why) => {
                     crate::logln!("{id}: the guest boots on whatever pages the kernel gives it: {why}")
                 }
@@ -269,10 +299,16 @@ impl Pages {
             let _ = m.send(at);
         }
     }
+
+    /// No block is tried any more, but for one it is at: the guest's memory is about to be written down.
+    pub fn end(&self) {
+        self.over.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Pages {
     fn drop(&mut self) {
+        self.end();
         self.more.take();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -280,26 +316,65 @@ impl Drop for Pages {
     }
 }
 
+/// What a [`Pages`]' thread hears from it: more blocks, and that it is over.
+struct Orders {
+    more: Receiver<u64>,
+    over: Arc<AtomicBool>,
+}
+
+impl Orders {
+    fn over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    /// Lets `rest` go by, and then up to `pause` (`None`: any time), which the next block to come cuts
+    /// short. Each that comes goes to `add`. `false`: it is over.
+    fn wait(&self, rest: Duration, pause: Option<Duration>, mut add: impl FnMut(u64)) -> bool {
+        let rest = Instant::now() + rest;
+        let mut until = pause.map(|p| rest + p);
+        loop {
+            let next = match until {
+                Some(t) => self
+                    .more
+                    .recv_timeout(t.saturating_duration_since(Instant::now())),
+                None => self.more.recv().map_err(RecvTimeoutError::from),
+            };
+            match next {
+                _ if self.over() => return false,
+                Ok(at) => {
+                    add(at);
+                    until = Some(rest);
+                }
+                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+}
+
 /// Has the process of `huge` stand still while its `blocks` become huge pages: until all are, or none
-/// did for [`HOLD_STUCK`], or for `max`. The ones left; `None`: `more` was closed. The log calls the
-/// guest `id`.
-fn while_held(
-    id: &str,
-    huge: &Huge,
-    blocks: Vec<u64>,
-    more: &Receiver<u64>,
-    max: Duration,
-) -> Option<Vec<u64>> {
+/// did for [`HOLD_STUCK`], or for `max`. The ones left; `None`: it is over. The log calls the guest `id`.
+fn while_held(id: &str, huge: &Huge, blocks: Vec<u64>, orders: &Orders, max: Duration) -> Option<Vec<u64>> {
     let held = huge.hold();
     let t = Instant::now();
-    let (until, mut gained, mut left) = (t + max, t, blocks);
-    left.iter().for_each(|&at| huge.touch(at));
-    while !left.is_empty() && Instant::now() < until && gained.elapsed() < HOLD_STUCK {
-        let tried = left.len();
-        left = round(&|at| huge.collapse(at), left, more, &|| (), Some(until))?;
-        if left.len() < tried {
-            gained = Instant::now();
-        } else {
+    let (mut gained, mut left, mut missed) = (t, VecDeque::from(blocks), 0);
+    while let Some(&at) = left.front()
+        && t.elapsed() < max
+        && gained.elapsed() < HOLD_STUCK
+    {
+        if orders.over() {
+            return None;
+        }
+        huge.touch(at);
+        left.pop_front();
+        if huge.collapse(at) {
+            (gained, missed) = (Instant::now(), 0);
+            continue;
+        }
+        left.push_back(at);
+        missed += 1;
+        if missed >= left.len() {
+            missed = 0;
             std::thread::sleep(RETRY);
         }
     }
@@ -312,101 +387,96 @@ fn while_held(
             left.len()
         );
     }
-    Some(left)
+    Some(left.into())
 }
 
-/// Tries to `collapse` each of `blocks` once, until `until`, and calls `became` for those that are huge
-/// pages now. The ones left, with what came through `more`; `None`: that was closed.
-fn round(
-    collapse: &dyn Fn(u64) -> bool,
-    blocks: Vec<u64>,
-    more: &Receiver<u64>,
-    became: &dyn Fn(),
-    until: Option<Instant>,
-) -> Option<Vec<u64>> {
-    let mut left = Vec::new();
-    for at in blocks {
-        match more.try_recv() {
-            Ok(new) => left.push(new),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return None,
-        }
-        if until.is_none_or(|t| Instant::now() < t) && collapse(at) {
-            became();
-        } else {
-            left.push(at);
-        }
-    }
-    Some(left)
-}
-
-/// Tries to `collapse` the blocks in `left`, and those that come through `more`, round after round, and
-/// calls `became` for each that is a huge page then. None is tried any more `within` after the last one
-/// came. Ends when `more` is closed. The log calls the guest `who`.
+/// Tries to `collapse` the `blocks`, and those that come through `orders`, one after the other, and calls
+/// `became` for each that is a huge page then. Each is tried again and again for `within`. Ends when it
+/// is over. The log calls the guest `who`.
 fn keep_at_it(
     who: &str,
     collapse: &dyn Fn(u64) -> bool,
-    mut left: Vec<u64>,
-    more: &Receiver<u64>,
+    blocks: Vec<u64>,
+    orders: &Orders,
     became: &dyn Fn(),
     within: Duration,
 ) {
-    let (mut since, mut pause, mut said) = (Instant::now(), RETRY, false);
+    let until = Instant::now() + within;
+    let mut left: VecDeque<(u64, Instant)> = blocks.into_iter().map(|at| (at, until)).collect();
+    // The misses since a block last became one or came, and the pause once all have missed.
+    let (mut missed, mut pause) = (0, RETRY);
+    let (mut said, mut given_up) = (false, 0);
     loop {
-        let tried = left.len();
-        match round(collapse, left, more, became, None) {
-            Some(l) => left = l,
-            None => return,
-        }
-        let next = if left.is_empty() {
-            if std::mem::take(&mut said) {
-                crate::logln!("{who}: all of the guest's memory is in 2 MiB pages now");
+        let (rest, wait) = match left.pop_front() {
+            None => {
+                if given_up > 0 {
+                    crate::logln!(
+                        "{who}: {given_up} blocks of 2 MiB of the guest's memory stay on 4 KiB pages: the host \
+                         has too little memory free in one piece"
+                    );
+                } else if said {
+                    crate::logln!("{who}: all of the guest's memory is in 2 MiB pages now");
+                }
+                (said, given_up) = (false, 0);
+                (Duration::ZERO, None)
             }
-            more.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else if since.elapsed() >= within {
-            crate::logln!(
-                "{who}: {} blocks of 2 MiB of the guest's memory stay on 4 KiB pages: the host has too little \
-                 memory free in one piece",
-                left.len()
-            );
-            (left, said) = (Vec::new(), false);
-            continue;
-        } else if left.len() < tried {
-            pause = RETRY;
-            continue;
-        } else {
-            if pause > Duration::from_secs(1) && !std::mem::replace(&mut said, true) {
-                crate::logln!(
-                    "{who}: {} blocks of 2 MiB of the guest's memory are on 4 KiB pages so far: the host has too \
-                     little memory free in one piece",
-                    left.len()
-                );
+            Some((at, until)) => {
+                let t = Instant::now();
+                let done = collapse(at);
+                let rest = t.elapsed() * REST;
+                if done {
+                    became();
+                    (missed, pause) = (0, RETRY);
+                } else if t < until {
+                    left.push_back((at, until));
+                    missed += 1;
+                } else {
+                    given_up += 1;
+                }
+                if missed == 0 || missed < left.len() {
+                    (rest, Some(Duration::ZERO))
+                } else {
+                    if pause > Duration::from_secs(1) && !std::mem::replace(&mut said, true) {
+                        crate::logln!(
+                            "{who}: {} blocks of 2 MiB of the guest's memory are on 4 KiB pages so far: the \
+                             host has too little memory free in one piece",
+                            left.len()
+                        );
+                    }
+                    let wait = pause;
+                    (missed, pause) = (0, (pause * 2).min(RETRY_MAX));
+                    (rest, Some(wait))
+                }
             }
-            let next = more.recv_timeout(pause);
-            pause = (pause * 2).min(RETRY_MAX);
-            next
         };
-        match next {
-            Ok(new) => {
-                left.push(new);
-                (since, pause) = (Instant::now(), RETRY);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        let go_on = orders.wait(rest, wait, |at| {
+            left.push_front((at, Instant::now() + within));
+            (missed, pause) = (0, RETRY);
+        });
+        if !go_on {
+            return;
         }
     }
 }
 
-/// Where `pid` maps its guest's `bytes` of memory, once it does.
-fn await_memory(pid: u32, bytes: u64, more: &Receiver<u64>) -> Result<Vec<(u64, u64)>, String> {
+/// Where `pid` maps its guest's `bytes` of memory, once it does `within` this time.
+fn await_memory(pid: u32, bytes: u64, orders: &Orders, within: Duration) -> Result<Vec<(u64, u64)>, String> {
     let maps = format!("/proc/{pid}/maps");
+    let until = Instant::now() + within;
     loop {
         let now = std::fs::read_to_string(&maps).map_err(|e| format!("{maps}: {e}"))?;
         if let Some(m) = guest_memory(&now, bytes) {
             return Ok(m);
         }
-        if more.recv_timeout(MAPPED_POLL) == Err(RecvTimeoutError::Disconnected) {
+        if !orders.wait(Duration::ZERO, Some(MAPPED_POLL), |_| ()) {
             return Err("it was stopped".into());
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "no memory of {} MiB was mapped for it within {} s",
+                bytes >> 20,
+                within.as_secs()
+            ));
         }
     }
 }
@@ -436,15 +506,19 @@ fn guest_memory(maps: &str, bytes: u64) -> Option<Vec<(u64, u64)>> {
     Some(found)
 }
 
-/// The whole 2 MiB blocks of a guest's `memory`, or why a huge page there is none for KVM.
+/// The whole 2 MiB blocks of a guest's `memory`, or why a huge page there is none for KVM. Its largest
+/// mapping says so for all: next to it, a guest of just over 3 GiB has one smaller than a thread's stack,
+/// which is then taken for it and begins anywhere.
 fn blocks(memory: &[(u64, u64)]) -> Result<Vec<u64>, String> {
-    if let Some((a, _)) = memory.iter().find(|(a, _)| !a.is_multiple_of(HUGE)) {
+    let aligned = |&&(a, _): &&(u64, u64)| a.is_multiple_of(HUGE);
+    if let Some((a, _)) = memory.first().filter(|m| !aligned(m)) {
         return Err(format!(
             "its memory, at {a:#x}, begins on no 2 MiB boundary (it does since Linux 6.7)"
         ));
     }
     Ok(memory
         .iter()
+        .filter(aligned)
         .flat_map(|&(a, b)| (a..b / HUGE * HUGE).step_by(HUGE as usize))
         .collect())
 }
@@ -484,9 +558,15 @@ impl Drop for Mapping {
     }
 }
 
-/// Whether this kernel makes 2 MiB pages of memory when asked to (Linux 6.1); `None`: can't tell.
+/// Whether this kernel makes 2 MiB pages of memory when asked to (Linux 6.1); `None`: can't tell. Tried
+/// once.
 pub fn collapses() -> Option<bool> {
-    if pmd_is_2m().is_err() {
+    static KNOWN: OnceLock<Option<bool>> = OnceLock::new();
+    *KNOWN.get_or_init(try_collapse)
+}
+
+fn try_collapse() -> Option<bool> {
+    if size() != Some(HUGE) {
         return Some(false);
     }
     let m = Mapping::new(2 * HUGE as usize)?;
@@ -501,9 +581,12 @@ pub fn collapses() -> Option<bool> {
 }
 
 /// Whether this kernel puts large mappings, as Firecracker's guest memory is one, on a 2 MiB boundary
-/// (Linux 6.7); `None`: can't tell.
+/// (Linux 6.7); `None`: can't tell, or a huge page isn't 2 MiB.
 pub fn aligns() -> Option<bool> {
     const LEN: usize = 64 << 20;
+    if size() != Some(HUGE) {
+        return None;
+    }
     // Two with a page between them: chance puts one there, not both.
     let (a, _page, b) = (Mapping::new(LEN)?, Mapping::new(4096)?, Mapping::new(LEN)?);
     Some([a, b].iter().all(|m| (m.at as u64).is_multiple_of(HUGE)))
@@ -540,27 +623,49 @@ mod tests {
     fn only_whole_blocks_on_a_boundary_count() {
         let two = blocks(&[(HUGE, 3 * HUGE), (8 * HUGE, 9 * HUGE + 4096)]).unwrap();
         assert_eq!(two, [HUGE, 2 * HUGE, 8 * HUGE]);
-        let e = blocks(&[(HUGE, 2 * HUGE), (4096, HUGE)]).unwrap_err();
+        let e = blocks(&[(4096, 9 * HUGE), (HUGE, 2 * HUGE)]).unwrap_err();
         assert!(e.contains("0x1000") && e.contains("Linux 6.7"), "{e}");
+    }
+
+    /// 3 GiB and 2 MiB: the 2 MiB above the 32-bit gap are smaller than a thread's stack.
+    #[test]
+    fn a_threads_stack_taken_for_the_guests_memory_spoils_nothing() {
+        const MIB: u64 = 1 << 20;
+        let maps = "\
+7f2a00000000-7f2ac0000000 rw-p 00000000 00:00 0
+7f2ac1000000-7f2ac1200000 rw-p 00000000 00:00 0
+7f2ac1901000-7f2ac1b03000 rw-p 00000000 00:00 0
+";
+        let found = guest_memory(maps, 3074 * MIB).unwrap();
+        assert_eq!(found[1], (0x7f2a_c190_1000, 0x7f2a_c1b0_3000));
+        assert_eq!(blocks(&found).unwrap().len(), 1536);
     }
 
     #[test]
     fn a_guest_waits_only_so_long_for_misses() {
         assert!(
-            Huge::of(0).unwrap_err().contains("pidfd_open") || pmd_is_2m().is_err(),
+            Huge::of(0).unwrap_err().contains("pidfd_open") || collapses() == Some(false),
             "no such process"
         );
         // Its pidfd is of no process, so nothing becomes a huge page.
         let pidfd = std::fs::File::open("/dev/null").unwrap().into();
         let (tell, later) = channel();
-        let mut h = Handover {
-            huge: Huge { pid: 0, pidfd },
-            lost: Duration::ZERO,
-            later: Pages::start(move |more| more.iter().for_each(|at| tell.send(at).unwrap())),
+        let h = Handover {
+            huge: Arc::new(Huge { pid: 0, pidfd }),
+            lost: AtomicU64::new(0),
+            later: Pages::start(Arc::default(), move |o| {
+                o.more.iter().for_each(|at| tell.send(at).unwrap());
+            }),
         };
-        assert!(!h.collapse(0) && h.lost > Duration::ZERO);
-        h.lost = MISSES_MAX;
-        assert!(!h.collapse(0) && h.lost == MISSES_MAX, "not tried any more");
+        let lost = || h.lost.load(Ordering::Relaxed);
+        assert!(!h.collapse(0) && lost() > 0);
+        h.later.end();
+        let before = lost();
+        assert!(!h.collapse(0) && lost() == before, "its memory is being saved");
+        h.later.over.store(false, Ordering::Relaxed);
+        let max = MISSES_MAX.as_micros() as u64;
+        h.lost.store(max, Ordering::Relaxed);
+        assert!(!h.collapse(0) && lost() == max, "not tried any more");
         h.later(HUGE);
         assert_eq!(later.recv(), Ok(HUGE));
     }
@@ -572,9 +677,9 @@ mod tests {
         within: Duration,
     ) -> (Pages, Receiver<()>) {
         let (tell, became) = channel();
-        let pages = Pages::start(move |more| {
+        let pages = Pages::start(Arc::default(), move |orders| {
             let tell = || tell.send(()).unwrap();
-            keep_at_it("test", &collapse, blocks, &more, &tell, within);
+            keep_at_it("test", &collapse, blocks, &orders, &tell, within);
         });
         (pages, became)
     }
@@ -582,8 +687,8 @@ mod tests {
     #[test]
     fn what_misses_is_tried_until_it_is_a_huge_page() {
         // The kernel says no a few times, and to one block for longer than to the others.
-        let tries = std::sync::atomic::AtomicU64::new(0);
-        let collapse = move |at| tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > at / HUGE;
+        let tries = AtomicU64::new(0);
+        let collapse = move |at| tries.fetch_add(1, Ordering::Relaxed) > at / HUGE;
         let (p, became) = keeping(vec![HUGE, 9 * HUGE, 2 * HUGE], collapse, RETRY_FOR);
         p.add(3 * HUGE);
         for n in 0..4 {
@@ -622,6 +727,38 @@ mod tests {
             Ok(2 * HUGE),
             "one that comes later has its own"
         );
+    }
+
+    #[test]
+    fn a_block_that_comes_during_a_pause_ends_it() {
+        // The first one never becomes a huge page, and its pauses have grown to seconds.
+        let (tell, tried) = channel();
+        let collapse = move |at| tell.send(at).is_ok() && at == 2 * HUGE;
+        let (p, became) = keeping(vec![HUGE], collapse, RETRY_FOR);
+        while tried.recv_timeout(Duration::from_millis(1900)).is_ok() {}
+        let t = Instant::now();
+        p.add(2 * HUGE);
+        assert_eq!(became.recv_timeout(Duration::from_secs(60)), Ok(()));
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        // And no more once the guest's memory is saved.
+        p.end();
+        p.add(2 * HUGE);
+        assert_eq!(became.recv(), Err(std::sync::mpsc::RecvError));
+    }
+
+    #[test]
+    fn the_guest_is_left_alone_between_two_blocks() {
+        let slow = Duration::from_millis(20);
+        let collapse = move |_| {
+            std::thread::sleep(slow);
+            true
+        };
+        let t = Instant::now();
+        let (_p, became) = keeping((1..=5).map(|n| n * HUGE).collect(), collapse, RETRY_FOR);
+        for _ in 0..5 {
+            became.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        assert!(t.elapsed() >= slow * (5 + 4 * REST), "{:?}", t.elapsed());
     }
 
     /// Untouched memory and memory in use become huge pages from outside, with nothing changed in them.
@@ -676,34 +813,40 @@ mod tests {
         };
         // It has nothing mapped where these are, so neither becomes a huge page.
         let missing = vec![HUGE, 2 * HUGE];
-        let hold = |more: Receiver<u64>, max: Duration| {
+        let hold = |max: Duration| {
             let blocks = missing.clone();
-            std::thread::spawn(move || {
+            let over = Arc::new(AtomicBool::new(false));
+            let orders = Orders {
+                more: channel().1,
+                over: over.clone(),
+            };
+            let held = std::thread::spawn(move || {
                 let huge = Huge::open(pid).unwrap();
                 let t = Instant::now();
-                (while_held("test", &huge, blocks, &more, max), t.elapsed())
-            })
+                (while_held("test", &huge, blocks, &orders, max), t.elapsed())
+            });
+            (held, over)
         };
 
-        let (_more, blocks) = channel();
-        let held = hold(blocks, hold_max(1 << 40));
+        let (held, _over) = hold(hold_max(1 << 40, true));
         becomes(true);
         let (left, took) = held.join().unwrap();
-        assert_eq!(left, Some(missing.clone()));
+        assert_eq!(left.map(|l| l.len()), Some(2));
         assert!(took >= HOLD_STUCK && took < Duration::from_secs(30), "{took:?}");
         becomes(false);
 
         // Not for longer than it may be.
-        let (_more, blocks) = channel();
-        let (left, took) = hold(blocks, 3 * RETRY).join().unwrap();
-        assert!(left == Some(missing.clone()) && took >= 3 * RETRY, "{took:?}");
+        let (left, took) = hold(3 * RETRY).0.join().unwrap();
+        assert!(
+            left.is_some() && took >= 3 * RETRY && took < HOLD_STUCK,
+            "{took:?}"
+        );
         becomes(false);
 
         // Its VM is on its way out.
-        let (more, blocks) = channel();
-        let held = hold(blocks, hold_max(1 << 40));
+        let (held, over) = hold(hold_max(1 << 40, true));
         becomes(true);
-        drop(more);
+        over.store(true, Ordering::Relaxed);
         assert_eq!(held.join().unwrap().0, None);
         becomes(false);
         child.kill().unwrap();
@@ -716,10 +859,19 @@ mod tests {
         let m = Mapping::new(LEN).unwrap();
         let (at, end) = (m.at as u64, m.at as u64 + LEN as u64);
         let (_more, blocks) = channel();
-        let found = await_memory(std::process::id(), LEN as u64, &blocks).unwrap();
+        let orders = Orders {
+            more: blocks,
+            over: Arc::default(),
+        };
+        let mapped = |bytes, within| await_memory(std::process::id(), bytes, &orders, within);
+        let found = mapped(LEN as u64, MAPPED_WITHIN).unwrap();
         // The kernel may have made it one with a neighbour.
         assert!(found.iter().any(|&(a, b)| a <= at && end <= b), "{found:x?}");
-        assert_eq!(hold_max(LEN as u64), Duration::from_millis(4 * 2048));
+        // One that never is isn't waited for.
+        let e = mapped(1 << 50, Duration::from_millis(20)).unwrap_err();
+        assert!(e.contains("no memory of 1073741824 MiB"), "{e}");
+        assert_eq!(hold_max(LEN as u64, true), Duration::from_millis(4 * 2048));
+        assert_eq!(hold_max(LEN as u64, false), Duration::from_millis(2048));
     }
 
     #[test]
@@ -727,21 +879,22 @@ mod tests {
         // Its memory is never mapped: only the drop ends the wait.
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let t = Instant::now();
-        let waiting = Pages::of_boot("test", child.id(), 1 << 40);
+        let waiting = Pages::of_boot("test", child.id(), 1 << 40, HOLD_STUCK);
         std::thread::sleep(Duration::from_millis(20));
         drop(waiting);
         child.kill().unwrap();
         child.wait().unwrap();
         // The process is gone.
-        let mut gone = Pages::of_boot("test", child.id(), 1 << 30);
+        let mut gone = Pages::of_boot("test", child.id(), 1 << 30, HOLD_STUCK);
         gone.thread.take().unwrap().join().unwrap();
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
     fn what_the_kernel_can_do_is_the_same_each_time() {
-        assert_eq!((collapses(), aligns()), (collapses(), aligns()));
-        assert!(collapses().is_some() && aligns().is_some());
+        assert_eq!((collapses(), aligns()), (try_collapse(), aligns()));
+        assert!(collapses().is_some());
+        assert_eq!(aligns().is_some(), size() == Some(HUGE));
         if Huge::of(std::process::id()).is_ok() {
             assert_eq!(collapses(), Some(true));
         }

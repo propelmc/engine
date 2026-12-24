@@ -2231,7 +2231,7 @@ matched.
 | `api` | integer | `1` |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the [backend](#backends) every VM runs on, decided at startup. Open vocabulary |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
-| `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only 4 KiB pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
+| `memory_backing` | `{mode, reason}` | the backing every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | 2 MiB pages. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |

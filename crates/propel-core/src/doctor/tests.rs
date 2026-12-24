@@ -249,8 +249,14 @@ fn lima_without_hugetlb_or_thp_fails_the_backing() {
 
 #[test]
 fn thp_is_warned_on_every_nested_host_but_never_fails_one_apple_aside() {
-    // An Azure runner (Hyper-V nested) with THP madvise: a warning with the fix, still ready.
-    let mut f = azure_amd();
+    // Hyper-V, where small pages do well: nothing to warn about, on an old kernel neither.
+    let mut azure = azure_amd();
+    azure.thp = Some("always [madvise] never".into());
+    (azure.thp_aligned, azure.thp_collapse) = (Some(false), Some(false));
+    let r = linux_report(&azure, installed());
+    assert_eq!(status_of(&r, "thp"), Status::Pass, "{:?}", get(&r, "thp"));
+    // KVM in KVM with THP madvise: a warning with the fix, still ready.
+    let mut f = aws_intel();
     f.thp = Some("always [madvise] never".into());
     let r = linux_report(&f, installed());
     assert!(r.ok && r.failure().is_none(), "{:#?}", r.checks);
@@ -261,7 +267,7 @@ fn thp_is_warned_on_every_nested_host_but_never_fails_one_apple_aside() {
         "madvise: nested guests boot and fault in memory slowly without `always`"
     );
     assert!(
-        t.detail.as_deref().unwrap().starts_with("hyperv-nested: "),
+        t.detail.as_deref().unwrap().starts_with("kvm-nested: "),
         "{:?}",
         t.detail
     );
@@ -281,7 +287,7 @@ fn thp_is_warned_on_every_nested_host_but_never_fails_one_apple_aside() {
     assert!(r.ok && t.status == Status::Warn, "{t:?}");
     assert!(
         t.summary
-            .starts_with("always: nested guests get only 4 KiB pages")
+            .starts_with("always: nested guests get only small pages")
     );
     assert!(t.fix.as_deref().unwrap().contains("Linux 6.7 or newer"));
     // Propel gets the pages itself: a pass, whatever the setting.

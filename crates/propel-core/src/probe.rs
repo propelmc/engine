@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{CollectOptions, collect};
+pub use linux::{CollectOptions, collect, env};
 
 pub use propel_proto::api::EnvClass;
 
@@ -168,6 +168,10 @@ pub struct HostFacts {
     pub uffd: UffdFacts,
     /// `/sys/kernel/mm/transparent_hugepage/enabled`, raw (`always [madvise] never`).
     pub thp: Option<String>,
+    /// What a huge page is here, in bytes: 2 MiB, unless the kernel's pages aren't 4 KiB (aarch64);
+    /// `None`: it has none, or this isn't known (an older probe's facts, too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thp_size: Option<u64>,
     /// The kernel puts memory as large as a guest's on a 2 MiB boundary (Linux 6.7), without which KVM
     /// maps no huge page of it; `None`: not known (an older probe's facts, too).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,14 +211,14 @@ fn dmi_vendor_is(dmi: &DmiFacts, needles: &[&str]) -> Option<bool> {
 /// Classifies the host from its facts. Pure.
 pub fn classify(f: &HostFacts) -> Classification {
     match f.arch {
-        Arch::X86_64 => classify_x86(f),
-        Arch::Aarch64 => classify_arm(f),
+        Arch::X86_64 => classify_x86(f.cpuid.as_ref(), &f.dmi),
+        Arch::Aarch64 => classify_arm(f.detect_virt.as_deref(), &f.dmi),
     }
 }
 
-fn classify_x86(f: &HostFacts) -> Classification {
-    let vendor = f.dmi.sys_vendor.as_deref().unwrap_or("unknown");
-    let Some(c) = f.cpuid.as_ref().filter(|c| c.hypervisor_bit) else {
+fn classify_x86(cpuid: Option<&CpuidFacts>, dmi: &DmiFacts) -> Classification {
+    let vendor = dmi.sys_vendor.as_deref().unwrap_or("unknown");
+    let Some(c) = cpuid.filter(|c| c.hypervisor_bit) else {
         return Classification {
             env: EnvClass::BareMetal,
             evidence: format!("CPUID hypervisor bit clear, DMI {vendor:?}"),
@@ -224,12 +228,12 @@ fn classify_x86(f: &HostFacts) -> Classification {
     };
     let sig = c.signature.as_deref().unwrap_or("");
     let (env, dmi_says) = if sig == "Microsoft Hv" {
-        (EnvClass::HypervNested, dmi_vendor_is(&f.dmi, &["microsoft"]))
+        (EnvClass::HypervNested, dmi_vendor_is(dmi, &["microsoft"]))
     } else if sig == "KVMKVMKVM" {
         (
             EnvClass::KvmNested,
             dmi_vendor_is(
-                &f.dmi,
+                dmi,
                 &[
                     "amazon",
                     "google",
@@ -258,13 +262,13 @@ fn classify_x86(f: &HostFacts) -> Classification {
     }
 }
 
-fn classify_arm(f: &HostFacts) -> Classification {
-    let vendor = f.dmi.sys_vendor.as_deref().unwrap_or("unknown");
-    let virt = f.detect_virt.as_deref().map(str::trim);
+fn classify_arm(detect_virt: Option<&str>, dmi: &DmiFacts) -> Classification {
+    let vendor = dmi.sys_vendor.as_deref().unwrap_or("unknown");
+    let virt = detect_virt.map(str::trim);
     // Apple Virtualization.framework guests: DMI `Apple Inc.` / `Apple Virtualization Generic
     // Platform`; systemd ≥ 251 reports `apple`.
-    let apple_dmi = dmi_vendor_is(&f.dmi, &["apple"]) == Some(true)
-        || f.dmi
+    let apple_dmi = dmi_vendor_is(dmi, &["apple"]) == Some(true)
+        || dmi
             .product_name
             .as_deref()
             .is_some_and(|p| p.starts_with("Apple Virtualization"));
@@ -276,14 +280,7 @@ fn classify_arm(f: &HostFacts) -> Classification {
         None if apple_dmi => EnvClass::AppleVzNested,
         // No systemd-detect-virt: a `*.metal` product is bare metal; anything else is assumed
         // nested, the conservative answer for every backing rule.
-        None if f
-            .dmi
-            .product_name
-            .as_deref()
-            .is_some_and(|p| p.ends_with(".metal")) =>
-        {
-            EnvClass::BareMetal
-        }
+        None if dmi.product_name.as_deref().is_some_and(|p| p.ends_with(".metal")) => EnvClass::BareMetal,
         None => EnvClass::ArmNested,
     };
     Classification {

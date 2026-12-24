@@ -50,6 +50,8 @@ impl Counters {
 #[derive(Debug, Default)]
 struct Shared {
     counters: Counters,
+    /// Set once the guest's memory is about to be written down: no more huge pages.
+    saving: Arc<AtomicBool>,
     /// Set once Firecracker's handshake arrived and checked out.
     connected: AtomicBool,
     /// Firecracker's pid from `SO_PEERCRED`.
@@ -172,6 +174,11 @@ impl UffdServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// No more blocks become huge pages: the guest's memory is about to be written down.
+    pub fn end_huge_pages(&self) {
+        self.shared.saving.store(true, Ordering::Relaxed);
     }
 
     /// Demand faults so far (cheap: no percentiles).
@@ -698,7 +705,9 @@ fn serve(
     );
     if srv.blocks.contains(&HUGE) {
         let s = shared.clone();
-        match Handover::of("uffd", pid, move || s.counters.became_huge()) {
+        match Handover::of("uffd", pid, shared.saving.clone(), move || {
+            s.counters.became_huge();
+        }) {
             Ok(h) => srv.huge = Some(h),
             Err(why) => crate::logln!("uffd: the guest stays on 4 KiB pages: {why}"),
         }
@@ -1181,7 +1190,9 @@ mod tests {
     fn become_huge(img: &[u8], src: &dyn PageSource) {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
-        let me = match Handover::of("test", std::process::id(), move || s.counters.became_huge()) {
+        let me = match Handover::of("test", std::process::id(), Arc::default(), move || {
+            s.counters.became_huge();
+        }) {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
@@ -1225,7 +1236,9 @@ mod tests {
         };
         // A process that is gone by the time its memory should change.
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-        let gone = Handover::of("test", child.id(), || panic!("nothing became one"));
+        let gone = Handover::of("test", child.id(), Arc::default(), || {
+            panic!("nothing became one")
+        });
         child.kill().unwrap();
         child.wait().unwrap();
         let gone = match gone {

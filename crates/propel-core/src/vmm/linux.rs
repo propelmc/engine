@@ -2,7 +2,7 @@
 //! either one in the instance directory; Firecracker then takes its orders over its API socket.
 
 use super::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, fresh_logs, restore_failure, snapshot_timeout};
-use crate::boot::{boot_failure, ms, stop_requested};
+use crate::boot::{boot_failure, ms, stop_checkpoint, stop_requested};
 use crate::fc::api::FcApi;
 use crate::fc::cgroup::{self, InstanceCgroup};
 use crate::fc::config::{self, BootConfig};
@@ -184,8 +184,10 @@ impl Vm {
         })?;
         let api = vm.api(API_TIMEOUT);
         let put = |api: &FcApi, c: &config::Call| {
-            api.put(c.path, &c.body)
-                .map_err(|e| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
+            api.put_unless(c.path, &c.body, &stop_requested).map_err(|e| {
+                let stopped = stop_checkpoint("during the boot").err();
+                stopped.unwrap_or_else(|| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
+            })
         };
         let calls = cfg.calls();
         let (start, configure) = calls.split_last().expect("calls end with InstanceStart");
@@ -193,8 +195,10 @@ impl Vm {
         configure.iter().try_for_each(|c| put(&api, c))?;
         let configure = t.elapsed();
         let memory = u64::from(cfg.mem_mib) << 20;
-        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory));
-        let api = vm.api(API_TIMEOUT + crate::thp::hold_max(memory));
+        let slow = crate::backing::small_pages_slow(crate::probe::env());
+        let hold = crate::thp::hold_max(memory, slow);
+        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, hold));
+        let api = vm.api(API_TIMEOUT + hold);
         let at = Instant::now();
         put(&api, start)?;
         let run = at.elapsed();
@@ -379,6 +383,9 @@ impl Vm {
 
     /// Stops its CPUs, for good.
     pub fn pause(&self) -> Result<()> {
+        // They would only be in the way of the dump that comes next.
+        self.memory.as_ref().inspect(|m| m.end());
+        self.uffd.as_ref().inspect(|u| u.end_huge_pages());
         match &self.sandbox {
             Some(sb) => sb.pause(),
             None => self

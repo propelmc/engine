@@ -36,9 +36,9 @@
 //! to answer. In memory registered with userfaultfd the kernel collapses neither a hole nor its
 //! shared zero page, hence the zeros as data: a touched all-zero chunk costs its 2 MiB, which the
 //! instance's reservation already holds. A chunk for which the kernel has no huge page at that
-//! moment is handed over on 4 KiB pages and tried again while the guest runs
-//! (`crate::thp::Handover`), and so are all others once such attempts have kept the guest waiting
-//! for 250 ms. 64 KiB blocks are never collapsed.
+//! moment is handed over on 4 KiB pages and tried again while the guest runs, until its memory is
+//! about to be written down (`crate::thp::Handover`), and so are all others once such attempts have
+//! kept the guest waiting for 250 ms. 64 KiB blocks are never collapsed.
 //!
 //! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a
 //! pipe wakes its `poll`), closing the uffd and the socket. A fatal error is recorded for the

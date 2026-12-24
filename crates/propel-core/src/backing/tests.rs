@@ -494,14 +494,39 @@ fn a_nested_guests_own_pages_depend_on_the_kernel() {
     // Linux 6.7 and newer, whatever the setting.
     assert_eq!(of(Some(true), Some(true), MADVISE, KvmNested), GuestPages::Huge);
     // Before that no page of it is a huge one for KVM.
-    assert!(small(of(Some(false), Some(true), ALWAYS, HypervNested)));
+    assert!(small(of(Some(false), Some(true), ALWAYS, KvmNested)));
     assert!(small(of(Some(false), Some(false), ALWAYS, ArmNested)));
     // Aligned by a patched kernel that can't collapse: the setting decides.
     assert_eq!(of(Some(true), Some(false), ALWAYS, KvmNested), GuestPages::Any);
     assert!(small(of(Some(true), Some(false), MADVISE, KvmNested)));
-    // A probe that couldn't tell, and bare metal.
+    // A probe that couldn't tell, and hosts where small pages do well.
     assert_eq!(of(None, None, MADVISE, KvmNested), GuestPages::Any);
-    assert_eq!(of(Some(false), Some(false), MADVISE, BareMetal), GuestPages::Any);
+    for env in [BareMetal, HypervNested] {
+        assert_eq!(of(Some(false), Some(false), MADVISE, env), GuestPages::Any);
+        assert_eq!(of(Some(true), Some(true), MADVISE, env), GuestPages::Any);
+    }
+}
+
+/// The advice names what is missing: no newer Linux, nor a setting, helps these two.
+#[test]
+fn a_kernel_without_2_mib_pages_is_told_so() {
+    let why = |f: &HostFacts| match GuestPages::of(f, ArmNested) {
+        GuestPages::Small { why, fix } => (why, fix),
+        other => panic!("{other:?}"),
+    };
+    let mut f = arm(Some("kvm"), None, None);
+    (f.thp_size, f.thp_collapse) = (Some(512 << 20), Some(false));
+    let (said, fix) = why(&f);
+    assert!(
+        said.contains("isn't 2 MiB") && fix.contains("pages of 4 KiB"),
+        "{said}: {fix}"
+    );
+    (f.thp_size, f.thp) = (None, None);
+    let (said, fix) = why(&f);
+    assert!(
+        said.contains("no transparent huge pages") && fix.contains("CONFIG_"),
+        "{said}: {fix}"
+    );
 }
 
 #[test]
@@ -517,11 +542,10 @@ fn the_decision_says_what_pages_nested_guests_get() {
     );
     assert!(d.warnings.is_empty() && i.huge_blocks());
     // Small ones do well enough under Hyper-V, and start faster.
-    i.env = HypervNested;
+    i.guest_pages = GuestPages::Any;
     assert!(!i.huge_blocks());
     let d = decide(BackingRequest::Auto, &i).unwrap();
     assert!(d.reason.ends_with("with 4 KiB pages"), "{}", d.reason);
-    i.env = KvmNested;
     // Whatever restores run on, boots and wakes don't get better pages.
     i.pool = PoolMeasure::Free(5248);
     i.guest_pages = GuestPages::Small {
@@ -531,7 +555,7 @@ fn the_decision_says_what_pages_nested_guests_get() {
     let d = decide(BackingRequest::Auto, &i).unwrap();
     assert_eq!(d.mode, MemoryBacking::Hugetlb2m);
     assert!(
-        d.reason.contains("boots and wakes get only 4 KiB pages"),
+        d.reason.contains("boots and wakes get only small pages"),
         "{}",
         d.reason
     );

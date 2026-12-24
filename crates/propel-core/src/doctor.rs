@@ -381,7 +381,7 @@ fn thp_check(f: &HostFacts, env: EnvClass) -> Option<Check> {
     if sel.is_none() && f.arch == Arch::X86_64 && !matches!(pages, GuestPages::Small { .. }) {
         return None;
     }
-    let sel = sel.unwrap_or("unknown");
+    let sel = sel.unwrap_or("none");
     let row = |status, summary: String| check("thp", "Transparent hugepages", status, summary);
     let slow = |summary: String, fix: &str| {
         row(Status::Warn, summary)
@@ -399,11 +399,11 @@ fn thp_check(f: &HostFacts, env: EnvClass) -> Option<Check> {
         )
         .fix(backing::THP_FIX),
         GuestPages::Small { why, fix } => slow(
-            format!("{sel}: nested guests get only 4 KiB pages and can take minutes to start: {why}"),
+            format!("{sel}: nested guests get only small pages and can take minutes to start: {why}"),
             fix,
         ),
         GuestPages::Huge => row(Status::Pass, format!("{sel}; guests get theirs on request")),
-        GuestPages::Any if env != EnvClass::BareMetal && !always => slow(
+        GuestPages::Any if backing::small_pages_slow(env) && !always => slow(
             format!("{sel}: nested guests boot and fault in memory slowly without `always`"),
             backing::THP_FIX,
         ),

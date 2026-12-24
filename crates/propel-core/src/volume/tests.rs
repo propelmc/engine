@@ -169,6 +169,14 @@ fn create_refuses_bad_names_sizes_templates_and_cleans_up_a_failure() {
         .display()
         .to_string();
     assert_eq!(code(create(&e.store, &gone, None, 8, &ops)), C::NotFound);
+    // Whoever has to make that image first finds out before what would be refused with it too.
+    let early = |t: &Manifest, name, size| check_new(&e.store, t, name, size).map_err(|e| e.code());
+    assert_eq!(early(&gone, Some("other"), 8), Ok(()));
+    assert_eq!(early(&gone, Some("smp"), 8), Err(C::NameConflict));
+    for (name, size) in [(Some("Bad Name"), 8), (None, 2), (None, MAX_MIB + 1)] {
+        assert_eq!(early(&gone, name, size), Err(C::InvalidArgument));
+    }
+    assert_eq!(early(&checkpoint, None, 8), Err(C::DurableIneligible));
     // A manifest naming any other host file (another tenant's volume, a device) as its server
     // image is never copied from, even when that file exists.
     for elsewhere in [

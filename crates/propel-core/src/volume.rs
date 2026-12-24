@@ -337,26 +337,12 @@ impl VolumeOps for E2fsVolumes {
     }
 }
 
-/// `POST /v1/volumes`: a new volume cloned from `template`'s baked server image, grown to
-/// `size_mib`, at generation 0 with no lease. The volume appears only once complete: it is built
-/// in a staging directory and renamed into place.
-pub fn create(
-    store: &Store,
-    template: &Manifest,
-    name: Option<&str>,
-    size_mib: u64,
-    ops: &dyn VolumeOps,
-) -> Result<VolumeRecord> {
-    let name_taken = |n: &str| -> Result<()> {
-        let scan = scan(store);
-        if scan.ok.iter().any(|v| v.name.as_deref() == Some(n)) {
-            return Err(PropelError::NameConflict { name: n.to_owned() });
-        }
-        scan.fail_closed(&format!("tell whether volume name {n:?} is free"))
-    };
+/// Refuses a volume `name` of `size_mib` that [`create`] would refuse whatever the state of `template`'s server
+/// image: for a caller that has to make the image first. Not under the names lock, so [`create`] looks again.
+pub fn check_new(store: &Store, template: &Manifest, name: Option<&str>, size_mib: u64) -> Result<()> {
     if let Some(n) = name {
         check_name(n)?;
-        name_taken(n)?;
+        check_free(store, n)?;
     }
     if template.lifecycle != Lifecycle::Ephemeral {
         return Err(PropelError::InvalidArgument(format!(
@@ -380,9 +366,46 @@ pub fn create(
             reason: reason.into(),
         });
     }
-    let image = template.artifacts.server_image().ok_or_else(|| {
-        PropelError::InvalidArgument(format!("snapshot {} has no server image", template.id))
-    })?;
+    // Of a layered snapshot it is its base's, which has less in it.
+    let image_mib = server_image(template)?.bytes.div_ceil(1 << 20);
+    if !(image_mib..=MAX_MIB).contains(&size_mib) {
+        return Err(PropelError::InvalidArgument(format!(
+            "size_mib must be between the server image's {image_mib} and {MAX_MIB}, not {size_mib}"
+        )));
+    }
+    Ok(())
+}
+
+fn server_image(template: &Manifest) -> Result<&crate::manifest::ImageRef> {
+    template
+        .artifacts
+        .server_image()
+        .ok_or_else(|| PropelError::InvalidArgument(format!("snapshot {} has no server image", template.id)))
+}
+
+/// Refuses the name of a volume there is, or one that can't be told to be free.
+fn check_free(store: &Store, name: &str) -> Result<()> {
+    let scan = scan(store);
+    if scan.ok.iter().any(|v| v.name.as_deref() == Some(name)) {
+        return Err(PropelError::NameConflict {
+            name: name.to_owned(),
+        });
+    }
+    scan.fail_closed(&format!("tell whether volume name {name:?} is free"))
+}
+
+/// `POST /v1/volumes`: a new volume cloned from `template`'s baked server image, grown to
+/// `size_mib`, at generation 0 with no lease. The volume appears only once complete: it is built
+/// in a staging directory and renamed into place.
+pub fn create(
+    store: &Store,
+    template: &Manifest,
+    name: Option<&str>,
+    size_mib: u64,
+    ops: &dyn VolumeOps,
+) -> Result<VolumeRecord> {
+    check_new(store, template, name, size_mib)?;
+    let image = server_image(template)?;
     // The copy's source: only an image this store baked, never a path the manifest made up
     // (another tenant's volume, a host file).
     if let Some(why) =
@@ -391,12 +414,6 @@ pub fn create(
         return Err(PropelError::InvalidArgument(format!(
             "snapshot {}: {why}",
             template.id
-        )));
-    }
-    let image_mib = image.bytes.div_ceil(1 << 20);
-    if !(image_mib..=MAX_MIB).contains(&size_mib) {
-        return Err(PropelError::InvalidArgument(format!(
-            "size_mib must be between the server image's {image_mib} and {MAX_MIB}, not {size_mib}"
         )));
     }
     let src = Path::new(&image.path);
@@ -443,7 +460,7 @@ pub fn create(
     // meanwhile wins; this one goes with its staging directory).
     let _names = fsx::lock_file(&root.join(NAMES_LOCK))?;
     if let Some(n) = name {
-        name_taken(n)?;
+        check_free(store, n)?;
     }
     std::fs::rename(&staging, &dst).map_err(|e| {
         PropelError::Internal(format!("rename {} to {}: {e}", staging.display(), dst.display()))

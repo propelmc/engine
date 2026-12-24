@@ -37,7 +37,7 @@ use crate::durable::{self, WakePath};
 use crate::fsx::LockKind;
 use crate::instance::host::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, restore};
 use crate::instance::{self, Record, Recorder, SpawnSpec};
-use crate::manifest::HotKind;
+use crate::manifest::{HotKind, Manifest};
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::snapshots::HibernateReport;
 use crate::snapshots::hot::{DiskDump, Hold, HotEnv};
@@ -80,6 +80,9 @@ const VM_END_GRACE: Duration = Duration::from_millis(500);
 /// How long a hibernate waits for players only the server still lists (one who just left) to
 /// leave its list before it counts them.
 const LEAVE_GRACE: Duration = Duration::from_secs(3);
+/// How long `POST /v1/volumes`, which can't say so itself, waits for room for the VM that makes a layered
+/// snapshot's own server image: with what that takes, less than a client waits for a volume.
+const IMAGE_ROOM: Duration = Duration::from_secs(5 * 60);
 /// How often a wake that found its instance between two states looks again.
 const WAKE_POLL: Duration = Duration::from_millis(50);
 /// How long the removal of a superseded hibernate snapshot waits for the store (a cleanup:
@@ -1358,14 +1361,7 @@ impl Inner {
                     jiff::Timestamp::now(),
                 )?;
                 crate::logln!("propel-engine serve: creating volume {arg:?} from {}", m.id);
-                let m = self.as_template(m, deadline)?;
-                volume::create(
-                    store,
-                    &m,
-                    Some(&arg),
-                    propel_proto::api::DEFAULT_VOLUME_MIB,
-                    &volume::E2fsVolumes,
-                )?
+                self.new_volume(m, Some(&arg), propel_proto::api::DEFAULT_VOLUME_MIB, deadline)?
             }
             Err(e) => return Err(e),
         };
@@ -1912,10 +1908,26 @@ impl Inner {
             Some(&self.cfg.host),
             jiff::Timestamp::now(),
         )?;
-        let m = self.as_template(m, None)?;
         let size = req.size_mib.unwrap_or(propel_proto::api::DEFAULT_VOLUME_MIB);
-        let v = volume::create(store, &m, req.name.as_deref(), size, &volume::E2fsVolumes)?;
+        let deadline = Instant::now() + IMAGE_ROOM;
+        let v = self.new_volume(m, req.name.as_deref(), size, Some(deadline))?;
         Ok(v.view(None))
+    }
+
+    /// A volume made from `m`, with an image of all its plugins ([`Inner::as_template`], which may wait for
+    /// room until `deadline`): what would refuse it anyway does so before that is made. The caller holds the
+    /// store.
+    fn new_volume(
+        &self,
+        m: Manifest,
+        name: Option<&str>,
+        size_mib: u64,
+        deadline: Option<Instant>,
+    ) -> Result<VolumeRecord> {
+        let store = &self.cfg.store;
+        volume::check_new(store, &m, name, size_mib)?;
+        let m = self.as_template(m, deadline)?;
+        volume::create(store, &m, name, size_mib, &volume::E2fsVolumes)
     }
 
     fn volume_view(&self, v: &VolumeRecord) -> Volume {

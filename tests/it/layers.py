@@ -6,9 +6,9 @@
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
 built over and over, as somebody would who works on a plugin: a new version of it, another config, one
-that others need, one that another needs without saying so, one that only a start can load, one less. Each
-time the server has to have what the recipe has, however it was built. Then one with four plugins from
-Modrinth, of which one changes as well.
+that others need, one that another's code asks for, one less. Another one has plugins that a running server
+may not do right by: each time it has to have what a start gives, however it was built. A third is built
+from two recipes in turn. Then one with four plugins from Modrinth, of which one changes as well.
 The last line is JSON: how long the builds took, in seconds.
 """
 
@@ -61,14 +61,16 @@ dest = "plugins/Mine/config.yml"
 class Project:
     """The recipe's directory, and what was built of it."""
 
-    def __init__(self, e, scratch, jars, name="layers-it", egress="none"):
+    def __init__(self, e, scratch, jars, name="layers-it", egress="none", like=None):
         self.e, self.jars, self.name, self.recipe = e, jars, name, SERVER % egress
         self.dir = os.path.join(scratch, name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(os.path.join(self.dir, "plugins"))
-        # Another server in each run: what the last one's builds were like is remembered.
+        # Another server in each run, as what the last one's builds were like is remembered. Or that of the
+        # project `like`, with other plugins.
+        self.run = like.run if like else f"{time.time()}\n"
         with open(os.path.join(self.dir, "run.txt"), "w") as f:
-            f.write(f"{time.time()}\n")
+            f.write(self.run)
         self.version = None  # of Mine
         self.config(None)
         self.built, self.awaited, self.others = [], set(), set()
@@ -149,13 +151,17 @@ class Project:
         """A server of the last build has the recipe's plugins, as they are now, and no more."""
         name = self.name
         self.e.spawn(name, name)
+        # First, as it says what had come by the snapshot.
+        if self.has("Later"):
+            self.e.run("exec", name, "later", "--expect", "ticked true, waited true")
         listed = self.e.run("exec", name, "plugins").stdout
-        for plugin in ("First", "Second", "Mine", "Leans", "Starts"):
+        for plugin in ("First", "Second", "Mine", "Leans", "Whispers", "Quits", "Later", "Shares", "Starts", "Both"):
             ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
         for plugin, command, says in (
             ("Mine", "mine", f"version {self.version}, {self.greeting}"),
             ("Second", "second is there", "second is there"),
             ("Leans", "leans", "leans on Mine"),
+            ("Whispers", "whispers", "heard Mine"),
         ):
             if self.has(plugin):
                 self.e.run("exec", name, command, "--expect", says)
@@ -228,18 +234,14 @@ def layers(e, scratch, jars):
         p.put(name)
     p.whole("first_build")
 
-    # The plugin that changes. The second build has no base yet, the next ones have: once the first try has
-    # shown that Leans doesn't run without it, in twice the time of a whole build.
+    # The plugin that changes. The second build has no base yet, the next ones have. Nobody says that Leans
+    # needs it: its code asks for it.
     p.put("Mine", "2")
     took["whole"] = p.whole("no_base")
     p.runs()
-    time.sleep(2 * took["whole"] + 10)
-    ok(not p.bases(), "a base where a plugin is off", p.bases())
-    p.put("Mine", "3")
-    p.whole("no_base")
     took["base"] = p.await_base("Leans", "Mine")
     ok(all("base_without" not in s for s in e.json("snapshots", "ls")), "a base is listed")
-    p.put("Mine", "4")
+    p.put("Mine", "3")
     p.layered("Leans", "Mine")
     p.runs()
     p.remove("Leans")
@@ -278,15 +280,6 @@ def layers(e, scratch, jars):
     p.layered("Mine", "Second")
     p.runs()
 
-    # One that doesn't load late: tried once, and in the base from then on.
-    p.put("Starts")
-    p.whole("load_failed")
-    p.runs()
-    p.await_base("Mine", "Second")
-    p.put("Mine", "9")
-    p.layered("Mine", "Second")
-    p.runs()
-
     # One that says itself that it has to see the start: no base is worth making until it stays as it is.
     p.put("First", "2")
     p.whole("needs_start")
@@ -303,8 +296,87 @@ def layers(e, scratch, jars):
     return took
 
 
+def odd(e, scratch, jars):
+    """Plugins that a running server may not do right by."""
+    p = Project(e, scratch, jars, "layers-odd-it")
+    changing = ("Later", "Mine", "Whispers")
+
+    def change(version):
+        """One that somebody works on, and one that isn't done when it is enabled."""
+        for name in ("Mine", "Later"):
+            p.put(name, version)
+
+    change("1")
+    for name in ("First", "Second", "Whispers", "Quits"):
+        p.put(name)
+    p.whole("first_build")
+    # Nothing says that Whispers needs Mine. The first base shows it, as Whispers is off there and wasn't after
+    # a start. That takes twice the time of a whole build at most.
+    change("2")
+    whole = p.whole("no_base")
+    time.sleep(2 * whole + 10)
+    ok(not p.bases(), "a base where a plugin is off that runs after a start", p.bases())
+    change("3")
+    p.whole("no_base")
+    p.await_base(*changing)
+    # Quits is off after a start too, and keeps nobody from a base.
+    change("4")
+    p.layered(*changing)
+    p.runs()
+
+    # A new one, with a command that Second has. At a start the first one gets it, and the late one is the last.
+    p.put("Shares")
+    p.whole("needs_start")
+    p.runs()
+    p.await_base(*changing)
+    # One that only works in a server that starts. A new version of it may do better, and is tried once more.
+    # After that it is in the base, whatever its version.
+    for version in "12":
+        p.put("Starts", version)
+        p.whole("load_failed")
+        p.await_base(*changing)
+    p.runs()
+    p.put("Starts", "3")
+    p.whole("failed_before")
+    p.runs()
+    p.remove("Starts")
+    change("5")
+    p.layered(*changing)
+    p.runs()
+
+    # A Paper plugin, whatever it has besides.
+    p.put("Both")
+    p.whole("needs_start")
+    p.runs()
+    p.clear()
+
+
+def two(e, scratch, jars):
+    """Two recipes of one server, built in turn, as of two branches: neither takes the other's base away."""
+    a = Project(e, scratch, jars, "layers-two-a-it")
+    b = Project(e, scratch, jars, "layers-two-b-it", like=a)
+    for p, more in ((a, "Second"), (b, "Later")):
+        for name in ("First", "Mine", more):
+            p.put(name)
+    a.whole("first_build")
+    b.put("Mine", "2")
+    b.whole("no_base")
+    b.await_base("Later", "Mine")
+    for version in range(3, 9):
+        p = (a, b)[version % 2]
+        p.put("Mine", version)
+        how, _ = p.build()
+        ok(how["used"] and "Mine" in how["late"], "whole, with another recipe built in between", how)
+        p.runs()
+    a.clear()
+    b.clear()
+
+
 def every(e, scratch, jars):
-    return {"small": layers(e, scratch, jars), "real": real(e, scratch, jars)}
+    took = {"small": layers(e, scratch, jars)}
+    odd(e, scratch, jars)
+    two(e, scratch, jars)
+    return {**took, "real": real(e, scratch, jars)}
 
 
 def main():

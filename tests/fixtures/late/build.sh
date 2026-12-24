@@ -15,21 +15,24 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cp=$(find "$server/libraries" "$server/versions" -name '*.jar' | tr '\n' ':')
-"$jbin/javac" --release 21 -nowarn -cp "$cp" -d "$work/classes" "$here/src/dev/propel/late/Late.java"
+find "$here/src" -name '*.java' -exec "$jbin/javac" --release 21 -nowarn -cp "$cp" -d "$work/classes" {} +
 
-# plugin NAME [LINES]: NAME.jar, with LINES in its plugin.yml.
+# plugin NAME [LINES [FILE]]: NAME.jar, with LINES in its plugin.yml, and in FILE too if it is another kind
+# of plugin as well. It has its own classes alone: whom a plugin's code asks for is read in them.
 plugin() {
-  {
-    printf 'name: %s\nversion: "1"\nmain: dev.propel.late.Late$%s\napi-version: "1.21"\n' "$1" "$1"
-    printf '%s\n' "${2:-}"
-  } > "$work/classes/plugin.yml"
-  "$jbin/jar" cf "$out/$1.jar" -C "$work/classes" .
+  local own="dev/propel/late/${1,,}" file
+  rm -rf "$work/jar"
+  mkdir -p "$work/jar/$own"
+  cp "$work/classes/dev/propel/late/Late.class" "$work/jar/dev/propel/late/"
+  cp "$work/classes/$own"/*.class "$work/jar/$own/"
+  for file in plugin.yml ${3:-}; do
+    printf 'name: %s\nversion: "1"\nmain: %s\napi-version: "1.21"\n%s\n' "$1" "${own//\//.}.$1" "${2:-}" \
+      > "$work/jar/$file"
+  done
+  "$jbin/jar" cf "$out/$1.jar" -C "$work/jar" .
 }
-# A Paper plugin as well, the same one.
-printf 'name: First\nversion: "1"\nmain: dev.propel.late.Late$First\napi-version: "1.21"\nload: STARTUP\n' \
-  > "$work/classes/paper-plugin.yml"
-plugin First 'load: STARTUP'
-rm "$work/classes/paper-plugin.yml"
+plugin First 'load: STARTUP' paper-plugin.yml
+plugin Both '' paper-plugin.yml
 plugin Second 'depend: [First]
 commands:
   second: {description: a command of its own, permission: second.use}
@@ -40,5 +43,11 @@ plugin Mine 'commands:
   mine: {description: says which one it is}'
 plugin Leans 'commands:
   leans: {description: says that it runs}'
-for name in Starts Plants Offers Breaks Halts Hangs; do plugin "$name"; done
+plugin Whispers 'commands:
+  whispers: {description: says that it runs}'
+plugin Later 'commands:
+  later: {description: says what came}'
+plugin Shares 'commands:
+  second: {description: another one}'
+for name in Quits Starts Plants Offers Breaks Halts Hangs; do plugin "$name"; done
 echo "built $(cd "$out" && echo *.jar) in $out"

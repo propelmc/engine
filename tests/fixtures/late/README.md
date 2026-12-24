@@ -8,7 +8,12 @@ real plugins:
 - `Second` needs `First`. Its commands are in its `plugin.yml`: `/second`, and a `/help` in place of the
   server's. `/second check` logs what of its own the server knows. It logs an error as it is enabled.
 - `Mine` is the one that somebody works on: `/mine` logs its version and what its `config.yml` says.
-- `Leans` turns itself off if `Mine` isn't there, which its `plugin.yml` doesn't say.
+- `Leans` turns itself off if `Mine` isn't there, which its `plugin.yml` doesn't say. Its code does.
+- `Whispers` does the same, and its code doesn't say it either.
+- `Quits` turns itself off, whatever else is there.
+- `Later` isn't done when it is enabled: something comes 40 ticks later, something else after two seconds.
+- `Shares` has a command that `Second` has too.
+- `Both` is a Paper plugin as well as Bukkit's, and nothing else.
 - `Plants` adds something to new land, and listens to the chunks that load.
 - `Offers` offers a service whose class isn't its own.
 - `Starts` fails unless it is enabled as the server starts.
@@ -16,4 +21,5 @@ real plugins:
 - `Halts` ends the JVM as it is enabled.
 - `Hangs` never finishes enabling.
 
-`build.sh <patched-paper-dir> <out-dir>` compiles them against Paper's own libraries.
+`build.sh <patched-paper-dir> <out-dir>` compiles them against Paper's own libraries. Each jar
+has only its own plugin's classes, as Propel reads in them whom a plugin asks for.

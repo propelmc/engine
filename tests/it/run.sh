@@ -89,7 +89,8 @@
 #                                #   before go at the daemon's start, there and back
 #   run.sh it25 DIR              # layered builds (layers.py): one server built over and over as its plugins,
 #                                #   from DIR, change; what each build has to have, a world made of one;
-#                                #   a server with four real ones; the build times
+#                                #   plugins that a running server may not do right by; two recipes in
+#                                #   turn; a server with four real ones; the build times
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers

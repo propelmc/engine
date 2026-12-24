@@ -58,9 +58,11 @@
 # server, and what is refused, breaks, hangs or ends the server.
 #
 # It ends with IT-25 (tests/it/layers.py): one server built over and over while its plugins change, a jar,
-# a config, one that others need, one that only a start can load, one less. The builds load what changed
-# into a base, and the server has what its recipe has each time; a world made of one too. Then a server
-# with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which EssentialsX changes.
+# a config, one that others need, one less. The builds load what changed into a base, and the server has
+# what its recipe has each time; a world made of one too. The same with plugins that a running server may
+# not do right by: one that only a start can load, a Paper one, one that is off without another or always,
+# one that does something later, one whose command another one has. Then two recipes of one server in turn,
+# and a server with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which EssentialsX changes.
 #
 # The `remote` job is IT-19a, IT-19b and IT-19c (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc

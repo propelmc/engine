@@ -874,5 +874,6 @@ pub fn payload() -> Result<GuestPayload> {
         agent_jar: b"PK jar".to_vec(),
         flush_jar: b"PK flush".to_vec(),
         renew_jar: b"PK renew".to_vec(),
+        load_jar: b"PK load".to_vec(),
     })
 }

@@ -43,7 +43,7 @@ use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRan
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -257,13 +257,10 @@ pub enum WorldPlan {
     Stage {
         key: Digest,
         record: world::Record,
-        plugins: BTreeSet<Sha256Hex>,
+        plugins: world::Plugins,
     },
     /// The bake generates the world (pre-joined with `warmup_join`) and caches it.
-    Save {
-        key: Digest,
-        plugins: BTreeSet<Sha256Hex>,
-    },
+    Save { key: Digest, plugins: world::Plugins },
 }
 
 /// Why a recipe whose Paperclip is patched still needs a bake boot, or `None`: single boot. The
@@ -290,11 +287,15 @@ pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
     None
 }
 
-/// The `level-seed` a single-boot image pins when the recipe sets none: derived from its bake
-/// key, so every image of the recipe — and a volume's first start from it — generates the same
-/// world (a baked image carries its world instead).
-pub fn pinned_seed(key: &Digest) -> i64 {
-    i64::from_le_bytes(key.0[..8].try_into().expect("8 bytes"))
+/// The `level-seed` that an image pins where the recipe sets none and brings no world. It comes from the
+/// server without its plugins ([`ResolvedRecipe::world_content`]), so every image of the recipe has the
+/// same world: baked or not, generated or from the cache, with other plugins, and as the first start of
+/// a volume generates it.
+pub fn pinned_seed(r: &ResolvedRecipe) -> Option<i64> {
+    let is_given =
+        r.properties.contains_key("level-seed") || r.artifacts.iter().any(|a| a.role == ArtifactRole::World);
+    let key = crate::jcs::digest(&r.world_content()).expect("resolved recipes contain only JCS-safe values");
+    (!is_given).then(|| i64::from_le_bytes(key.0[..8].try_into().expect("8 bytes")))
 }
 
 /// What this build's snapshot is called and how long it lives (the options over the recipe).
@@ -478,12 +479,16 @@ pub fn fail_on_log(patterns: &[String]) -> Result<regex::RegexSet> {
     regex::RegexSet::new(patterns).map_err(|e| PropelError::InvalidArgument(format!("fail_on_log: {e}")))
 }
 
-/// The `server.properties` a baked image carries: `server-port` is always the guest game port.
+/// The `server.properties` of an image: `server-port` is always the guest game port, and there is a
+/// [`pinned_seed`] unless the recipe says otherwise.
 pub fn server_properties(r: &ResolvedRecipe) -> String {
     let mut s = String::from("# Written by Propel from the recipe.\n");
     s.push_str(&format!("{}={GAME_PORT}\n", crate::recipe::SERVER_PORT));
     for (k, v) in &r.properties {
         s.push_str(&format!("{k}={v}\n"));
+    }
+    if let Some(seed) = pinned_seed(r) {
+        s.push_str(&format!("level-seed={seed}\n"));
     }
     s
 }
@@ -527,11 +532,9 @@ pub fn stage_server_dir(store: &Store, r: &ResolvedRecipe, dir: &Path) -> Result
 }
 
 /// The server directory of an image made by `plan` ([`stage_server_dir`], then): a patched
-/// Paperclip's tree in place of its jar and seeds, the plan's `launch.json`, a single-boot
-/// image's pinned `level-seed`, and a cached base world.
+/// Paperclip's tree in place of its jar and seeds, the plan's `launch.json`, and a cached base world.
 pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir: &Path) -> Result<()> {
     stage_server_dir(store, r, dir)?;
-    let write = |name: &str, body: &[u8]| crate::fsx::write_atomic(&dir.join(name), body, 0o644);
     if let Some(p) = &plan.patched {
         // Paperclip never runs: its jar and the vanilla jar it patched stay out of the image.
         // Any other seed (a plugin, a config) stays.
@@ -543,18 +546,10 @@ pub fn stage_image_dir(store: &Store, r: &ResolvedRecipe, plan: &ImagePlan, dir:
         }
         crate::paperclip::stage(store, p, dir)?;
     }
-    let staged_world = match &plan.world {
-        WorldPlan::Stage { key, plugins, .. } => {
-            let _lock = crate::fsx::lock_file(&store.world_lock(key))?;
-            // Gone or replaced since the plan: the server generates its world instead.
-            world::stage(store, key, plugins, dir)?.is_some()
-        }
-        _ => false,
-    };
-    if plan.kind == ImageKind::FirstStart && !staged_world && !r.properties.contains_key("level-seed") {
-        let mut props = server_properties(r);
-        props.push_str(&format!("level-seed={}\n", pinned_seed(&plan.key)));
-        write("server.properties", props.as_bytes())?;
+    if let WorldPlan::Stage { key, plugins, .. } = &plan.world {
+        let _lock = crate::fsx::lock_file(&store.world_lock(key))?;
+        // Gone or replaced since the plan: the server generates its world instead.
+        world::stage(store, key, plugins, dir)?;
     }
     crate::fsx::write_atomic(&dir.join(LAUNCH_PATH), &plan.launch.to_json(), 0o644)
 }
@@ -944,15 +939,7 @@ impl Builder<'_> {
             Err(why) => WorldPlan::Off(why),
             Ok(plugins) => {
                 let key = world::key(r, &self.host.assets_hash);
-                // A single-boot image with no recipe `level-seed` generates its world from the
-                // seed its key pins: a cached world (another seed) would make its content depend
-                // on the cache.
-                let seeded = r.properties.contains_key("level-seed");
                 match world::usable(self.store, &key, &plugins) {
-                    Some(_) if kind == ImageKind::FirstStart && !seeded => WorldPlan::Off(
-                        "a single-boot build without a level-seed generates its world from its pinned seed"
-                            .into(),
-                    ),
                     Some(record) => WorldPlan::Stage { key, record, plugins },
                     None if kind == ImageKind::FirstStart => {
                         WorldPlan::Off("a single-boot build keeps its world in RAM".into())

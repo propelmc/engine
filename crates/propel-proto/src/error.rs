@@ -42,11 +42,14 @@ pub enum ErrorCode {
     RemoteFetchFailed,
     /// The object store refused or failed a push, a pull, a lease or a remote prune.
     RemoteStoreFailed,
+    /// A plugin didn't load into the running server, or the server crashed or hung as it did. The
+    /// instance has a part of the request's plugins at best.
+    PluginLoadFailed,
 }
 
 impl ErrorCode {
     /// Every code, in declaration order.
-    pub const ALL: [ErrorCode; 26] = [
+    pub const ALL: [ErrorCode; 27] = [
         ErrorCode::Internal,
         ErrorCode::InvalidArgument,
         ErrorCode::RecipeInvalid,
@@ -73,6 +76,7 @@ impl ErrorCode {
         ErrorCode::FlushFailed,
         ErrorCode::RemoteFetchFailed,
         ErrorCode::RemoteStoreFailed,
+        ErrorCode::PluginLoadFailed,
     ];
 
     /// The wire string (`"snapshot_stale"`, …).
@@ -104,6 +108,7 @@ impl ErrorCode {
             ErrorCode::FlushFailed => "flush_failed",
             ErrorCode::RemoteFetchFailed => "remote_fetch_failed",
             ErrorCode::RemoteStoreFailed => "remote_store_failed",
+            ErrorCode::PluginLoadFailed => "plugin_load_failed",
         }
     }
 
@@ -126,7 +131,8 @@ impl ErrorCode {
             | ErrorCode::RestoreFailed
             | ErrorCode::GuestCrashed
             | ErrorCode::StepFailed
-            | ErrorCode::FlushFailed => 9,
+            | ErrorCode::FlushFailed
+            | ErrorCode::PluginLoadFailed => 9,
             ErrorCode::InfraKvmEntryFailed
             | ErrorCode::DownloadFailed
             | ErrorCode::RemoteFetchFailed
@@ -143,7 +149,8 @@ impl ErrorCode {
             | ErrorCode::NameConflict
             | ErrorCode::SnapshotStale
             | ErrorCode::DurableIneligible => 409,
-            ErrorCode::RecipeInvalid | ErrorCode::ExpectNotMatched => 422,
+            // `plugin_load_failed`: completed, the request's own plugins are the reason.
+            ErrorCode::RecipeInvalid | ErrorCode::ExpectNotMatched | ErrorCode::PluginLoadFailed => 422,
             ErrorCode::Timeout => 408,
             ErrorCode::EnvUnsupported | ErrorCode::NotImplemented => 501,
             ErrorCode::CapacityExhausted
@@ -228,7 +235,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The full mapping, row by row. Spec §5.1 (exit) / §5.2 (status); `*` = a row the spec leaves open, completed here.
-    const TABLE: [(ErrorCode, &str, u8, u16, bool); 26] = [
+    const TABLE: [(ErrorCode, &str, u8, u16, bool); 27] = [
         (ErrorCode::Internal, "internal", 1, 500, false),
         (ErrorCode::InvalidArgument, "invalid_argument", 2, 400, false),
         (ErrorCode::RecipeInvalid, "recipe_invalid", 2, 422, false),
@@ -267,6 +274,7 @@ mod tests {
         (ErrorCode::FlushFailed, "flush_failed", 9, 500, false),
         (ErrorCode::RemoteFetchFailed, "remote_fetch_failed", 10, 503, true),
         (ErrorCode::RemoteStoreFailed, "remote_store_failed", 10, 503, true),
+        (ErrorCode::PluginLoadFailed, "plugin_load_failed", 9, 422, false),
     ];
 
     #[test]

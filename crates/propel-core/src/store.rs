@@ -151,14 +151,16 @@ impl Store {
     /// Creates the home and the run directory, if they aren't there: on macOS, where they are in a user's
     /// own home directory, for that user alone.
     pub fn make_dirs(&self) -> Result<()> {
-        for dir in [&self.home, &self.run] {
+        let make = |dir| {
             if cfg!(target_os = "macos") {
-                crate::fsx::create_private_dir(dir)?;
+                crate::fsx::create_private_dir(dir)
             } else {
-                std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
+                std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))
             }
-        }
-        Ok(())
+        };
+        [&self.home, &self.run]
+            .into_iter()
+            .try_for_each(|dir| crate::fsx::past_an_uninstall(|| make(dir)))
     }
 
     /// This store with the daemon's object store (its [`crate::remote::RemoteConfig::store_id`]).

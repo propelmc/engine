@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Propel on a Mac, end to end: real VMs, real Paper, one daemon that the commands start.
 
-  python3 tests/it/mac.py ENGINE [--home DIR] [NAME …]
+  python3 tests/it/mac.py ENGINE [--home DIR] [--late-plugins DIR] [NAME …]
 
 ENGINE is a `propel-engine` of `cargo xtask dist --target aarch64-apple-darwin` (or a release's).
 Everything happens in DIR, a home of its own (default: `/tmp/propel-it-mac`, as its sockets need a
 short path; what is built there is used again by the next run), on an Apple silicon Mac with macOS 15.
 Nothing else is needed, and nothing else is used: the engine gets a `PATH` with macOS' own programs only.
-Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at hand. With
-NAMEs only those tests run. A line per test, then one of JSON with what was measured; the exit code
-says whether all passed.
+Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at hand. With NAMEs
+only those tests run; `plugins` tests all that it can only with `--late-plugins`. A line per test, then
+one of JSON with what was measured; the exit code says whether all passed.
 
 The times it allows are several times what an M3 Pro needs: they catch what is broken, not what is
 slow.
@@ -38,7 +38,9 @@ import threading
 import time
 import traceback
 
+import late
 import macusage
+from engine import Engine, Failed, ok, until
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLAIN, ONLINE = "mac-it", "mac-it-nat"
@@ -80,96 +82,19 @@ BACKEND_CONFIG = f"""proxies:
 measured = {}
 
 
-class Failed(Exception):
-    pass
 
 
-def ok(cond, what, *more):
-    if not cond:
-        raise Failed(" ".join([what, *(repr(m) for m in more)]))
-
-
-def until(cond, what, secs=10):
-    end = time.monotonic() + secs
-    while True:
-        got = cond()
-        if got:
-            return got
-        ok(time.monotonic() < end, f"not within {secs} s: {what}")
-        time.sleep(0.01)
-
-
-class Engine:
-    def __init__(self, exe, home):
-        self.exe, self.home = exe, home
-        self.archive = None  # the sha256 of --e2fsprogs
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("PROPEL_")}
-        self.env["PROPEL_HOME"] = home
-        self.env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-
-    def run(self, *args, code=0, timeout=300):
-        r = subprocess.run([self.exe, *args], env=self.env, capture_output=True, text=True, timeout=timeout)
-        ok(code is None or r.returncode == code, f"{args}: exit {r.returncode}", r.stdout[-600:], r.stderr[-900:])
-        return r
-
-    def json(self, *args, **kw):
-        return json.loads(self.run("--json", *args, **kw).stdout)
-
-    def one(self, *args):
-        """The one server that a command answers with."""
-        got = self.json(*args)
-        return got[0] if isinstance(got, list) else got
-
-    def spawn(self, snap, name, *args):
-        return self.one("spawn", snap, "--name", name, *args)
-
-    def get(self, name):
-        return next((i for i in self.json("ls") if i["name"] == name), None)
-
-    def shell(self, name, script, code=0):
-        """`script` in the guest, by its bash."""
-        r = self.json("exec", "--shell", name, "--timeout", "40s", "--", "bash", "-c", script)
-        ok(code is None or r["status"] == code, f"in {name}: {script}", r)
-        return r["stdout"].strip()
-
-    def daemon(self):
-        """The pid of the daemon that listens in this home, without starting one."""
-        s = socket.socket(socket.AF_UNIX)
+@contextlib.contextmanager
+def by_a_link(e):
+    """The same home by another name, for the commands and the daemon they start."""
+    with tempfile.TemporaryDirectory(prefix="pmi", dir="/tmp") as d:
+        link = os.path.join(d, "home")
+        os.symlink(e.home, link)
+        e.env["PROPEL_HOME"] = link
         try:
-            s.connect(os.path.join(self.home, "run/propel.sock"))
-            return s.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
-        except OSError:
-            return None
+            yield
         finally:
-            s.close()
-
-    def health(self):
-        """What the daemon says of itself, which no command prints."""
-        with socket.socket(socket.AF_UNIX) as s:
-            s.connect(os.path.join(self.home, "run/propel.sock"))
-            c = http.client.HTTPConnection("propel")
-            c.sock = s
-            c.request("GET", "/v1/health")
-            return json.load(c.getresponse())
-
-    def vms(self):
-        """The VM hosts of this home."""
-        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
-        mine = os.path.realpath(os.path.join(self.home, "run/vm-host"))
-        return [int(l.split()[0]) for l in out.splitlines() if mine in l]
-
-    def end_daemon(self, sig=signal.SIGTERM):
-        pid = self.daemon()
-        if pid:
-            os.kill(pid, sig)
-
-            def gone():
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return True
-
-            until(gone, "the daemon ends", 60)
+            e.env["PROPEL_HOME"] = e.home
 
 
 def mark(e, name):
@@ -357,6 +282,16 @@ def volume(e):
     ok(len(e.vms()) == 1, "one VM after four joins")
     for w in who:
         w.leave()
+    # A daemon of the same home by another name wakes it with its memory, and so does the next one here.
+    e.run("hibernate", "v", "--kick")
+    e.end_daemon()
+    with by_a_link(e):
+        i = e.one("wake", "v")
+        ok(i["timings_ms"].get("step") is not None, "booted through a link, not woken", i["timings_ms"])
+        kept(e, "v")
+        e.run("hibernate", "v")
+        e.end_daemon()
+    ok(e.one("wake", "v")["timings_ms"].get("step") is not None, "booted after a link, not woken")
     # The daemon ends and comes back: the world still sleeps, at the same address, and wakes there.
     e.run("hibernate", "v", "--kick")
     e.end_daemon()
@@ -778,8 +713,15 @@ def commands(e):
     ok(statistics.median(ms) < 100, "slow commands", ms)
 
 
+def plugins(e):
+    """Plugins loaded into servers that run (late.py)."""
+    for server in late.SERVERS:
+        measured.setdefault("load_plugins_ms", {})[server] = late.late(e, server, os.path.join(e.home, "recipes-it"), e.late_plugins)
+
+
 TESTS = [
-    start, reset, checkpoint, volume, damaged, metadata, egress, group, prune, full_disk, daemon, ending, commands
+    start, reset, checkpoint, plugins, volume, damaged, metadata, egress, group, prune, full_disk, daemon, ending,
+    commands
 ]
 
 
@@ -789,6 +731,7 @@ def main():
     ap.add_argument("--home", default="/tmp/propel-it-mac")
     ap.add_argument("--e2fsprogs", metavar="ARCHIVE", help="one of third_party/e2fsprogs/build.sh, as if it "
                     "had been downloaded: for a pin that isn't published yet")
+    ap.add_argument("--late-plugins", metavar="DIR", help="what tests/fixtures/late/build.sh made, for `plugins`")
     ap.add_argument("tests", nargs="*", metavar="NAME", help=" ".join(t.__name__ for t in TESTS))
     a = ap.parse_args()
     unknown = set(a.tests) - {t.__name__ for t in TESTS}
@@ -797,6 +740,8 @@ def main():
     home = os.path.realpath(a.home)
     os.makedirs(home, exist_ok=True)
     e = Engine(os.path.realpath(a.engine), home)
+    e.late_plugins = a.late_plugins
+    e.archive = None  # the sha256 of --e2fsprogs
     if a.e2fsprogs:
         with open(a.e2fsprogs, "rb") as f:
             e.archive = hashlib.sha256(f.read()).hexdigest()

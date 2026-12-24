@@ -25,8 +25,8 @@
 # coverage-gate` over a `cargo llvm-cov` report), the PR title (pr-title.yml), the KVM
 # integration tests (kvm-it.yml: dispatch the affected ones with `gh workflow run kvm-it.yml
 # --ref BRANCH -f only="it15w it17"`), the root-only `--ignored` tests, tests on real Windows and
-# macOS, and the reproducible jar builds (`cargo xtask agent --check`, also `flush-plugin` and
-# `renew-agent`; they need the pinned JDK).
+# macOS, and the reproducible jar builds (`cargo xtask agent --check`, also `flush-plugin`,
+# `renew-agent` and `load-agent`; they need the pinned JDK).
 set -uo pipefail
 
 fast=0

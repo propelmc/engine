@@ -27,9 +27,10 @@ use crate::digest::Sha256Hex;
 use propel_proto::api::{
     BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CoolResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
-    DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LogEvent,
-    MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
-    ResolvePluginsRequest, ResolvePluginsResponse, Snapshot, Volume, WakePolicy, WakeRequest,
+    DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LoadPluginsRequest,
+    LoadPluginsResponse, LogEvent, MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest,
+    PushRequest, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse, Snapshot, Volume, WakePolicy,
+    WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -39,7 +40,8 @@ use std::sync::atomic::AtomicBool;
 /// `Health.features` for a daemon on `backend`, sorted: everything this build offers there
 /// ([`propel_proto::api::features`]). What only Firecracker offers is exactly what the
 /// supervisor refuses on gVisor (`env_unsupported`): checkpoints (`snap`), `--clock-offset`,
-/// `--clock-from snapshot`, remote tiers, and volumes with hibernate, wake and wake-on-join.
+/// `--clock-from snapshot`, plugins for a running server, remote tiers, and volumes with hibernate,
+/// wake and wake-on-join.
 pub fn features(backend: propel_proto::api::BackendId) -> Vec<String> {
     propel_proto::api::features::for_backend(backend)
 }
@@ -137,6 +139,11 @@ pub trait Backend: Send + Sync + 'static {
     /// now on (pushed over vsock, its long polls woken); the new version. `in_use` for an
     /// instance without a running VM, `invalid_argument` over 64 KiB.
     fn set_metadata(&self, arg: &str, metadata: Value) -> Result<MetadataVersion>;
+
+    /// `POST /v1/instances/{id}/plugins`: plugins, their blobs uploaded before, loaded into a running
+    /// instance without a volume. `invalid_argument` leaves it as it was; after a `plugin_load_failed`
+    /// it takes no more plugins and no checkpoint.
+    fn load_plugins(&self, arg: &str, req: LoadPluginsRequest) -> Result<LoadPluginsResponse>;
 
     /// `POST /v1/instances/{id}/exec`: an `ExecResponse` or a `ShellExecResponse`.
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value>;

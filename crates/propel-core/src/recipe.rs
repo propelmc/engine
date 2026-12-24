@@ -647,7 +647,7 @@ pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
             .iter()
             .any(|s| a.contains(s))
     {
-        Some("Propel always installs its own agents; a second copy rewrites the same classes again")
+        Some("Propel always installs its own agents; a second copy does the same work again")
     } else if a.starts_with("-Djava.security.properties=") {
         Some("Propel owns java.security.properties (DNS cache TTL override)")
     } else if a.starts_with("-XX:+UseSerialGC")

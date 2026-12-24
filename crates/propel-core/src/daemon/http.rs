@@ -23,8 +23,8 @@ use futures_util::StreamExt;
 use propel_proto::api::{
     API_HEADER, BuildEvent, BuildPhase, CheckpointRequest, CreateInstanceRequest, CreateNetworkRequest,
     CreateSnapshotRequest, CreateVolumeRequest, ExecRequest, HibernateEvent, HibernatePhase,
-    HibernateRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest, PullRequest, PushRequest, ResetRequest,
-    ResolvePluginsRequest, SHA256_HEADER, WakePolicy, WakeRequest,
+    HibernateRequest, LoadPluginsRequest, MAX_SPAWN_COUNT, NDJSON, PruneRequest, PullRequest, PushRequest,
+    ResetRequest, ResolvePluginsRequest, SHA256_HEADER, WakePolicy, WakeRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -241,6 +241,7 @@ pub fn router(backend: Arc<dyn Backend>, activity: Arc<Activity>) -> Router {
         .route("/v1/instances/{id}/reset", post(reset))
         .route("/v1/instances/{id}/checkpoint", post(checkpoint))
         .route("/v1/instances/{id}/metadata", put(set_metadata))
+        .route("/v1/instances/{id}/plugins", post(load_plugins))
         .route("/v1/instances/{id}/exec", post(exec))
         .route("/v1/instances/{id}/logs", get(logs))
         .route("/v1/instances/{id}/hibernate", post(hibernate))
@@ -576,6 +577,16 @@ async fn set_metadata(
 ) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
     Ok(Json(blocking(&app, move |b| b.set_metadata(&id, metadata)).await?).into_response())
+}
+
+/// Not cancelled by its client leaving: half of the plugins would be worse than all of them.
+async fn load_plugins(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<LoadPluginsRequest>,
+) -> Result<Response, ApiError> {
+    let _g = InFlight::new(&app.activity);
+    Ok(Json(blocking(&app, move |b| b.load_plugins(&id, req)).await?).into_response())
 }
 
 async fn exec(

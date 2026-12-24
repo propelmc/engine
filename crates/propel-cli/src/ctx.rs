@@ -109,6 +109,21 @@ pub fn default_run(propel_home: &Path) -> PathBuf {
     }
 }
 
+/// The home and the run directory in `var`'s environment, each by its one real name, whatever links they were
+/// reached by (`/tmp` is one on a Mac, and a home on another disk often is). Snapshots and the VM state in them
+/// record paths in there, which are compared, and opened, as they were written.
+pub fn dirs(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> (PathBuf, PathBuf) {
+    use propel_core::fsx::real_path;
+    let named = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = real_path(&default_home(named("PROPEL_HOME"), user_home(&var)));
+    let run = match named("PROPEL_RUN_DIR") {
+        // Absolute: a daemon that a command starts works elsewhere.
+        Some(dir) => std::path::absolute(&dir).unwrap_or(dir),
+        None => default_run(&home),
+    };
+    (home, real_path(&run))
+}
+
 /// A token as read from the environment or a file: no surrounding whitespace (a `$(cat FILE)`'s
 /// `\r\n`) or BOM (a file Notepad saved), which would end up in the `Authorization` header;
 /// `None` when nothing is left.
@@ -159,16 +174,7 @@ impl Ctx {
             Some(p) => Some(load_fake_probe(&PathBuf::from(p))?),
             None => None,
         };
-        let env_dir = |k: &str| {
-            let dir = std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)?;
-            // Absolute: a daemon that a command starts works elsewhere.
-            Some(std::path::absolute(&dir).unwrap_or(dir))
-        };
-        let propel_home = default_home(
-            std::env::var_os("PROPEL_HOME").map(PathBuf::from),
-            user_home(|k| std::env::var_os(k)),
-        );
-        let run_dir = env_dir("PROPEL_RUN_DIR").unwrap_or_else(|| default_run(&propel_home));
+        let (propel_home, run_dir) = dirs(|k| std::env::var_os(k));
         Ok(Ctx {
             fake_probe,
             platform: platform(&propel_home),

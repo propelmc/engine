@@ -304,6 +304,8 @@ pub mod features {
     pub const INSTANCES_METADATA: &str = "instances.metadata";
     /// `owner` on `POST /v1/instances` and on an instance: whose it is.
     pub const INSTANCES_OWNER: &str = "instances.owner";
+    /// `POST /v1/instances/{id}/plugins`: plugins for a server that runs already.
+    pub const INSTANCES_PLUGINS: &str = "instances.plugins";
     /// `/v1/networks`: one-way network groups.
     pub const NETWORKS: &str = "networks";
     /// `POST /v1/plugins/resolve`.
@@ -337,10 +339,11 @@ pub mod features {
         SNAPSHOTS_WAIT_CAPACITY,
     ];
     /// What only a microVM offers: the daemon refuses each on gVisor (`env_unsupported`).
-    pub const MICROVMS_ONLY: [&str; 4] = [
+    pub const MICROVMS_ONLY: [&str; 5] = [
         INSTANCES_CHECKPOINT,
         INSTANCES_CLOCK_FROM,
         INSTANCES_CLOCK_OFFSET,
+        INSTANCES_PLUGINS,
         VOLUMES,
     ];
     /// What only Firecracker offers.
@@ -1146,6 +1149,62 @@ pub enum DumpStaging {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataVersion {
     pub version: u64,
+}
+
+/// Default `timeout_ms` of a request for plugins: some do much as they are enabled, LuckPerms downloads
+/// its libraries.
+pub const DEFAULT_LOAD_PLUGINS_TIMEOUT_MS: u64 = 60_000;
+/// The longest such `timeout_ms`.
+pub const MAX_LOAD_PLUGINS_TIMEOUT_MS: u64 = 600_000;
+
+fn sixty_s() -> u64 {
+    DEFAULT_LOAD_PLUGINS_TIMEOUT_MS
+}
+
+/// `POST /v1/instances/{id}/plugins`: plugins for a server that runs already, their content uploaded
+/// before (`POST /v1/blobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadPluginsRequest {
+    pub plugins: Vec<PluginJar>,
+    /// What the plugins find in `plugins/` as they load, their configuration above all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PluginData>,
+    /// How long the server may take with them, once it has the files: at least 1, at most
+    /// [`MAX_LOAD_PLUGINS_TIMEOUT_MS`].
+    #[serde(default = "sixty_s")]
+    pub timeout_ms: u64,
+}
+
+/// A plugin to load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginJar {
+    /// `sha256:<hex>` or the bare hex.
+    pub sha256: String,
+    /// The plain file name it gets in `plugins/`, ending in `.jar`.
+    pub file_name: String,
+}
+
+/// A file for a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginData {
+    /// `sha256:<hex>` or the bare hex.
+    pub sha256: String,
+    /// As in a recipe, but always in `plugins/`: `plugins/Foo/config.yml`.
+    pub dest: String,
+}
+
+/// `POST /v1/instances/{id}/plugins` → 200: they run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPluginsResponse {
+    /// In the order they were enabled in.
+    pub loaded: Vec<crate::plugins::LoadedPlugin>,
+    /// What may be otherwise than after a start with them ([`crate::plugins::Loaded::problems`]).
+    pub problems: Vec<String>,
+    /// How long the server took, without the files' way into the guest.
+    pub duration_ms: u64,
 }
 
 /// One line of `GET /v1/instances/{id}/logs` (NDJSON): the Paper log line at byte `offset`
@@ -2097,6 +2156,7 @@ mod tests {
                 "instances.clock_offset",
                 "instances.metadata",
                 "instances.owner",
+                "instances.plugins",
                 "networks",
                 "plugins.resolve",
                 "snapshots.cool",
@@ -2132,6 +2192,7 @@ mod tests {
                 "instances.clock_offset",
                 "instances.metadata",
                 "instances.owner",
+                "instances.plugins",
                 "networks",
                 "plugins.resolve",
                 "snapshots.cool",
@@ -2383,6 +2444,27 @@ mod tests {
             assert!(r.kind().is_err(), "{bad}");
         }
         assert!(serde_json::from_value::<ExecRequest>(json!({"line":"a","bogus":1})).is_err());
+    }
+
+    #[test]
+    fn a_request_for_plugins_is_strict() {
+        let r: LoadPluginsRequest = rt(json!({
+            "plugins": [{"sha256": "ab", "file_name": "Foo.jar"}],
+            "files": [{"sha256": "cd", "dest": "plugins/Foo/config.yml"}],
+            "timeout_ms": 1000}));
+        assert_eq!(r.files[0].dest, "plugins/Foo/config.yml");
+        let r: LoadPluginsRequest =
+            serde_json::from_value(json!({"plugins": [{"sha256": "ab", "file_name": "Foo.jar"}]})).unwrap();
+        assert_eq!((r.files.len(), r.timeout_ms), (0, 60_000));
+        for bad in [
+            json!({}),
+            json!({"plugins": [], "file": []}),
+            json!({"plugins": [{"sha256": "ab", "filename": "Foo.jar"}]}),
+        ] {
+            assert!(serde_json::from_value::<LoadPluginsRequest>(bad).is_err());
+        }
+        let _: LoadPluginsResponse =
+            rt(json!({"loaded": [{"name": "Foo", "version": "1.2"}], "problems": ["x"], "duration_ms": 840}));
     }
 
     #[test]

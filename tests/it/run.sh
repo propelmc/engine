@@ -73,6 +73,10 @@
 #                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
 #                                #   control, a zero-kick reset with a player, RB rollbacks, the
 #                                #   refusals, RAM admission N+1; no runsc, null-netns, propel-g left
+#   run.sh it23 DIR              # plugins loaded into running servers (late.py), Paper 26.3,
+#                                #   1.21.11 and 1.21.4: four real ones and those that
+#                                #   tests/fixtures/late/build.sh made in DIR; refusals, a snap, a reset,
+#                                #   failures
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -2630,6 +2634,14 @@ cmd_upgrade() {
   log "IT-upgrade: a plain prune removed the expired, the stale and the leftover, and kept what live and asleep instances use"
 }
 
+# ---- IT-23: plugins loaded into running servers ---------------------------------------------------
+
+cmd_it23() {
+  sudo python3 -B "$here/late.py" "$P" "$IT/late" "$@" | tee "$IT/it23.txt" >&2
+  tail -n 1 "$IT/it23.txt" | jq -c --arg runner "${RUNNER_LABEL:-local}" '. + {it: "it23", runner: $runner}' \
+    >> "$IT/results.jsonl"
+}
+
 cmd_leftovers() {
   if strays; then die "an instance, firecracker, gVisor sandbox or native Paper is left (above)"; fi
   # A daemon just started may be pre-warming: the room for that is held in a directory here.
@@ -2886,6 +2898,7 @@ deadline() {
     it19a) echo $((600 + ${n:-${IT19_RUNS:-10}} * 3 * 90)) ;;
     it19b) echo 1800 ;;
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
+    it23) echo 1200 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -2912,7 +2925,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | it23 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

@@ -123,6 +123,10 @@ pub enum PropelError {
     #[error("remote store failed: {message}")]
     RemoteStoreFailed { message: String },
 
+    /// A running server didn't take the plugins it was given ([`crate::late_plugins`]).
+    #[error("plugins failed to load: {message}")]
+    PluginLoadFailed { message: String, log_tail: Vec<String> },
+
     /// An error another Propel process reported over the wire (an instance holder; the daemon
     /// in M4), kept verbatim: its code, message, retryability and details.
     #[error("{}", .0.message)]
@@ -234,6 +238,7 @@ impl PropelError {
             PropelError::FlushFailed { .. } => ErrorCode::FlushFailed,
             PropelError::RemoteFetchFailed { .. } => ErrorCode::RemoteFetchFailed,
             PropelError::RemoteStoreFailed { .. } => ErrorCode::RemoteStoreFailed,
+            PropelError::PluginLoadFailed { .. } => ErrorCode::PluginLoadFailed,
             PropelError::Reported(o) => o.code,
         }
     }
@@ -325,7 +330,8 @@ impl PropelError {
             } => Some(json!({ "feature": feature, "available_in": available_in })),
             PropelError::BootFailed { log_tail, .. }
             | PropelError::RestoreFailed { log_tail, .. }
-            | PropelError::GuestCrashed { log_tail, .. } => tail(log_tail),
+            | PropelError::GuestCrashed { log_tail, .. }
+            | PropelError::PluginLoadFailed { log_tail, .. } => tail(log_tail),
             PropelError::DownloadFailed { url, .. } => Some(json!({ "url": url })),
             PropelError::Reported(o) => o.details.clone(),
         }
@@ -570,6 +576,10 @@ mod tests {
             },
             PropelError::RemoteStoreFailed {
                 message: s("PUT manifest.json: HTTP 403"),
+            },
+            PropelError::PluginLoadFailed {
+                message: s("Foo did not enable"),
+                log_tail: vec![s("java.lang.NullPointerException")],
             },
         ]
     }

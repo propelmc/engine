@@ -140,6 +140,13 @@ pub enum Op {
     /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`]. It doesn't wait for
     /// those that only the server's thread can renew ([`RenewRandomResult::server`]).
     RenewRandom,
+    /// Loads plugins into the server that runs ([`crate::plugins`]): the guest answers
+    /// [`Event::Send`], the host then sends the bytes of `files`, and the guest its reply.
+    /// `timeout_ms` is the server's, from the last of these bytes on.
+    LoadPlugins {
+        files: Vec<crate::plugins::PluginFile>,
+        timeout_ms: u64,
+    },
 }
 
 /// How long the guest waits for the JVM's answer to `renew_random`. Where the agent in it has to wait
@@ -165,12 +172,13 @@ impl Op {
             Op::Flush { .. } => "flush",
             Op::MdsSet { .. } => "mds_set",
             Op::RenewRandom => "renew_random",
+            Op::LoadPlugins { .. } => "load_plugins",
         }
     }
 
-    /// Whether the reply is a stream of events rather than one reply.
+    /// Whether it takes more of the connection than one line, and one line back.
     pub fn is_stream(&self) -> bool {
-        matches!(self, Op::LogsFollow { .. })
+        matches!(self, Op::LogsFollow { .. } | Op::LoadPlugins { .. })
     }
 }
 
@@ -180,7 +188,8 @@ impl Op {
 pub enum ControlErrorCode {
     /// Unparseable frame or invalid fields.
     BadRequest,
-    /// Unknown op, or one this guest's mode does not serve (`flush` outside durable mode).
+    /// Unknown op, or one this guest does not serve: `flush` outside durable mode, `load_plugins` in a
+    /// server that can't take plugins or has no room for them.
     Unsupported,
     /// `hello.protocol` is not one this guest speaks.
     ProtocolMismatch,
@@ -242,6 +251,11 @@ pub enum Event {
         text: String,
     },
     End,
+    /// `load_plugins`: the guest is ready for the files' bytes. The server's log stands at
+    /// `log_offset`.
+    Send {
+        log_offset: u64,
+    },
 }
 
 /// Any frame a guest sends to the host.
@@ -308,7 +322,7 @@ impl DecodeError {
     }
 }
 
-const KNOWN_OPS: [&str; 12] = [
+const KNOWN_OPS: [&str; 13] = [
     "hello",
     "health",
     "console",
@@ -321,6 +335,7 @@ const KNOWN_OPS: [&str; 12] = [
     "flush",
     "mds_set",
     "renew_random",
+    "load_plugins",
 ];
 
 /// Whether `name` is a vanilla player name: 1–16 of `A–Z a–z 0–9 _`, so never a target selector,
@@ -704,6 +719,18 @@ mod tests {
                        "metadata":{"match":7}}),
             ),
             (Op::RenewRandom, json!({"id":1,"op":"renew_random"})),
+            (
+                Op::LoadPlugins {
+                    files: vec![crate::plugins::PluginFile {
+                        dest: "plugins/A.jar".into(),
+                        bytes: 9,
+                        sha256: "ab".repeat(32),
+                    }],
+                    timeout_ms: 60_000,
+                },
+                json!({"id":1,"op":"load_plugins","timeout_ms":60_000,
+                       "files":[{"dest":"plugins/A.jar","bytes":9,"sha256":"ab".repeat(32)}]}),
+            ),
         ]
     }
 
@@ -728,7 +755,10 @@ mod tests {
             );
             assert_eq!(Request::decode(&line).unwrap(), req);
             assert_eq!(Request::decode(line.trim_end()).unwrap(), req);
-            assert_eq!(op.is_stream(), op.name() == "logs.follow");
+            assert_eq!(
+                op.is_stream(),
+                ["logs.follow", "load_plugins"].contains(&op.name())
+            );
         }
     }
 
@@ -836,6 +866,7 @@ mod tests {
             ControlErrorCode::ProtocolMismatch,
             ControlErrorCode::JavaNotRunning,
             ControlErrorCode::ExecDisabled,
+            ControlErrorCode::FlushFailed,
             ControlErrorCode::Timeout,
             ControlErrorCode::Internal,
         ] {
@@ -901,6 +932,20 @@ mod tests {
             sync_ms: 3,
             mechanism: "plugin".into(),
         });
+        use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded};
+        rt(LoadPluginsResult::Loaded(Loaded {
+            plugins: vec![LoadedPlugin {
+                name: "LuckPerms".into(),
+                version: "5.5.71".into(),
+            }],
+            problems: vec!["[LuckPerms] no database".into()],
+            load_ms: 840,
+        }));
+        rt(LoadPluginsResult::NotLoaded(NotLoaded {
+            why: "A needs B, which isn't there".into(),
+            changed: false,
+            theirs: true,
+        }));
     }
 
     #[test]
@@ -955,6 +1000,12 @@ mod tests {
             event: Event::End,
         };
         assert_eq!(end.encode(), "{\"id\":7,\"event\":\"end\"}\n");
+        let send = GuestFrame::Event {
+            id: 7,
+            event: Event::Send { log_offset: 9 },
+        };
+        assert_eq!(send.encode(), "{\"id\":7,\"event\":\"send\",\"log_offset\":9}\n");
+        assert_eq!(GuestFrame::decode(&send.encode()).unwrap(), send);
         assert_eq!(GuestFrame::decode(&end.encode()).unwrap(), end);
     }
 

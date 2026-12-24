@@ -12,11 +12,13 @@ use propel_proto::api::{
     ClonedFrom, CoolResponse, CooledHot, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest,
     CreateVolumeRequest, DeleteInstanceResponse, DeleteVolumeResponse, EnvClass, ExecKind, ExecResponse,
     Health, HealthStatus, HibernatePhase, HibernatePlayers, HibernateRequest, HostSummary, HugepageInfo,
-    HugepagePolicy, Instance, InstancePort, InstanceState, LogEvent, MemoryBacking, MemoryBackingInfo,
-    MetadataVersion, Network, PortProto, PortRole, PruneRequest, PruneResponse, PullRequest, PushRequest,
-    ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse, ResolvedPlugin, ShellExecResponse, SlotInfo,
-    Snapshot, Timings, Volume, VolumeLease, VolumeServer, WaitMode, WakePolicy, WakeRequest,
+    HugepagePolicy, Instance, InstancePort, InstanceState, LoadPluginsRequest, LoadPluginsResponse, LogEvent,
+    MemoryBacking, MemoryBackingInfo, MetadataVersion, Network, PortProto, PortRole, PruneRequest,
+    PruneResponse, PullRequest, PushRequest, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse,
+    ResolvedPlugin, ShellExecResponse, SlotInfo, Snapshot, Timings, Volume, VolumeLease, VolumeServer,
+    WaitMode, WakePolicy, WakeRequest,
 };
+use propel_proto::plugins;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -1108,6 +1110,54 @@ impl Backend for FakeBackend {
         let version = s.metadata.get(&id).map_or(0, |m| m.1) + 1;
         s.metadata.insert(id, (metadata, version));
         Ok(MetadataVersion { version })
+    }
+
+    /// Every plugin loads: `<name>.jar` is the plugin `<name>`, version `1`.
+    fn load_plugins(&self, arg: &str, req: LoadPluginsRequest) -> Result<LoadPluginsResponse> {
+        let s = self.enter(
+            "load_plugins",
+            format!(
+                "load_plugins {arg} plugins={} files={}",
+                req.plugins.len(),
+                req.files.len()
+            ),
+        )?;
+        let wanted = crate::late_plugins::requested(&req)?;
+        let i = find_instance(&s.instances, arg)
+            .filter(|i| i.state == InstanceState::Ready)
+            .ok_or_else(|| not_found("running instance", arg))?;
+        if let Some(v) = &i.volume {
+            let v = i.volume_name.as_deref().unwrap_or(v);
+            return Err(crate::late_plugins::volume_refused(&i.id, v));
+        }
+        let mut files = Vec::new();
+        for (dest, sha) in wanted {
+            let blob = s
+                .blobs
+                .get(&sha)
+                .ok_or_else(|| not_found("blob", &format!("sha256:{sha}")))?;
+            files.push(plugins::PluginFile {
+                dest,
+                bytes: blob.len() as u64,
+                sha256: sha.to_string(),
+            });
+        }
+        if let Some(p) = plugins::request_problem(&files) {
+            return Err(PropelError::InvalidArgument(p));
+        }
+        let loaded = |f: &plugins::PluginFile| plugins::LoadedPlugin {
+            name: f.dest[plugins::DIR.len()..f.dest.len() - 4].to_owned(),
+            version: "1".into(),
+        };
+        Ok(LoadPluginsResponse {
+            loaded: files
+                .iter()
+                .filter(|f| plugins::is_jar(&f.dest))
+                .map(loaded)
+                .collect(),
+            problems: Vec::new(),
+            duration_ms: 1,
+        })
     }
 
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value> {

@@ -12,14 +12,14 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `crates/propel-vmhost` | The VM host for macOS on Apple silicon (`propel-engine vm-host`): one VM per process on Hypervisor.framework, snapshots shared copy-on-write |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
 | `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, DejaVu fonts, Debian base layer, macOS' e2fsprogs by SHA-256) |
-| `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
+| `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, the [random renewal agent](../guest/renew/README.md), and the [plugin load agent](../guest/load/README.md) |
 | `third_party/e2fsprogs` | The disk programs `setup` brings to a Mac: which source, what builds it, and the notice that goes with it |
 | `wsl/` | The script that installs the daemon in the Windows distro |
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-engine` | GitHub Action for KVM runners (engine CI, HTTP API integrators) |
 | `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`); `mac.py`, the same for macOS, is run by hand on a Mac |
 | `tests/perf/` | Two builds of the engine in turn on one machine, and what got slower or bigger: `compare.py`, by `perf.yml` on a Linux runner for each pull request and by `mac.sh` on a Mac |
-| `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `dist`, `engine-manifest` |
+| `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `load-agent`, `dist`, `engine-manifest` |
 
 ## Building & testing from source
 
@@ -33,6 +33,7 @@ sudo target/dist/<triple>/propel-engine setup  # Linux: install runtime assets a
 cargo xtask agent --check                   # verify the guard agent jar rebuilds byte-identically
 cargo xtask flush-plugin --check            # verify the durable-mode flush plugin jar rebuilds too
 cargo xtask renew-agent --check             # the same for the random renewal agent, and try it out in its JDK
+cargo xtask load-agent --check              # and for the agent that loads plugins into a running server
 ```
 
 On macOS (with `cargo-zigbuild` and `zig`, for the guest init):
@@ -40,6 +41,7 @@ On macOS (with `cargo-zigbuild` and `zig`, for the guest init):
 ```bash
 cargo xtask dist --target aarch64-apple-darwin   # propel-engine with the guest init embedded, signed
 python3 tests/it/mac.py target/dist/aarch64-apple-darwin/propel-engine   # all of Propel on this Mac's VMs
+                                                 #   (--late-plugins DIR: with the plugins of tests/fixtures/late)
 ```
 
 `dist` signs the binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` or `cargo test` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). `mac.py` keeps its own home in `/tmp/propel-it-mac` (one test copies it to a small disk image, to fill that); its last line is what it measured. Run it, and `vm_host.rs`, before a change to `propel-vmhost`, `vmm/mac.rs` or `mac.rs` goes in: hosted CI Macs can't run VMs.

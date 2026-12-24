@@ -264,6 +264,7 @@ pub(crate) fn payload() -> GuestPayload {
         agent_jar: b"PK\x03\x04 agent".to_vec(),
         flush_jar: b"PK\x03\x04 flush".to_vec(),
         renew_jar: b"PK\x03\x04 renew".to_vec(),
+        load_jar: b"PK\x03\x04 load".to_vec(),
     }
 }
 
@@ -353,6 +354,7 @@ fn overlays_the_payload() {
     assert_eq!(mode(&r.join(FLUSH_PATH)), 0o644);
     assert_eq!(fs::read(r.join(RENEW_PATH)).unwrap(), payload().renew_jar);
     assert_eq!(mode(&r.join(RENEW_PATH)), 0o644);
+    assert_eq!(fs::read(r.join(LOAD_PATH)).unwrap(), payload().load_jar);
     assert_eq!(mode(&r.join("opt/propel")), 0o755);
     assert_eq!(
         fs::read_to_string(r.join("etc/hostname")).unwrap(),

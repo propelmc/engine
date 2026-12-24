@@ -159,6 +159,7 @@ fn installs_everything_then_a_second_run_downloads_nothing() {
         "opt/propel/propel-guard-agent.jar",
         "opt/propel/propel-flush.jar",
         "opt/propel/propel-renew-agent.jar",
+        "opt/propel/propel-load-agent.jar",
         "opt/propel/java.security.override",
         "etc/hosts",
         "etc/resolv.conf",

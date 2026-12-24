@@ -59,6 +59,10 @@ pub const FLUSH_PLUGIN_LINK: &str = "plugins/propel-flush.jar";
 pub const RENEW_JAR: &str = "/opt/propel/propel-renew-agent.jar";
 /// Where it listens, its argument: each connection is one renewal, answered by one line.
 pub const RENEW_SOCKET: &str = "/run/propel-renew.sock";
+/// Loads plugins into the server once it runs (`guest/load`); a Java agent like the guard.
+pub const LOAD_JAR: &str = "/opt/propel/propel-load-agent.jar";
+/// Where it listens, its argument: each connection is one request, a line with a directory.
+pub const LOAD_SOCKET: &str = "/run/propel-load.sock";
 /// The durable drive, relative to the instance directory (Firecracker's cwd): a symlink to the
 /// volume's `disk.ext4`, so a snapshot restored in another instance dir finds the same volume.
 pub const VOLUME_DRIVE: &str = "vol.ext4";
@@ -215,6 +219,12 @@ pub enum FlushMechanism {
 impl GuestServer {
     pub fn is_paper(&self) -> bool {
         *self == GuestServer::Paper
+    }
+
+    /// Whether it takes plugins once it runs (`guest/load`). Folia refuses to, and the others have
+    /// none of Bukkit's.
+    pub fn loads_plugins_late(&self) -> bool {
+        matches!(self, GuestServer::Paper | GuestServer::Purpur)
     }
 
     /// The console line that stops the server: Velocity has no `stop`.

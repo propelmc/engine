@@ -30,7 +30,7 @@ use crate::vsock::{self, CONNECT_RETRY, Control};
 use crate::{PropelError, Result};
 use propel_proto::api::{LoadPluginsRequest, MAX_LOAD_PLUGINS_TIMEOUT_MS};
 use propel_proto::control::{ControlError, ControlErrorCode, Event, GuestFrame, Op, Reply};
-use propel_proto::plugins::{self, LOG_BYTES, LOG_LINES, LoadPluginsResult, NotLoaded, Unlike};
+use propel_proto::plugins::{self, LOG_BYTES, LOG_LINES, LoadPluginsResult, NotLoaded, Shared, Unlike};
 use propel_proto::vsock::CONTROL_PORT;
 use std::fs::File;
 use std::io::Read;
@@ -69,6 +69,8 @@ pub struct Loaded {
     pub plugins: Vec<LoadedPlugin>,
     /// What may be otherwise than after a start with them ([`plugins::Loaded::problems`]).
     pub problems: Vec<String>,
+    /// The commands that more than one plugin has ([`plugins::Loaded::shared`]).
+    pub shared: Vec<Shared>,
     /// What makes it another server than a start's.
     pub unlike: Vec<Unlike>,
     /// The plugins from before that don't run, as they didn't before.
@@ -195,10 +197,10 @@ pub fn load(
     ask(uds, files, list, timeout, &abort)
 }
 
-/// The plugins that the server of the VM whose vsock socket is `uds` runs. `abort` as for [`load`].
-pub fn running(uds: &Path, abort: impl Fn() -> Result<()>) -> Result<Vec<LoadedPlugin>> {
-    let answer = ask(uds, &[], Vec::new(), ASK_TIMEOUT, &abort);
-    answer.map(|l| l.plugins).map_err(|e| e.error)
+/// The plugins that the server of the VM whose vsock socket is `uds` runs, and the commands that they share.
+/// `abort` as for [`load`].
+pub fn running(uds: &Path, abort: impl Fn() -> Result<()>) -> Result<Loaded> {
+    ask(uds, &[], Vec::new(), ASK_TIMEOUT, &abort).map_err(|e| e.error)
 }
 
 fn ask(
@@ -256,6 +258,7 @@ fn ask(
             Ok(LoadPluginsResult::Loaded(l)) => Ok(Loaded {
                 plugins: l.plugins.iter().map(plain_plugin).collect(),
                 problems: l.problems.iter().map(|p| plain(p)).collect(),
+                shared: l.shared.iter().map(plain_shared).collect(),
                 unlike: l.unlike.iter().map(plain_unlike).collect(),
                 off: l.off.iter().map(|p| plain(p)).collect(),
                 load_ms: l.load_ms,
@@ -349,6 +352,14 @@ fn plain_plugin(p: &LoadedPlugin) -> LoadedPlugin {
     LoadedPlugin {
         name: plain(&p.name),
         version: plain(&p.version),
+    }
+}
+
+fn plain_shared(s: &Shared) -> Shared {
+    Shared {
+        command: plain(&s.command),
+        has: plain(&s.has),
+        of: s.of.iter().map(|(p, how)| (plain(p), plain(how))).collect(),
     }
 }
 

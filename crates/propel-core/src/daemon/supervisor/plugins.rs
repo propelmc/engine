@@ -103,7 +103,16 @@ fn otherwise(l: &Loaded) -> Vec<String> {
     let names: Vec<&str> = l.plugins.iter().map(|p| p.name.as_str()).collect();
     let off = |p: &String| format!("{p} doesn't run, and may at a start with {}", names.join(", "));
     let unlike = l.unlike.iter().map(|u| u.what.clone());
-    let all = unlike.chain(l.off.iter().map(off));
+    let is_new = |p: &String| names.contains(&p.as_str());
+    let shared = l.shared.iter().filter(|s| s.of.keys().any(is_new)).map(|s| {
+        let all = s.of.keys().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let has = if s.has.is_empty() { "the server" } else { &s.has };
+        format!(
+            "of {all}, {has} gets the command /{}: at a start it may be another",
+            s.command
+        )
+    });
+    let all = unlike.chain(shared).chain(l.off.iter().map(off));
     all.chain(l.problems.iter().cloned()).collect()
 }
 
@@ -222,7 +231,7 @@ mod tests {
     use super::*;
     use propel_guest_init::testkit::load_agent;
     use propel_proto::ErrorCode;
-    use propel_proto::plugins::{LoadedPlugin, Unlike};
+    use propel_proto::plugins::{LoadedPlugin, Shared, Unlike};
     use std::path::Path;
 
     fn table(dir: &Path) -> (Table, Listed) {
@@ -373,6 +382,13 @@ mod tests {
                 version: "1".into(),
             }],
             problems: vec!["[A] no database".into()],
+            shared: [("A", "x", "A"), ("A", "y", ""), ("B", "z", "Shop")]
+                .map(|(one, command, has)| Shared {
+                    command: command.into(),
+                    has: has.into(),
+                    of: [one, "Shop"].map(|p| (p.into(), "declared".into())).into(),
+                })
+                .into(),
             unlike: vec![Unlike {
                 plugin: "A".into(),
                 what: "A makes land".into(),
@@ -386,7 +402,9 @@ mod tests {
         assert_eq!((after, a.duration_ms, a.loaded.len()), (ServerUse::Free, 7, 1));
         // A server of somebody's isn't refused for it, as a build is.
         let off = "Shop doesn't run, and may at a start with A";
-        assert_eq!(a.problems, ["A makes land", off, "[A] no database"]);
+        let x = "of A and Shop, A gets the command /x: at a start it may be another";
+        let y = "of A and Shop, the server gets the command /y: at a start it may be another";
+        assert_eq!(a.problems, ["A makes land", x, y, off, "[A] no database"]);
 
         // Of use as long as nothing was changed, whoever is to blame.
         let code = |r: Result<LoadPluginsResponse>| r.unwrap_err().code();

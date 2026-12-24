@@ -881,7 +881,7 @@ impl Builder<'_> {
         let subject = self.boot(r, &image, eff, timings, progress)?;
         self.warm(r, &subject, timings, progress)?;
         self.prep(r, &subject, PREP_TIMEOUT, timings, progress)?;
-        self.see_who_is_off(&mut layers, &subject, timings);
+        self.see_how_they_ran(&mut layers, &subject, timings);
         let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
             manifest,

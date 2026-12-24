@@ -474,6 +474,60 @@ fn what_does_not_load_is_built_whole_and_not_tried_again() {
     }
 }
 
+/// Late, a plugin comes after all others, and at a start it may not. The first build with such a command is whole,
+/// as only a start shows whose it is there; the next ones only are if it is another's.
+#[test]
+fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
+    let shares = |start, late| Shares {
+        plugins: ["A", "B"],
+        start,
+        late,
+        later: false,
+    };
+    let went = |fx: &Fx, shares, version| {
+        fx.hv.shares.set(Some(shares));
+        put(fx, "a", version);
+        let (before, l) = (counts(fx), how(&build(fx).0));
+        let tries = counts(fx).1 - before.1;
+        (tries, l.reason.unwrap_or_default(), l.detail.unwrap_or_default())
+    };
+    let is_open = "only a start shows which of A and B gets the command /x";
+    let whole = |why: &str| (1, "needs_start".to_owned(), why.to_owned());
+    let layered = (1, String::new(), String::new());
+    for later in [false, true] {
+        let (fx, base) = with_base(CloneFrom::Chunks);
+        let with = |start, late| Shares {
+            later,
+            ..shares(start, late)
+        };
+        assert_eq!(went(&fx, with("B", "B"), 3), whole(is_open));
+        assert_eq!(went(&fx, with("B", "B"), 4), layered);
+        assert_eq!(
+            how(&build(&fx).0).base,
+            Some(base.id),
+            "nobody was to blame for the first"
+        );
+        // A has it now, where it comes last.
+        let why = "a start gives the command /x of A and B to B";
+        assert_eq!(went(&fx, with("B", "A"), 5), whole(why));
+        let (tries, reason, _) = went(&fx, with("B", "A"), 6);
+        assert_eq!(
+            (tries, reason.as_str()),
+            (0, "failed_before"),
+            "whichever version it is"
+        );
+        fx.assert_clean();
+    }
+
+    // The base's plugins have all started, and so has whoever gets it there.
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    let others = Shares {
+        plugins: ["B", "C"],
+        ..shares("B", "C")
+    };
+    assert_eq!(went(&fx, others, 3), layered);
+}
+
 /// Each version of A is as bad as the one before it: the next isn't even tried, and one that does is as good
 /// as if there had been none.
 #[test]

@@ -73,6 +73,7 @@ public final class Loading {
     private static String answer(LateStart start) {
         StringBuilder answer = new StringBuilder();
         start.loaded().forEach(p -> answer.append(loaded(p)));
+        answer.append(start.shared());
         start.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
         start.off().forEach(p -> answer.append(Answer.off(p.getName())));
         start.problems().stream().limit(MOST_PROBLEMS).forEach(p -> answer.append(Answer.problem(p)));
@@ -81,11 +82,19 @@ public final class Loading {
 
     private static String running(Internals server) {
         StringBuilder answer = new StringBuilder();
-        for (Plugin p : server.bukkit.getPluginManager().getPlugins()) {
-            if (p.isEnabled()) answer.append(loaded(p));
+        try {
+            // Only there nobody changes the commands meanwhile.
+            server.onItsThread(() -> {
+                for (Plugin p : server.bukkit.getPluginManager().getPlugins()) {
+                    if (p.isEnabled()) answer.append(loaded(p));
+                }
+                // It isn't among them, but whoever has its jar in plugins/ has it.
+                if (Internals.hasOwnSpark()) answer.append(Answer.loaded("spark", "Paper's own"));
+                answer.append(new Commands(server.bukkit).shared());
+            });
+        } catch (Throwable e) {
+            return Answer.line(Answer.BROKEN, e.toString());
         }
-        // It isn't among them, but whoever has its jar in plugins/ has it.
-        if (Internals.hasOwnSpark()) answer.append(Answer.loaded("spark", "Paper's own"));
         return answer.append(Answer.OK).toString();
     }
 

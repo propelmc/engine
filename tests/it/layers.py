@@ -177,12 +177,12 @@ class Project:
         if self.has("Later"):
             self.e.run("exec", name, "later", "--expect", "ticked true, waited true")
         listed = self.e.run("exec", name, "plugins").stdout
-        for plugin in ("First", "Second", "Mine", "Leans", "Whispers", "Quits", "Later", "Shares", "Starts", "Both"):
+        for plugin in ("First", "Second", "Mine", "Leans", "Whispers", "Quits", "Later", "Takes", "Starts", "Both"):
             ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
         for plugin, command, says in (
             ("Mine", "mine", f"version {self.version}, {self.greeting}"),
             # At a start it is chance which of the two has the command.
-            ("Second", "second is there", "second is there" + ("|not Second's second" if self.has("Shares") else "")),
+            ("Second", "second is there", "second is there" + ("|not Second's second" if self.has("Takes") else "")),
             ("Leans", "leans", "leans on Mine"),
             ("Whispers", "whispers", "heard Mine"),
         ):
@@ -219,7 +219,8 @@ def world(p):
 
 
 def real(e, scratch, jars):
-    """Four that many servers have, and somebody's own; the times."""
+    """Four that many servers have, and somebody's own; the times. EssentialsX and WorldEdit share nine commands,
+    which a start gives to the same ones as a late load of the first does."""
     p, took = Project(e, scratch, jars, "layers-real-it", "nat"), {"layered": []}
     alone = p.recipe
 
@@ -236,13 +237,21 @@ def real(e, scratch, jars):
         e.run("exec", p.name, "mine", "--expect", f"version {own}, ")
         e.run("kill", p.name)
 
+    # Their own alone, as most of the time.
     change(1, "2.22.0")
     p.whole("first_build")
-    change(2, "2.22.1")
+    change(2, "2.22.0")
     took["whole"] = p.whole("no_base")
-    works(2, "2.22.1")
-    took["base"] = p.await_base("Essentials", "Mine")
-    for own, essentials in ((3, "2.22.1"), (4, "2.22.0")):
+    took["base"] = p.await_base("Mine")
+    change(3, "2.22.0")
+    took["layered"].append(p.layered("Mine"))
+    works(3, "2.22.0")
+    # And one of the others.
+    change(4, "2.22.1")
+    p.whole("no_base")
+    works(4, "2.22.1")
+    p.await_base("Essentials", "Mine")
+    for own, essentials in ((5, "2.22.1"), (6, "2.22.0")):
         change(own, essentials)
         took["layered"].append(p.layered("Essentials", "Mine"))
         works(own, essentials)
@@ -355,9 +364,15 @@ def odd(e, scratch, jars):
     p.layered(*changing)
     p.runs()
 
-    # A new one, with a command that Second has too. A start gives it to either, and here Shares is the last.
-    p.put("Shares")
+    # A new one, with a command that First has too. Only a start shows whose it is, and that has been First's:
+    # a late Takes would get it.
+    p.put("Takes")
     p.whole("needs_start")
+    ok("only a start shows which of First and Takes gets the command /brig" in p.said, "why it was whole", p.said)
+    p.runs()
+    p.put("Takes", "2")
+    p.whole("needs_start")
+    ok("a start gives the command /brig of First and Takes to First" in p.said, "why it was whole", p.said)
     p.runs()
     p.await_base(*changing)
     # One that only works in a server that starts. A new version of it may do better, and is tried once more.

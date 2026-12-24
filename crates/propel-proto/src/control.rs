@@ -963,13 +963,18 @@ mod tests {
             sync_ms: 3,
             mechanism: "plugin".into(),
         });
-        use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded};
+        use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, Shared};
         rt(LoadPluginsResult::Loaded(Loaded {
             plugins: vec![LoadedPlugin {
                 name: "LuckPerms".into(),
                 version: "5.5.71".into(),
             }],
             problems: vec!["[LuckPerms] no database".into()],
+            shared: vec![Shared {
+                command: "ext".into(),
+                has: String::new(),
+                of: [("A".into(), "declared".into())].into(),
+            }],
             unlike: vec![],
             off: vec![],
             load_ms: 840,

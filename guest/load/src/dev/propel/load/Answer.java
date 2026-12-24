@@ -1,8 +1,11 @@
 package dev.propel.load;
 
+import java.util.Map;
+import java.util.Set;
+
 /**
  * What the agent answers, which guest init reads ({@code load::parse}). When the plugins run, lines of
- * {@link #loaded}, {@link #unlike}, {@link #off} and {@link #problem}, and then {@link #OK}. Else one
+ * {@link #loaded}, {@link #shared}, {@link #unlike}, {@link #off} and {@link #problem}, and then {@link #OK}. Else one
  * {@link #line} with one of four words, by whether the server is still what it was and whether it is the plugins' doing:
  *
  * <table>
@@ -32,6 +35,16 @@ public final class Answer {
 
     public static String loaded(String name, String version) {
         return "loaded\t" + clean(name) + '\t' + clean(version) + '\n';
+    }
+
+    /**
+     * A command that more than one plugin has, whose it is if somebody types it, empty for the server's, and how
+     * each came to it, which is only there to be compared.
+     */
+    public static String shared(String command, String has, Map<String, ? extends Set<String>> by) {
+        StringBuilder line = new StringBuilder("shared\t" + clean(command) + '\t' + clean(has));
+        by.forEach((plugin, how) -> line.append('\t').append(String.join("+", how)).append(' ').append(clean(plugin)));
+        return line.append('\n').toString();
     }
 
     public static String problem(String what) {

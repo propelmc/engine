@@ -1683,7 +1683,7 @@ guest's memory.
 | field | type | |
 |---|---|---|
 | `loaded` | `[{"name", "version"}]` | the plugins, in the order they were enabled in. Paper's own `spark` passes over another one, which isn't in here |
-| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), each earlier plugin that would have come after one of these at a start, and what they do that comes too late now (generate land, hear of the chunks and mobs around the spawn, offer a service to plugins that have looked for it, have a command that an earlier plugin has too), and each earlier plugin that is off. A line each, some 50 at most |
+| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), each earlier plugin that would have come after one of these at a start, and what they do that comes too late now (generate land, hear of the chunks and mobs around the spawn, offer a service to plugins that have looked for it, share a command with another plugin, which may get it at a start), and each earlier plugin that is off. A line each, some 50 at most |
 | `duration_ms` | integer | how long the server took, without the files' way into the guest. Its main thread stands still for most of it: nobody can play meanwhile |
 
 **Errors.** Whatever isn't `422` has left the server as it was.

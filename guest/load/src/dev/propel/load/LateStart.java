@@ -18,8 +18,6 @@ import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandMap;
 import org.bukkit.command.FormattedCommandAlias;
-import org.bukkit.command.PluginCommand;
-import org.bukkit.command.PluginIdentifiableCommand;
 import org.bukkit.command.defaults.HelpCommand;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
@@ -58,14 +56,15 @@ final class LateStart {
     private final Set<Plugin> earlier;
     /** Those of them that ran. */
     private final List<Plugin> running;
-    /** Their commands, by label. */
-    private final Map<String, Command> theirs = new HashMap<>();
+    /** Whose of them each command is, by label. */
+    private final Map<String, Plugin> theirs = new HashMap<>();
     /** What each world's new land gets from plugins. */
     private final Map<World, List<BlockPopulator>> populators = new HashMap<>();
     /** The request's plugins, in the order they were enabled in. */
     private final List<Plugin> loaded = new ArrayList<>();
     /** What a start would have made another server of, and which of the request's plugins does it. */
     private final Map<String, String> unlike = new LinkedHashMap<>();
+    private String shared = "";
 
     LateStart(Internals paper, Staged request, Errors errors) {
         this.paper = paper;
@@ -81,16 +80,11 @@ final class LateStart {
 
     /** What {@link #check} compares with, before anything is changed. */
     private void rememberCommands() {
-        Map<String, Command> known = commands.getKnownCommands();
-        for (String label : labels(known)) {
-            Command c = known.get(label);
-            if (earlier.contains(owner(c))) theirs.put(label, c);
+        Commands all = new Commands(server);
+        for (String label : all.labels()) {
+            Plugin p = all.owner(all.get(label));
+            if (earlier.contains(p)) theirs.put(label, p);
         }
-    }
-
-    /** All labels in {@code known}. The iterator of Paper's own map names each command instead, by its name alone. */
-    private static List<String> labels(Map<String, Command> known) {
-        return known.keySet().stream().toList();
     }
 
     void run() throws Exception {
@@ -147,7 +141,8 @@ final class LateStart {
             if (!p.isEnabled()) throw new Failure(p.getName() + ", which ran before, was disabled");
         }
         late().forEach(this::missedAtItsStart);
-        sharedCommands();
+        takenCommands();
+        shared = new Commands(server).shared();
     }
 
     /**
@@ -180,57 +175,18 @@ final class LateStart {
     }
 
     /**
-     * Of two plugins with the same command one has it, and which that is goes by who registers it first and by
-     * what way: at a start those of Paper's lifecycle event come after all others and take their place. Here
-     * the plugins from before are always first, and never asked again. So a late one has taken a command of
-     * theirs, or it has it with its prefix alone, where a start may do otherwise.
+     * The commands that a late plugin has taken from one from before, and nothing else in the server shows that this
+     * one had it: it has it with no prefix. {@link Commands#shared} has all the others.
      */
-    private void sharedCommands() {
-        Map<String, Command> known = commands.getKnownCommands();
-        for (String label : labels(known)) {
-            Command late = known.get(label);
-            Plugin p = owner(late);
-            if (p == null || earlier.contains(p)) continue;
-            String plain = label.substring(label.indexOf(':') + 1);
-            boolean isTaken = theirs.containsKey(label);
-            Command early = isTaken ? theirs.get(label) : known.get(plain);
-            Plugin other = owner(early);
-            if (other == null || !earlier.contains(other) || isAsAtAStart(late, early, plain, isTaken)) continue;
-            String which = isTaken ? ", which it took from " : ", and so has ";
-            unlike.put(p.getName() + " has a command /" + plain + which + other.getName(), p.getName());
-        }
-    }
-
-    /**
-     * Whether it goes the same way at a start, whichever of the two plugins is enabled first there. That can
-     * only be told where the commands of both are from their {@code plugin.yml}: these are registered as the
-     * plugin is enabled, and a command's own name goes before an alias.
-     */
-    private boolean isAsAtAStart(Command late, Command early, String label, boolean isTaken) {
-        if (!isDeclared(late) || !isDeclared(early)) return false;
-        if (isTaken) return true;
-        PluginDescriptionFile yml = owner(late).getDescription();
-        PluginDescriptionFile other = owner(early).getDescription();
-        boolean isAfter = other.getLoad().compareTo(yml.getLoad()) < 0
-                || names(yml.getDepend(), other)
-                || names(yml.getSoftDepend(), other)
-                || names(other.getLoadBefore(), yml);
-        return isAfter || (!late.getName().equalsIgnoreCase(label) && early.getName().equalsIgnoreCase(label));
-    }
-
-    private boolean isDeclared(Command c) {
-        return c instanceof PluginCommand && owner(c).getDescription().getCommands().containsKey(c.getName());
-    }
-
-    /** The plugin that {@code c} is of: some register one of a class of their own, which doesn't say it. Or null. */
-    private Plugin owner(Command c) {
-        if (c instanceof PluginIdentifiableCommand of) return of.getPlugin();
-        if (c == null) return null;
-        ClassLoader from = c.getClass().getClassLoader();
-        return Arrays.stream(manager.getPlugins())
-                .filter(p -> p.getClass().getClassLoader() == from)
-                .findFirst()
-                .orElse(null);
+    private void takenCommands() {
+        Commands all = new Commands(server);
+        List<String> labels = all.labels();
+        theirs.forEach((label, p) -> {
+            Plugin now = all.owner(all.get(label));
+            if (now == null || earlier.contains(now)) return;
+            boolean isSeen = labels.stream().anyMatch(l -> l.endsWith(":" + label) && all.owner(all.get(l)) == p);
+            if (!isSeen) unlike.put(now.getName() + " took the command /" + label + " from " + p.getName(), now.getName());
+        });
     }
 
     private static Stream<RegisteredListener> handlers(HandlerList event) {
@@ -260,6 +216,11 @@ final class LateStart {
     /** See {@link Answer#unlike}: what, and whose. Known once {@link #check} is over. */
     Map<String, String> unlike() {
         return unlike;
+    }
+
+    /** {@link Commands#shared}, as {@link #check} saw it. */
+    String shared() {
+        return shared;
     }
 
     /** The plugins from before that don't run. They didn't before either ({@link #check}). */

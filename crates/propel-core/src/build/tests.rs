@@ -107,6 +107,8 @@ struct FakeHv {
     off: Cell<Option<&'static str>>,
     /// One that does so after a while in a server that plugins were loaded into.
     off_late: Cell<Option<&'static str>>,
+    /// A command that two plugins have.
+    shares: Cell<Option<Shares>>,
     /// The page that each clone's server asks for first.
     asks_first: Cell<Option<u64>>,
     /// What each VM's `jcmd` does (a shell script).
@@ -133,6 +135,29 @@ fn loaded(names: &[String]) -> String {
     names.iter().map(|n| format!("loaded\t{n}\t1.0\n")).collect()
 }
 
+/// Both of two plugins have the command `/x`.
+#[derive(Debug, Clone, Copy)]
+struct Shares {
+    plugins: [&'static str; 2],
+    /// Who gets it where all have started, and who where some came late.
+    start: &'static str,
+    late: &'static str,
+    /// It is only there a while after a late one has loaded.
+    later: bool,
+}
+
+impl Shares {
+    /// What the load agent says of it in a server with the plugins `names`.
+    fn said(self, names: &[String], has: &str) -> String {
+        let [a, b] = self.plugins;
+        if [a, b].iter().all(|p| names.iter().any(|n| n == p)) {
+            format!("shared\tx\t{has}\tdeclared {a}\tdeclared {b}\n")
+        } else {
+            String::new()
+        }
+    }
+}
+
 impl FakeHv {
     fn new() -> FakeHv {
         let mut mem = vec![0u8; (2 * PAGE) as usize];
@@ -156,6 +181,7 @@ impl FakeHv {
             needs: Cell::new(None),
             off: Cell::new(None),
             off_late: Cell::new(None),
+            shares: Cell::new(None),
             asks_first: Cell::new(None),
             jcmd: Cell::new(None),
             behind: RefCell::new(None),
@@ -299,12 +325,16 @@ impl Hypervisor for FakeHv {
         let vm = self.start(spec);
         let names = self.started_with(&spec.server_image);
         let unable = self.load_says.get().filter(|s| s.starts_with("unable"));
+        let shared = self
+            .shares
+            .get()
+            .map_or(String::new(), |s| s.said(&names, s.start));
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             assert!(
                 !dir.join("plugins").exists(),
                 "it is only asked which plugins run"
             );
-            unable.map_or_else(|| loaded(&names) + "ok\n", str::to_owned)
+            unable.map_or_else(|| loaded(&names) + &shared + "ok\n", str::to_owned)
         });
         Ok(Box::new(vm))
     }
@@ -327,10 +357,12 @@ impl Hypervisor for FakeHv {
         // The rootfs is the first drive.
         let running = Mutex::new(self.started_with(&spec.drives[1].path));
         let off = [self.off.get(), self.off_late.get()].map(Option::unwrap_or_default);
+        let shares = self.shares.get();
+        let shared = move |names: &[String]| shares.map_or(String::new(), |s| s.said(names, s.late));
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             let mut running = running.lock().unwrap();
             if !dir.join("plugins").exists() {
-                return loaded(&running) + "ok\n";
+                return loaded(&running) + &shared(&running) + "ok\n";
             }
             if let Some(lost) = &lost {
                 lost.store(true, Ordering::SeqCst);
@@ -343,8 +375,11 @@ impl Hypervisor for FakeHv {
                 propel_guest_init::testkit::wait_for_line(&guest.logs, line);
             }
             let names = plugin_names(files.iter().map(String::as_str));
-            let all = loaded(&names);
+            let mut all = loaded(&names);
             running.extend(names);
+            if shares.is_some_and(|s| !s.later) {
+                all += &shared(&running);
+            }
             running.retain(|n| !off.contains(&&**n));
             calls.lock().unwrap().loads.push(files);
             match says {

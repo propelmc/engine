@@ -10,7 +10,9 @@
 //! it. Everything else is a [`LoadPluginsResult`].
 
 use propel_proto::control::ControlErrorCode as Code;
-use propel_proto::plugins::{self, LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, PluginFile, Unlike};
+use propel_proto::plugins::{
+    self, LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, PluginFile, Shared, Unlike,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -229,8 +231,9 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
 }
 
 /// The agent's answer, as `guest/load`'s `Answer` writes it: lines that begin with a word and a tab. When
-/// the plugins run: `loaded`, name and version of each, `unlike`, whose it is and what, `off` and a plugin
-/// from before, `problem` and what it is, and at last `ok`. Else one line, which may end with a tab and the plugin's name:
+/// the plugins run: `loaded`, name and version of each, `shared` ([`shared`]), `unlike`, whose it is and what,
+/// `off` and a plugin from before, `problem` and what it is, and at last `ok`. Else one line, which may end with
+/// a tab and the plugin's name:
 ///
 /// | word | the server | the plugins' doing |
 /// |---|---|---|
@@ -251,6 +254,7 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
     let mut all = Loaded {
         plugins: Vec::new(),
         problems: Vec::new(),
+        shared: Vec::new(),
         unlike: Vec::new(),
         off: Vec::new(),
         load_ms: began.elapsed().as_millis() as u64,
@@ -263,6 +267,7 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
             Some(("failed", why)) => return not_loaded(true, true, why),
             Some(("broken", why)) => return not_loaded(true, false, why),
             Some(("problem", what)) => all.problems.push(what.into()),
+            Some(("shared", said)) if let Some(s) = shared(said) => all.shared.push(s),
             Some(("unlike", said)) if let Some((plugin, what)) = said.split_once('\t') => {
                 all.unlike.push(Unlike {
                     plugin: plugin.into(),
@@ -281,6 +286,18 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
         }
     }
     not_loaded(true, false, &format!("the load agent answered {text:?}"))
+}
+
+/// A command, whose it is, and then how each plugin came to it, a space, and that plugin's name.
+fn shared(said: &str) -> Option<Shared> {
+    let mut fields = said.split('\t');
+    let (command, has) = (fields.next()?.to_owned(), fields.next()?.to_owned());
+    let of = fields.map(|f| {
+        f.split_once(' ')
+            .map(|(how, plugin)| (plugin.to_owned(), how.to_owned()))
+    });
+    let of = of.collect::<Option<_>>()?;
+    Some(Shared { command, has, of })
 }
 
 #[cfg(test)]
@@ -424,6 +441,13 @@ mod tests {
             what: "My_Plugin makes land".into(),
         };
         assert_eq!((l.unlike, l.off), (vec![land], vec!["Shop".to_owned()]));
+        let by = [("LuckPerms", "put+registered-alias"), ("My_Plugin", "declared")];
+        let ext = Shared {
+            command: "ext".into(),
+            has: "My_Plugin".into(),
+            of: by.map(|(p, how)| (p.into(), how.into())).into(),
+        };
+        assert_eq!(l.shared, [ext]);
 
         let mut words = words.split_inclusive('\n');
         let mut next = || parse(words.next().unwrap());
@@ -443,6 +467,8 @@ mod tests {
             "loaded\tA\t1\n",
             "loaded\tA\nok\n",
             "unlike\tA makes land\nok\n",
+            "shared\text\nok\n",
+            "shared\text\tA\tA\nok\n",
             "what\nok\n",
             "loaded\tA\t1\nfine\n",
             "loaded\tA\t1\nok\nok\n",

@@ -12,7 +12,6 @@ real plugins:
 - `Whispers` does the same, and its code doesn't say it either.
 - `Quits` turns itself off, whatever else is there.
 - `Later` isn't done when it is enabled: something comes 40 ticks later, something else after two seconds.
-- `Shares` has a command that `Second` has too.
 - `Takes` has `First`'s in its `plugin.yml`, and registers one like `Second`'s itself.
 - `Both` is a Paper plugin as well as Bukkit's, and nothing else.
 - `Plants` adds something to new land, and listens to the chunks that load.

@@ -156,9 +156,10 @@ def own(e, server, base, plugins):
     ])
     # At a start First's would come last and stay, as its commands are Paper's kind. Here whichever comes last
     # has it. Whose /second it would be there depends on the directory.
+    shares = "of %s and Takes, %s gets the command /%s: at a start it may be another"
     loaded(e, "own", [takes], problems=[
-        "Takes has a command /brig, which it took from First",
-        "Takes has a command /second, and so has Second",
+        shares % ("First", "Takes", "brig"),
+        shares % ("Second", "Second", "second"),
     ])
     says(e, "own", "brig red", "not First's brig")
     says(e, "own", "second a", "second a")
@@ -166,7 +167,7 @@ def own(e, server, base, plugins):
     e.run("reset", "own")
     loaded(e, "own", [takes])
     says(e, "own", "brig red", "not First's brig")
-    loaded(e, "own", [first], problems=["First has a command /brig, which it took from Takes"])
+    loaded(e, "own", [first], problems=[shares % ("First", "First", "brig")])
     says(e, "own", "brig red", "brig red")
     e.run("reset", "own")
     fails(e, "own", [breaks], "no commands today", "no commands today")

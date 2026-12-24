@@ -6,9 +6,9 @@
 //!   ticks and the save after it, and the settle ([`Builder::warm`]). After that the server is looked at. The
 //!   agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a
 //!   bake would have given it, is in the log ([`misses_network`]); and no plugin may be off. Nor may one in a
-//!   base ([`Builder::make_base`]). Which are off after a start, each whole build asks its server
-//!   ([`Builder::see_who_is_off`]), and only a whole one: a server that was made of another says nothing of
-//!   starts.
+//!   base ([`Builder::make_base`]). Which are off after a start, and which of them gets a command that others
+//!   have too ([`look_at_commands`]), each whole build asks its server ([`Builder::see_how_they_ran`]), and only
+//!   a whole one: a server that was made of another says nothing of starts.
 //! - What `--fail-on-log` looks for it looks for in the lines that a start has before it is ready: those of the
 //!   base's start, and those of the late plugins' loading.
 //! - **No build is lost to this, and none is slower for its want of a base.** Whatever goes wrong here,
@@ -32,7 +32,7 @@ use crate::fsx::RemoveOnDrop;
 use crate::jar::uses::{self, Uses};
 use crate::jar::{PluginInfo, plugin_key};
 use crate::late_plugins::{self, PluginFile};
-use crate::layers::{self, Base, BaseOf, Fault, Layer, Plugins, Reason, Record, Whole};
+use crate::layers::{self, Base, BaseOf, Fault, Layer, Plugins, Ran, Reason, Record, Whole};
 use crate::lock::{Lock, LockedPlugin};
 use crate::manifest::{Fingerprint, Manifest, SnapshotState};
 use crate::resolved::ResolvedRecipe;
@@ -45,6 +45,7 @@ use jiff::Timestamp;
 use propel_proto::ErrorCode;
 use propel_proto::api::{BuildPhase, DEFAULT_LOAD_PLUGINS_TIMEOUT_MS, Layering};
 use propel_proto::control::LogLine;
+use propel_proto::plugins::Shared;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -201,8 +202,8 @@ pub(super) struct Layers {
     wanted: Option<BTreeSet<String>>,
     /// What went wrong with the base or in it.
     failed: Option<Failed>,
-    /// The plugins that didn't run in the server of which the snapshot was made, if anybody has looked.
-    off: Option<BTreeSet<String>>,
+    /// How the plugins ran in the server that started with them, if anybody has looked.
+    ran: Option<Ran>,
     /// Why the server takes no plugins once it runs, if it says so.
     unable: Option<String>,
     has_plugins: bool,
@@ -408,7 +409,7 @@ impl Layers {
             how: Err(why),
             wanted: None,
             failed: None,
-            off: None,
+            ran: None,
             unable: None,
             has_plugins: r.artifacts.iter().any(|a| a.is_plugin_jar()),
         }
@@ -574,7 +575,7 @@ impl Builder<'_> {
             how: choice.how,
             wanted: choice.wanted,
             failed: None,
-            off: None,
+            ran: None,
             unable: None,
         })
     }
@@ -642,8 +643,8 @@ impl Builder<'_> {
                 || (snapshots::disk_ready(m) && chunks.iter().all(is_there)))
     }
 
-    /// Notes which plugins don't run in the subject's server, which has been warmed up, if that says so.
-    pub(super) fn see_who_is_off(
+    /// Notes how the plugins run in the subject's server, which has been warmed up, if that says so.
+    pub(super) fn see_how_they_ran(
         &self,
         layers: &mut Layers,
         subject: &Subject,
@@ -655,9 +656,14 @@ impl Builder<'_> {
         let abort = || boot::stop_checkpoint("while its plugins were looked at");
         let t = Instant::now();
         match late_plugins::running(&subject.vm.handle().vsock(), abort) {
-            Ok(running) => layers.off = Some(plugins.off(&running)),
+            Ok(l) => {
+                layers.ran = Some(Ran {
+                    off: plugins.off(&l.plugins),
+                    shared: l.shared,
+                });
+            }
             Err(e) => {
-                crate::logln!("layers: which plugins run after a start isn't known: {e}");
+                crate::logln!("layers: how the plugins run after a start isn't known: {e}");
                 layers.unable = takes_none(e).ok();
             }
         }
@@ -673,7 +679,7 @@ impl Builder<'_> {
         eff: &Effective,
     ) -> Option<Wish> {
         let Server { key, plugins, .. } = layers.server?;
-        let (now, off) = (Timestamp::now(), layers.off.as_ref());
+        let (now, ran) = (Timestamp::now(), layers.ran.as_ref());
         let record = layers::remember(self.store, &key, &self.host.assets_hash, |record| {
             record.look_for(looks_for(eff));
             if let Some(Failed { layer, why }) = &layers.failed {
@@ -687,6 +693,7 @@ impl Builder<'_> {
                     Of::Server => record.takes_none(error, now),
                     Of::Late(fault, whose) => {
                         let (late, whose) = (&layer.late, whose.as_deref());
+                        let off = ran.map(|r| &r.off);
                         record.failed(&plugins, late, whose, error, *fault, in_the_log, off, now);
                     }
                 }
@@ -696,7 +703,7 @@ impl Builder<'_> {
             if let Some(why) = &layers.unable {
                 record.takes_none(why, now);
             }
-            record.built(&plugins, off, now);
+            record.built(&plugins, ran, now);
         });
         let record = record
             .inspect_err(|e| crate::logln!("propel-engine serve: layers: {e}"))
@@ -836,14 +843,7 @@ impl Builder<'_> {
         };
         // None are late if the recipe only lost some.
         if !layer.late.is_empty() {
-            self.load(
-                &vsock,
-                &server.plugins,
-                &layer.late,
-                &mut loaded,
-                timings,
-                progress,
-            )?;
+            self.load(&vsock, server, layer, &mut loaded, timings, progress)?;
         }
         let from = loaded.log_offset;
         if let Some(from) = from.filter(|_| !patterns.is_empty()) {
@@ -879,8 +879,9 @@ impl Builder<'_> {
         Ok(layering.map_or_else(Map::new, |l| mark(layers::LAYERING, json!(l))))
     }
 
-    /// Whether all plugins run in the server at `vsock`, which has been through all. They do in a base, and
-    /// after a start as far as the last one showed ([`Record::refusal`]).
+    /// Whether all plugins run in the server at `vsock`, which has been through all, and the commands that they
+    /// share are whose they are after a start. All run in a base, and after a start as far as the last one
+    /// showed ([`Record::refusal`]).
     fn look_at_plugins(
         &self,
         server: &Server,
@@ -892,9 +893,10 @@ impl Builder<'_> {
             return Ok(());
         }
         let abort = || boot::stop_checkpoint("while its plugins were looked at");
-        let off = plugins.off(&late_plugins::running(vsock, abort).map_err(Failure::snapshot)?);
+        let running = late_plugins::running(vsock, abort).map_err(Failure::snapshot)?;
+        let off = plugins.off(&running.plugins);
         if off.is_empty() {
-            return Ok(());
+            return look_at_commands(&running.shared, server, layer);
         }
         let what = format!("{} was off before the snapshot", plugins.names(&off).join(", "));
         let late = plugins.names(&off.intersection(&layer.late).cloned().collect());
@@ -985,16 +987,17 @@ impl Builder<'_> {
         Ok(self.stage_ahead(subject, mem_bytes, eff.keep))
     }
 
-    /// Loads the plugins called `late` into the server at `vsock`, and says in `loaded` how it went.
+    /// Loads the late plugins into the server at `vsock`, and says in `loaded` how it went.
     fn load(
         &self,
         vsock: &Path,
-        plugins: &Plugins,
-        late: &BTreeSet<String>,
+        server: &Server,
+        layer: &Layer,
         loaded: &mut Loaded,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> std::result::Result<(), Failure> {
+        let (plugins, late) = (&server.plugins, &layer.late);
         let file = |(dest, sha256): (String, Sha256Hex)| {
             let path = self.store.blob(&sha256);
             let bytes = std::fs::metadata(&path).map_err(|e| PropelError::io("read", &path, e))?;
@@ -1026,6 +1029,7 @@ impl Builder<'_> {
             let what = format!("{} doesn't run in it any more", got.off.join(", "));
             return Err(Failure::seen(Reason::BaseFailed, Of::Base, what));
         }
+        look_at_commands(&got.shared, server, layer)?;
         if let Some(u) = got.unlike.into_iter().next() {
             let of = Of::Late(Fault::Unfit, Some(u.plugin));
             return Err(Failure::seen(Reason::NeedsStart, of, u.what));
@@ -1094,7 +1098,7 @@ impl Builder<'_> {
             let running = late_plugins::running(&subject.vm.handle().vsock(), abort).inspect_err(|e| {
                 unable = takes_none(e.clone()).ok();
             })?;
-            let off = plugins.off(&running);
+            let off = plugins.off(&running.plugins);
             if !off.is_empty() {
                 let names = plugins.names(&off).join(", ");
                 let without = want.without.join(", ");
@@ -1175,6 +1179,36 @@ fn takes_none(e: PropelError) -> std::result::Result<String, PropelError> {
         PropelError::EnvUnsupported { message, .. } => Ok(message),
         e => Err(e),
     }
+}
+
+/// Whether a start of `server` gives the commands that more than one plugin has to the same ones. Who comes first
+/// has a part in that, and a late plugin never does; so only the last start of these plugins tells. The plugins of
+/// the base alone have started already.
+fn look_at_commands(shared: &[Shared], server: &Server, layer: &Layer) -> std::result::Result<(), Failure> {
+    for s in shared {
+        let is_late = |name: &&String| layer.late.contains(&plugin_key(name));
+        let Some(late) = s.of.keys().find(is_late) else {
+            continue;
+        };
+        let all = s.of.keys().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let (of, what) = match server.record.gave(&server.plugins, s) {
+            Some(to) if to == s.has => continue,
+            Some(to) => {
+                let what = format!("a start gives the command /{} of {all} to {to}", s.command);
+                (Of::Late(Fault::Unfit, Some(late.clone())), what)
+            }
+            // The next one does, and this build needs one now.
+            None => {
+                let what = format!(
+                    "only a start shows which of {all} gets the command /{}",
+                    s.command
+                );
+                (Of::Host, what)
+            }
+        };
+        return Err(Failure::seen(Reason::NeedsStart, of, what));
+    }
+    Ok(())
 }
 
 /// Whether the log of the server at `vsock` says from `from` on, when the late plugins came, that one of them

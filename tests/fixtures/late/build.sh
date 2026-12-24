@@ -47,8 +47,6 @@ plugin Whispers 'commands:
   whispers: {description: says that it runs}'
 plugin Later 'commands:
   later: {description: says what came}'
-plugin Shares 'commands:
-  second: {description: another one}'
 plugin Takes 'commands:
   brig: {description: another one}'
 for name in Quits Starts Plants Offers Drops Hunts Misses Breaks Halts Hangs; do plugin "$name"; done

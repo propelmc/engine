@@ -36,7 +36,7 @@ goes on; the agent reads that off the log while it works, and answers with it. A
 server has a part of the plugins, and is no use.
 
 A request without any plugin loads nothing and is a question: the answer has a line per plugin that is
-enabled. A build asks before each snapshot that it makes, of a started server as of one that plugins were
+enabled, and one per command that some of them share. A build asks before each snapshot that it makes, of a started server as of one that plugins were
 loaded into.
 
 Plugins may run and yet have problems. An error that one logged as it loaded is no failure, as many
@@ -51,12 +51,18 @@ starts one instead:
   spawn is there already.
 - A plugin registers a service by a class that isn't from one of the late plugins, Vault's `Economy` for
   one, while plugins run that may have looked for it.
-- A plugin has a command that one from before has, however each registers it: it has taken it, or it has it
-  with its prefix alone (`/mine:spawn`). At a start that may go the other way. The commands of Paper's
-  lifecycle event come last there and take the place of any other, and here only the late ones' do. Of two
-  that a `plugin.yml` has, the first one enabled keeps it, and which that is at a start only their order in
-  the directory says. These are fine where one of them loads after the other or is there before the
-  worlds, and where it is the own name of one and an alias of the other: that goes one way, whoever is first.
+- A plugin has taken a command from one from before that had it without a prefix, so nothing shows this any
+  more.
+
+It lists the other commands that more than one plugin has (`shared`), whose each is, and how each of them came
+to it (`Commands`). One plugin gets such a command, and the others have it with their prefix alone
+(`/mine:spawn`). At a start that may go another way. Of two that registered theirs as Bukkit does, a command's
+own name goes before an alias, and else the first one keeps it: the late ones come last here, and at a start the
+order of the directory has a part in it, and when a plugin registers its own. The commands of Paper's lifecycle
+event come last there and take the place of any other, and here only the late ones' do. The agent can't tell
+what a start would do, so it doesn't say. A build asks the servers that it starts too, and keeps what they
+answer: one with late plugins is as good if the same plugins get the same commands there. EssentialsX and
+WorldEdit share nine, and a start gives them to the same ones as a late load of EssentialsX does.
 
 And it names the plugins from before that don't run (`off`): they didn't before either, but may at a start
 beside the late ones, for want of which they may have disabled themselves. A build knows what was off in the

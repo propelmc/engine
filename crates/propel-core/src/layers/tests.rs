@@ -100,7 +100,7 @@ impl Jars {
     fn after(&self, builds: &[&[&str]]) -> Record {
         let mut r = Record::default();
         for b in builds {
-            r.built(&self.plugins(b), Some(&keys(&[])), at(0));
+            r.built(&self.plugins(b), Some(&off(&[])), at(0));
         }
         r
     }
@@ -344,6 +344,14 @@ fn keys(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
 
+/// How a server ran where these plugins were off.
+fn off(names: &[&str]) -> Ran {
+    Ran {
+        off: keys(names),
+        ..Ran::default()
+    }
+}
+
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 
@@ -433,10 +441,10 @@ fn as_long_as_a_plugin_is_off_after_a_start_every_build_is_whole() {
     let bases = [j.base("base0", &["B 1"]), j.base("base1", &["A 2"])];
     let now = j.plugins(&["A 2", "B 1"]);
     let mut record = j.after(&[&["A 1", "B 1"]]);
-    let (a, none) = (keys(&["a"]), keys(&[]));
+    let a = keys(&["a"]);
     // It didn't do in a base, and then the whole build showed that it had nothing to do with that.
     record.failed(&now, &a, None, "it threw", Fault::Failed, false, Some(&a), at(0));
-    record.built(&now, Some(&a), at(0));
+    record.built(&now, Some(&off(&["a"])), at(0));
     assert!(record.trouble.is_empty());
     let c = choose(&now, &record, &bases, at(1));
     let why = "plugin_off: A was off after the last start, and only another one shows whether it still is";
@@ -456,11 +464,11 @@ fn as_long_as_a_plugin_is_off_after_a_start_every_build_is_whole() {
     assert_eq!(how(&now, &record, &bases, 1), why);
 
     // B had a mistake that kept A from running. The next start shows it, and then it is over.
-    record.built(&j.plugins(&["A 2", "B 2"]), Some(&none), at(1));
+    record.built(&j.plugins(&["A 2", "B 2"]), Some(&off(&[])), at(1));
     let next = j.plugins(&["A 2", "B 3"]);
     assert_eq!(how(&next, &record, &bases, 1), "base1+B");
     // The other recipe of this server had it off last, but that isn't what this one's last start showed.
-    record.built(&j.plugins(&["A 2", "B 2", "C 1"]), Some(&a), at(1));
+    record.built(&j.plugins(&["A 2", "B 2", "C 1"]), Some(&off(&["a"])), at(1));
     assert_eq!(how(&next, &record, &bases, 1), "base1+B");
     assert!(how(&j.plugins(&["A 2", "D 1"]), &record, &bases, 1).starts_with("plugin_off"));
 }
@@ -470,13 +478,13 @@ fn how_a_plugin_ran_is_known_of_each_version_and_beside_the_same_others() {
     let j = Jars::default();
     let now = j.plugins(&["A 2", "B 1"]);
     let (line_up, mut record) = (now.line_up(), j.after(&[&["A 1", "B 1"]]));
-    record.built(&now, Some(&keys(&["a"])), at(0));
+    record.built(&now, Some(&off(&["a"])), at(0));
     assert_eq!(record.ran(&line_up, &now, "a"), Some(false));
     assert_eq!(record.ran(&line_up, &now, "b"), Some(true));
     let other = j.plugins(&["A 3", "B 1", "C 1"]);
     assert_eq!(record.ran(&line_up, &other, "a"), None);
     assert_eq!(record.ran(&other.line_up(), &other, "b"), None);
-    record.built(&other, Some(&keys(&[])), at(1));
+    record.built(&other, Some(&off(&[])), at(1));
     assert_eq!(record.ran(&line_up, &now, "b"), Some(true), "what is known stays");
     // Nobody looked: what is known of these versions still holds.
     record.built(&other, None, at(1));
@@ -484,10 +492,37 @@ fn how_a_plugin_ran_is_known_of_each_version_and_beside_the_same_others() {
     // Of so many sets of plugins, and of others no more.
     for i in 0..RUNS_KEPT {
         assert_eq!(record.ran(&other.line_up(), &other, "a"), Some(true), "{i}");
-        record.built(&j.plugins(&[&format!("X{i} 1")]), Some(&keys(&[])), at(1));
+        record.built(&j.plugins(&[&format!("X{i} 1")]), Some(&off(&[])), at(1));
     }
     assert_eq!(record.ran(&other.line_up(), &other, "a"), None);
     assert_eq!(record.runs.len(), RUNS_KEPT);
+}
+
+/// Which of them is first, and by what way each has it, may be otherwise in the next version, or beside others.
+#[test]
+fn whose_a_shared_command_is_only_a_start_of_the_same_plugins_says() {
+    let j = Jars::default();
+    let shared = |has: &str, how: &str| Shared {
+        command: "x".into(),
+        has: has.into(),
+        of: [("A".into(), how.into()), ("B".into(), "declared".into())].into(),
+    };
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let next = j.plugins(&["A 2", "B 1"]);
+    assert_eq!(record.gave(&next, &shared("A", "declared")), None);
+    let ran = Ran {
+        shared: vec![shared("B", "declared")],
+        ..Ran::default()
+    };
+    record.built(&j.plugins(&["A 1", "B 1"]), Some(&ran), at(0));
+    assert_eq!(record.gave(&next, &shared("A", "declared")), Some("B"));
+    assert_eq!(record.gave(&next, &shared("B", "declared")), Some("B"));
+    assert_eq!(record.gave(&next, &shared("B", "alias")), None);
+    let of_others = j.plugins(&["A 1", "B 1", "C 1"]);
+    assert_eq!(record.gave(&of_others, &shared("B", "declared")), None);
+    // What a store keeps has it too.
+    let kept: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+    assert_eq!(kept, record);
 }
 
 #[test]
@@ -698,7 +733,7 @@ fn two_recipes_of_a_server_in_turn() {
     let (test, real) = (["B 1", "Test 1"], ["B 1", "Real 1"]);
     let with = |mine: &str, others: [&str; 2]| j.plugins(&[mine, others[0], others[1]]);
     let mut record = Record::default();
-    let build = |record: &mut Record, now: &Plugins, t| record.built(now, Some(&keys(&[])), at(t));
+    let build = |record: &mut Record, now: &Plugins, t| record.built(now, Some(&off(&[])), at(t));
     for _ in 0..3 {
         build(&mut record, &with("Mine 1", test), 0);
         build(&mut record, &with("Mine 1", real), 0);
@@ -837,7 +872,7 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
         Some(&none),
         at(0),
     );
-    record.built(&with_s, Some(&none), at(0));
+    record.built(&with_s, Some(&off(&[])), at(0));
     assert_eq!(blamed(&record), ["late s"]);
     let again = choose(&with_s, &record, &bases, at(1));
     let why = "failed_before: S isn't loaded into a running server for now. The last time: too late";
@@ -848,7 +883,7 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
     assert_eq!(said(&next, &choice), ("base1+A".into(), String::new()));
 
     // Nothing had changed: it may have been any of them.
-    record.built(&next, Some(&none), at(0));
+    record.built(&next, Some(&off(&[])), at(0));
     let late = choice.how.unwrap().late;
     record.failed(&next, &late, None, "no", fault, false, Some(&none), at(1));
     assert_eq!(blamed(&record), ["late a", "late s"]);

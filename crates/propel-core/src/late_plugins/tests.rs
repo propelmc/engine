@@ -88,14 +88,16 @@ fn a_server_says_which_plugins_it_runs() {
     assert_eq!(e.code(), ErrorCode::EnvUnsupported, "no agent: {e}");
     load_agent(&vm.guest.paths.load_socket, |dir| {
         assert!(dir.is_dir() && !dir.join("plugins").exists(), "nothing to load");
-        "loaded\tShop\t2\nok\n".into()
+        "loaded\tShop\t2\nshared\tbuy\tShop\talias Mall\tdeclared Shop\nok\n".into()
     });
-    let names: Vec<_> = running(&vm.uds, go_on)
-        .unwrap()
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
+    let l = running(&vm.uds, go_on).unwrap();
+    let names: Vec<_> = l.plugins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Shop"]);
+    assert_eq!(
+        (l.shared[0].command.as_str(), l.shared[0].has.as_str()),
+        ("buy", "Shop")
+    );
+    assert_eq!(l.shared[0].of["Mall"], "alias");
 }
 
 #[test]
@@ -278,6 +280,7 @@ fn what_a_guest_says_is_plain_text() {
     let loaded = serde_json::json!({"id": 2, "ok": true, "result": {"loaded": {
         "plugins": [{"name": "\x1b[31mA", "version": "1\r"}],
         "problems": ["[A] \x1b]0;title\x07no\n database"],
+        "shared": [{"command": "a\rb", "has": "A\x07", "of": {"A\x07": "x\x07"}}],
         "unlike": [{"plugin": "A\x1b[0m", "what": "\u{9b}2JA makes land"}],
         "off": ["Sh\x08op"],
         "load_ms": 1,
@@ -291,6 +294,10 @@ fn what_a_guest_says_is_plain_text() {
         &l.plugins[0].name,
         &l.plugins[0].version,
         &l.problems[0],
+        &l.shared[0].command,
+        &l.shared[0].has,
+        l.shared[0].of.first_key_value().unwrap().0,
+        &l.shared[0].of["A"],
         &l.unlike[0].plugin,
         &l.unlike[0].what,
         &l.off[0],

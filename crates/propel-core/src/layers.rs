@@ -18,10 +18,12 @@
 //! - All plugins run in a base, and in what is made of one. Whether a plugin that is off after a start would be
 //!   off after the next one, beside another version of a plugin, only that start can show
 //!   ([`Record::is_off`]). So as long as there is such a one every build is whole, and looks again.
+//! - Which of the plugins that have the same command gets it can only be told from a start too, one of the same
+//!   plugins ([`Record::gave`]). The build compares, as it needs a server with the late ones for that.
 //!
 //! What a store remembers of a server ([`Record`]) is what its builds have shown, whichever recipes and
-//! branches of it they were of: which version of each plugin was the last, whether that ran, and what didn't
-//! work. Of the last nothing is for good: it is tried again, after an hour, after two if it fails again, and
+//! branches of it they were of: which version of each plugin was the last, how all of them ran after a start, and
+//! what didn't work. Of the last nothing is for good: it is tried again, after an hour, after two if it fails again, and
 //! so on, each day at the latest. Once it works, that is forgotten.
 //!
 //! Which base is made ([`Choice::wanted`]) follows from that: one without the plugins that changed in the last
@@ -43,7 +45,7 @@ use crate::resolved::ResolvedRecipe;
 use crate::store::Store;
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::Layering;
-use propel_proto::plugins::{self, LoadedPlugin, MAX_BYTES, MAX_FILES};
+use propel_proto::plugins::{self, LoadedPlugin, MAX_BYTES, MAX_FILES, Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -761,16 +763,26 @@ struct Seen {
     at: Timestamp,
 }
 
-/// How the plugins ran in a build's server, just before its snapshot. Only a whole build has some that are off
-/// in one: that is what a start gave.
+/// How the plugins ran in a whole build's server, just before its snapshot: that is what a start gave.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Run {
     /// [`Plugins::line_up`]: beside other plugins one may do otherwise.
     line_up: Digest,
     /// The version of each.
     plugins: BTreeMap<String, Digest>,
+    #[serde(flatten)]
+    ran: Ran,
+}
+
+/// What only a server that all its plugins started with can say of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ran {
+    /// The plugins that didn't run, by their keys.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    off: BTreeSet<String>,
+    pub off: BTreeSet<String>,
+    /// The commands that more than one has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<Shared>,
 }
 
 /// Something that didn't work, and isn't tried again for a while.
@@ -824,9 +836,9 @@ impl Record {
         self.looks_for = patterns;
     }
 
-    /// A build of the server with these plugins has succeeded. `off`: those that didn't run in it, if anybody
-    /// has looked.
-    pub fn built(&mut self, now: &Plugins, off: Option<&BTreeSet<String>>, t: Timestamp) {
+    /// A build of the server with these plugins has succeeded. `ran`: how they did, if they started with it and
+    /// anybody has looked.
+    pub fn built(&mut self, now: &Plugins, ran: Option<&Ran>, t: Timestamp) {
         let changed = self.changed(now);
         self.builds += 1;
         for (what, digest) in now.digests() {
@@ -839,11 +851,11 @@ impl Record {
             };
             self.seen.insert(what.to_owned(), seen);
         }
-        if let Some(off) = off {
+        if let Some(ran) = ran {
             let run = Run {
                 line_up: now.line_up(),
                 plugins: now.list.iter().map(|(k, p)| (k.clone(), p.digest())).collect(),
-                off: off.clone(),
+                ran: ran.clone(),
             };
             self.runs.retain(|r| r.line_up != run.line_up);
             self.runs.push(run);
@@ -878,7 +890,16 @@ impl Record {
     pub fn ran(&self, line_up: &Digest, some: &Plugins, key: &str) -> Option<bool> {
         let version = some.list[key].digest();
         let run = self.runs.iter().find(|r| r.line_up == *line_up)?;
-        (run.plugins.get(key) == Some(&version)).then(|| !run.off.contains(key))
+        (run.plugins.get(key) == Some(&version)).then(|| !run.ran.off.contains(key))
+    }
+
+    /// Whom the last start of these plugins, in whichever versions, gave the command that these share to, if they
+    /// came to it as they do now. Beside other plugins they may start in another order.
+    pub fn gave(&self, now: &Plugins, shared: &Shared) -> Option<&str> {
+        let line_up = now.line_up();
+        let run = self.runs.iter().find(|r| r.line_up == line_up)?;
+        let is_it = |s: &&Shared| s.command == shared.command && s.of == shared.of;
+        run.ran.shared.iter().find(is_it).map(|s| s.has.as_str())
     }
 
     /// Whether the plugin called `key`, as it is in `now`, was off after the last start: that of these plugins,

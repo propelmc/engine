@@ -1369,7 +1369,13 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
         if except.contains(&c.id.as_str()) {
             continue;
         }
+        let dir = store.hot_dir(&HotKind::Disk);
+        let on_disk = store.hot_path(&HotKind::Disk, &c.id).exists();
+        let room = on_disk.then(|| hot::RoomBack::before(&dir));
         if let Some(pages) = evict_idle(store, &c.id, "to make room", env) {
+            if let Some(room) = room {
+                room.wait((pages * crate::backing::HUGEPAGE_MIB) << 20);
+            }
             return Some(Evictable { id: c.id, pages });
         }
     }

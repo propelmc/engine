@@ -633,7 +633,11 @@ def full_disk(e):
             mark(f, "f")
             idle = hot()
             ok(len(idle) == 1, "the memory file of a server that ended", idle)
-            filler = leave_free(disk, 2000)
+            # Too little for a dump (2560), but not once the idle memory file is gone, which is of another
+            # size with every build.
+            size = sum(os.stat(f"{home}/hot/{n}").st_blocks for n in idle) * 512 >> 20
+            ok(size > 100, "the idle memory file is small", size)
+            filler = leave_free(disk, 2560 - size // 2)
             f.run("hibernate", "f")
             ok(not idle & hot(), "it is still there", idle, hot())
             woken = f.json("wake", "f")

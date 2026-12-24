@@ -705,6 +705,42 @@ pub fn fs_space(dir: &Path) -> Option<FsSpace> {
     })
 }
 
+/// Waits for the room of a file that is removed. macOS gives a big one's back in pieces, the last of them up to
+/// tens of milliseconds after the file is gone, so whoever asks at once for what it was removed for is refused.
+pub(crate) struct RoomBack<'a> {
+    dir: &'a Path,
+    free: Option<u64>,
+}
+
+impl<'a> RoomBack<'a> {
+    /// No more of it is coming when none has for this long: others write to the disk meanwhile, so that its
+    /// free space may never show all of it.
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// Before the removal of a file on the filesystem holding `dir`.
+    pub fn before(dir: &'a Path) -> RoomBack<'a> {
+        RoomBack {
+            dir,
+            free: fs_space(dir).map(|s| s.free),
+        }
+    }
+
+    /// Once it is gone: until `bytes` more are free, or no more get free.
+    pub fn wait(self, bytes: u64) {
+        let Some(before) = self.free else { return };
+        let (mut most, mut since) = (before, std::time::Instant::now());
+        while let Some(now) = fs_space(self.dir).map(|s| s.free) {
+            if now >= before.saturating_add(bytes) || since.elapsed() >= Self::QUIET {
+                return;
+            }
+            if now > most {
+                (most, since) = (now, std::time::Instant::now());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
 /// Windows (never a dump's host): unknown.
 #[cfg(not(unix))]
 pub fn fs_space(_: &Path) -> Option<FsSpace> {
@@ -2205,6 +2241,24 @@ mod tests {
         assert!(docs.contains(&format!("`{DUMP_SPACE}`")), "what clients go by");
         // Where it can't tell, it is admitted: the allocation decides.
         dump_space(&d.path().join("missing"), u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn whoever_removes_a_file_for_its_room_waits_until_it_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("mem");
+        std::fs::write(&f, vec![1u8; 32 << 20]).unwrap();
+        let room = RoomBack::before(d.path());
+        std::fs::remove_file(&f).unwrap();
+        // More than it had, as something else may take some of it: it ends all the same.
+        let t = std::time::Instant::now();
+        room.wait(u64::MAX);
+        assert!(t.elapsed() >= RoomBack::QUIET);
+        // Nothing to wait for, and a directory that isn't there.
+        let t = std::time::Instant::now();
+        RoomBack::before(d.path()).wait(0);
+        RoomBack::before(&d.path().join("missing")).wait(1);
+        assert!(t.elapsed() < RoomBack::QUIET);
     }
 
     #[test]

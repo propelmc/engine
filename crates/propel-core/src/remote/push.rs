@@ -2,16 +2,17 @@
 //! immutably and manifest last, then recorded locally as `tiers.remote`.
 //!
 //! The upload order mirrors the local commit rule: `vmstate`, `mem.index.json`, `mem.chunks`,
-//! `boot.log`, and only then `manifest.json`, so a remote snapshot without a manifest is an
-//! upload in progress (or an interrupted one, which remote GC removes once it is old). Objects
-//! are never overwritten: an object already there with the expected size is an earlier,
-//! interrupted push of the same snapshot (each PUT is atomic and its payload sha256 signed), so
-//! a retried push resumes where it stopped; one there with another size, or a manifest that
-//! describes another snapshot, refuses the push for good (`invalid_argument`: no retry can
-//! succeed). Right before the manifest, every object is checked again (HEAD, its size), so a
-//! remote prune that removed an old, interrupted upload meanwhile fails the push instead of
-//! publishing a manifest without its objects; the daemon also leases the snapshot while it
-//! pushes, which remote GC keeps.
+//! `boot.log`, `mem.first.json`, and only then `manifest.json`, so a remote snapshot without a
+//! manifest is an upload in progress (or an interrupted one, which remote GC removes once it is
+//! old). Objects are never overwritten: an object already there with the expected size is an
+//! earlier, interrupted push of the same snapshot (each PUT is atomic and its payload sha256
+//! signed), so a retried push resumes where it stopped; one there with another size, or a manifest
+//! that describes another snapshot, refuses the push for good (`invalid_argument`: no retry can
+//! succeed). The [`super::OPTIONAL`] objects don't: one that is missing here isn't sent, and one
+//! already there stays, whatever its size. Right before the manifest, every object is checked again
+//! (HEAD, its size), so a remote prune that removed an old, interrupted upload meanwhile fails the
+//! push instead of publishing a manifest without its objects; the daemon also leases the snapshot
+//! while it pushes, which remote GC keeps.
 
 use super::{ObjectStore, RemoteConfig, StoreError, snapshot_prefix};
 use crate::assets::download::sha256_file;
@@ -232,9 +233,8 @@ impl<R: std::io::Read> std::io::Read for Cancellable<'_, R> {
     }
 }
 
-/// Uploads `path` as `key` unless an object of its size is there already; its size, or `None`
-/// for a missing `boot.log` (skipped: an old snapshot may have none). Every other file must
-/// exist.
+/// Uploads `path` as `key` unless an object of its size is there already (an optional one's: of any
+/// size); the object's size, or `None` for a missing optional file. Every other file must exist.
 fn upload(
     os: &dyn ObjectStore,
     m: &Manifest,
@@ -244,16 +244,17 @@ fn upload(
     cancel: &AtomicBool,
     report: &mut PushReport,
 ) -> Result<Option<u64>> {
+    let optional = super::OPTIONAL.contains(&name);
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == store::BOOT_LOG => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && optional => return Ok(None),
         Err(e) => return Err(PropelError::io("read", path, e)),
     };
     let len = meta.len();
     match os.head(key) {
-        Ok(Some(n)) if n == len => {
+        Ok(Some(n)) if n == len || optional => {
             report.skipped.push(name.to_owned());
-            return Ok(Some(len));
+            return Ok(Some(n));
         }
         Ok(Some(n)) => {
             return Err(not_pushable(

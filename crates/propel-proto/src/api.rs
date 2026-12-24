@@ -712,8 +712,8 @@ impl PruneRequest {
     }
 }
 
-/// `POST /v1/snapshots/{id}/push`: the snapshot's disk tier, vmstate, index and boot log
-/// uploaded to the daemon's object store, its manifest last.
+/// `POST /v1/snapshots/{id}/push`: the snapshot's disk tier, vmstate, index, boot log and the list of
+/// what its server asked for first uploaded to the daemon's object store, its manifest last.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PushRequest {
@@ -724,8 +724,9 @@ pub struct PushRequest {
     pub drop_local: bool,
 }
 
-/// `POST /v1/snapshots/pull`: a snapshot's manifest, vmstate, index and boot log fetched from
-/// the object store (or a public URL), committed locally with its remote tier only.
+/// `POST /v1/snapshots/pull`: a snapshot's manifest, vmstate, index, boot log and the list of what its
+/// server asked for first fetched from the object store (or a public URL), committed locally with its
+/// remote tier only.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PullRequest {

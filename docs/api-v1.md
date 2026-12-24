@@ -1204,7 +1204,8 @@ pushes every hibernate snapshot in the background.
 snapshots/<fingerprint_hash as sha256-…>/<id>/vmstate
                                             /mem.index.json
                                             /mem.chunks       propel.chunks/v1, the disk tier's bytes
-                                            /boot.log
+                                            /boot.log         optional
+                                            /mem.first.json   optional: what the server asked for first when it last woke
                                             /manifest.json    uploaded last
 leases/<id>/<host_id>                       {"expires_at", "snapshot", "host"}
 ```
@@ -1243,8 +1244,8 @@ fails while it is loaded ahead is tried again when the server asks for it. What 
 
 #### `POST /v1/snapshots/{id}/push`
 
-Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks` and `boot.log`,
-then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
+Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks`, and `boot.log` and
+`mem.first.json` if it has them, then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
 tier still being written; a snapshot without one (`store: "memory"`) is `400`. Pushing a snapshot that is already there uploads only what is
 missing; a different snapshot under the same id is refused. A public snapshot pulled without
 `trust_publisher` is `400` (pushed, it would reach other hosts as this store's own): pull it
@@ -1260,8 +1261,10 @@ again with `trust_publisher` first.
 
 #### `POST /v1/snapshots/pull`
 
-Fetches a remote snapshot's manifest, `vmstate`, `mem.index.json` and `boot.log`, verifies them
-against the manifest, and commits it locally with its remote tier (and, with `chunks`, a disk tier).
+Fetches a remote snapshot's manifest, `vmstate` and `mem.index.json`, verifies them against the
+manifest, and commits it locally with its remote tier (and, with `chunks`, a disk tier). `boot.log` and
+`mem.first.json` come along if they are there; the manifest doesn't cover them, and nothing depends
+on them.
 A snapshot already here gains what it lacks.
 
 **Request (`PullRequest`, strict):**

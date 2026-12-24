@@ -11,6 +11,8 @@
 //! it can't be seen whether it was needed. Each wake leaves out one in [`LEAVE_OUT`], another one each
 //! time: it comes back if the server asks for it.
 //!
+//! **It goes where the snapshot goes** ([`crate::remote`]): a push uploads it, a pull brings it along.
+//!
 //! It is a hint: a missing, damaged or wrong one costs time or memory, never contents. A cold boot lays
 //! the memory out anew and starts without one.
 
@@ -24,7 +26,7 @@ const FORMAT: &str = "propel.first/v1";
 /// One in this many chunks isn't loaded ahead, to see whether it still has to be.
 const LEAVE_OUT: u64 = 16;
 /// The largest file read: every 2 MiB chunk of a 256 GiB guest.
-const MAX_BYTES: u64 = 2 << 20;
+pub const MAX_BYTES: u64 = 2 << 20;
 
 /// The chunks a server asked for until it answered, in that order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +53,8 @@ impl First {
     /// What the wake that began with `self` learned: it was given or asked for `pages`.
     pub fn next(&self, pages: Vec<u64>) -> First {
         First {
-            wakes: self.wakes + 1,
+            // Whatever a file from elsewhere says.
+            wakes: self.wakes.wrapping_add(1),
             pages,
             ..First::unknown(self.page_bytes)
         }
@@ -143,5 +146,7 @@ mod tests {
         }
         assert_eq!(left_out.len(), 64);
         assert_eq!(First::unknown(PAGE).ahead().count(), 0);
+        f.wakes = u64::MAX;
+        assert_eq!(f.next(all).wakes, 0, "a file may say anything");
     }
 }

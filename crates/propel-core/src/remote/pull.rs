@@ -1,17 +1,19 @@
 //! `snapshots pull` (spec §3.2): a remote snapshot committed locally with `tiers.remote` only.
 //!
-//! A pull downloads the manifest, `vmstate`, `mem.index.json` and `boot.log` (kilobytes to a few
-//! MiB), never `mem.chunks` — a restore pages that in lazily — unless `chunks` asks for the
-//! whole image (download-then-restore: the chunks become a ready disk tier). Everything is
-//! checked before the commit: the manifest's fingerprint hash, the vmstate's sha256 and size,
-//! the index against the remote tier's `index_sha256`, and the chunks against `chunks_sha256`
-//! and every frame against the index. The commit is the local rule: a staging dir renamed into
-//! place, the manifest written last.
+//! A pull downloads the manifest, `vmstate`, `mem.index.json`, and `boot.log` and `mem.first.json`
+//! if they are there (kilobytes to a few MiB), never `mem.chunks` — a restore pages that in
+//! lazily — unless `chunks` asks for the whole image (download-then-restore: the chunks become a
+//! ready disk tier). Everything is checked before the commit: the manifest's fingerprint hash, the
+//! vmstate's sha256 and size, the index against the remote tier's `index_sha256`, and the chunks
+//! against `chunks_sha256` and every frame against the index. The two optional files have no
+//! checksum: whoever reads them expects anything in them. The commit is the local rule: a staging
+//! dir renamed into place, the manifest written last.
 
 use super::{ObjectStore, RemoteConfig, StoreError, list_snapshots};
 use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::digest::Sha256Hex;
+use crate::first;
 use crate::fsx::RemoveOnDrop;
 use crate::manifest::{DiskTier, DiskTierState, Manifest, RemoteTier};
 use crate::snapshots;
@@ -497,19 +499,14 @@ pub fn pull(
     )?;
     let index = read_index(&staging.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
         .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;
-    // Best effort: `snapshots inspect` shows it, nothing depends on it.
-    if download(
-        os,
-        src,
-        &staging,
-        store::BOOT_LOG,
-        SMALL_OBJECT_LIMIT,
-        &mut report,
-    )
-    .is_err()
-    {
-        let _ = std::fs::remove_file(staging.join(store::BOOT_LOG));
-        report.downloaded.retain(|n| n != store::BOOT_LOG);
+    // Best effort: `snapshots inspect` shows the one, a wake is faster with the other.
+    for (name, limit) in [
+        (store::BOOT_LOG, SMALL_OBJECT_LIMIT),
+        (first::FILE, first::MAX_BYTES),
+    ] {
+        if download(os, src, &staging, name, limit, &mut report).is_err() {
+            let _ = std::fs::remove_file(staging.join(name));
+        }
     }
     if let Some(e) = cancelled() {
         return Err(e);

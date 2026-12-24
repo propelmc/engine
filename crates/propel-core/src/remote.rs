@@ -14,7 +14,7 @@
 //! **Layout** (under the configured prefix):
 //!
 //! ```text
-//! snapshots/<fingerprint_hash>/<snapshot_id>/{vmstate, mem.index.json, mem.chunks, boot.log, manifest.json}
+//! snapshots/<fingerprint_hash>/<snapshot_id>/{vmstate, mem.index.json, mem.chunks, boot.log, mem.first.json, manifest.json}
 //! leases/<snapshot_id>/<host_id>        {"expires_at": …}
 //! ```
 //!
@@ -340,13 +340,18 @@ pub const SNAPSHOTS: &str = "snapshots";
 /// `leases/`, relative to the prefix.
 pub const LEASES: &str = "leases";
 /// The files of a remote snapshot, in upload order: the manifest last.
-pub const OBJECTS: [&str; 5] = [
+pub const OBJECTS: [&str; 6] = [
     crate::store::VMSTATE,
     crate::store::MEM_INDEX,
     crate::store::MEM_CHUNKS,
     crate::store::BOOT_LOG,
+    crate::first::FILE,
     crate::store::MANIFEST,
 ];
+/// Those a snapshot may be without: no restore needs them, and one that is missing or isn't what it
+/// should be never fails a push or a pull. So a new one can be added here: a daemon that doesn't know
+/// it doesn't fetch it, and its GC removes whatever is under a snapshot's prefix.
+pub const OPTIONAL: [&str; 2] = [crate::store::BOOT_LOG, crate::first::FILE];
 
 /// A snapshot's key prefix: `<prefix>/snapshots/sha256-<fingerprint hash>/<id>`.
 pub fn snapshot_prefix(cfg: &RemoteConfig, fingerprint_hash: &crate::digest::Digest, id: &str) -> String {

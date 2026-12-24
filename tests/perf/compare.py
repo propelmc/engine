@@ -15,7 +15,7 @@ slower or busier meanwhile does so for both.
            start: a server each from three snapshots, as two builds of one recipe differ too
 
 Each round gives one difference between the two, from the medians of what it measured. Something got
-worse when the median of those is over its limit (`LIMITS`) and three rounds in four agree. Exit 3 then;
+worse when the median of those is over its limit (`LIMITS`) and two rounds in three agree. Exit 3 then;
 any other failure means that it couldn't be measured. `mac.sh` builds both and runs this on a Mac;
 `perf.yml` does so on a Linux runner.
 
@@ -304,7 +304,7 @@ def verdicts(samples):
         change, limit = statistics.median(changes), max(least, share * statistics.median(base))
 
         def agree(sign):
-            return sum(c * sign > 0 for c in changes) >= len(changes) * 0.75
+            return sum(c * sign > 0 for c in changes) * 3 >= len(changes) * 2
 
         yield {"metric": metric, "what": what.format(minute), "unit": unit, "base": statistics.median(base),
                "head": statistics.median(head), "change": change, "changes": changes, "limit": limit,

@@ -5,9 +5,9 @@
 
 ENGINE is a `propel-engine` of `cargo xtask dist --target aarch64-apple-darwin` (or a release's).
 Everything happens in DIR, a home of its own (default: `/tmp/propel-it-mac`, as its sockets need a
-short path; what is built there is used again by the next run), on an Apple silicon Mac with macOS 15
-and e2fsprogs. Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at
-hand. With NAMEs only those tests run. A line per test, then one of JSON with what was measured; the
+short path; what is built there is used again by the next run), on an Apple silicon Mac with macOS 15.
+Nothing else is needed, and nothing else is used: the engine gets a `PATH` with macOS' own programs only.
+Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at hand. With NAMEs only those tests run. A line per test, then one of JSON with what was measured; the
 exit code says whether all passed.
 
 The times it allows are several times what an M3 Pro needs: they catch what is broken, not what is
@@ -20,6 +20,7 @@ import contextlib
 import ctypes
 import fcntl
 import glob
+import hashlib
 import http.server
 import json
 import os
@@ -72,8 +73,10 @@ def footprint_mib(pid):
 class Engine:
     def __init__(self, exe, home):
         self.exe, self.home = exe, home
+        self.archive = None  # the sha256 of --e2fsprogs
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("PROPEL_")}
         self.env["PROPEL_HOME"] = home
+        self.env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
 
     def run(self, *args, code=0, timeout=300):
         r = subprocess.run([self.exe, *args], env=self.env, capture_output=True, text=True, timeout=timeout)
@@ -177,9 +180,13 @@ class Player:
 
 def setup(e):
     """Doctor, setup and the snapshots everything else starts from."""
-    e.json("setup", "--backend", "hvf")
+    own = e.json("setup", "--backend", "hvf")["runtime"].get("e2fsprogs", {})
+    ok(own and "missing" not in own, "setup brings e2fsprogs (--e2fsprogs, if the pin isn't published)", own)
+    ok(e.archive in (None, own["sha256"]), "--e2fsprogs isn't the archive that is pinned", e.archive, own)
     report = e.json("doctor")
     ok(report["ok"], "doctor", [c for c in report["checks"] if c["status"] == "fail"])
+    disks = next(c for c in report["checks"] if c["id"] == "e2fsprogs")
+    ok(disks["summary"].startswith("Propel's own"), "those are in use", disks)
     for name, net in ((PLAIN, ""), (ONLINE, 'egress = "nat"')):
         d = os.path.join(e.home, "recipes-it", name)
         os.makedirs(d, exist_ok=True)
@@ -576,6 +583,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("engine")
     ap.add_argument("--home", default="/tmp/propel-it-mac")
+    ap.add_argument("--e2fsprogs", metavar="ARCHIVE", help="one of third_party/e2fsprogs/build.sh, as if it "
+                    "had been downloaded: for a pin that isn't published yet")
     ap.add_argument("tests", nargs="*", metavar="NAME", help=" ".join(t.__name__ for t in TESTS))
     a = ap.parse_args()
     unknown = set(a.tests) - {t.__name__ for t in TESTS}
@@ -584,6 +593,11 @@ def main():
     home = os.path.realpath(a.home)
     os.makedirs(home, exist_ok=True)
     e = Engine(os.path.realpath(a.engine), home)
+    if a.e2fsprogs:
+        with open(a.e2fsprogs, "rb") as f:
+            e.archive = hashlib.sha256(f.read()).hexdigest()
+        os.makedirs(os.path.join(home, "runtime/dl"), exist_ok=True)
+        shutil.copyfile(a.e2fsprogs, os.path.join(home, "runtime/dl", e.archive))
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     failed = []
     for t in [setup, *(t for t in TESTS if not a.tests or t.__name__ in a.tests)]:

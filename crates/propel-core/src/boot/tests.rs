@@ -159,9 +159,8 @@ fn builds_a_real_image_and_fscks_it() {
     let empty = d.path().join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let bare = d.path().join("bare.ext4");
-    let mke2fs = crate::tool::e2fsprogs("mke2fs").unwrap();
-    crate::tool::run(
-        &mke2fs,
+    crate::tool::e2fs(
+        "mke2fs",
         &crate::tool::mke2fs_args(&mke2fs_options(), &empty, &bare, 8),
         &[0],
     )

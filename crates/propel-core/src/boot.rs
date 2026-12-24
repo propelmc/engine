@@ -161,16 +161,14 @@ pub fn build_server_image(
 
 /// `e2fsck -fy` after a bake: 0 (clean) or 1 (fixed) pass, anything else fails.
 pub fn fsck(img: &Path) -> crate::Result<i32> {
-    let bin = crate::tool::e2fsprogs("e2fsck")?;
-    let out = crate::tool::run(&bin, &["-fy".into(), img.display().to_string()], &[0, 1])?;
+    let out = crate::tool::e2fs("e2fsck", &["-fy".into(), img.display().to_string()], &[0, 1])?;
     Ok(out.status.code().unwrap_or_default())
 }
 
 /// The launch config a server image carries (`/.propel/launch.json`), read without mounting.
 pub fn read_launch(img: &Path) -> crate::Result<LaunchConfig> {
-    let bin = crate::tool::e2fsprogs("debugfs")?;
-    let out = crate::tool::run(
-        &bin,
+    let out = crate::tool::e2fs(
+        "debugfs",
         &[
             "-R".into(),
             format!("cat /{LAUNCH_PATH}"),

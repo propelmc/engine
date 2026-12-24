@@ -988,31 +988,44 @@ impl AssetProvider for FakeProvider {
     ) -> Result<(RuntimeAssets, DownloadStats)> {
         self.0.fetch_add(1, Ordering::SeqCst);
         p.step("Downloading the fakes");
-        let put = |rel: &str, body: &[u8]| {
-            let path = store.runtime.join(rel);
+        let put = |path: std::path::PathBuf, body: &[u8]| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();
             InstalledFile::record(&path)
         };
         let hash = plan.assets_hash();
-        Ok((
-            RuntimeAssets {
-                assets_hash: hash,
-                // A gVisor plan: runsc instead of Firecracker and its kernel.
-                firecracker: match plan.backend {
-                    propel_proto::api::BackendId::Firecracker => Some(put("firecracker/fc", b"fc")?),
-                    _ => None,
-                },
-                kernel: match plan.gvisor {
-                    None => Some(put("kernel/vmlinux", b"kernel")?),
-                    Some(_) => None,
-                },
-                runsc: match plan.gvisor {
-                    Some(_) => Some(put("gvisor/runsc", b"runsc")?),
-                    None => None,
-                },
-                rootfs: put("rootfs/root.ext4", b"rootfs")?,
+        let runtime = RuntimeAssets {
+            assets_hash: hash,
+            // A gVisor plan: runsc instead of Firecracker and its kernel.
+            firecracker: match plan.backend {
+                propel_proto::api::BackendId::Firecracker => Some(put(
+                    store.firecracker(&plan.firecracker_version, plan.arch),
+                    b"fc",
+                )?),
+                _ => None,
             },
+            kernel: match plan.gvisor {
+                None => Some(put(store.kernel(&plan.kernel_version, plan.arch), b"kernel")?),
+                Some(_) => None,
+            },
+            runsc: match plan.gvisor {
+                Some(_) => Some(put(store.runsc("1", plan.arch), b"runsc")?),
+                None => None,
+            },
+            e2fsprogs: match &plan.e2fsprogs {
+                Some(pin) => Some(propel_core::assets::installed::InstalledE2fsprogs {
+                    version: pin.version.clone(),
+                    sha256: pin.sha256,
+                    programs: vec![put(store.e2fsprogs(pin).join("mke2fs"), b"mke2fs")?],
+                    missing: None,
+                }),
+                None => None,
+            },
+            rootfs: put(store.rootfs(&hash), b"rootfs")?,
+        };
+        propel_core::assets::installed::InstalledAssets::new(plan, self.kind(), &runtime).write(store)?;
+        Ok((
+            runtime,
             DownloadStats {
                 downloads: 4,
                 bytes: 3 << 20,

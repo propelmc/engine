@@ -17,6 +17,7 @@ on:
       - "xtask/**"
       - "assets/**"
       - "guest/**"
+      - "third_party/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"

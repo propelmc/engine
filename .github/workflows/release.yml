@@ -31,7 +31,8 @@ defaults:
     shell: bash
 
 jobs:
-  # Fails at once, not after the builds, when a release could not be signed.
+  # Fails at once, not after the builds, when a release could not be signed, or would have `setup` ask
+  # for a file that isn't there.
   preflight:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -47,6 +48,22 @@ jobs:
           fi
           if [ ! -s .github/minisign.pub ]; then
             echo "::error::.github/minisign.pub (the release key's public half) is not committed: the signatures are checked against it"
+            exit 1
+          fi
+      # As a user's Mac does, without a token: a draft's files aren't there for it, nor is an archive
+      # that only a developer built.
+      - name: the Mac's e2fsprogs that assets.lock.toml pins are published
+        run: |
+          set -euo pipefail
+          pin=$(python3 -c 'import tomllib; p = tomllib.load(open("assets/assets.lock.toml", "rb"))["e2fsprogs"]; print(p["sha256"], p["url"])')
+          read -r sha url <<< "$pin"
+          if ! curl -fsSL --retry 3 -o "$RUNNER_TEMP/e2fsprogs" "$url"; then
+            echo "::error::$url can't be downloaded: publish that release first (docs/developing.md, \"The Mac's e2fsprogs\")"
+            exit 1
+          fi
+          got=$(sha256sum "$RUNNER_TEMP/e2fsprogs" | cut -d ' ' -f 1)
+          if [ "$got" != "$sha" ]; then
+            echo "::error::$url has the sha256 $got, assets.lock.toml pins $sha"
             exit 1
           fi
 

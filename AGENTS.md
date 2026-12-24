@@ -97,7 +97,12 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   defaults), extra ports and snapshot steps stay out: changing them re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`; a mismatch is
   `download_failed` with the file discarded. Changing a pin, the guest payload or `rootfs_build`
-  changes `assets_hash`, invalidating every snapshot built on the old one.
+  changes `assets_hash`, invalidating every snapshot built on the old one. (`[e2fsprogs]`, a Mac's
+  disk programs, is in no hash.)
+- **GPL programs are never part of Propel's binary:** a Mac's e2fsprogs are built by
+  `third_party/e2fsprogs`, published in a release of their own with their source, licences and recipe
+  beside them (`e2fsprogs.yml`), downloaded by `setup` and run as processes. Every run goes through
+  `tool::e2fs`, which empties the environment.
 - **The backend never changes a Firecracker host:** `auto` picks Firecracker wherever KVM works and
   its `assets_hash` is unaffected by gVisor. A snapshot restores only on its own backend
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.

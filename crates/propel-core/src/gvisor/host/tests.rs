@@ -9,11 +9,10 @@ use std::os::unix::fs::MetadataExt;
 /// An ext4 image of `tree` (`mke2fs -d`, no root needed), owned by the test's user so a
 /// non-root `rdump` can recreate it.
 fn image(tree: &Path, img: &Path) {
-    let mke2fs = crate::tool::e2fsprogs("mke2fs").unwrap();
     // SAFETY: getuid/getgid never fail.
     let owner = unsafe { format!("root_owner={}:{}", libc::getuid(), libc::getgid()) };
-    crate::tool::run(
-        &mke2fs,
+    crate::tool::e2fs(
+        "mke2fs",
         &[
             "-q".into(),
             "-F".into(),
@@ -30,9 +29,8 @@ fn image(tree: &Path, img: &Path) {
     )
     .unwrap();
     // mke2fs's lost+found is root's whatever root_owner says: gone, as rdump can't chown it.
-    let debugfs = crate::tool::e2fsprogs("debugfs").unwrap();
-    crate::tool::run(
-        &debugfs,
+    crate::tool::e2fs(
+        "debugfs",
         &[
             "-w".into(),
             "-R".into(),

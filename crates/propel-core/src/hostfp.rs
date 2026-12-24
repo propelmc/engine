@@ -510,6 +510,7 @@ mod tests {
             firecracker: Some(file(&fc)),
             kernel: Some(file(&fc)),
             runsc: None,
+            e2fsprogs: None,
             rootfs: file(&fc),
         };
         let h = current(&a).unwrap();

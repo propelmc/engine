@@ -526,7 +526,7 @@ as an empty list).
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no | yes |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes | yes |
-| `instances.plugins` | [`POST /v1/instances/{id}/plugins`](#post-v1instancesidplugins): plugins for a server that runs already | yes | yes | no |
+| `instances.plugins` | [`POST /v1/instances/{id}/plugins`](#post-v1instancesidplugins): plugins for a server that runs already | yes | no | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
 | `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |

@@ -42,6 +42,7 @@
 
 mod checkpoint;
 mod durable;
+mod plugins;
 mod reconcile;
 mod remote;
 #[cfg(target_os = "macos")]
@@ -76,10 +77,10 @@ use propel_proto::api::{
     AssetsInfo, BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, ClockFrom, CoolResponse,
     CooledHot, CreateInstanceRequest, CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest,
     DeleteInstanceResponse, DeleteVolumeResponse, ExecKind, Health, HealthStatus, HibernatePhase,
-    HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LogEvent,
-    MemoryBackingInfo, MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest,
-    ReconcileReport, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse, SlotInfo, Snapshot, Volume,
-    WaitMode, WakePolicy, WakeRequest, features,
+    HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LoadPluginsRequest,
+    LoadPluginsResponse, LogEvent, MemoryBackingInfo, MetadataVersion, Network, PruneRequest, PruneResponse,
+    PullRequest, PushRequest, ReconcileReport, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse,
+    SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest, features,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -165,6 +166,8 @@ struct Live {
     /// A reset or checkpoint is replacing it: its metadata is what its successor gets, so a
     /// `PUT …/metadata` is refused (`in_use`) rather than lost. Set under `Inner::mds`.
     mds_frozen: bool,
+    /// Whether plugins or a checkpoint have its server.
+    server: plugins::ServerUse,
 }
 
 #[derive(Default)]
@@ -1594,6 +1597,7 @@ impl Inner {
                 durable: None,
                 ckpt: Some(ckpt),
                 mds_frozen: false,
+                server: plugins::ServerUse::default(),
             },
         );
         Ok((id, rx))
@@ -2763,6 +2767,10 @@ impl Backend for Supervisor {
         Ok(MetadataVersion { version })
     }
 
+    fn load_plugins(&self, arg: &str, req: LoadPluginsRequest) -> Result<LoadPluginsResponse> {
+        self.inner.load_plugins(arg, &req)
+    }
+
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value> {
         let l = self.inner.find_live(arg)?;
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
@@ -3090,6 +3098,7 @@ mod tests {
             durable: None,
             ckpt: None,
             mds_frozen: false,
+            server: plugins::ServerUse::default(),
         }
     }
 

@@ -458,6 +458,7 @@ impl Inner {
                 durable: Some(ctl),
                 ckpt: None,
                 mds_frozen: false,
+                server: super::plugins::ServerUse::default(),
             },
         );
         Ok(rx)

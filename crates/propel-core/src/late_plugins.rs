@@ -16,6 +16,7 @@ use crate::digest::Sha256Hex;
 use crate::error::duration_ms;
 use crate::vsock::{self, CONNECT_RETRY, Control};
 use crate::{PropelError, Result};
+use propel_proto::api::LoadPluginsRequest;
 use propel_proto::control::{ControlError, ControlErrorCode, Event, GuestFrame, Op, Reply};
 use propel_proto::plugins::{self, LoadPluginsResult};
 use propel_proto::vsock::CONTROL_PORT;
@@ -91,6 +92,36 @@ impl From<LoadError> for PropelError {
             LoadError::Other { error, .. } => error,
         }
     }
+}
+
+/// The refusal of a volume-backed instance: its server directory is on the volume, and what a failed
+/// load left there would be in every later server on it.
+pub fn volume_refused(instance: &str, volume: &str) -> PropelError {
+    PropelError::DurableIneligible {
+        id: instance.to_owned(),
+        reason: format!(
+            "it writes volume {volume}, which would keep plugins that fail; a volume gets its plugins \
+             from the snapshot it is made of"
+        ),
+    }
+}
+
+/// Where each file of `req` goes and what it holds, by the names a build gives them. What is wrong with
+/// the destinations, [`load`] says.
+pub fn requested(req: &LoadPluginsRequest) -> Result<Vec<(String, Sha256Hex)>> {
+    let sha = |s: &str| Sha256Hex::from_api(s).map_err(PropelError::InvalidArgument);
+    let jars = req.plugins.iter().map(|p| {
+        let dest = format!("{}{}", plugins::DIR, p.file_name);
+        if !plugins::is_jar(&dest) {
+            return Err(PropelError::InvalidArgument(format!(
+                "{:?} isn't a jar's plain file name",
+                p.file_name
+            )));
+        }
+        Ok((dest, sha(&p.sha256)?))
+    });
+    let files = req.files.iter().map(|f| Ok((f.dest.clone(), sha(&f.sha256)?)));
+    jars.chain(files).collect()
 }
 
 /// Loads `files` into the server of the running VM whose vsock socket is `uds`, and returns once they

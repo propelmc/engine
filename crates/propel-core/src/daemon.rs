@@ -27,9 +27,10 @@ use crate::digest::Sha256Hex;
 use propel_proto::api::{
     BlobCreated, BuildPhase, CheckpointRequest, CheckpointResponse, CoolResponse, CreateInstanceRequest,
     CreateNetworkRequest, CreateSnapshotRequest, CreateVolumeRequest, DeleteInstanceResponse,
-    DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LogEvent,
-    MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest, PushRequest, ResetRequest,
-    ResolvePluginsRequest, ResolvePluginsResponse, Snapshot, Volume, WakePolicy, WakeRequest,
+    DeleteVolumeResponse, ExecKind, Health, HibernatePhase, HibernateRequest, Instance, LoadPluginsRequest,
+    LoadPluginsResponse, LogEvent, MetadataVersion, Network, PruneRequest, PruneResponse, PullRequest,
+    PushRequest, ResetRequest, ResolvePluginsRequest, ResolvePluginsResponse, Snapshot, Volume, WakePolicy,
+    WakeRequest,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -137,6 +138,11 @@ pub trait Backend: Send + Sync + 'static {
     /// now on (pushed over vsock, its long polls woken); the new version. `in_use` for an
     /// instance without a running VM, `invalid_argument` over 64 KiB.
     fn set_metadata(&self, arg: &str, metadata: Value) -> Result<MetadataVersion>;
+
+    /// `POST /v1/instances/{id}/plugins`: plugins, their blobs uploaded before, loaded into a running
+    /// instance without a volume. `invalid_argument` leaves it as it was; after a `plugin_load_failed`
+    /// it takes no more plugins and no checkpoint.
+    fn load_plugins(&self, arg: &str, req: LoadPluginsRequest) -> Result<LoadPluginsResponse>;
 
     /// `POST /v1/instances/{id}/exec`: an `ExecResponse` or a `ShellExecResponse`.
     fn exec(&self, arg: &str, kind: ExecKind) -> Result<Value>;

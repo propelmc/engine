@@ -1250,6 +1250,85 @@ async fn wake_on_join_policies_are_set_at_spawn_and_by_put() {
 }
 
 #[tokio::test]
+async fn plugins_route_loads_uploaded_jars() {
+    let fake = FakeBackend::new();
+    let r = app(&fake);
+    let spawn = json!({"snapshot": "lp-demo", "name": "a"});
+    send(&r, "POST", "/v1/instances", Some(spawn), &[]).await;
+    let blob = |body: &[u8]| {
+        let sha = Sha256Hex::of(body);
+        fake.state().blobs.insert(sha, body.to_vec());
+        sha.to_string()
+    };
+    let (jar, conf) = (blob(b"jar"), blob(b"x: 1"));
+    let post = |id: &str, body: Value| {
+        let path = format!("/v1/instances/{id}/plugins");
+        let r = &r;
+        async move { send(r, "POST", &path, Some(body), &[]).await }
+    };
+    // Either form of a digest.
+    let g = post(
+        "a",
+        json!({"plugins": [{"sha256": format!("sha256:{jar}"), "file_name": "Foo.jar"}],
+            "files": [{"sha256": conf, "dest": "plugins/Foo/config.yml"}]}),
+    )
+    .await;
+    assert_eq!(g.status, StatusCode::OK);
+    let want = json!({"loaded": [{"name": "Foo", "version": "1"}], "duration_ms": 1});
+    assert_eq!(g.json(), want);
+
+    let foo = json!({"sha256": jar, "file_name": "Foo.jar"});
+    let file = |dest: &str| json!({"plugins": [foo], "files": [{"sha256": conf, "dest": dest}]});
+    let named = |name: &str| json!({"plugins": [{"sha256": jar, "file_name": name}]});
+    for (body, why) in [
+        (json!({"plugins": []}), "no plugin"),
+        (named("Foo.zip"), "plain file name"),
+        (named("../Foo.jar"), "plain file name"),
+        (named(""), "plain file name"),
+        (file("server.properties"), "isn't in plugins/"),
+        (
+            json!({"plugins": [{"sha256": "abc", "file_name": "Foo.jar"}]}),
+            "64 hex digits",
+        ),
+        (json!({"plugins": [foo], "unload": ["Bar"]}), "unload"),
+    ] {
+        let g = post("a", body).await;
+        assert_eq!(
+            (g.status, g.code()),
+            (StatusCode::BAD_REQUEST, "invalid_argument".into())
+        );
+        let m = g.json()["error"]["message"].as_str().unwrap().to_owned();
+        assert!(m.contains(why), "{m}");
+    }
+    // A jar nobody uploaded, and nobody's instance.
+    let gone = json!({"plugins": [{"sha256": "0".repeat(64), "file_name": "Foo.jar"}]});
+    let g = post("a", gone).await;
+    assert_eq!((g.status, g.code()), (StatusCode::NOT_FOUND, "not_found".into()));
+    assert_eq!(g.json()["error"]["details"]["kind"], "blob");
+    let g = post("nope", named("Foo.jar")).await;
+    assert_eq!(g.json()["error"]["details"]["kind"], "running instance");
+    // One on a volume.
+    let spawn = json!({"snapshot": "lp-demo", "name": "v", "volume": "world"});
+    send(&r, "POST", "/v1/instances", Some(spawn), &[]).await;
+    let g = post("v", named("Foo.jar")).await;
+    assert_eq!(
+        (g.status, g.code()),
+        (StatusCode::CONFLICT, "durable_ineligible".into())
+    );
+    let failed = PropelError::PluginLoadFailed {
+        message: "Foo didn't enable".into(),
+        log_tail: vec!["at Foo".into()],
+    };
+    fake.state().fail.insert("load_plugins", failed);
+    let g = post("a", named("Foo.jar")).await;
+    assert_eq!(
+        (g.status, g.code()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "plugin_load_failed".into())
+    );
+    assert_eq!(g.json()["error"]["details"]["log_tail"][0], "at Foo");
+}
+
+#[tokio::test]
 async fn checkpoint_route_snapshots_in_place_and_forks() {
     let fake = FakeBackend::new();
     let r = app(&fake);

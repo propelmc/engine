@@ -52,6 +52,11 @@
 # (HTTPS, the IT CA in the JVM's truststore): an encrypting client reaches Play on a spawn, after
 # a zero-kick reset, through the gateway and on a +24h restore.
 #
+# It ends with IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3 and 1.21.11
+# (`POST …/plugins`), four from Modrinth and those of tests/fixtures/late: their commands, Brigadier
+# ones too, completion, permission, aliases, help and events, a snapshot and a reset of such a
+# server, and what is refused, breaks or hangs.
+#
 # The `remote` job is IT-19a and IT-19b (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
 # netem` 4 Gbit / 1.5 ms each way: wake → Play of one volume from a local disk tier, lazily from
@@ -114,7 +119,7 @@ on:
       - "assets/**"
       - "guest/**"
       - "xtask/**"
-      - "tests/fixtures/probe/**"
+      - "tests/fixtures/**"
       - "tests/it/**"
       - "Cargo.*"
       - ".github/workflows/kvm-it.yml"
@@ -152,7 +157,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it21 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it21 it23 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -178,13 +183,13 @@ jobs:
           name: propel-kvm-it
           path: target/dist/${{ env.TARGET }}/propel-engine
       # The payload once, for every job: Paper, LuckPerms and PropelProbe.jar (compiled against
-      # Paper's patched libraries, with sqlite-jdbc from Maven Central). A dozen jobs fetching
+      # Paper's patched libraries, with sqlite-jdbc from Maven Central), and IT-23's plugins. A dozen jobs fetching
       # them at once got 429s from the CDNs.
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
-      - name: download the payload jars, build PropelProbe
+      - name: download the payload jars, build the test plugins
         run: |
           set -euo pipefail
           mkdir -p inputs work/patch
@@ -199,6 +204,7 @@ jobs:
           bash tests/fixtures/probe/build.sh work/patch inputs/PropelProbe.jar x86_64
           # The same classes with sqlite's arm64 native library, for the gvisor-arm64 job.
           bash tests/fixtures/probe/build.sh work/patch inputs/PropelProbe-aarch64.jar aarch64
+          bash tests/fixtures/late/build.sh work/patch inputs/late  # IT-23's plugins
       - uses: actions/upload-artifact@v7
         with:
           name: kvm-it-inputs
@@ -1170,7 +1176,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') || contains(format(' {0} ', inputs.only), ' it23 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1230,6 +1236,10 @@ jobs:
       - name: IT-18 online mode end to end (spawn, zero-kick reset, wake on join, +24h)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it18 ') }}
         run: tests/it/run.sh it18
+
+      - name: IT-23 plugins loaded into running servers (Paper 26.3 and 1.21.11)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it23 ') }}
+        run: tests/it/run.sh it23 inputs/late
 
       - name: nothing left
         run: tests/it/run.sh leftovers

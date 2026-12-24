@@ -1,0 +1,104 @@
+package dev.propel.late;
+
+import com.mojang.brigadier.arguments.StringArgumentType;
+import io.papermc.paper.command.brigadier.Commands;
+import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
+import java.util.List;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.server.ServerLoadEvent;
+import org.bukkit.event.world.WorldInitEvent;
+import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.plugin.java.JavaPlugin;
+
+/** The plugins of this fixture. Each logs what happens to it, for tests/it/late.py to find. */
+public abstract class Late extends JavaPlugin implements Listener {
+    void say(String what) {
+        getLogger().info(what);
+    }
+
+    /** With {@code load: STARTUP}, and a command that only Paper's lifecycle event registers. */
+    public static final class First extends Late {
+        @Override
+        public void onEnable() {
+            getServer().getPluginManager().registerEvents(this, this);
+            getServer().getScheduler().runTask(this, () -> say("a tick later"));
+            getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, e -> e.registrar().register(
+                Commands.literal("brig")
+                    .then(Commands.argument("what", StringArgumentType.word())
+                        .suggests((c, b) -> b.suggest("red").suggest("blue").buildFuture())
+                        .executes(c -> {
+                            say("brig " + StringArgumentType.getString(c, "what"));
+                            return 1;
+                        }))
+                    .build(),
+                "a Brigadier command", List.of("br")));
+        }
+
+        @EventHandler
+        public void on(WorldInitEvent e) {
+            say("init of " + e.getWorld().getName());
+        }
+
+        @EventHandler
+        public void on(WorldLoadEvent e) {
+            say("load of " + e.getWorld().getName());
+        }
+
+        @EventHandler
+        public void on(ServerLoadEvent e) {
+            say("server load " + e.getType());
+        }
+    }
+
+    /** Needs First. Its commands are in its {@code plugin.yml}, one of them the server's own {@code /help}. */
+    public static final class Second extends Late {
+        @Override
+        public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+            if (!String.join(" ", args).equals("check")) {
+                say(label + " " + String.join(" ", args));
+                return true;
+            }
+            var map = getServer().getCommandMap();
+            var plugins = getServer().getPluginManager();
+            say("tab " + map.tabComplete(sender, "second "));
+            say("tab of brig " + map.tabComplete(sender, "brig "));
+            say("permission " + plugins.getPermission("second.use").getDefault());
+            say("topics " + (getServer().getHelpMap().getHelpTopic("/second") != null)
+                + " " + (getServer().getHelpMap().getHelpTopic("Second") != null));
+            say("after First " + plugins.isPluginEnabled("First"));
+            return true;
+        }
+
+        @Override
+        public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
+            return List.of("one", "two");
+        }
+    }
+
+    /** Enables, and fails as Paper asks it for its commands. */
+    public static final class Breaks extends Late {
+        @Override
+        public void onEnable() {
+            getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, e -> {
+                throw new IllegalStateException("no commands today");
+            });
+        }
+    }
+
+    /** Never done. */
+    public static final class Hangs extends Late {
+        @Override
+        public void onEnable() {
+            while (true) {
+                try {
+                    Thread.sleep(60_000);
+                } catch (InterruptedException e) {
+                    say("not now");
+                }
+            }
+        }
+    }
+}

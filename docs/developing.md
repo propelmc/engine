@@ -44,6 +44,7 @@ cargo xtask dist --target aarch64-apple-darwin   # macOS client with the linux-a
 cargo xtask lima-dev                             # build the daemon and install it into propel-vm
 cargo xtask it --lima -- build tests/it          # run the KVM integration suite inside propel-vm
 python3 tests/it/mac.py target/dist/aarch64-apple-darwin/propel-engine   # Propel's own VMs, on this Mac
+                                                #   (--late-plugins DIR: with the plugins of tests/fixtures/late)
 ```
 
 `dist` signs the binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` or `cargo test` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). `mac.py` keeps its own home in `/tmp/propel-it-mac` (one test copies it to a small disk image, to fill that); its last line is what it measured. Run it, and `vm_host.rs`, before a change to `propel-vmhost`, `vmm/mac.rs` or `native.rs` goes in: hosted CI Macs can't run VMs.

@@ -34,9 +34,14 @@
 //!   much longer, those the guest waits for too, and it would end a server that is served well one chunk at a
 //!   time. So for each [`HALVED_AFTER`] that it stalls while other chunks are being loaded too, whoever for,
 //!   only half as many go on, down to one fault at a time and nothing ahead.
-//! - **A degraded store**, which is all other stalls. They are taken from the instance's stall budget
-//!   (`stall_budget`, 10 s in all). A healthy store's loads never spend any, near or far, however many a wake
-//!   needs.
+//! - **A degraded store**, which is all other stalls, and those for a chunk that is late by itself: a request
+//!   that hangs, while the others come as they should. The link isn't too slow then: a load that began later
+//!   was there in time, and no other is late. (Both, as on a full link a small chunk is in time, too.) They
+//!   are taken from the instance's stall budget (`stall_budget`, 10 s in all). A healthy store's loads spend
+//!   none of it, near or far, however many a wake needs, if the link carries them. On a full one it may look
+//!   as if a single one hung: that took a wake 0.1 to 0.8 s of it in a simulation, 1.7 s at most. Below about
+//!   50 Mbit/s it is more, as a chunk that has the link to itself takes longer than a near store's distance
+//!   explains.
 //!
 //! So a guest stalls for 10 s in all through its store, and for up to 2.5 s more, and the end of the requests
 //! under way, until it has the link to itself.
@@ -133,8 +138,10 @@ struct Paced {
     begun: u64,
     /// The least time any answer took to begin, so far: it only ever falls.
     quickest: Option<Duration>,
-    /// The stalls beside other loads, which is what the helpers are halved by, and all others,
-    /// which are what the budget is for.
+    /// Of all loads that took no longer than distance explains, the one that began last.
+    in_time: Option<u64>,
+    /// The stalls that are put down to too much at once, which is what the helpers are halved by, and all
+    /// others, which are what the budget is for.
     crowded: Duration,
     spent: Duration,
     /// Both are counted up to here.
@@ -146,6 +153,7 @@ struct UnderWay {
     /// Which it is, of all that have begun.
     id: u64,
     chunk: u64,
+    began: Instant,
     /// Since when the guest waits for it, if it does.
     awaited: Option<Instant>,
 }
@@ -170,8 +178,14 @@ impl Pace {
         let mut p = self.counted();
         let id = p.begun;
         p.begun += 1;
-        let awaited = p.until.filter(|_| !ahead);
-        p.under_way.push(UnderWay { id, chunk, awaited });
+        let began = Instant::now();
+        let awaited = (!ahead).then_some(began);
+        p.under_way.push(UnderWay {
+            id,
+            chunk,
+            began,
+            awaited,
+        });
         Load { pace: self, id }
     }
 
@@ -206,22 +220,45 @@ impl Paced {
         HELPERS >> halvings.min(31)
     }
 
+    /// How long distance explains.
+    fn limit(&self) -> Duration {
+        self.quickest
+            .map_or(STALL, |q| q.saturating_mul(FAR).clamp(STALL, FAR_MAX))
+    }
+
+    /// Whether `l` has taken for longer than that.
+    fn late(&self, l: &UnderWay) -> bool {
+        self.until
+            .is_some_and(|now| now.saturating_duration_since(l.began) > self.limit())
+    }
+
     /// Counts the stalls up to `now`. As whatever changes them counts first, it was all the same since
     /// `until`, and of all the loads the guest waits for the one it has waited for the longest is what counts.
     fn count(&mut self, now: Instant) {
         let until = self.until.replace(now);
-        let Some(since) = self.under_way.iter().filter_map(|l| l.awaited).min() else {
+        let awaited = |l: &UnderWay| Some((l.awaited?, l.id));
+        let Some((since, id)) = self.under_way.iter().filter_map(awaited).min() else {
             return;
         };
-        let limit = self
-            .quickest
-            .map_or(STALL, |q| q.saturating_mul(FAR).clamp(STALL, FAR_MAX));
+        let limit = self.limit();
         let from = until.map_or(since + limit, |u| u.max(since + limit));
         let stalled = now.saturating_duration_since(from);
+        let alone = self.in_time > Some(id) && !self.under_way.iter().any(|l| l.id != id && self.late(l));
         // Without helpers there is one at a time, but for those still under way. A store that never answered
         // isn't known to be crowded.
-        let crowd = self.quickest.is_some() && self.under_way.len() > 1 && self.helpers() > 0;
+        let crowd = self.quickest.is_some() && self.under_way.len() > 1 && self.helpers() > 0 && !alone;
         *(if crowd { &mut self.crowded } else { &mut self.spent }) += stalled;
+    }
+}
+
+impl Load<'_> {
+    /// Its chunk is there.
+    fn came(self) {
+        let mut p = self.pace.counted();
+        let it = p.under_way.iter().find(|l| l.id == self.id);
+        if it.is_some_and(|l| !p.late(l)) {
+            p.in_time = p.in_time.max(Some(self.id));
+        }
     }
 }
 
@@ -344,7 +381,7 @@ impl RemoteChunks {
     fn fetch(&self, e: &ChunkEntry, ahead: bool, wanted: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>> {
         let (p, tm) = (&self.policy, &self.telemetry);
         let began = Instant::now();
-        let _load = self.pace.begin(e.idx, ahead);
+        let load = self.pace.begin(e.idx, ahead);
         let mut attempts = 0;
         let mut corrupt = 0;
         let result = loop {
@@ -369,6 +406,7 @@ impl RemoteChunks {
             let why = match got {
                 Ok((b, _)) if b.len() as u64 == e.len && Sha256Hex::of(&b) == e.sha256 => {
                     tm.read(e.len);
+                    load.came();
                     break Ok(Some(b));
                 }
                 Ok((b, _)) => {

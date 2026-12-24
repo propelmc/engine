@@ -1242,7 +1242,9 @@ waits for at once, only the time counts, and what is loaded ahead and nobody wai
 Too many loads at once make each of them slow, too, on a slow or shared link. So stalls while more than
 one chunk is loaded aren't taken from those 10 s. Instead half of the 16 threads stop for each 0.5 s of
 them, and fewer of the server's own requests are sent at once, until after 2.5 s it is one after the
-other. A store that is only far away keeps all 16. What a failure does:
+other. A store that is only far away keeps all 16, and so does one of whose requests a single one hangs:
+if chunks asked for later came in time and no other is late, it isn't the link, and the stall is taken from
+the 10 s. What a failure does:
 
 | failure | result |
 |---|---|

@@ -199,16 +199,18 @@ fn loads_under_the_stall_threshold_never_spend_the_budget() {
 
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
-/// Loads under way, each with since when the guest waits for it, if it does.
+/// Loads under way, each with since when the guest waits for it, if it does. They begin one after the
+/// other, those it waits for just then.
 fn paced(quickest: Option<Duration>, loads: &[Option<Instant>]) -> Paced {
-    let load = |&awaited| UnderWay {
-        id: 0,
+    let load = |(id, &awaited): (usize, &Option<Instant>)| UnderWay {
+        id: id as u64,
         chunk: 0,
+        began: awaited.unwrap_or_else(Instant::now),
         awaited,
     };
     Paced {
         quickest,
-        under_way: loads.iter().map(load).collect(),
+        under_way: loads.iter().enumerate().map(load).collect(),
         ..Paced::default()
     }
 }
@@ -261,6 +263,68 @@ fn a_stall_is_the_links_beside_other_loads_and_the_stores_otherwise() {
     // Loads that nobody waits for.
     let mut p = paced(Some(MS(5)), &[None, None]);
     assert_eq!(after(&mut p, 60_000), (MS(0), MS(0)));
+}
+
+#[test]
+fn a_stall_is_the_stores_if_only_one_load_is_late_and_later_ones_came_in_time() {
+    let t = Instant::now();
+    // The guest waits for the second of three loads, 300 ms in all. The first began `first` ms after it
+    // began to wait, the third 250 ms after, and number `in_time` came in time.
+    let after = |first, in_time| {
+        let mut p = paced(Some(MS(5)), &[None, Some(t), None]);
+        p.under_way[0].began = t + MS(first);
+        p.under_way[2].began = t + MS(250);
+        p.in_time = in_time;
+        p.count(t + MS(300));
+        (p.crowded, p.spent)
+    };
+    let (link, store) = ((MS(200), MS(0)), (MS(0), MS(200)));
+    assert_eq!(after(200, Some(7)), store);
+    assert_eq!(after(200, None), link, "none came yet");
+    assert_eq!(after(200, Some(0)), link, "that one began before it");
+    assert_eq!(
+        after(199, Some(7)),
+        link,
+        "a small chunk came, but another load is late as well"
+    );
+}
+
+#[test]
+fn a_load_that_was_late_didnt_come_in_time() {
+    let pace = Pace::default();
+    let [first, second, third] = [0, 1, 2].map(|chunk| pace.begin(chunk, true));
+    let in_time = |l: Load<'_>| {
+        l.came();
+        pace.counted().in_time
+    };
+    pace.counted().under_way[2].began -= Duration::from_secs(1);
+    assert_eq!(in_time(third), None);
+    assert_eq!(in_time(second), Some(1));
+    assert_eq!(in_time(first), Some(1), "it began before the second");
+    assert!(pace.counted().under_way.is_empty());
+}
+
+#[test]
+fn a_request_that_hangs_costs_no_helpers() {
+    let (m, src, _) = pages(400);
+    let read = |p| src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+    m.set_delay(MS(5));
+    read(0);
+    m.clear_log();
+    m.set_delay(MS(1100));
+    std::thread::scope(|s| {
+        let hung = s.spawn(|| read(1));
+        while gets(&m) == 0 {
+            std::thread::yield_now();
+        }
+        m.set_delay(MS(5));
+        let mut page = vec![0; PAGE as usize];
+        for p in (2..400).take_while(|_| !hung.is_finished()) {
+            src.read_while(p * PAGE, &mut page, true, &|| true).unwrap();
+        }
+    });
+    assert_eq!(src.helpers(), HELPERS);
+    assert!(src.pace.spent() >= MS(500), "{:?}", src.pace);
 }
 
 #[test]

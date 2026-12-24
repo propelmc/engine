@@ -3,13 +3,14 @@
 A Java agent that loads plugins into a Paper or Purpur server that runs already.
 
 Starting a server takes most of a build, and only the plugins change between one build and the next.
-With this agent a build can restore the same server without plugins and load them into it, and
+With this agent a build can restore the same server without those and load them into it, and
 `POST /v1/instances/{id}/plugins` can add some to a server that is in use.
 
 It ships on the runtime rootfs as `/opt/propel/propel-load-agent.jar`, and Paper and Purpur start with
 it (`-javaagent:…=/run/propel-load.sock`). The host sends the files to guest init (control
 `load_plugins`), which puts them into `.propel/late-plugins` in the server's directory and hands the
-agent that path. The agent answers a line per plugin and `ok`, or why not (`Answer`). The word it says
+agent that path. The agent answers a line per plugin and `ok`, or why not (`Answer`), and about which
+plugin if it knows. The word it says
 that with tells two things: whether the server is still what it was, and whether it is the plugins'
 doing. Only both, a refusal, is for good. Plugins fail for passing causes too: an outage while they
 download, or somebody's `/stop`.
@@ -18,7 +19,8 @@ download, or somebody's `/stop`.
 
 1. **Checks**, on its own thread, with the server as it was: each jar has a `plugin.yml`, none is loaded
    or there already, whom they `depend` on is there, no permission of theirs is the server's, no world is
-   to come from them, no file is to take the place of a directory, and this server has every internal that is needed (`Internals`).
+   to come from them, no file is to take the place of a directory, and this server has every internal
+   that is needed (`Internals`).
 2. **Moves** the plugins' files into `plugins/`, then the jars.
 3. **Starts them** on the server's thread, by what Paper does at a start and in its order (`LateStart`):
    all constructed, then `onLoad`; those with `load: STARTUP` enabled; the worlds announced to these; the
@@ -33,9 +35,21 @@ Every requested plugin runs then, or the request has failed. Paper logs why a pl
 goes on; the agent reads that off the log while it works, and answers with it. After a failure the
 server has a part of the plugins, and is no use.
 
+A request without any plugin loads nothing and is a question: the answer has a line per plugin that is
+enabled. A build asks before it keeps a server for others to load into, as a plugin that is off there may
+need one of theirs.
+
 Plugins may run and yet have problems. An error that one logged as it loaded is no failure, as many
 plugins log one at every start, but it is in the answer. So is an order that came too late: a plugin
-that wants to load before one that runs already, or that such a one would have waited for.
+that wants to load before one that runs already, or that such a one would have waited for. Some of them
+make it another server than a start would have (`unlike`), and a build then starts one instead:
+
+- A plugin takes part in generating land: it adds a `BlockPopulator` to a world, or handles
+  `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`. The land around the
+  spawn is there already.
+- A plugin registers a service by a class that isn't from one of the late plugins, Vault's `Economy` for
+  one, while plugins run that may have looked for it.
+- A plugin from before is off. It may have disabled itself for want of one of the late ones.
 
 ## What it doesn't load
 
@@ -65,11 +79,13 @@ completion, permissions, help, listeners, services and pending tasks are the sam
   exist. Events of a start other than the above are missed.
 - A permission of the server's that a plugin adds by its code (`addPermission`) is there already, which
   throws.
+- Chunks loaded and mobs spawned around the spawn before the plugins were there. The answer names a plugin
+  that handles the events of either.
 - Plugins from before don't wait for a late one, whatever its `loadbefore` or their `softdepend` says.
   The answer names such pairs.
 - One that is also a Paper plugin is Bukkit's here: other plugins see its classes.
-- Between plugins that don't depend on each other the order is that of their file names. At a start it
-  is that of the directory, which is no particular one.
+- Between plugins that don't depend on each other the order only depends on their file names. At a start it
+  depends on that of the directory, which is no particular one.
 - `permissions.yml` was read before these plugins. So it is at a start, unless `config/paper-global.yml`
   sets `load-permissions-yml-before-plugins` to false.
 - Aliases in `commands.yml` for a late plugin's command work, but the start before has logged that it

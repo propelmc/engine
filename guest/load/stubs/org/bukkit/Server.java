@@ -10,6 +10,8 @@ public interface Server {
 
     org.bukkit.help.HelpMap getHelpMap();
 
+    org.bukkit.plugin.ServicesManager getServicesManager();
+
     java.util.List<World> getWorlds();
 
     java.util.logging.Logger getLogger();

@@ -10,8 +10,11 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.server.ServerLoadEvent;
+import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.WorldInitEvent;
 import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.generator.BlockPopulator;
+import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /** The plugins of this fixture. Each logs what happens to it, for late.py and layers.py in tests/it to find. */
@@ -116,6 +119,44 @@ public abstract class Late extends JavaPlugin implements Listener {
                 throw new IllegalStateException("too late");
             }
             say("in time");
+        }
+    }
+
+    /** Turns itself off if Mine isn't there, which its {@code plugin.yml} doesn't say. */
+    public static final class Leans extends Late {
+        @Override
+        public void onEnable() {
+            if (getServer().getPluginManager().getPlugin("Mine") == null) {
+                getLogger().warning("off without Mine");
+                getServer().getPluginManager().disablePlugin(this);
+            }
+        }
+
+        @Override
+        public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+            say("leans on Mine");
+            return true;
+        }
+    }
+
+    /** Adds something to new land, and wants to know of it. */
+    public static final class Plants extends Late {
+        @Override
+        public void onEnable() {
+            getServer().getWorlds().getFirst().getPopulators().add(new BlockPopulator() {});
+            getServer().getPluginManager().registerEvents(this, this);
+        }
+
+        @EventHandler
+        public void on(ChunkLoadEvent e) {
+        }
+    }
+
+    /** Offers a service whose class isn't its own, as an economy plugin does for Vault. */
+    public static final class Offers extends Late {
+        @Override
+        public void onEnable() {
+            getServer().getServicesManager().register(Runnable.class, () -> { }, this, ServicePriority.Normal);
         }
     }
 

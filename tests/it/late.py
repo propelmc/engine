@@ -75,7 +75,7 @@ def loaded(e, name, jars, files=(), problems=()):
     """The names of what was loaded and the time it took. `problems` are all that the answer lists."""
     status, got = load(e, name, jars, files)
     ok(status == 200, f"load into {name}", got)
-    ok(got["problems"] == list(problems), f"problems of {name}", got["problems"])
+    ok(sorted(got["problems"]) == sorted(problems), f"problems of {name}", got["problems"])
     return [p["name"] for p in got["loaded"]], got["duration_ms"]
 
 
@@ -125,9 +125,9 @@ def fails(e, name, jars, why, log, timeout_ms=60000):
 
 def own(e, server, base, plugins):
     """The fixture's plugins find in a running server what a start gives them."""
-    first, second, breaks, halts, hangs = (
+    first, second, plants, offers, breaks, halts, hangs = (
         {"sha256": upload(e, open(os.path.join(plugins, f"{name}.jar"), "rb").read()), "file_name": f"{name}.jar"}
-        for name in ("First", "Second", "Breaks", "Halts", "Hangs")
+        for name in ("First", "Second", "Plants", "Offers", "Breaks", "Halts", "Hangs")
     )
     e.spawn(base, "own")
     names, ms = loaded(e, "own", [second, first], problems=["[Second] no database, going on without"])
@@ -147,6 +147,12 @@ def own(e, server, base, plugins):
     aliases = "aliases FormattedCommandAlias FormattedCommandAlias"
     for line in ("tab [one, two]", "tab of brig [blue, red]", "permission op", "topics true true", aliases):
         ok(line in got, line, got)
+    # They run, and came too late for what they do.
+    loaded(e, "own", [plants, offers], problems=[
+        "Offers offers Runnable to plugins that have looked for it already",
+        "Plants adds something to new land in world, and the land around the spawn is there already",
+        "Plants didn't hear of the land around the spawn, nor of the mobs there",
+    ])
     e.run("reset", "own")
     fails(e, "own", [breaks], "no commands today", "no commands today")
     fails(e, "own", [first, hangs], "after 1.5s", "Enabling Hangs", timeout_ms=1500)

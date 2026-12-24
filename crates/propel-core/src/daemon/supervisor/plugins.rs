@@ -212,7 +212,7 @@ mod tests {
     use super::*;
     use propel_guest_init::testkit::load_agent;
     use propel_proto::ErrorCode;
-    use propel_proto::plugins::LoadedPlugin;
+    use propel_proto::plugins::{LoadedPlugin, Unlike};
     use std::path::Path;
 
     fn table(dir: &Path) -> (Table, Listed) {
@@ -270,6 +270,7 @@ mod tests {
             },
             changed: true,
             theirs: true,
+            plugin: Some("A".into()),
         };
         let (after, answer) = outcome("ins_a", Err(failed), false);
         let o = answer.unwrap_err().to_object();
@@ -360,14 +361,19 @@ mod tests {
                 name: "A".into(),
                 version: "1".into(),
             }],
-            problems: vec!["[A] no database".into()],
+            problems: vec!["[A] no database".into(), "A makes land".into()],
+            unlike: vec![Unlike {
+                plugin: Some("A".into()),
+                what: "A makes land".into(),
+            }],
             load_ms: 7,
             log_offset: 0,
         };
         let (after, answer) = outcome("ins_a", Ok(loaded), false);
         let a = answer.unwrap();
         assert_eq!((after, a.duration_ms, a.loaded.len()), (ServerUse::Free, 7, 1));
-        assert_eq!(a.problems, ["[A] no database"]);
+        // A server of somebody's isn't refused for it, as a build is.
+        assert_eq!(a.problems, ["[A] no database", "A makes land"]);
 
         // Of use as long as nothing was changed, whoever is to blame.
         let code = |r: Result<LoadPluginsResponse>| r.unwrap_err().code();
@@ -377,6 +383,7 @@ mod tests {
                 error,
                 changed,
                 theirs,
+                plugin: None,
             })
         };
         let refused = PropelError::InvalidArgument("no".into());

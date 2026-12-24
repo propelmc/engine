@@ -966,10 +966,12 @@ mod tests {
                 version: "5.5.71".into(),
             }],
             problems: vec!["[LuckPerms] no database".into()],
+            unlike: vec![],
             load_ms: 840,
         }));
         rt(LoadPluginsResult::NotLoaded(NotLoaded {
             why: "A needs B, which isn't there".into(),
+            plugin: Some("A".into()),
             changed: false,
             theirs: true,
         }));

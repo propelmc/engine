@@ -14,6 +14,12 @@
 //! than whom to look at first; an outage may be behind it, or a guest short of memory. An error reply, at
 //! whatever step, means that nothing was changed and that it isn't the plugins: no agent, no room, a
 //! damaged file.
+//!
+//! A server that runs them isn't always the one that a start with them would have given. What the agent
+//! sees of that are [`Loaded::problems`]; for some a caller may rather start the server anew
+//! ([`Loaded::unlike`]).
+//!
+//! An empty list of files loads nothing. It asks which plugins run: they are the [`Loaded::plugins`].
 
 use serde::{Deserialize, Serialize};
 
@@ -62,15 +68,30 @@ pub struct Loaded {
     /// In the order they were enabled in.
     pub plugins: Vec<LoadedPlugin>,
     /// What may be otherwise than after a start with them, a line each: the errors they logged as they
-    /// loaded, and orders between plugins that came too late.
+    /// loaded, orders between plugins that came too late, and what they do that comes too late now.
     pub problems: Vec<String>,
+    /// Those of the problems that make it another server than the one of a start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlike: Vec<Unlike>,
     /// From the last byte received to the tick after the plugins were enabled.
     pub load_ms: u64,
+}
+
+/// Why a server isn't the one that a start with the plugins gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unlike {
+    /// Whose doing it is, by name. `None`: not the new plugins', the server was so before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    pub what: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotLoaded {
     pub why: String,
+    /// The plugin that it is about, by name, if it is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     /// The server may have a part of them, and is no use any more. Else it is as it was.
     pub changed: bool,
     /// The plugins' doing, as far as that can be told: never when it only took too long. Such a server
@@ -92,6 +113,12 @@ fn ends_with_jar(name: &str) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case(".jar"))
 }
 
+/// Whether `dest` is in the folder whose files a starting server moves into `plugins/`.
+pub fn is_update(dest: &str) -> bool {
+    let first = dest.strip_prefix(DIR).and_then(|name| name.split('/').next());
+    first.is_some_and(|d| d.eq_ignore_ascii_case("update"))
+}
+
 /// Why a running server can't be given a file at `dest`, if so.
 pub fn dest_problem(dest: &str) -> Option<String> {
     let problem = |why: &str| Some(format!("{dest:?} {why}"));
@@ -104,11 +131,7 @@ pub fn dest_problem(dest: &str) -> Option<String> {
     if !plain || dest.len() > MAX_DEST {
         return problem("isn't a plain path");
     }
-    if rest
-        .split('/')
-        .next()
-        .is_some_and(|d| d.eq_ignore_ascii_case("update"))
-    {
+    if is_update(dest) {
         return problem("is something only a starting server takes");
     }
     // Paper takes `.jar` as it stands there and no other spelling.

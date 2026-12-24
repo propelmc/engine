@@ -2,8 +2,8 @@ package dev.propel.load;
 
 /**
  * What the agent answers, which guest init reads ({@code load::parse}). When the plugins run, lines of
- * {@link #loaded} and {@link #problem}, and then {@link #OK}. Else one {@link #line} with one of four
- * words, by whether the server is still what it was and whether it is the plugins' doing:
+ * {@link #loaded}, {@link #problem} and {@link #unlike}, and then {@link #OK}. Else one {@link #line} with
+ * one of four words, by whether the server is still what it was and whether it is the plugins' doing:
  *
  * <table>
  * <caption>Words</caption>
@@ -37,8 +37,19 @@ public final class Answer {
         return line("problem", what, MAX_PROBLEM);
     }
 
+    /** A problem that makes it another server than a start's. {@code plugin}: whose it is, null if no late one's. */
+    public static String unlike(String plugin, String what) {
+        return line("unlike\t" + (plugin == null ? "" : clean(plugin)), what, MAX_PROBLEM);
+    }
+
     public static String line(String word, String why) {
         return line(word, why, MAX_REASON);
+    }
+
+    /** As above, about that {@code plugin}, which may be null. */
+    public static String line(String word, String why, String plugin) {
+        String line = line(word, why);
+        return plugin == null ? line : line.substring(0, line.length() - 1) + '\t' + clean(plugin) + '\n';
     }
 
     private static String line(String word, String text, int most) {

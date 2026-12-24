@@ -1,5 +1,5 @@
 //! Plugins for a server that runs already: [`load`] is the one way to them, for a build that starts
-//! from a server without plugins and for `POST /v1/instances/{id}/plugins`.
+//! from a server without these ([`crate::layers`]) and for `POST /v1/instances/{id}/plugins`.
 //!
 //! The files go to the guest over a control connection of their own
 //! ([`propel_proto::plugins`] has the exchange), into the server directory's overlay, as a restored VM
@@ -14,6 +14,10 @@
 //! still what it was, and whether it is the plugins' doing. The rest follows from these: what the API
 //! answers, whether the server is of any use, and what a build may remember. That is a refusal, which is
 //! for good ([`LoadError::is_refusal`]). A failure isn't: plugins that found no network fail too.
+//!
+//! Of one that succeeds the agent says what isn't as after a start ([`Loaded`]). Who asked for a running
+//! server is told and has it; a build, whose result has to be a start's, does without it. [`running`] asks
+//! which plugins a server runs, before others are loaded into copies of it.
 
 use crate::console::strip_ansi;
 use crate::digest::Sha256Hex;
@@ -22,7 +26,7 @@ use crate::vsock::{self, CONNECT_RETRY, Control};
 use crate::{PropelError, Result};
 use propel_proto::api::{LoadPluginsRequest, MAX_LOAD_PLUGINS_TIMEOUT_MS};
 use propel_proto::control::{ControlError, ControlErrorCode, Event, GuestFrame, Op, Reply};
-use propel_proto::plugins::{self, LOG_BYTES, LOG_LINES, LoadPluginsResult, NotLoaded};
+use propel_proto::plugins::{self, LOG_BYTES, LOG_LINES, LoadPluginsResult, NotLoaded, Unlike};
 use propel_proto::vsock::CONTROL_PORT;
 use std::fs::File;
 use std::io::Read;
@@ -33,6 +37,8 @@ pub use propel_proto::plugins::{LoadedPlugin, MAX_BYTES};
 
 /// How long a guest may take to get the files. It has them in a moment, or never.
 const TAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// How long the server may take to say what runs.
+const ASK_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How long the reply may take past the guest's own deadline.
 const REPLY_MARGIN: Duration = Duration::from_secs(10);
 const CHUNK: usize = 256 << 10;
@@ -59,6 +65,8 @@ pub struct Loaded {
     pub plugins: Vec<LoadedPlugin>,
     /// What may be otherwise than after a start with them ([`plugins::Loaded::problems`]).
     pub problems: Vec<String>,
+    /// Those of them that make it another server than a start's.
+    pub unlike: Vec<Unlike>,
     /// How long the server took, without the files' way into the guest.
     pub load_ms: u64,
     /// Where the server's log stood before: what the plugins said follows.
@@ -77,6 +85,8 @@ pub struct LoadError {
     /// Whether it is the plugins' doing, as far as that can be told. Never so for one that took too
     /// long, or was heard of no more.
     pub theirs: bool,
+    /// The plugin that it is about, if it is about one.
+    pub plugin: Option<String>,
 }
 
 impl LoadError {
@@ -91,22 +101,25 @@ impl LoadError {
             error,
             changed: false,
             theirs: false,
+            plugin: None,
         }
     }
 
-    fn refused(why: String) -> LoadError {
+    fn refused(why: String, plugin: Option<String>) -> LoadError {
         LoadError {
             error: PropelError::InvalidArgument(why),
             changed: false,
             theirs: true,
+            plugin,
         }
     }
 
-    fn failed(message: String, log_tail: Vec<String>, theirs: bool) -> LoadError {
+    fn failed(message: String, log_tail: Vec<String>) -> LoadError {
         LoadError {
             error: PropelError::PluginLoadFailed { message, log_tail },
             changed: true,
-            theirs,
+            theirs: false,
+            plugin: None,
         }
     }
 }
@@ -164,19 +177,33 @@ pub fn load(
     timeout: Duration,
     abort: impl Fn() -> Result<()>,
 ) -> std::result::Result<Loaded, LoadError> {
-    let abort: &dyn Fn() -> Result<()> = &abort;
     let list = list(files)?;
+    ask(uds, files, list, timeout, &abort)
+}
+
+/// The plugins that the server of the VM whose vsock socket is `uds` runs. `abort` as for [`load`].
+pub fn running(uds: &Path, abort: impl Fn() -> Result<()>) -> Result<Vec<LoadedPlugin>> {
+    let answer = ask(uds, &[], Vec::new(), ASK_TIMEOUT, &abort);
+    answer.map(|l| l.plugins).map_err(|e| e.error)
+}
+
+fn ask(
+    uds: &Path,
+    files: &[PluginFile],
+    list: Vec<plugins::PluginFile>,
+    timeout: Duration,
+    abort: &dyn Fn() -> Result<()>,
+) -> std::result::Result<Loaded, LoadError> {
     let (mut ctl, id, log_offset) = hand_over(uds, files, list, timeout, abort).map_err(LoadError::before)?;
 
     // The server may have a part of them from here on, unless the guest says that it doesn't.
     let deadline = Instant::now() + timeout + REPLY_MARGIN;
     let (mut log, mut log_bytes) = (Vec::new(), 0);
-    let lost = |why: String, log| LoadError::failed(why, log, false);
     loop {
         let frame = match ctl.next_for(id, deadline, abort) {
             Ok(Some(f)) => f,
             Ok(None) => {
-                return Err(lost(
+                return Err(LoadError::failed(
                     format!("the server wasn't done with them after {timeout:?}"),
                     log,
                 ));
@@ -185,10 +212,9 @@ pub fn load(
                 return Err(match abort() {
                     Err(error) => LoadError {
                         error,
-                        changed: true,
-                        theirs: false,
+                        ..LoadError::failed(String::new(), Vec::new())
                     },
-                    Ok(()) => lost(format!("the server was heard of no more: {e}"), log),
+                    Ok(()) => LoadError::failed(format!("the server was heard of no more: {e}"), log),
                 });
             }
         };
@@ -199,7 +225,7 @@ pub fn load(
             } => {
                 log_bytes += text.len();
                 if log.len() == LOG_LINES || log_bytes > MAX_LOG {
-                    return Err(lost("the guest's log had no end".into(), log));
+                    return Err(LoadError::failed("the guest's log had no end".into(), log));
                 }
                 log.push(strip_ansi(&text));
                 continue;
@@ -207,17 +233,18 @@ pub fn load(
             // Its word that nothing was changed.
             GuestFrame::Reply(Reply::Err { error, .. }) => return Err(LoadError::before(guest_error(error))),
             GuestFrame::Reply(r) => r.into_result(),
-            f => return Err(lost(unexpected(&f), log)),
+            f => return Err(LoadError::failed(unexpected(&f), log)),
         };
         return match reply {
             Ok(LoadPluginsResult::Loaded(l)) => Ok(Loaded {
                 plugins: l.plugins,
                 problems: l.problems,
+                unlike: l.unlike,
                 load_ms: l.load_ms,
                 log_offset,
             }),
             Ok(LoadPluginsResult::NotLoaded(n)) => Err(not_loaded(n, log)),
-            Err(e) => Err(lost(e.message, log)),
+            Err(e) => Err(LoadError::failed(e.message, log)),
         };
     }
 }
@@ -290,8 +317,12 @@ fn guest_error(e: ControlError) -> PropelError {
 
 fn not_loaded(n: NotLoaded, log: Vec<String>) -> LoadError {
     match (n.changed, n.theirs) {
-        (true, theirs) => LoadError::failed(n.why, log, theirs),
-        (false, true) => LoadError::refused(n.why),
+        (true, theirs) => LoadError {
+            theirs,
+            plugin: n.plugin,
+            ..LoadError::failed(n.why, log)
+        },
+        (false, true) => LoadError::refused(n.why, n.plugin),
         (false, false) => LoadError::before(PropelError::Internal(n.why)),
     }
 }
@@ -307,7 +338,7 @@ fn list(files: &[PluginFile]) -> std::result::Result<Vec<plugins::PluginFile>, L
         })
         .collect();
     match plugins::request_problem(&list) {
-        Some(p) => Err(LoadError::refused(p)),
+        Some(p) => Err(LoadError::refused(p, None)),
         None => Ok(list),
     }
 }

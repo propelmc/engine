@@ -15,7 +15,7 @@ use propel_proto::vsock::{
     CONTROL_PORT, STEP_PORT, decode_connect, encode_connect_reply, read_handshake_line,
 };
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -158,6 +158,21 @@ pub struct FakeVm {
     /// The guest's metadata service state (the same as `guest.mds`): what the host pushed with
     /// `mds_set`, for host-side tests to assert on ([`Mds::snapshot`]).
     pub mds: Arc<Mds>,
+    /// The host's connections to it.
+    pub connections: Connections,
+}
+
+/// What a host has open to a [`FakeVm`].
+#[derive(Debug, Clone, Default)]
+pub struct Connections(Arc<Mutex<Vec<UnixStream>>>);
+
+impl Connections {
+    /// Breaks them off, as the VM's death does.
+    pub fn cut(&self) {
+        for s in self.0.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// The stand-in server: prints Paper's Done line, answers each console line with the real
@@ -195,7 +210,7 @@ impl std::fmt::Debug for FakeVm {
 }
 
 /// Spawns the fake VM. `refuse_first` connections are closed before `OK`, as Firecracker does
-/// while no guest listener exists.
+/// while no guest listener exists. Its `jcmd` is a file of that name in its directory, which isn't there.
 pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) -> FakeVm {
     let (d, logs, java) = fake_java();
     let uds = d.path().join(VSOCK_UDS);
@@ -208,7 +223,7 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
         .unwrap();
     // Like the real boot: console lines are sent once the server is up.
     wait_for_line(&logs, "Done (");
-    let guest = Arc::new(guest(d.path(), logs, java, debug_exec, "/nonexistent".into()));
+    let guest = Arc::new(guest(d.path(), logs, java, debug_exec, d.path().join("jcmd")));
     let clock = Arc::new(FakeClock {
         rt: AtomicI64::new(realtime_ns() - 3_600_000_000_000),
         lag_ns,
@@ -216,6 +231,8 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
     });
     let l = UnixListener::bind(&uds).unwrap();
     let (g, c) = (guest.clone(), clock.clone());
+    let connections = Connections::default();
+    let open = connections.clone();
     std::thread::spawn(move || {
         let mut refused = 0;
         for s in l.incoming() {
@@ -228,14 +245,20 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
             let port = decode_connect(&line).unwrap();
             s.write_all(encode_connect_reply(1 << 30).as_bytes()).unwrap();
             let (g, c) = (g.clone(), c.clone());
-            std::thread::spawn(move || match port {
-                CONTROL_PORT => {
-                    let _ = g.serve(s);
+            let ours = s.try_clone().unwrap();
+            open.0.lock().unwrap().push(s.try_clone().unwrap());
+            std::thread::spawn(move || {
+                match port {
+                    CONTROL_PORT => {
+                        let _ = g.serve(s);
+                    }
+                    STEP_PORT => {
+                        let _ = crate::step::serve(s, &*c);
+                    }
+                    _ => {}
                 }
-                STEP_PORT => {
-                    let _ = crate::step::serve(s, &*c);
-                }
-                _ => {}
+                // Dropping it isn't enough, as there is another one.
+                let _ = ours.shutdown(std::net::Shutdown::Both);
             });
         }
     });
@@ -246,5 +269,6 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
         guest,
         clock,
         mds,
+        connections,
     }
 }

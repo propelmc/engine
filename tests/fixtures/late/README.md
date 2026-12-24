@@ -8,6 +8,9 @@ real plugins:
 - `Second` needs `First`. Its commands are in its `plugin.yml`: `/second`, and a `/help` in place of the
   server's. `/second check` logs what of its own the server knows. It logs an error as it is enabled.
 - `Mine` is the one that somebody works on: `/mine` logs its version and what its `config.yml` says.
+- `Leans` turns itself off if `Mine` isn't there, which its `plugin.yml` doesn't say.
+- `Plants` adds something to new land, and listens to the chunks that load.
+- `Offers` offers a service whose class isn't its own.
 - `Starts` fails unless it is enabled as the server starts.
 - `Breaks` throws as Paper asks it for its commands.
 - `Halts` ends the JVM as it is enabled.

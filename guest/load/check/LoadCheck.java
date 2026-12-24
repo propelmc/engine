@@ -35,10 +35,13 @@ final class LoadCheck {
         String said = Answer.loaded("LuckPerms", "5.5.71")
                 + Answer.loaded("My_Plugin", "1.0\n\"b\"")
                 + Answer.problem("[LuckPerms] no database")
+                + Answer.unlike("My_Plugin", "My_Plugin makes land")
+                + Answer.unlike(null, "Shop doesn't run")
                 + Answer.OK
                 + Answer.line(Answer.UNABLE, "this server takes no plugins")
-                + Answer.line(Answer.REFUSED, "A needs B")
-                + Answer.line(Answer.FAILED, "A didn't enable")
+                + Answer.line(Answer.REFUSED, "A needs B", "A")
+                + Answer.line(Answer.FAILED, "an alias is gone", null)
+                + Answer.line(Answer.FAILED, "A didn't\nenable", "A")
                 + Answer.line(Answer.BROKEN, "no memory");
         check(said.equals(Files.readString(Path.of(args[1], "answers.txt"))), said);
 

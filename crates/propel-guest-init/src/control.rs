@@ -1599,11 +1599,11 @@ mod tests {
     fn load_plugins_is_refused_before_the_files() {
         let f = fixture(true, true);
         let mut h = Host::connect(&f.guest);
-        let none = Op::LoadPlugins {
-            files: vec![],
-            timeout_ms: 5000,
-        };
-        assert_eq!(h.fail(none).code, Code::BadRequest);
+        let mut elsewhere = one_plugin(b"jar", 5000);
+        if let Op::LoadPlugins { files, .. } = &mut elsewhere {
+            files[0].dest = "ops.json".into();
+        }
+        assert_eq!(h.fail(elsewhere).code, Code::BadRequest);
         assert!(!f.guest.wait_loaded(Duration::ZERO));
         {
             let _other = f.guest.loading.lock().unwrap();

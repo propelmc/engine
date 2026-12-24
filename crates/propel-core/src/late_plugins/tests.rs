@@ -56,7 +56,7 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             b"x: 1\n"
         );
         assert_eq!(std::fs::read(dir.join("plugins/A/empty")).unwrap(), b"");
-        "loaded\tA\t1.0\nproblem\t[A] no database\nok\n".into()
+        "loaded\tA\t1.0\nproblem\t[A] no database\nunlike\tA\tA makes land\nok\n".into()
     });
     let files = [
         file(d.path(), "plugins/A.jar", &jar),
@@ -72,8 +72,30 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             version: "1.0".into()
         }]
     );
-    assert_eq!(l.problems, ["[A] no database"]);
+    assert_eq!(l.problems, ["[A] no database", "A makes land"]);
+    let land = Unlike {
+        plugin: Some("A".into()),
+        what: "A makes land".into(),
+    };
+    assert_eq!(l.unlike, [land]);
     assert_eq!(l.log_offset, before);
+}
+
+#[test]
+fn a_server_says_which_plugins_it_runs() {
+    let vm = vm();
+    let e = running(&vm.uds, go_on).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::EnvUnsupported, "no agent: {e}");
+    load_agent(&vm.guest.paths.load_socket, |dir| {
+        assert!(dir.is_dir() && !dir.join("plugins").exists(), "nothing to load");
+        "loaded\tShop\t2\nok\n".into()
+    });
+    let names: Vec<_> = running(&vm.uds, go_on)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, ["Shop"]);
 }
 
 #[test]
@@ -82,10 +104,11 @@ fn a_refusal_is_the_plugins_doing_and_leaves_the_server_as_it_was() {
     let d = tempfile::tempdir().unwrap();
     let jar = file(d.path(), "plugins/A.jar", b"jar");
     load_agent(&vm.guest.paths.load_socket, |_| {
-        "refused\tA needs B, which isn't there\n".into()
+        "refused\tA needs B, which isn't there\tA\n".into()
     });
     let e = load(&vm.uds, &[jar], TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (false, true, ErrorCode::InvalidArgument));
+    assert_eq!(e.plugin.as_deref(), Some("A"));
     assert!(e.error.to_string().contains("A needs B, which isn't there"));
     // By the host alone.
     let yml = file(d.path(), "plugins/A/config.yml", b"");
@@ -140,9 +163,10 @@ fn a_failure_carries_what_the_server_logged() {
             java.console(&format!("line {i}")).unwrap();
         }
         propel_guest_init::testkit::wait_for_line(&logs, "> line 99");
-        "failed\tA did not enable: java.lang.IllegalStateException: x\n".into()
+        "failed\tA did not enable: java.lang.IllegalStateException: x\tA\n".into()
     });
     let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
+    assert_eq!(e.plugin.as_deref(), Some("A"));
     assert_eq!(facts(&e), (true, true, ErrorCode::PluginLoadFailed));
     // Whatever made it fail may be over by the next time.
     assert!(!e.is_refusal());

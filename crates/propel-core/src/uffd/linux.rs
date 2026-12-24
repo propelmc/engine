@@ -1047,11 +1047,10 @@ fn serve(
 /// Helper number `k`: does what is to be done ([`Next`]) until it is over. Once the source wants fewer
 /// helpers, or it failed to load a page ahead, it takes nothing but faults: the guest may never ask for that
 /// page, and if the source reads nothing any more, its next fault says so.
-fn help(srv: &Server<'_>, ahead: &Ahead, k: usize) -> std::result::Result<(), Trouble> {
+fn help(srv: &Server<'_>, ahead: &Ahead, mut k: usize) -> std::result::Result<(), Trouble> {
     let counters = &srv.shared.counters;
     let mut kept = Kept::default();
-    let mut loads = true;
-    while let Some(next) = ahead.take(&mut kept.buf, || loads && k < srv.shared.source.helpers()) {
+    while let Some(next) = ahead.take(&mut kept.buf, k, || srv.shared.source.helpers()) {
         loop {
             let served = match next {
                 Next::Fault(addr, since) => srv.fault(addr, since, &mut kept)?,
@@ -1066,10 +1065,13 @@ fn help(srv: &Server<'_>, ahead: &Ahead, k: usize) -> std::result::Result<(), Tr
                 (Served::Yes, Next::Load(_)) => {
                     counters.ahead.fetch_add(1, Ordering::Relaxed);
                 }
-                (Served::Left, _) => loads = false,
+                (Served::Left, _) => k = FAULTS_ONLY,
                 _ => {}
             }
             break;
+        }
+        if let Next::Fault(..) = next {
+            ahead.answered();
         }
     }
     Ok(())
@@ -1116,14 +1118,22 @@ fn answer(srv: &Server<'_>, bell: &OwnedFd) -> std::result::Result<(), Trouble> 
                 Event::Other(_) => {}
             }
         }
-        let quick = pending
-            .drain(..)
-            .filter(|&(addr, since)| !srv.hand_over(addr, since));
-        let left_over = std::iter::from_fn(|| srv.shared.ahead.as_ref()?.left_over());
-        for (addr, since) in quick.chain(left_over) {
+        let mut fault = |addr, since| -> std::result::Result<(), Trouble> {
             if srv.fault(addr, since, &mut kept)? == Served::Again {
                 counters.eagain.fetch_add(1, Ordering::Relaxed);
                 retry.push((addr, since));
+            }
+            Ok(())
+        };
+        for (addr, since) in pending.drain(..) {
+            if !srv.hand_over(addr, since) {
+                fault(addr, since)?;
+            }
+        }
+        if let Some(ahead) = &srv.shared.ahead {
+            while let Some((addr, since)) = ahead.left_over(srv.shared.source.helpers()) {
+                fault(addr, since)?;
+                ahead.answered();
             }
         }
         std::mem::swap(&mut pending, &mut retry);
@@ -1787,6 +1797,21 @@ mod tests {
         });
         assert_eq!(srv.failed(), None);
         assert_eq!(srv.served(), (4, 0));
+    }
+
+    /// A handler without helpers gives its buffer back once nothing was asked for in a while, and serves on.
+    #[test]
+    fn faults_are_served_after_a_pause_too() {
+        let (img, src) = chunked_image();
+        let Some(vm) = FakeVm::new(img.len()) else { return };
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("uffd.sock");
+        let srv = UffdServer::start(&sock, Arc::new(src), None, Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        assert_eq!(vm.slice()[0], img[0]);
+        std::thread::sleep(IDLE + Duration::from_millis(200));
+        assert!(vm.slice()[2 * CHUNK..3 * CHUNK] == img[2 * CHUNK..3 * CHUNK]);
+        assert_eq!(srv.failed(), None);
     }
 
     /// The handler of a server that asks for chunk 2 while that is loaded ahead, which ends as `ends` says,

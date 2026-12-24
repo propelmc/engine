@@ -68,8 +68,9 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         true
     }
 
-    /// How many threads may load blocks ahead of the guest just now ([`crate::uffd::ahead`]). Each asks
-    /// before each block; it never becomes more.
+    /// How many threads may load blocks ahead of the guest just now, and, with one more, how many of its
+    /// faults may be answered at once ([`crate::uffd::ahead`]). Asked before each block; it never becomes
+    /// more.
     ///
     /// Unless the source knows better, as many as are of use where loading is work for a CPU: three are as
     /// fast as seven, as each huge page is made with Firecracker's address space to itself.

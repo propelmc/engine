@@ -1235,11 +1235,11 @@ already waits for has failed for good. And the server may stall for 10 s in all:
 waited for a chunk for more than 100 ms, however many it waits for at once. What is loaded ahead and
 nobody waits for never counts.
 
-Too many loads at once make each of them slow, too, on a slow or shared link. So while other chunks
-are loaded ahead, a wait of over 100 ms, and of over 3 times what the store's quickest answer took to
+Too many loads at once make each of them slow, too, on a slow or shared link. So while more than one
+chunk is loaded, a wait of over 100 ms, and of over 3 times what the store's quickest answer took to
 begin, isn't taken from those 10 s. Instead half of the 16 threads stop for each 0.5 s of such waits,
-until after 2.5 s the server's own requests have the link to themselves. A store that is only far
-away keeps all 16. What a failure does:
+and fewer of the server's own requests are sent at once, until after 2.5 s it is one after the other. A
+store that is only far away keeps all 16. What a failure does:
 
 | failure | result |
 |---|---|

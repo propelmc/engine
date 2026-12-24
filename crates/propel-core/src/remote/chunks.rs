@@ -16,19 +16,21 @@
 //! helpers are, and none is once the VM ends. So that waits for the requests under way, 2 s at most.
 //!
 //! **What counts is the guest's wait** ([`Pace`]): it stalls from [`STALL`] (100 ms) after it began to wait
-//! for a chunk on, until that is there, retries and backoffs included. Of loads that stall together only the
-//! time counts, once: ten that hang for a second are one second. Chunks loaded ahead that it doesn't wait for
-//! never count, however long they take. Its stalls are put down to one of two causes, never to both:
+//! for a chunk that is being loaded, until that is there, retries and backoffs included. Of loads that stall
+//! together only the time counts, once: ten that hang for a second are one second. Chunks loaded ahead that
+//! it doesn't wait for never count, however long they take. Its stalls are put down to one of two causes,
+//! never to both:
 //!
 //! - **Too much at once.** A load is a wait for the network, so [`HELPERS`] threads load ahead
-//!   ([`PageSource::helpers`]). Where that is more than the link carries (a slow one, or many servers waking
-//!   at the same time) each load takes that much longer, those the guest waits for too, and it would end a
-//!   server that is served well one chunk at a time. So for each [`HALVED_AFTER`] that it stalls while
-//!   others are loaded ahead only half as many go on, down to none. A store that is far away, or takes its
-//!   time to begin an answer, is no full link, and fewer helpers would only make it slower: there a wait
-//!   counts as too long for this from three times the store's quickest answer on. That is the time until a
-//!   GET's answer begins, which no link is too slow for. (Not a HEAD's: some stores answer that from an index,
-//!   far sooner than they begin to read an object.)
+//!   ([`PageSource::helpers`]), and as many faults and one more are answered at the same time. Where that is
+//!   more than the link carries (a slow one, or many servers waking at the same time) each load takes that
+//!   much longer, those the guest waits for too, and it would end a server that is served well one chunk at a
+//!   time. So for each [`HALVED_AFTER`] that it stalls while other chunks are being loaded too, whoever for,
+//!   only half as many go on, down to one fault at a time and nothing ahead. A store that is far away, or
+//!   takes its time to begin an answer, is no full link, and fewer helpers would only make it slower: there a
+//!   wait counts as too long for this from three times the store's quickest answer on. That is the time until
+//!   a GET's answer begins, which no link is too slow for. (Not a HEAD's: some stores answer that from an
+//!   index, far sooner than they begin to read an object.)
 //! - **A degraded store**, which is all other stalls. They are taken from the instance's stall budget
 //!   (`stall_budget`, 10 s in all). A healthy store's loads (a few ms each) never spend any, however many a
 //!   wake needs.
@@ -65,7 +67,7 @@ use zstd::bulk::Decompressor;
 
 /// Threads that load chunks ahead of the guest's faults.
 pub const HELPERS: usize = 16;
-/// Half of them stop each time the guest has stalled for this long beside what they load.
+/// Half of them stop each time the guest has stalled for this long while more than one chunk was loaded.
 const HALVED_AFTER: Duration = Duration::from_millis(500);
 
 /// How hard a remote chunk is tried (spec §3.1 defaults).
@@ -119,7 +121,7 @@ struct Paced {
     begun: u64,
     /// The least time an answer took to begin.
     quickest: Option<Duration>,
-    /// The stalls for want of a link to itself, which is what the helpers are halved by, and all others,
+    /// The stalls beside other loads, which is what the helpers are halved by, and all others,
     /// which are what the budget is for.
     crowded: Duration,
     spent: Duration,
@@ -182,12 +184,16 @@ impl Pace {
     }
 
     fn helpers(&self) -> usize {
-        let halvings = self.now().crowded.as_millis() / HALVED_AFTER.as_millis();
-        HELPERS >> halvings.min(31)
+        self.now().helpers()
     }
 }
 
 impl Paced {
+    fn helpers(&self) -> usize {
+        let halvings = self.crowded.as_millis() / HALVED_AFTER.as_millis();
+        HELPERS >> halvings.min(31)
+    }
+
     /// Counts the stalls up to `now`. As whatever changes them counts first, it was all the same since
     /// `until`, and of all the loads the guest waits for the one it has waited for the longest is what counts.
     fn count(&mut self, now: Instant) {
@@ -199,9 +205,10 @@ impl Paced {
             let from = until.map_or(since + limit, |u| u.max(since + limit));
             now.saturating_duration_since(from)
         };
-        let others = self.under_way.iter().any(|l| l.awaited.is_none());
+        // Without helpers there is one at a time, but for those still under way.
+        let crowd = self.under_way.len() > 1 && self.helpers() > 0;
         let crowded = match self.quickest {
-            Some(q) if others => past(STALL.max(q * 3)),
+            Some(q) if crowd => past(STALL.max(q * 3)),
             _ => Duration::ZERO,
         };
         self.crowded += crowded;

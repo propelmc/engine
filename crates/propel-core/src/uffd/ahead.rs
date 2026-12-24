@@ -11,6 +11,10 @@
 //! reads them. As it reads no others meanwhile, it is the last to be asked: only once two of the guest's
 //! faults are being answered can a third have to wait, and only ever for one of those, never for pages that
 //! are loaded ahead.
+//!
+//! **Not more at once than the source can take.** Faults that are answered at once make each other wait just
+//! as pages loaded ahead do, where one is all there is room for. So the source's number of helpers holds for
+//! both: that many pages ahead, and that many faults and one more. Without helpers it is one after the other.
 
 use crate::first::First;
 use std::collections::VecDeque;
@@ -42,6 +46,8 @@ pub struct Ahead {
 struct State {
     /// To be answered: an address, and since when the guest waits for it.
     faults: VecDeque<(u64, Instant)>,
+    /// How many are being answered.
+    answering: usize,
     /// Helpers with nothing to do.
     free: usize,
     /// To be loaded, the next first.
@@ -54,11 +60,24 @@ struct State {
     stopped: bool,
 }
 
+impl State {
+    /// The next fault to be answered, unless as many are as may be at once.
+    fn fault(&mut self, helpers: usize) -> Option<(u64, Instant)> {
+        if self.answering > helpers {
+            return None;
+        }
+        let next = self.faults.pop_front()?;
+        self.answering += 1;
+        Some(next)
+    }
+}
+
 impl Ahead {
     pub fn new(known: First) -> Ahead {
         Ahead {
             state: Mutex::new(State {
                 faults: VecDeque::new(),
+                answering: 0,
                 free: 0,
                 pages: known.ahead().collect(),
                 given: Vec::new(),
@@ -74,20 +93,25 @@ impl Ahead {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What to do next; waits for something. `loads`: whether this helper is to load pages nobody asked
-    /// for, looked at before each. `buf` is what it reads into: one that waits for [`IDLE`] keeps none.
-    /// `None`: it was stopped.
-    pub fn take(&self, buf: &mut Vec<u8>, loads: impl Fn() -> bool) -> Option<Next> {
+    /// What helper number `k` does next; waits for something. `helpers`: how many the source wants by now,
+    /// asked before each. `buf` is what it reads into: one that waits for [`IDLE`] keeps none. `None`: it
+    /// was stopped. [`Ahead::answered`] has to follow each fault.
+    pub fn take(&self, buf: &mut Vec<u8>, k: usize, helpers: impl Fn() -> usize) -> Option<Next> {
         let mut s = self.state();
         loop {
             if s.stopped {
                 return None;
             }
-            if let Some((addr, since)) = s.faults.pop_front() {
-                return Some(Next::Fault(addr, since));
-            }
-            if !s.pages.is_empty() && loads() {
-                return s.pages.pop_front().map(Next::Load);
+            if !s.faults.is_empty() || !s.pages.is_empty() {
+                let helpers = helpers();
+                if let Some((addr, since)) = s.fault(helpers) {
+                    return Some(Next::Fault(addr, since));
+                }
+                if k < helpers
+                    && let Some(page) = s.pages.pop_front()
+                {
+                    return Some(Next::Load(page));
+                }
             }
             s.free += 1;
             s = if buf.capacity() == 0 {
@@ -110,10 +134,23 @@ impl Ahead {
         self.more.notify_one();
     }
 
-    /// A fault that no helper is free for.
-    pub fn left_over(&self) -> Option<(u64, Instant)> {
+    /// A fault that no helper is free for, if another one may be answered now. [`Ahead::answered`] has to
+    /// follow.
+    pub fn left_over(&self, helpers: usize) -> Option<(u64, Instant)> {
         let mut s = self.state();
-        (s.faults.len() > s.free).then(|| s.faults.pop_front())?
+        if s.faults.len() <= s.free {
+            return None;
+        }
+        s.fault(helpers)
+    }
+
+    /// A fault that was taken is answered, so another one may be.
+    pub fn answered(&self) {
+        let mut s = self.state();
+        s.answering -= 1;
+        if !s.faults.is_empty() {
+            self.more.notify_one();
+        }
     }
 
     /// The guest asked for `page`, which nobody had loaded.
@@ -174,7 +211,7 @@ mod tests {
 
     /// What a helper that loads ahead is given next.
     fn take(a: &Ahead) -> Option<Next> {
-        a.take(&mut Vec::new(), || true)
+        a.take(&mut Vec::new(), 0, || 3)
     }
 
     /// What is there to be done now.
@@ -233,7 +270,7 @@ mod tests {
         let t = Instant::now();
         a.fault(6, t);
         assert_eq!(
-            (a.left_over(), a.left_over()),
+            (a.left_over(3), a.left_over(3)),
             (Some((6, t)), None),
             "no helper at all"
         );
@@ -242,7 +279,7 @@ mod tests {
             wait_for(&a, |s| s.free == 1);
             a.state().pages.push_back(3);
             a.fault(7, t);
-            assert_eq!(a.left_over(), None, "it is the helper's");
+            assert_eq!(a.left_over(3), None, "it is the helper's");
             assert_eq!(helper.join().unwrap(), Some(Next::Fault(7, t)));
         });
         a.fault(8, t);
@@ -254,20 +291,44 @@ mod tests {
         let a = Ahead::new(First::unknown(PAGE).next(vec![2, 3]));
         let t = Instant::now();
         std::thread::scope(|s| {
-            let faults_only = s.spawn(|| a.take(&mut Vec::new(), || false));
+            let faults_only = s.spawn(|| a.take(&mut Vec::new(), usize::MAX, || 3));
             wait_for(&a, |s| s.free == 1);
             assert_eq!(take(&a), Some(Next::Load(2)), "that is for the others");
             a.fault(9, t);
-            assert_eq!(a.left_over(), None, "it is free for it");
+            assert_eq!(a.left_over(3), None, "it is free for it");
             assert_eq!(faults_only.join().unwrap(), Some(Next::Fault(9, t)));
         });
         // Asked before each: one that loaded so far may be one too many by now.
-        let wanted = std::cell::Cell::new(true);
-        let next = || a.take(&mut Vec::new(), || wanted.replace(false));
+        let wanted = std::cell::Cell::new(16);
+        let next = || a.take(&mut Vec::new(), 1, || wanted.replace(1));
         assert_eq!(next(), Some(Next::Load(3)));
         a.state().pages.push_back(4);
         a.fault(9, t);
         assert_eq!(next(), Some(Next::Fault(9, t)));
+    }
+
+    #[test]
+    fn as_many_faults_as_helpers_and_one_more_are_answered_at_once() {
+        let a = Ahead::new(First::unknown(PAGE).next(vec![2]));
+        let t = Instant::now();
+        (1..=4).for_each(|n| a.fault(n, t));
+        let left_over = |helpers| a.left_over(helpers).map(|(addr, _)| addr);
+        assert_eq!(
+            [left_over(1), left_over(1), left_over(1)],
+            [Some(1), Some(2), None]
+        );
+        a.answered();
+        assert_eq!([left_over(1), left_over(1)], [Some(3), None]);
+        // Fewer by now: one after the other.
+        a.answered();
+        assert_eq!(left_over(0), None);
+        std::thread::scope(|s| {
+            // A helper waits for its turn, whoever ends the one before it, and loads nothing ahead.
+            let helper = s.spawn(|| a.take(&mut Vec::new(), 0, || 0));
+            wait_for(&a, |s| s.free == 1);
+            a.answered();
+            assert_eq!(helper.join().unwrap(), Some(Next::Fault(4, t)));
+        });
     }
 
     #[test]
@@ -277,9 +338,9 @@ mod tests {
         std::thread::scope(|s| {
             let helper = s.spawn(|| {
                 let mut buf = vec![1u8; 9];
-                let first = a.take(&mut buf, || true);
+                let first = a.take(&mut buf, 0, || 3);
                 let kept = buf.capacity();
-                (first, kept, a.take(&mut buf, || true), buf.capacity())
+                (first, kept, a.take(&mut buf, 0, || 3), buf.capacity())
             });
             wait_for(&a, |s| s.free == 1);
             a.fault(5, t);

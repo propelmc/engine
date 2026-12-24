@@ -207,7 +207,7 @@ fn paced(quickest: Option<Duration>, loads: &[Option<Instant>]) -> Paced {
 #[test]
 fn waits_that_stall_together_count_once() {
     let t = Instant::now();
-    let mut p = paced(Some(MS(5)), &[]);
+    let mut p = paced(None, &[]);
     let mut spent = |loads: &[Option<Instant>], at| {
         p.under_way = paced(None, loads).under_way;
         p.count(t + MS(at));
@@ -228,7 +228,7 @@ fn waits_that_stall_together_count_once() {
 }
 
 #[test]
-fn a_stall_is_the_links_beside_loads_ahead_and_the_stores_otherwise() {
+fn a_stall_is_the_links_beside_other_loads_and_the_stores_otherwise() {
     let t = Instant::now();
     let after = |p: &mut Paced, at| {
         p.count(t + MS(at));
@@ -240,6 +240,12 @@ fn a_stall_is_the_links_beside_loads_ahead_and_the_stores_otherwise() {
     // It has the link to itself, and is as slow.
     p.under_way.pop();
     assert_eq!(after(&mut p, 400), (MS(200), MS(100)));
+    // The guest waits for all of them: its own faults crowd each other just as well.
+    let mut p = paced(Some(MS(5)), &[Some(t), Some(t)]);
+    assert_eq!(after(&mut p, 300), (MS(200), MS(0)));
+    // Until there is only one at a time, but for what is under way.
+    assert_eq!(after(&mut p, 2600), (MS(2500), MS(0)));
+    assert_eq!((p.helpers(), after(&mut p, 2700)), (0, (MS(2500), MS(100))));
     // A far one, whose loads take that long anyway: up to three times.
     let mut p = paced(Some(MS(120)), &[Some(t), None]);
     assert_eq!(after(&mut p, 360), (MS(0), MS(260)));

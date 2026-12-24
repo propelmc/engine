@@ -73,7 +73,7 @@ runs:
       run: |
         set -euo pipefail
         if [ "$(uname -s)" != Linux ]; then
-          echo "::error::setup-engine needs a Linux runner with /dev/kvm (this one is $(uname -s)); on macOS use \`propel-engine setup\` (Lima, Apple M3 or later)"
+          echo "::error::setup-engine needs a Linux runner with /dev/kvm (this one is $(uname -s)); on macOS use \`propel-engine setup\`"
           exit 1
         fi
         if [ ! -e /dev/kvm ]; then

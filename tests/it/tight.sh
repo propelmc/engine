@@ -1,9 +1,8 @@
 # shellcheck shell=bash disable=SC2024 # outputs belong to the runner user, not root
-# IT-tight: a 6 GiB Mac's VM on a KVM runner, sourced by tests/it/run.sh.
+# IT-tight: a small host, a VM of 6 GiB, on a KVM runner, sourced by tests/it/run.sh.
 #
 #   run.sh tight               # the runner held to ~5.6 GiB MemAvailable (an mlock balloon, swap
-#                              #   off) and a 3 GiB /run/propel/shm, as `propel-engine setup` gives the
-#                              #   smallest Mac: three snapshots (each build evicting an older hot
+#                              #   off) and a 3 GiB /run/propel/shm: three snapshots (each build evicting an older hot
 #                              #   tier), spawn → kill, a re-warm from disk, spawn --volume →
 #                              #   kill → re-attach (a cold boot after lingering pages) →
 #                              #   hibernate → wake (never refused: short of RAM it is staged on
@@ -24,7 +23,7 @@
 #
 # Run it after `build` (its snapshot is the first of the three).
 
-# What `propel-engine setup` gives the smallest Mac (6 GiB), as MemAvailable inside it.
+# MemAvailable in a VM of 6 GiB.
 TIGHT_AVAIL_MIB=5734
 TIGHT_SHM=3g
 BALLOON_PID=$IT/balloon.pid
@@ -150,7 +149,7 @@ ramwatch_down() {
   rm -f "$RAMWATCH_PID"
 }
 
-# The daemon's tmpfs as small as a Mac VM's: remounted, or mounted first (after a reboot the
+# The daemon's tmpfs as small as such a VM's: remounted, or mounted first (after a reboot the
 # daemon mounts it only once it needs it, at 50 % of RAM). `shm_back` gives it its own size.
 shm_tight() {
   daemon_wait
@@ -229,7 +228,7 @@ cmd_tight() {
   oom0=$(oom_count)
   log "IT-tight: at rest: $(mem_line); boot pool $hp_boot pages, $(hot_file_pages) in hot files"
 
-  # 0. A 6 GiB Mac: what Propel's hot files hold counts as its own, the rest is ~5.6 GiB.
+  # 0. A 6 GiB host: what Propel's hot files hold counts as its own, the rest is ~5.6 GiB.
   swaps_off
   balloon_up $((TIGHT_AVAIL_MIB - $(hot_file_pages) * 2))
   shm_tight
@@ -383,7 +382,7 @@ cmd_tight() {
     kill_checked "$f"
   done
 
-  # 6b. Two builds started together (a 6 GiB Mac once refused all but one of them at once): both
+  # 6b. Two builds started together (a 6 GiB host once refused all but one of them at once): both
   # VMs' RAM doesn't fit twice, so one waits in the capacity queue, says so once, and goes on
   # when the other's room (and then its new hot tier, its disk tier finished) is freed.
   pids=()

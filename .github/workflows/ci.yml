@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
-# The macOS client and its Lima bridge have their own workflow: macos.yml.
+# What only macOS has is in its own workflow: macos.yml.
 jobs:
   # The repo is public: no home paths, personal emails or private-notes references (AGENTS.md),
   # in tracked files or in any commit's author, committer or message.

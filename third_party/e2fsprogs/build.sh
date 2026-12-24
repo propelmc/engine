@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the e2fsprogs programs that `propel-engine setup --backend hvf` brings to a Mac, and puts
+# Builds the e2fsprogs programs that `propel-engine setup` brings to a Mac, and puts
 # into OUT all that their release has:
 #
 #   e2fsprogs-<version>-<revision>-aarch64-apple-darwin.tar.gz   the programs, their notice and licences

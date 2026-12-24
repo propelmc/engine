@@ -61,7 +61,7 @@
 # missing chunk file or index refused before the fork (still asleep, generation kept), the lease
 # a lazy instance holds, and `snapshots prune --remote`.
 #
-# The `upgrade` job is IT-upgrade: the upgrade sequence (lima/install.sh's: `reset-failed`,
+# The `upgrade` job is IT-upgrade: the upgrade sequence (wsl/install.sh's: `reset-failed`,
 # `propel-engine setup`, start) over a daemon that was killed, which leaves its 2 GiB hot snapshot
 # in hugetlbfs, its disk tier committed; the hot pages count as Propel's, the daemon starts first
 # time and a spawn right after restores from it. With a second hot snapshot and the rest of memory
@@ -73,8 +73,8 @@
 # `snapshots prune` removes an expired snapshot, a stale one and a staging leftover, and keeps
 # what a live and an asleep instance use.
 #
-# The `tight-ram` job is IT-tight (tests/it/tight.sh): the runner held to what the smallest Mac's
-# VM has (6 GiB: ~5.6 GiB MemAvailable through an mlock balloon, swap off, a 3 GiB
+# The `tight-ram` job is IT-tight (tests/it/tight.sh): the runner held to what a small VM has
+# (6 GiB: ~5.6 GiB MemAvailable through an mlock balloon, swap off, a 3 GiB
 # /run/propel/shm). Three 2 GiB snapshots (the builds evict older idle hot tiers instead of
 # refusing), spawn → kill, a re-warm from disk, a volume's spawn → kill → re-attach (a cold
 # boot) → hibernate → wake (never refused), a snap refused over a player who stays (the hot tier
@@ -1738,7 +1738,7 @@ jobs:
       - name: build the IT snapshot (mock DNS + TLS up)
         run: tests/it/run.sh build work/it
 
-      - name: IT-tight a 6 GiB Mac's VM; 7 snapshots (2 at once), volumes, snap, a reboot; no OOM
+      - name: IT-tight a 6 GiB host; 7 snapshots (2 at once), volumes, snap, a reboot; no OOM
         run: tests/it/run.sh tight
 
       - name: nothing left

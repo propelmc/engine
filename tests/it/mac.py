@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Propel natively on a Mac, end to end: real VMs, real Paper, one daemon that the commands start.
+"""Propel on a Mac, end to end: real VMs, real Paper, one daemon that the commands start.
 
   python3 tests/it/mac.py ENGINE [--home DIR] [NAME …]
 
@@ -7,8 +7,9 @@ ENGINE is a `propel-engine` of `cargo xtask dist --target aarch64-apple-darwin` 
 Everything happens in DIR, a home of its own (default: `/tmp/propel-it-mac`, as its sockets need a
 short path; what is built there is used again by the next run), on an Apple silicon Mac with macOS 15.
 Nothing else is needed, and nothing else is used: the engine gets a `PATH` with macOS' own programs only.
-Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at hand. With NAMEs only those tests run. A line per test, then one of JSON with what was measured; the
-exit code says whether all passed.
+Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at hand. With
+NAMEs only those tests run. A line per test, then one of JSON with what was measured; the exit code
+says whether all passed.
 
 The times it allows are several times what an M3 Pro needs: they catch what is broken, not what is
 slow.
@@ -231,7 +232,7 @@ def build(e, name, recipe, files={}):
 
 def setup(e):
     """Doctor, setup and the snapshots everything else starts from."""
-    own = e.json("setup", "--backend", "hvf")["runtime"].get("e2fsprogs", {})
+    own = e.json("setup")["runtime"].get("e2fsprogs", {})
     ok(own and "missing" not in own, "setup brings e2fsprogs (--e2fsprogs, if the pin isn't published)", own)
     ok(e.archive in (None, own["sha256"]), "--e2fsprogs isn't the archive that is pinned", e.archive, own)
     report = e.json("doctor")

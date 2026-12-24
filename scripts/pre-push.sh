@@ -93,12 +93,12 @@ pushed_files() {
 }
 
 # `affects_rust PATH`: whether a change to PATH can change what cargo builds or tests. Rust
-# embeds or reads files of any kind under the crates and the guest, asset, Lima and WSL
+# embeds or reads files of any kind under the crates and the guest, asset and WSL
 # directories, and propel-core's resume-word test scans every .rs, .sh, .toml, .yml and .json in
 # the tree; what is left is a file of another kind elsewhere (docs, Markdown, the examples' Java).
 affects_rust() {
   case $1 in
-    crates/* | xtask/* | guest/* | assets/* | lima/* | wsl/* | .cargo/*) return 0 ;;
+    crates/* | xtask/* | guest/* | assets/* | wsl/* | .cargo/*) return 0 ;;
     *.rs | *.sh | *.toml | *.yml | *.json | Cargo.lock) return 0 ;;
     *.md | *.py | *.java | *.xml | *.properties | *.txt | LICENSE* | .gitignore | .gitattributes) return 1 ;;
     *) return 0 ;;

@@ -125,7 +125,7 @@ pub fn locate(cfg: &RemoteConfig, os: &dyn ObjectStore, r: &PullRef) -> Result<S
 }
 
 /// A public snapshot directory's source: the URL's endpoint, its path the prefix.
-pub fn public_source(url: &str) -> Result<(RemoteConfig, Source)> {
+pub fn public_source(url: &str) -> Result<Source> {
     let cfg = RemoteConfig::public(url)?;
     let id = url.rsplit('/').next().unwrap_or_default();
     if !store::is_snapshot_id(id) {
@@ -133,13 +133,12 @@ pub fn public_source(url: &str) -> Result<(RemoteConfig, Source)> {
             "{url:?} does not end in a snapshot id (…/snapshots/<fingerprint>/snp_…)"
         )));
     }
-    let src = Source {
-        store: cfg.endpoint.clone(),
-        prefix: cfg.prefix.clone(),
+    Ok(Source {
+        store: cfg.endpoint,
+        prefix: cfg.prefix,
         public: true,
         trusted: false,
-    };
-    Ok((cfg, src))
+    })
 }
 
 /// What a pull did.

@@ -244,82 +244,26 @@ fn a_list_that_cant_be_used_only_makes_the_wake_slower() {
 #[test]
 fn an_optional_object_is_asked_for_once_more_if_that_may_help() {
     // How often it was asked for, and whether it is there.
-    let asked = |fail: Option<StoreError>, times: u32| {
+    let asked = |status, times| {
         let (_d, s, os, src) = remote();
         os.clear_log();
-        let os = FailsAt {
-            inner: os,
-            name: "mem.first.json",
-            with: fail,
-            left: times.into(),
-        };
-        pull(&s, &os, &src, ID, false, &no()).unwrap();
-        let got = s.snapshot_dir(ID).join("mem.first.json").exists();
-        assert!(s.snapshot_dir(ID).join("boot.log").exists());
-        let log = os.inner.log();
-        let n = log.iter().filter(|l| l.key.ends_with("mem.first.json")).count() as u32;
-        (n + times - os.left.into_inner(), got)
-    };
-    let status = |status| {
-        Some(StoreError::Status {
+        let with = StoreError::Status {
             key: "k".into(),
             status,
             body: String::new(),
-        })
+        };
+        os.fail_gets("mem.first.json", with, times);
+        pull(&s, &os, &src, ID, false, &no()).unwrap();
+        let got = s.snapshot_dir(ID).join("mem.first.json").exists();
+        assert!(s.snapshot_dir(ID).join("boot.log").exists());
+        let log = os.log();
+        let n = log.iter().filter(|l| l.key.ends_with("mem.first.json")).count();
+        (n, got)
     };
-    assert_eq!(asked(None, 0), (1, true));
-    assert_eq!(asked(status(503), 1), (2, true));
-    assert_eq!(asked(status(503), 2), (2, false));
-    assert_eq!(asked(status(403), 1), (1, false), "it won't change its mind");
-}
-
-/// A store that answers the first `left` GETs of the objects called `name` `with` that.
-#[derive(Debug)]
-struct FailsAt {
-    inner: MemStore,
-    name: &'static str,
-    with: Option<StoreError>,
-    left: std::sync::atomic::AtomicU32,
-}
-
-impl crate::remote::RangeGet for FailsAt {
-    fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError> {
-        self.inner.get_range(key, off, len)
-    }
-}
-
-impl ObjectStore for FailsAt {
-    fn get(&self, key: &str) -> std::result::Result<Vec<u8>, StoreError> {
-        let left = self.left.load(Ordering::SeqCst);
-        match &self.with {
-            Some(e) if left > 0 && key.ends_with(self.name) => {
-                self.left.store(left - 1, Ordering::SeqCst);
-                Err(e.clone())
-            }
-            _ => self.inner.get(key),
-        }
-    }
-    fn get_to(&self, key: &str, dst: &mut dyn Write) -> std::result::Result<u64, StoreError> {
-        self.inner.get_to(key, dst)
-    }
-    fn put(
-        &self,
-        key: &str,
-        body: &mut dyn std::io::Read,
-        len: u64,
-        sha256: &Sha256Hex,
-    ) -> std::result::Result<(), StoreError> {
-        self.inner.put(key, body, len, sha256)
-    }
-    fn head(&self, key: &str) -> std::result::Result<Option<u64>, StoreError> {
-        self.inner.head(key)
-    }
-    fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
-        self.inner.delete(key)
-    }
-    fn list(&self, prefix: &str) -> std::result::Result<Vec<crate::remote::ObjectInfo>, StoreError> {
-        self.inner.list(prefix)
-    }
+    assert_eq!(asked(503, 0), (1, true));
+    assert_eq!(asked(503, 1), (2, true));
+    assert_eq!(asked(503, 2), (2, false));
+    assert_eq!(asked(403, 1), (1, false), "it won't change its mind");
 }
 
 #[test]
@@ -355,10 +299,8 @@ fn locate_finds_an_id_by_listing_or_takes_a_key() {
 #[test]
 fn a_public_url_is_its_own_store() {
     let url = format!("https://cdn.example.com/x/snapshots/{}/{ID}", fp_dir());
-    let (cfg, src) = public_source(&url).unwrap();
-    assert_eq!(cfg.endpoint, "https://cdn.example.com");
     assert_eq!(
-        src,
+        public_source(&url).unwrap(),
         Source {
             store: "https://cdn.example.com".into(),
             prefix: format!("x/snapshots/{}/{ID}", fp_dir()),

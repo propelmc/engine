@@ -6,6 +6,7 @@
 use crate::behind::Behind;
 use crate::boot::host::{BootSpec, Held, Instance};
 use crate::boot::{boot_failure, ms};
+use crate::first::First;
 use crate::gvisor::GvisorBoot;
 use crate::instance::SpawnSpec;
 use crate::net::slots::{MAX_SLOTS, SlotManager, SlotNet, lock_dir};
@@ -400,6 +401,10 @@ impl RunningVm for HeldVm {
     fn memory_failure(&self) -> Option<PropelError> {
         let vm = self.held.vm();
         vm.memory_failure().filter(|_| vm.running())
+    }
+
+    fn first(&self) -> Option<First> {
+        self.held.vm().first()
     }
 }
 

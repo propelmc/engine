@@ -956,6 +956,11 @@ impl Builder<'_> {
             })
             .map_err(Failure::base)?;
         timings.insert("restore".to_owned(), ms_since(t));
+        // The next build's server has that loaded ahead: 0.2 s less on 4 CPUs. (With the rest of the memory as
+        // well it was no faster, neither on 4 nor on 2.) Nobody removes the base while this one holds it.
+        if let Some(first) = vm.first() {
+            snapshots::keep_first(self.store, id, first);
+        }
         let subject = Subject {
             allocating: None,
             _instance: RemoveOnDrop::new(&vm.handle().dir),

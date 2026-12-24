@@ -1038,7 +1038,8 @@ fn mark(store: &Store, id: &str, what: &str, at: std::time::SystemTime) {
 /// it is written once, not at every restore, and of two first servers at once whichever was last to look.
 ///
 /// Best effort: a failure is logged, and the next server learns it again. Called while an instance of `id`
-/// lives, so that no removal is under way; the dir of a snapshot that is gone is never made anew.
+/// lives, or a build holds that base, so that no removal is under way; the dir of a snapshot that is gone is
+/// never made anew.
 pub fn keep_first(store: &Store, id: &str, first: First) {
     let dir = store.snapshot_dir(id);
     if !first.is_unknown()

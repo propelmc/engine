@@ -1,5 +1,6 @@
 use super::*;
 use crate::assets::download::tests::{Fake, http, ok};
+use crate::first::First;
 use crate::manifest::{Arch, DiskTierState, HostKernel, Vmm};
 use crate::mc::join::tests::{Script, fake_server};
 use crate::mc::slp::SlpResult;
@@ -106,6 +107,8 @@ struct FakeHv {
     off: Cell<Option<&'static str>>,
     /// One that does so after a while in a server that plugins were loaded into.
     off_late: Cell<Option<&'static str>>,
+    /// The page that each clone's server asks for first.
+    asks_first: Cell<Option<u64>>,
     /// What each VM's `jcmd` does (a shell script).
     jcmd: Cell<Option<&'static str>>,
     /// Who may end the VMs from outside.
@@ -153,6 +156,7 @@ impl FakeHv {
             needs: Cell::new(None),
             off: Cell::new(None),
             off_late: Cell::new(None),
+            asks_first: Cell::new(None),
             jcmd: Cell::new(None),
             behind: RefCell::new(None),
         }
@@ -177,6 +181,7 @@ struct FakeRunning {
     gvisor: bool,
     lost: Arc<AtomicBool>,
     loses_at_pause: bool,
+    asked_first: Option<u64>,
 }
 
 impl Drop for FakeRunning {
@@ -217,6 +222,10 @@ impl RunningVm for FakeRunning {
     fn memory_failure(&self) -> Option<PropelError> {
         let is_lost = self.lost.load(Ordering::SeqCst);
         is_lost.then(|| crate::vmm::guest_crashed("the UFFD handler failed: chunk 7".into(), vec![]))
+    }
+    fn first(&self) -> Option<First> {
+        let page = self.asked_first?;
+        Some(First::unknown(crate::uffd::HUGE).next(vec![page]))
     }
 }
 
@@ -306,6 +315,7 @@ impl Hypervisor for FakeHv {
             return Err(PropelError::restore_failed("snapshot/load: 400 boom"));
         }
         let mut vm = self.start_as(&spec.id, &spec.started, true);
+        vm.asked_first = self.asks_first.get();
         match self.fail.get() {
             Fail::PauseClone => vm.fail = Fail::Pause,
             Fail::MemoryAtPause => vm.loses_at_pause = true,
@@ -499,6 +509,7 @@ impl FakeHv {
             gvisor: self.gvisor.get(),
             lost: Arc::default(),
             loses_at_pause: false,
+            asked_first: None,
         }
     }
 }

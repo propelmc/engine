@@ -3,7 +3,6 @@
 use super::*;
 use crate::behind::Behind;
 use crate::build::layered::{Bases, CloneFrom, WantedBase};
-use crate::first::First;
 use crate::layers::{BaseOf, is_base, is_layered, layering};
 use propel_proto::api::Layering;
 use std::sync::atomic::AtomicBool;
@@ -791,15 +790,18 @@ fn a_base_is_there_with_the_memory_that_a_build_reads() {
     assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
     let other = try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
 
-    // What a clone of it asks for first is no part of what is made of the clone: its memory is another.
-    let dir = fx.store.snapshot_dir(&other.id);
-    let known = First::unknown(2 << 20).next(vec![7]);
-    known.write(&dir).unwrap();
-    put(&fx, "a", 4);
-    let (b, _) = build(&fx);
-    assert_eq!(how(&b).base, Some(other.id));
-    let made = fx.store.snapshot_dir(&b.manifest.id);
-    assert!(made.join(crate::store::MANIFEST).exists() && !made.join(crate::first::FILE).exists());
+    // What the first server of it asks for first the next ones have loaded ahead. It is no part of what is
+    // made of them, whose memory is another.
+    let known = |id: &str| First::read(&fx.store.snapshot_dir(id), crate::uffd::HUGE);
+    assert!(known(&other.id).is_unknown());
+    for (v, page) in [(4, 7), (5, 9)] {
+        fx.hv.asks_first.set(Some(page));
+        put(&fx, "a", v);
+        let (b, _) = build(&fx);
+        assert_eq!(how(&b).base.as_ref(), Some(&other.id));
+        assert_eq!(known(&other.id).pages(), [7]);
+        assert!(known(&b.manifest.id).is_unknown());
+    }
 }
 
 /// It is the base that is no good then, and no plugin. Nobody waits for a server that will never answer.

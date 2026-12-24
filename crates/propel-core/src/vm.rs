@@ -9,6 +9,7 @@
 //! string out of the codebase.
 
 use crate::error::duration_ms;
+use crate::first::First;
 use crate::mc::slp::SlpResult;
 use crate::vsock::Control;
 use crate::{PropelError, Result};
@@ -326,6 +327,11 @@ pub trait RunningVm: Send + std::fmt::Debug {
     }
     /// Why that is so, while it hasn't ended. It explains whatever else fails from then on.
     fn memory_failure(&self) -> Option<PropelError> {
+        None
+    }
+    /// What its server asked for first of its memory until it answered, for the next one of its snapshot to
+    /// have that loaded ahead ([`crate::first`]).
+    fn first(&self) -> Option<First> {
         None
     }
 }

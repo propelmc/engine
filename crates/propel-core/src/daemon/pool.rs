@@ -24,7 +24,7 @@
 //! up to `size + max_asleep` (`--max-asleep` caps the sleeping ones).
 
 use crate::net::forward::{self, Forwarder, Gate, GateHandle, Sleep};
-use crate::net::slots::{MAX_SLOTS, Slot, SlotLock, SlotManager, SlotNet};
+use crate::net::slots::{MAX_SLOTS, PORTS_PER_SLOT, Slot, SlotLock, SlotManager, SlotNet};
 use crate::setup::Runner;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
@@ -47,6 +47,9 @@ pub struct PoolConfig {
     pub netns_dir: PathBuf,
     /// The forwarders' address (`127.0.0.1`).
     pub bind: Ipv4Addr,
+    /// All of a slot's host ports are open as long as the pool has it, for a host that hears of a new
+    /// listener only later (Windows, of one in WSL): a server's address works as soon as it is ready.
+    pub ports_ahead: bool,
     pub runner: Arc<dyn Runner + Send + Sync>,
 }
 
@@ -74,7 +77,7 @@ struct Entry {
     /// The slot's own, whoever has it (a reset drains it).
     gate: GateHandle,
     /// Its open ports between two VMs of whoever has it. The instance holds them while it is
-    /// leased, and an [open](Entry::open) slot has none.
+    /// leased, and an [open](Entry::open) slot has none, but for [`PoolConfig::ports_ahead`].
     forwarder: Option<Forwarder>,
     leased: bool,
     /// The instance holding the lease.
@@ -100,9 +103,15 @@ impl Entry {
     }
 
     /// Opens the slot's first `ports` host ports, unless they are.
-    fn listen(&mut self, ip: Ipv4Addr, ports: usize) -> Result<()> {
-        if self.forwarder.is_none() {
-            let f = Forwarder::listen(&self.gate, ip, &self.slot.host_ports(ports))
+    fn listen(&mut self, cfg: &PoolConfig, ports: usize) -> Result<()> {
+        let ports = if cfg.ports_ahead {
+            usize::from(PORTS_PER_SLOT)
+        } else {
+            ports
+        };
+        if self.forwarder.as_ref().is_none_or(|f| f.addrs().len() < ports) {
+            self.forwarder = None;
+            let f = Forwarder::listen(&self.gate, cfg.bind, &self.slot.host_ports(ports))
                 .map_err(|e| self.slot.cannot_listen(&e))?;
             self.forwarder = Some(f);
         }
@@ -110,8 +119,8 @@ impl Entry {
     }
 
     /// After a change that may have left it to nobody: then its ports close, and what they held ends.
-    fn settle(&mut self) {
-        if self.open() {
+    fn settle(&mut self, cfg: &PoolConfig) {
+        if self.open() && !cfg.ports_ahead {
             self.forwarder = None;
         }
     }
@@ -228,7 +237,7 @@ impl Drop for Reserved {
         {
             e.gate.cancel_hand_off();
             e.reserved_for = None;
-            e.settle();
+            e.settle(&self.pool.cfg);
             drop(g);
             self.pool.cv.notify_all();
             (self.pool.on_release)();
@@ -286,7 +295,7 @@ impl SlotPool {
             if entries.len() >= cfg.size {
                 break;
             }
-            if let Some(e) = Self::entry(&cfg, n)? {
+            if let Some(e) = Self::free_entry(&cfg, n)? {
                 entries.push(e);
             }
         }
@@ -302,7 +311,23 @@ impl SlotPool {
         }))
     }
 
-    /// Slot `n`, locked; `None` when a build has it or something else its game port.
+    /// Slot `n`, locked; `None` when a build has it, or something else its game port. Whether the others
+    /// are free turns out when they are opened.
+    fn free_entry(cfg: &PoolConfig, n: u16) -> Result<Option<Entry>> {
+        let Some(mut e) = Self::entry(cfg, n)? else {
+            return Ok(None);
+        };
+        if !cfg.ports_ahead {
+            return Ok(forward::is_free(cfg.bind, e.slot.host_port(0)).then_some(e));
+        }
+        match e.listen(cfg, 0) {
+            Ok(()) => Ok(Some(e)),
+            Err(PropelError::InUse { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Slot `n`, locked; `None` when a build has it.
     fn entry(cfg: &PoolConfig, n: u16) -> Result<Option<Entry>> {
         let Ok(slot) = cfg.net.slot(n) else {
             return Ok(None);
@@ -312,9 +337,6 @@ impl SlotPool {
             Err(PropelError::InUse { .. }) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if !forward::is_free(cfg.bind, slot.host_port(0)) {
-            return Ok(None);
-        }
         Ok(Some(Entry {
             slot,
             _lock: lock,
@@ -329,16 +351,17 @@ impl SlotPool {
         }))
     }
 
-    /// Takes the lowest slot the pool doesn't hold yet (up to `size + max_asleep`); its index.
-    fn grow(&self, g: &mut Inner) -> Result<Option<usize>> {
-        if g.entries.len() >= self.cfg.size + self.cfg.max_asleep {
+    /// Takes the lowest slot the pool doesn't hold yet (up to `size + max_asleep`, without the `busy`
+    /// ones); its index.
+    fn grow(&self, g: &mut Inner, busy: usize) -> Result<Option<usize>> {
+        if g.entries.len() - busy >= self.cfg.size + self.cfg.max_asleep {
             return Ok(None);
         }
         for n in 0..MAX_SLOTS {
             if g.entries.iter().any(|e| e.slot.n == n) {
                 continue;
             }
-            if let Some(e) = Self::entry(&self.cfg, n)? {
+            if let Some(e) = Self::free_entry(&self.cfg, n)? {
                 g.entries.push(e);
                 return Ok(Some(g.entries.len() - 1));
             }
@@ -484,7 +507,7 @@ impl SlotPool {
             }
             let i = match Self::pick(&g, req, self.cfg.size, &busy) {
                 Pick::Take(i) => i,
-                Pick::Grow => match self.grow(&mut g)? {
+                Pick::Grow => match self.grow(&mut g, busy.len())? {
                     Some(i) => i,
                     None => {
                         busy.sort_unstable();
@@ -505,7 +528,7 @@ impl SlotPool {
                 Pick::Fail(e) => return Err(e),
             };
             let e = &mut g.entries[i];
-            match e.listen(self.cfg.bind, req.ports) {
+            match e.listen(&self.cfg, req.ports) {
                 Ok(()) => break i,
                 Err(PropelError::InUse { .. }) if req.want.is_none() => busy.push(e.slot.n),
                 Err(e) => return Err(e),
@@ -587,7 +610,7 @@ impl SlotPool {
         e.forwarder = f;
         e.leased = false;
         e.leased_by = None;
-        e.settle();
+        e.settle(&self.cfg);
         drop(g);
         self.cv.notify_all();
         if notify {
@@ -646,7 +669,7 @@ impl SlotPool {
             e.kept_by = None;
             e.gate.reset_wake_stats();
             e.gate.idle();
-            e.settle();
+            e.settle(&self.cfg);
             drop(g);
             self.cv.notify_all();
             (self.on_release)();
@@ -686,7 +709,7 @@ impl SlotPool {
                 dependents: vec![e.leased_by.clone().unwrap_or_else(|| "another instance".into())],
             });
         }
-        e.listen(self.cfg.bind, ports)?;
+        e.listen(&self.cfg, ports)?;
         e.kept_by = Some(id.to_owned());
         Ok(())
     }
@@ -707,7 +730,7 @@ impl SlotPool {
         if !e.leased {
             e.gate.idle();
         }
-        e.settle();
+        e.settle(&self.cfg);
         drop(g);
         self.cv.notify_all();
         (self.on_release)();

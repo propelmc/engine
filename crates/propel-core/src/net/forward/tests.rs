@@ -87,6 +87,23 @@ fn what_an_idled_gate_held_never_reaches_the_next_instance() {
 }
 
 #[test]
+fn who_came_for_one_instance_and_says_so_only_later_never_reaches_the_next() {
+    let f = game(1);
+    f.live(vec![Some(echo("G:"))]);
+    let a = f.addrs()[0];
+    let mut c = TcpStream::connect(a).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    wait_until(|| f.stats().accepted == 1);
+    f.idle();
+    f.live(vec![Some(echo("H:"))]);
+    c.write_all(&login(777, "localhost", a.port(), 2, "Late"))
+        .unwrap();
+    assert!(eof(&mut c));
+    wait_until(|| f.stats().refused == 1);
+    assert_eq!(f.stats().proxied, 0);
+}
+
+#[test]
 fn starting_holds_connections_until_live() {
     let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
     let a = f.addrs()[0];

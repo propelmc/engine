@@ -197,6 +197,13 @@ fn dmi_vendor_is(dmi: &DmiFacts, needles: &[&str]) -> Option<bool> {
     Some(needles.iter().any(|n| v.contains(n)))
 }
 
+/// Whether a kernel release is WSL's (`5.15.167.4-microsoft-standard-WSL2`), as systemd tells it.
+pub fn is_wsl(kernel_release: &str) -> bool {
+    ["Microsoft", "microsoft", "WSL"]
+        .iter()
+        .any(|s| kernel_release.contains(s))
+}
+
 /// Classifies the host from its facts. Pure.
 pub fn classify(f: &HostFacts) -> Classification {
     match f.arch {

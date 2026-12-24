@@ -1568,12 +1568,12 @@ impl Inner {
                 });
                 let sleep = Arc::new(Sleep::new(&status, &p, self.wake_hook(&id)));
                 // Its ports are open still, unless this daemon has just started.
-                let vol = r.instance.volume.as_deref();
-                let vol = vol.and_then(|v| volume::load(&self.cfg.store, v).ok());
-                let ports = vol.map_or(1, |v| durable::ports(&v).len());
-                match self
-                    .pool
-                    .adopt(n, &id, ports)
+                let ports = match r.instance.volume.as_deref() {
+                    Some(v) => volume::load(&self.cfg.store, v).map(|v| durable::ports(&v).len()),
+                    None => Ok(1),
+                };
+                match ports
+                    .and_then(|ports| self.pool.adopt(n, &id, ports))
                     .and_then(|()| self.pool.sleep(n, &id, sleep))
                 {
                     Ok(a) => Some(a),

@@ -396,11 +396,27 @@ fn served_by_another(at: SocketAddrV4) -> bool {
         }
 }
 
+/// How long a port that this process has just closed may still look taken: a program that it starts at that
+/// moment holds a copy of the listener until it has begun (2 ms at most, measured).
+const JUST_CLOSED: Duration = Duration::from_millis(20);
+
+fn bind(at: SocketAddrV4) -> io::Result<TcpListener> {
+    let until = Instant::now() + JUST_CLOSED;
+    loop {
+        match TcpListener::bind(at) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            bound => return bound,
+        }
+    }
+}
+
 fn listener(at: SocketAddrV4) -> io::Result<TcpListener> {
     let l = if served_by_another(at) {
         Err(io::ErrorKind::AddrInUse.into())
     } else {
-        TcpListener::bind(at)
+        bind(at)
     };
     let l = l.map_err(|e| io::Error::new(e.kind(), format!("bind {at}: {e}")))?;
     l.set_nonblocking(true)?;
@@ -681,11 +697,12 @@ impl GateHandle {
 impl Drop for Forwarder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.idle();
         let _ = (&self.wake).write_all(b"x");
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // Whoever came until now, came before this.
+        self.idle();
     }
 }
 
@@ -786,12 +803,13 @@ fn admit_conn(sh: &Arc<Shared>, i: usize, conn: TcpStream) {
     }
     let slot = SessionSlot(sh.clone());
     let _ = conn.set_nonblocking(false);
+    let came = sh.lock().idled;
     let worker = sh.clone();
     let spawned = std::thread::Builder::new()
         .name("fwd-conn".into())
         .spawn(move || {
             let _slot = slot;
-            serve(&worker, i, conn);
+            serve(&worker, i, conn, came);
         });
     if spawned.is_err() {
         // The closure — the session slot and the connection with it — is already dropped.
@@ -830,10 +848,10 @@ impl Drop for HeldLogin<'_> {
 /// Waits out a `Starting` or `Draining` gate; a sleeping one wakes for an admitted `login`
 /// (the name its `Login Start` gave). Returns where to proxy (and the generation it belongs to),
 /// or how to turn the client away. A `ping` (a game-port status or legacy ping) is refused once
-/// the gate is asleep or waking, for the gateway to answer ([`answer_cached`]).
-fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool) -> Admit {
+/// the gate is asleep or waking, for the gateway to answer ([`answer_cached`]). `came` is
+/// [`State::idled`] when it connected.
+fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool, came: u64) -> Admit {
     let mut st = sh.lock();
-    let idled = st.idled;
     // The wake this login waits on, and until when.
     let mut waited: Option<(Arc<Sleep>, Instant)> = None;
     let mut _held = None;
@@ -842,8 +860,8 @@ fn admit(sh: &Shared, i: usize, login: Option<&str>, ping: bool) -> Admit {
         None => Admit::Refuse,
     };
     loop {
-        if st.idled != idled {
-            // Idle in between, however short: what the gate does now is for the slot's next
+        if st.idled != came {
+            // Idle since it connected, however short: what the gate does now is for the slot's next
             // instance. A login held for a wake is told, never closed silently.
             return over(&waited);
         }
@@ -976,7 +994,7 @@ fn end_session(sh: &Shared, id: u64) {
     sh.changed.notify_all();
 }
 
-fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
+fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream, came: u64) {
     let refuse = || {
         sh.refused.fetch_add(1, Ordering::SeqCst);
     };
@@ -998,7 +1016,7 @@ fn serve(sh: &Arc<Shared>, i: usize, client: TcpStream) {
         _ => None,
     });
     let ping = prefix.is_some() && login.is_none();
-    let (target, generation) = match admit(sh, i, login, ping) {
+    let (target, generation) = match admit(sh, i, login, ping, came) {
         Admit::Go(t, g) => (t, g),
         // A ping held across a hibernate: the gateway answers it once it is up.
         Admit::Refuse

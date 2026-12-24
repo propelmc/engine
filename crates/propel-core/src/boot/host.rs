@@ -169,7 +169,7 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         // No new connection reaches the dying VM (a reset's hand-off holds them for the next
-        // one); a pooled forwarder stays bound.
+        // one); whether its ports stay open then is the pool's to say.
         let forwarder = self.forwarder.take();
         if let Some(f) = &forwarder {
             f.release();

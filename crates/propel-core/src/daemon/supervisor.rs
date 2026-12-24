@@ -565,6 +565,7 @@ impl Supervisor {
                 lock_dir: lock_dir(),
                 netns_dir: PathBuf::from(crate::net::slots::NETNS_DIR),
                 bind: Ipv4Addr::LOCALHOST,
+                ports_ahead: crate::probe::is_wsl(&cfg.summary.kernel),
                 runner,
             },
             Box::new(move || g.released()),

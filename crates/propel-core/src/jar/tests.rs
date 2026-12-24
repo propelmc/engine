@@ -553,6 +553,10 @@ fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
         (&[("a.txt", "")][..], "no plugin.yml"),
         (&[("plugin.yml", "main: a.A\n")], "the name in its plugin.yml"),
         (&[("plugin.yml", "{name: A, depend: [B]}\n")], "the name"),
+        // One that goes on, and an escape.
+        (&[("plugin.yml", "name: My\n  Plugin\nmain: a.A\n")], "the name"),
+        (&[("plugin.yml", "name: \"My\\u0050lugin\"\n")], "the name"),
+        (&[("plugin.yml", "name: \"\"\n")], "the name"),
         (
             &[("plugin.yml", "name: A\ndepend: *all\n")],
             "depend in its plugin.yml",

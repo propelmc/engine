@@ -491,8 +491,14 @@ pub fn plugin_info(path: &std::path::Path) -> Result<PluginInfo, String> {
     let Yaml::Value(name) = yaml_top_level(main, "name") else {
         return Err(format!("Propel can't read the name in its {file}"));
     };
+    // What Paper takes. In anything else there may be an escape, which this doesn't read.
+    let name = unquote(&name).replace(' ', "_");
+    let is_usual = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    if name.is_empty() || !name.chars().all(is_usual) {
+        return Err(format!("Propel can't read the name in its {file}"));
+    }
     let mut info = PluginInfo {
-        name: unquote(&name).replace(' ', "_"),
+        name,
         needs_start: world_hook(path),
         ..PluginInfo::default()
     };
@@ -586,7 +592,7 @@ enum Yaml {
     /// Its plain or quoted scalar, comments stripped.
     Value(String),
     /// Something this reader doesn't follow (a flow or indented document, a value on the next
-    /// line, a tag, an anchor, a block scalar): the caller assumes the worst.
+    /// line or going on there, a tag, an anchor, a block scalar): the caller assumes the worst.
     Unclear,
 }
 
@@ -640,16 +646,17 @@ fn yaml_top_level(doc: &str, key: &str) -> Yaml {
             continue;
         };
         let v = without_comment(v).trim();
+        let next = lines[i + 1..].iter().find(|l| yaml_content(l));
+        let goes_on = next.is_some_and(|n| n.starts_with([' ', '\t']));
         if v.is_empty() || v.starts_with('#') {
-            // `key:` alone is null, unless its value continues on the next (indented) line.
-            let next = lines[i + 1..].iter().find(|l| yaml_content(l));
-            return if next.is_some_and(|n| n.starts_with([' ', '\t', '-'])) {
+            // `key:` alone is null, unless its value is on the next lines.
+            return if goes_on || next.is_some_and(|n| n.starts_with('-')) {
                 Yaml::Unclear
             } else {
                 Yaml::Absent
             };
         }
-        if v.starts_with(['!', '&', '*', '|', '>', '{', '[']) {
+        if goes_on || v.starts_with(['!', '&', '*', '|', '>', '{', '[']) {
             return Yaml::Unclear;
         }
         return Yaml::Value(v.to_owned());

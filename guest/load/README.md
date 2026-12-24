@@ -50,8 +50,8 @@ make it another server than a start would have (`unlike`), and a build then star
 - A plugin registers a service by a class that isn't from one of the late plugins, Vault's `Economy` for
   one, while plugins run that may have looked for it.
 - A plugin's `plugin.yml` has a command, or an alias of one, that a plugin from before has. Of two the first
-  keeps it, and which that is at a start only their names' order in the directory says, unless one of them
-  loads after the other. (A command's own name goes before an alias of that name, whoever is first.)
+  keeps it, and which that is at a start only their order in the directory says, unless one of them loads
+  after the other or is there before the worlds. (A command's own name goes before an alias of that name, whoever is first.)
 - A plugin from before is off. It may have disabled itself for want of one of the late ones. A build looks for
   itself what is off, and compares it with what was off after the last start.
 

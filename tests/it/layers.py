@@ -317,7 +317,8 @@ def odd(e, scratch, jars):
     change("2")
     whole = p.whole("no_base")
     time.sleep(2 * whole + 10)
-    ok(not p.bases(), "a base where a plugin is off that runs after a start", p.bases())
+    of_this = [b for b in p.bases() if "Quits" in b["base_with"]]  # the last server's may come late
+    ok(not of_this, "a base where a plugin is off that runs after a start", of_this)
     change("3")
     p.whole("no_base")
     p.await_base(*changing)

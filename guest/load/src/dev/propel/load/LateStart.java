@@ -168,7 +168,8 @@ final class LateStart {
 
     /**
      * Of two plugins with the same command the first to register it has it, and a start takes them in no
-     * particular order, but for what they say of it. Here the plugins from before are always first.
+     * particular order, but for what they say of it ({@code load: STARTUP} is before the others). Here the
+     * plugins from before are always first.
      */
     private void cameSecond(Plugin p) {
         PluginDescriptionFile yml = p.getDescription();
@@ -179,7 +180,8 @@ final class LateStart {
                 Command there = commands.getKnownCommands().get(label.toLowerCase(Locale.ROOT));
                 if (!(there instanceof PluginIdentifiableCommand c) || !earlier.contains(c.getPlugin())) return;
                 PluginDescriptionFile other = c.getPlugin().getDescription();
-                boolean isAfter = names(yml.getDepend(), other)
+                boolean isAfter = other.getLoad().compareTo(yml.getLoad()) < 0
+                        || names(yml.getDepend(), other)
                         || names(yml.getSoftDepend(), other)
                         || names(other.getLoadBefore(), yml);
                 // A command's own name goes before an alias, whoever is first.

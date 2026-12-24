@@ -50,7 +50,8 @@ pub fn wait_for_line(logs: &LogStore, needle: &str) -> u64 {
 /// Where a test guest under `dir` keeps the metadata service's state file.
 pub const MDS_STATE_FILE: &str = "metadata.json";
 
-/// A renew agent on `socket` that gives each request `answer`'s; the requests it got.
+/// A renew agent on `socket` that gives each request `answer`'s; the requests it got. It ends as somebody
+/// connects who asks for nothing ([`FakeVm`]'s end does).
 pub fn renew_agent(
     socket: &Path,
     answer: impl Fn(&str) -> String + Send + 'static,
@@ -63,6 +64,9 @@ pub fn renew_agent(
             let Ok(mut s) = s else { return };
             let mut request = String::new();
             let _ = BufReader::new(&s).read_line(&mut request);
+            if request.is_empty() {
+                return;
+            }
             let request = request.trim_end().to_owned();
             let line = answer(&request);
             got.lock().unwrap().push(request);
@@ -72,7 +76,8 @@ pub fn renew_agent(
     asked
 }
 
-/// A load agent on `socket` that answers each request's directory with `answer`; how many it got.
+/// A load agent on `socket` that answers each request's directory with `answer`; how many it got. It ends as
+/// [`renew_agent`] does.
 pub fn load_agent(socket: &Path, answer: impl Fn(&Path) -> String + Send + 'static) -> Arc<AtomicU32> {
     let asked = Arc::new(AtomicU32::new(0));
     let l = UnixListener::bind(socket).unwrap();
@@ -81,7 +86,10 @@ pub fn load_agent(socket: &Path, answer: impl Fn(&Path) -> String + Send + 'stat
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
             let mut dir = String::new();
-            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut dir);
+            let _ = BufReader::new(&s).read_line(&mut dir);
+            if dir.is_empty() {
+                return;
+            }
             n.fetch_add(1, Ordering::SeqCst);
             let _ = s.write_all(answer(Path::new(dir.trim_end())).as_bytes());
         }
@@ -150,6 +158,8 @@ impl StepSys for FakeClock {
     fn mark_ready(&self, _: i64) {}
 }
 
+/// A VM's stand-in. All that runs in it, and what the host has open to it, ends when it is dropped: tests start
+/// hundreds of them in one process, which may only have so many files open, on a Mac above all.
 pub struct FakeVm {
     pub dir: tempfile::TempDir,
     pub uds: PathBuf,
@@ -160,6 +170,17 @@ pub struct FakeVm {
     pub mds: Arc<Mds>,
     /// The host's connections to it.
     pub connections: Connections,
+}
+
+impl Drop for FakeVm {
+    fn drop(&mut self) {
+        let _ = self.guest.java.console("stop");
+        let paths = &self.guest.paths;
+        for listens in [&self.uds, &paths.renew_socket, &paths.load_socket] {
+            drop(UnixStream::connect(listens));
+        }
+        self.connections.cut();
+    }
 }
 
 /// What a host has open to a [`FakeVm`].
@@ -237,7 +258,9 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
         let mut refused = 0;
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
-            let line = read_handshake_line(&mut s).ok().flatten().unwrap_or_default();
+            let Ok(Some(line)) = read_handshake_line(&mut s) else {
+                return; // nobody asks for anything: the VM's end
+            };
             if refused < refuse_first {
                 refused += 1;
                 continue; // dropped: Firecracker's "no listener" behaviour

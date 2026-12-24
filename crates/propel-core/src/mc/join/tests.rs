@@ -161,7 +161,8 @@ pub(crate) fn resource_pack(id: &[u8; 16], prompt: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// A fake Paper on 127.0.0.1 serving one connection by `script`; `on_close` runs once the
-/// client has gone (the build tests log "left the game" from it).
+/// client has gone (the build tests log "left the game" from it). It ends without as somebody connects who says
+/// nothing.
 pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'static) -> (SocketAddr, Seen) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -172,7 +173,7 @@ pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'stat
         let mut srv = loop {
             let (s, _) = l.accept().unwrap();
             let mut srv = Srv { s, threshold: None };
-            let Some(hs) = srv.recv() else { continue };
+            let Some(hs) = srv.recv() else { return };
             if hs.1.last() == Some(&1) {
                 if script.refuse_status {
                     continue;

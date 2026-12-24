@@ -175,6 +175,8 @@ struct FakeRunning {
 impl Drop for FakeRunning {
     fn drop(&mut self) {
         self.calls.lock().unwrap().kills += 1;
+        // Ends its game server, which gets no player any more.
+        drop(std::net::TcpStream::connect(self.handle.direct));
     }
 }
 

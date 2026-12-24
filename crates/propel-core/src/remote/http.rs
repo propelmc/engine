@@ -18,8 +18,8 @@ const IO: Duration = Duration::from_secs(30);
 /// Error bodies kept for a message.
 const ERROR_BODY: u64 = 4 << 10;
 /// Each connection's two buffers. ureq's own are 128 KiB each, and it drops an idle connection only while it
-/// answers a later request: the 18 a wake leaves behind held 4.7 MiB of the daemon's memory and now hold
-/// 0.7, a full pool 16.6 and 2.6.
+/// answers a later request: the 18 a wake leaves behind would hold 4.7 MiB of the daemon's memory, with these
+/// 0.7 (a full pool: 16.6 and 2.6).
 const BUFFER: usize = 16 << 10;
 
 /// An [`ObjectStore`] over HTTP.

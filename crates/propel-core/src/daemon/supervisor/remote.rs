@@ -89,7 +89,7 @@ impl Inner {
         let r = pull::PullRef::parse(&req.remote)?;
         let (os, src): (Arc<dyn ObjectStore>, pull::Source) = match &r {
             pull::PullRef::Url(url) => {
-                let (_, mut src) = pull::public_source(url)?;
+                let mut src = pull::public_source(url)?;
                 src.trusted = req.trust_publisher;
                 pull::check_trust(&src)?;
                 (self.public_stores.at(&src.store)?, src)

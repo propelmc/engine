@@ -236,11 +236,11 @@ impl HeldVm {
     }
 }
 
-/// `e`, which `what` failed with, and the logs of the VM in `dir`, which outlive it. A chunk that couldn't be
-/// fetched stays what it is: that is the whole reason, and the logs know nothing of it.
+/// `e`, which `what` failed with, and the logs of the VM in `dir`, which outlive it. That its memory couldn't
+/// be served any more stays what it is, the whole reason ([`crate::vmm::Vm::memory_failure`]).
 fn failure(what: &str, e: PropelError, dir: &Path) -> PropelError {
     match e {
-        PropelError::RemoteFetchFailed { .. } => e,
+        PropelError::RemoteFetchFailed { .. } | PropelError::GuestCrashed { .. } => e,
         e => boot_failure(format!("{what}: {}", e.bare_message()), dir, &[]),
     }
 }
@@ -307,13 +307,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_chunk_that_couldnt_be_fetched_stays_the_reason_of_a_failed_dump() {
+    fn memory_that_cant_be_served_stays_the_reason_of_a_failed_dump() {
         let d = tempfile::tempdir().unwrap();
         let gone = PropelError::RemoteFetchFailed {
             message: "the store is gone".into(),
             chunk: Some(7),
         };
         assert_eq!(failure("snapshot", gone.clone(), d.path()), gone);
+        let crashed = crate::vmm::guest_crashed("the UFFD handler failed".into(), vec!["a log".into()]);
+        assert_eq!(failure("snapshot", crashed.clone(), d.path()), crashed);
         let e = failure("snapshot", PropelError::Internal("no room".into()), d.path());
         assert!(
             matches!(&e, PropelError::BootFailed { message, .. } if message == "snapshot: no room"),

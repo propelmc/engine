@@ -19,16 +19,18 @@
 #   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
 #                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
 #                      the world; a store outage mid-session → the same, and one while a server is
-#                      snapped or put to sleep → that fails with it within 20 s, what was saved
-#                      before still there; a missing chunk file or index → refused before the fork
+#                      snapped (with and without `--prep`) or put to sleep → that fails with it within
+#                      20 s, what was saved before still there; a missing chunk file or index → refused before the fork
 #                      (asleep, generation kept); the lease while an instance pages from the store,
 #                      gone after; remote GC keeps leased and committed snapshots and removes expired
 #                      and superseded ones.
 #   run.sh it19c [N]   a store that isn't near: N lazy wakes each with 50 and with 120 ms added to every
 #                      request, with 120 ms and no list of what the server asks for first, from 120 ms
 #                      away (60 each way: a new connection takes several times that), and over a
-#                      link of 100 Mbit, which 16 loads at once more than fill. None fails, and from
-#                      the far store no median is what one chunk after the other would take.
+#                      link of 100 Mbit, which 16 loads at once more than fill. None fails, from the
+#                      far store no median is what one chunk after the other would take, and the list
+#                      saves at least 15 in 100 of it. In the 120 ms arm it is the one that a pull
+#                      brought: its snapshots are removed here and pulled again.
 
 S3_NS=pit-s3
 S3_HOST_IF=pits0
@@ -189,7 +191,7 @@ remote_quiet() {
 # fail with remote_fetch_failed as soon as that is known, not once its patience with the guest or with
 # the dump ends (a minute and more). The VM goes with it.
 without_store() {
-  local tag=$1 out=$2 t0 took
+  local tag=$1 out=$2 t0 took _
   shift 2
   s3ctl 'set?outage=reset' > /dev/null
   t0=$(mono_ms)
@@ -197,6 +199,11 @@ without_store() {
   took=$(($(mono_ms) - t0))
   s3ctl 'set?outage=off' > /dev/null
   [ "$took" -le 20000 ] || die "$tag: it took $took ms to fail"
+  # Before the pause the answer comes first, and the VM ends a moment later.
+  for _ in $(seq 1 50); do
+    [ "$(fc_n)" != 0 ] || break
+    sleep 0.1
+  done
   [ "$(fc_n)" = 0 ] || die "$tag: a VM outlived it"
   log "$tag: failed after $took ms; $(sudo journalctl -u propel.service -n 200 -o cat | grep -E 'refused|failed after the pause' | tail -n 1)"
 }
@@ -426,20 +433,23 @@ cmd_it19b() {
   log "IT-19b (5): lease leases/$sid/$hid while the lazy instance lived, removed with it"
 
   # (7) The store goes away while a server is snapped whose memory is still partly there: the dump asks for
-  # all of it. The snapshot it runs from is as good as before: (1) spawns from it.
-  f=$IT/it19b-snapped.json
-  spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
-  id=$(id_of "$f")
-  remote_quiet "$id"
-  without_store "IT-19b (7) snap" "$IT/it19b-snap" sudo "$P" --json snap "$id"
-  # `failed` if the dump missed a chunk. Before the pause it is a ready server that lost its memory: `crashed`,
-  # listed a moment after the answer.
-  for _ in $(seq 1 50); do
-    inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null && break
-    sleep 0.1
+  # all of it, and a GC before it for much. The snapshot it runs from is as good as before: (1) spawns from it.
+  for what in snap 'snap --prep'; do
+    f=$IT/it19b-snapped.json
+    spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
+    id=$(id_of "$f")
+    remote_quiet "$id"
+    # shellcheck disable=SC2086 # a command and its flag
+    without_store "IT-19b (7) $what" "$IT/it19b-snap" sudo "$P" --json $what "$id"
+    # `failed` if the dump missed a chunk. Before the pause it is a ready server that lost its memory:
+    # `crashed`, listed a moment after the answer.
+    for _ in $(seq 1 50); do
+      inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null && break
+      sleep 0.1
+    done
+    inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null \
+      || { inst_json "$id" >&2; die "IT-19b (7) $what: the snapped instance isn't listed with its error"; }
   done
-  inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null \
-    || { inst_json "$id" >&2; die "IT-19b (7): the snapped instance isn't listed with its error"; }
 
   # (1) Every chunk corrupt after ready: the first fault's frame is fetched twice (the retry from
   # the origin), then the instance crashes with remote_fetch_failed naming that chunk.
@@ -643,6 +653,13 @@ cmd_it19c() {
       hibernate_into "$h" "$id"
       snap=$(jq -r .snapshot "$h")
       drop_local "$snap"
+      if [ "$arm" = 120ms ]; then
+        # As on another host: with what a pull brings, the list too.
+        sudo rm -r "/var/lib/propel/snapshots/$snap"
+        sp --json snapshots pull "$snap" > "$IT/it19c-pull-$i.json" 2> "$IT/it19c-pull-$i.err" \
+          || { cat "$IT/it19c-pull-$i.err" >&2; die "IT-19c $arm #$i: the pull failed"; }
+        sudo test -s "/var/lib/propel/snapshots/$snap/mem.first.json" || die "IT-19c $arm #$i: the pull left mem.first.json out"
+      fi
       case $arm in
         50ms) s3ctl 'set?delay=50' > /dev/null ;;
         120ms) s3ctl 'set?delay=120' > /dev/null ;;
@@ -686,4 +703,7 @@ cmd_it19c() {
     wall=$(median "$IT/it19c-$arm.ms")
     [ "${wall%.*}" -le "${most[$arm]}" ] || die "IT-19c $arm: a wake takes $wall ms (median), more than ${most[$arm]}"
   done
+  # Measured: 0.67 to 0.71. Without this nothing says that the list is used at all.
+  jq -en --argjson known "$(median "$IT/it19c-120ms.ms")" --argjson unknown "$(median "$IT/it19c-120ms-unknown.ms")" \
+    '$known <= 0.85 * $unknown' > /dev/null || die "IT-19c: a wake with the list isn't clearly faster than one without"
 }

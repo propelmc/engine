@@ -53,6 +53,7 @@ fn pages_in_the_image_byte_for_byte_one_range_per_stored_page() {
     let (m, src) = remote(quick());
     assert_eq!(src.len(), testkit::image().len() as u64);
     assert_eq!(src.key(), KEY);
+    assert!(src.over_network(), "or a wake answers one fault after the other");
     assert_eq!(read_all(&src).unwrap(), testkit::image());
     let (index, _) = testkit::chunks();
     let want: Vec<(u64, u64)> = index.pages.iter().map(|e| (e.off, e.len)).collect();
@@ -198,16 +199,18 @@ fn loads_under_the_stall_threshold_never_spend_the_budget() {
 
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
-/// Loads under way, each with since when the guest waits for it, if it does.
+/// Loads under way, each with since when the guest waits for it, if it does. They begin one after the
+/// other, those it waits for just then.
 fn paced(quickest: Option<Duration>, loads: &[Option<Instant>]) -> Paced {
-    let load = |&awaited| UnderWay {
-        id: 0,
+    let load = |(id, &awaited): (usize, &Option<Instant>)| UnderWay {
+        id: id as u64,
         chunk: 0,
+        began: awaited.unwrap_or_else(Instant::now),
         awaited,
     };
     Paced {
         quickest,
-        under_way: loads.iter().map(load).collect(),
+        under_way: loads.iter().enumerate().map(load).collect(),
         ..Paced::default()
     }
 }
@@ -263,6 +266,79 @@ fn a_stall_is_the_links_beside_other_loads_and_the_stores_otherwise() {
 }
 
 #[test]
+fn a_stall_is_the_stores_if_only_one_load_is_late_and_later_ones_came_in_time() {
+    let t = Instant::now();
+    // The guest waits for the second of three loads, 300 ms in all. The first began `first` ms after it
+    // began to wait, the third 250 ms after, and number `in_time` came in time.
+    let after = |first, in_time| {
+        let mut p = paced(Some(MS(5)), &[None, Some(t), None]);
+        p.under_way[0].began = t + MS(first);
+        p.under_way[2].began = t + MS(250);
+        p.in_time = in_time;
+        p.count(t + MS(300));
+        (p.crowded, p.spent)
+    };
+    let (link, store) = ((MS(200), MS(0)), (MS(0), MS(200)));
+    assert_eq!(after(200, Some(7)), store);
+    assert_eq!(after(200, None), link, "none came yet");
+    assert_eq!(after(200, Some(0)), link, "that one began before it");
+    assert_eq!(
+        after(199, Some(7)),
+        link,
+        "a small chunk came, but another load is late as well"
+    );
+
+    // From far away one may take as long as a request may, and nothing hangs.
+    let far = |quickest| {
+        let mut p = paced(Some(MS(quickest)), &[Some(t), None]);
+        p.under_way[1].began = t + MS(1600);
+        p.in_time = Some(7);
+        p.count(t + MS(1600));
+        (p.crowded, p.spent)
+    };
+    assert_eq!(far(187), (MS(0), MS(104)));
+    assert_eq!(far(188), (MS(100), MS(0)));
+}
+
+#[test]
+fn a_load_that_was_late_didnt_come_in_time() {
+    let pace = Pace::default();
+    let [first, second, third] = [0, 1, 2].map(|chunk| pace.begin(chunk, true));
+    let in_time = |l: Load<'_>| {
+        l.came();
+        pace.counted().in_time
+    };
+    pace.counted().under_way[2].began -= Duration::from_secs(1);
+    assert_eq!(in_time(third), None);
+    assert_eq!(in_time(second), Some(1));
+    assert_eq!(in_time(first), Some(1), "it began before the second");
+    assert!(pace.counted().under_way.is_empty());
+}
+
+#[test]
+fn a_request_that_hangs_costs_no_helpers() {
+    let (m, src, _) = pages(400);
+    let read = |p| src.read_at(p * PAGE, &mut [0; 4]).unwrap();
+    m.set_delay(MS(5));
+    read(0);
+    m.clear_log();
+    m.set_delay(MS(1100));
+    std::thread::scope(|s| {
+        let hung = s.spawn(|| read(1));
+        while gets(&m) == 0 {
+            std::thread::yield_now();
+        }
+        m.set_delay(MS(5));
+        let mut page = vec![0; PAGE as usize];
+        for p in (2..400).take_while(|_| !hung.is_finished()) {
+            src.read_while(p * PAGE, &mut page, true, &|| true).unwrap();
+        }
+    });
+    assert_eq!(src.helpers(), HELPERS);
+    assert!(src.pace.spent() >= MS(500), "{:?}", src.pace);
+}
+
+#[test]
 fn a_wait_that_distance_explains_is_no_stall() {
     let t = Instant::now();
     let after = |p: &mut Paced, at| {
@@ -294,7 +370,7 @@ fn only_a_quicker_answer_changes_the_quickest() {
     let pace = Pace::default();
     let after = |ms| {
         pace.answered(MS(ms));
-        pace.now().quickest
+        pace.counted().quickest
     };
     assert_eq!(
         [90, 200, 60, 900].map(after),
@@ -306,7 +382,7 @@ fn only_a_quicker_answer_changes_the_quickest() {
 fn half_the_helpers_stop_for_each_half_second_on_a_full_link() {
     let (_m, src) = remote(quick());
     let after = |ms| {
-        src.pace.now().crowded = MS(ms);
+        src.pace.counted().crowded = MS(ms);
         src.helpers()
     };
     assert_eq!([0, 499, 500, 1000, 1500, 2000].map(after), [16, 16, 8, 4, 2, 1]);
@@ -347,7 +423,7 @@ fn a_far_store_keeps_its_helpers() {
     assert!(first >= MS(20), "nothing was known of it yet");
     wake(&src, 8);
     assert_eq!(src.helpers(), HELPERS);
-    let p = src.pace.now();
+    let p = src.pace.counted();
     assert_eq!((p.crowded, p.spent), (MS(0), first));
 }
 
@@ -369,17 +445,17 @@ fn a_load_ahead_counts_once_the_guest_waits_for_it() {
     assert_eq!(src.pace.spent(), MS(0), "nobody waited for it");
     assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 1);
 
-    let since = || src.pace.now().under_way[0].awaited;
+    let since = || src.pace.counted().under_way[0].awaited;
     let load = src.pace.begin(3, true);
-    src.awaited(2 * PAGE);
+    src.guest_waits(2 * PAGE);
     assert_eq!(since(), None, "another chunk");
-    src.awaited(3 * PAGE);
+    src.guest_waits(3 * PAGE);
     let first = since();
     assert!(first.is_some());
-    src.awaited(3 * PAGE);
+    src.guest_waits(3 * PAGE);
     assert_eq!(since(), first, "a second fault there began to wait later");
     drop(load);
-    assert!(src.pace.now().under_way.is_empty());
+    assert!(src.pace.counted().under_way.is_empty());
 }
 
 #[test]
@@ -412,7 +488,7 @@ fn a_store_that_is_slow_for_many_loads_at_once_spends_the_budget_once() {
     });
     assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 16);
     assert!(src.pace.spent() >= MS(400));
-    assert!(src.pace.now().under_way.is_empty());
+    assert!(src.pace.counted().under_way.is_empty());
     src.read_at(20 * PAGE, &mut [0; 4]).unwrap();
 }
 

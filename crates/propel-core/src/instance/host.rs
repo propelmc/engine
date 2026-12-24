@@ -15,7 +15,7 @@ use super::{
 };
 use crate::boot::SlotRelease;
 use crate::boot::host::Held;
-use crate::boot::{boot_failure, ms, retire_sockets, stop_requested};
+use crate::boot::{ms, retire_sockets, stop_requested};
 use crate::fc::config;
 use crate::mc::slp;
 use crate::net::forward::Forwarder;
@@ -23,7 +23,9 @@ use crate::net::groups::Groups;
 use crate::net::slots::{Slot, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
 use crate::store::{Store, hot_lock_path, instances_dir};
-use crate::vmm::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, Vm, consumed, relabel, restore_failure};
+use crate::vmm::{
+    API_TIMEOUT, LOAD_TIMEOUT, Place, Started, Vm, consumed, guest_crashed, relabel, restore_failure,
+};
 use crate::{PropelError, Result};
 use propel_proto::api::{ClockInfo, InstancePort, InstanceState, PortProto, PortRole};
 use propel_proto::guest::GAME_PORT;
@@ -363,10 +365,6 @@ pub struct Live {
     arrival: Option<Arrival>,
 }
 
-fn guest_crashed(message: String, log_tail: Vec<String>) -> PropelError {
-    PropelError::GuestCrashed { message, log_tail }
-}
-
 /// What a restored guest is given while its server comes back, on a thread of its own: new random
 /// numbers, then who it is now. In this order, since the metadata wakes plugins that may draw
 /// numbers. [`Live::await_ready`] lets no client in before both are there.
@@ -561,10 +559,27 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
 pub enum Ended {
     /// Stopped (killed, or the daemon is shutting down): everything released.
     Stopped,
-    /// Its VM exited or its UFFD handler failed: the record says `crashed`, with the logs' tails.
-    Crashed(Box<Record>),
+    /// Its VM exited, or its memory can't be served any more: the record says `crashed`, and why.
+    Crashed(Box<Crash>),
     /// [`Live::hold_until`]'s `interrupt` said so: the VM still runs, handed back.
     Interrupted(Box<Live>),
+}
+
+/// An instance that crashed, and still holds its VM and everything else it had, so that whoever talks to
+/// the guest can hear why ([`Crash::error`]) before that stops answering.
+#[derive(Debug)]
+pub struct Crash {
+    pub error: PropelError,
+    record: Record,
+    held: Held,
+}
+
+impl Crash {
+    /// Kills and reaps the VM, if it still runs, and releases everything; the record is what stays.
+    pub fn end(self) -> Record {
+        drop(self.held);
+        self.record
+    }
 }
 
 /// Links the volume's `disk` as the instance dir's `vol.ext4`, the relative drive path a
@@ -772,7 +787,7 @@ impl Live {
     }
 
     /// Holds the VM until a stop or its end. A stop releases everything (`killing`, then gone);
-    /// a crash is recorded (`crashed`, with the logs' tails) and released.
+    /// a crash is recorded (`crashed`, with the reason) and handed back ([`Crash`]).
     pub fn hold(self) -> Ended {
         self.hold_until(&|| false)
     }
@@ -791,21 +806,17 @@ impl Live {
                 return Ended::Stopped;
             }
             let vm = self.held.vm_mut();
-            let (exited, failed) = (vm.exited(), vm.failed());
-            if exited.is_some() || failed.is_some() {
-                let why = match (exited, failed) {
-                    (Some(st), _) => format!("{} exited ({st})", vm.name()),
-                    (None, Some(e)) => format!("the UFFD handler failed: {e}"),
-                    (None, None) => unreachable!(),
-                };
-                let e = vm.cause().unwrap_or_else(|| boot_failure(why, vm.dir(), &[]));
-                let e = relabel(e, guest_crashed);
+            let exited = vm.exited().map(|st| format!("{} exited ({st})", vm.name()));
+            let over = exited.map(|why| vm.crashed(why)).or_else(|| vm.memory_failure());
+            if let Some(error) = over {
                 self.refresh_stats();
                 self.record.instance.state = InstanceState::Crashed;
-                self.record.instance.error = Some(e.to_object());
-                self.record = self.recorder.put(&self.record);
-                drop(self.held);
-                return Ended::Crashed(Box::new(self.record));
+                self.record.instance.error = Some(error.to_object());
+                return Ended::Crashed(Box::new(Crash {
+                    error,
+                    record: self.recorder.put(&self.record),
+                    held: self.held,
+                }));
             }
             if last_stats.elapsed() >= STATS_EVERY {
                 last_stats = Instant::now();

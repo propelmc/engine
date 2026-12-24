@@ -736,7 +736,7 @@ impl Backend for FakeBackend {
         let r = crate::remote::pull::PullRef::parse(&req.remote)?;
         let public = matches!(r, crate::remote::pull::PullRef::Url(_));
         if let crate::remote::pull::PullRef::Url(url) = &r {
-            let (_, mut src) = crate::remote::pull::public_source(url)?;
+            let mut src = crate::remote::pull::public_source(url)?;
             src.trusted = req.trust_publisher;
             crate::remote::pull::check_trust(&src)?;
         }

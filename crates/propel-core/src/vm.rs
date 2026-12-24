@@ -91,6 +91,18 @@ pub fn drop_caches(id: &str, control: &mut Control) -> Result<()> {
     }
 }
 
+/// Where the log of the server behind `control` ends by now, which is where that of a server restored from
+/// here begins. `None`: its guest didn't say so `within` that time, or not before a stop.
+pub fn log_end(control: &mut Control, within: Duration) -> Option<u64> {
+    let op = propel_proto::control::Op::Logs {
+        from: u64::MAX,
+        max_bytes: 1,
+    };
+    let stop: &dyn Fn() -> bool = &crate::boot::stop_requested;
+    let end = control.call_unless::<propel_proto::control::LogsResult>(op, within, Some(stop));
+    end.ok().map(|r| r.next)
+}
+
 /// `server_busy` of an instance whose server gave no answer to a status ping for `within`.
 pub fn silent(id: &str, within: Duration) -> PropelError {
     PropelError::ServerBusy {

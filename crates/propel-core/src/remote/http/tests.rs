@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LIST1: &str = include_str!("../../../tests/golden/s3/list-objects-v2-page1.xml");
 const LIST1_HEADERS: &str = include_str!("../../../tests/golden/s3/list-objects-v2-page1.headers");
@@ -86,6 +87,8 @@ struct Server {
     addr: std::net::SocketAddr,
     replies: Arc<Mutex<VecDeque<Reply>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// Accepted so far.
+    connections: Arc<AtomicUsize>,
 }
 
 fn read_request(r: &mut BufReader<TcpStream>) -> Option<Seen> {
@@ -127,10 +130,12 @@ impl Server {
         let addr = l.local_addr().unwrap();
         let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (r, s) = (replies.clone(), seen.clone());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (r, s, n) = (replies.clone(), seen.clone(), connections.clone());
         std::thread::spawn(move || {
             for c in l.incoming() {
                 let Ok(c) = c else { return };
+                n.fetch_add(1, Ordering::SeqCst);
                 let (r, s) = (r.clone(), s.clone());
                 std::thread::spawn(move || {
                     let mut w = c.try_clone().unwrap();
@@ -151,7 +156,12 @@ impl Server {
                 });
             }
         });
-        Server { addr, replies, seen }
+        Server {
+            addr,
+            replies,
+            seen,
+            connections,
+        }
     }
 
     fn url(&self) -> String {
@@ -538,44 +548,14 @@ fn the_host_header_drops_a_default_port() {
     assert_eq!(host_of("noscheme:443"), "noscheme");
 }
 
-/// Answers any range request with zeros and counts the connections it was asked on.
-fn count_connections() -> (String, Arc<Mutex<usize>>) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/bkt", l.local_addr().unwrap());
-    let count = Arc::new(Mutex::new(0));
-    let n = count.clone();
-    std::thread::spawn(move || {
-        for c in l.incoming() {
-            let Ok(mut w) = c else { return };
-            *n.lock().unwrap() += 1;
-            std::thread::spawn(move || {
-                let mut rd = BufReader::new(w.try_clone().unwrap());
-                while let Some(req) = read_request(&mut rd) {
-                    let range = req.header("range").unwrap().strip_prefix("bytes=").unwrap();
-                    let (from, to) = range.split_once('-').unwrap();
-                    let len = to.parse::<usize>().unwrap() + 1 - from.parse::<usize>().unwrap();
-                    let head = format!(
-                        "HTTP/1.1 206 X\r\ncontent-length: {len}\r\ncontent-range: bytes {range}/1000\r\n\r\n"
-                    );
-                    let body = [head.as_bytes(), &vec![0; len]].concat();
-                    if w.write_all(&body).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    (url, count)
-}
-
 #[test]
 fn the_threads_of_a_wake_keep_a_connection_each() {
     use crate::remote::{RangeGet as _, chunks::HELPERS};
-    let (url, connections) = count_connections();
-    let cfg = RemoteConfig::parse(&url, Addressing::Path, None, None).unwrap();
-    let s = HttpStore::new(cfg, Duration::from_secs(5));
-    // All together, so that all of them hand their connections back at once.
     let threads = HELPERS + 2;
+    let head = "HTTP/1.1 206 X\ncontent-length: 90\ncontent-range: bytes 10-99/1000";
+    let srv = Server::start(vec![Reply::captured(head, &[0; 90]); threads * 20]);
+    let s = srv.store(false);
+    // All together, so that all of them hand their connections back at once.
     let round = std::sync::Barrier::new(threads);
     std::thread::scope(|sc| {
         for _ in 0..threads {
@@ -587,7 +567,7 @@ fn the_threads_of_a_wake_keep_a_connection_each() {
             });
         }
     });
-    let n = *connections.lock().unwrap();
+    let n = srv.connections.load(Ordering::SeqCst);
     assert!(
         (1..=threads).contains(&n),
         "{n} connections for {threads} threads"

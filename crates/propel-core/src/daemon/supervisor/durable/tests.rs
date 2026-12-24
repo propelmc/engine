@@ -179,6 +179,35 @@ fn a_hibernate_is_called_off_only_before_its_pause() {
     }
 }
 
+/// Its server crashed, or was killed, as the hibernate came: that is its answer, too.
+#[test]
+fn a_hibernate_that_comes_as_its_vm_ends_hears_why_that_ended() {
+    let (tx, _rx) = mpsc::channel();
+    let ctl = Ctl::new("vol_x".into(), tx);
+    assert!(ctl.late("ins_x", None).is_none(), "none came");
+    let lost = PropelError::RemoteFetchFailed {
+        message: "the store is gone".into(),
+        chunk: Some(7),
+    };
+    let killed = volume::not_ready("ins_x", InstanceState::Killing);
+    for (why, says) in [(Some(lost.clone()), lost), (None, killed)] {
+        let (events, _rx) = mpsc::channel();
+        let off = Arc::new(AtomicBool::new(false));
+        *guard(&ctl.hibernate) = Hibernate::Running {
+            off: off.clone(),
+            by: None,
+        };
+        *guard(&ctl.job) = Some(Job {
+            req: HibernateRequest::default(),
+            events,
+            off,
+        });
+        let (_, answer) = ctl.late("ins_x", why).unwrap();
+        assert_eq!(answer.unwrap_err(), says);
+        assert!(!ctl.pending());
+    }
+}
+
 #[test]
 fn a_panic_in_an_instances_thread_is_an_error() {
     assert_eq!(caught("ins_x", || 1).unwrap(), 1);

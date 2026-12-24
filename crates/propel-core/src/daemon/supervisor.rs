@@ -1781,7 +1781,7 @@ impl Inner {
             break self.hold_ephemeral(live, &ckpt, spec.mem_mib);
         };
         // A checkpoint that came too late is answered by its sender going away.
-        ckpt.close();
+        ckpt.close(None);
         self.work_ends();
         guard(&self.table).live.remove(&spec.id);
         if let Some(i) = outcome {
@@ -1806,13 +1806,12 @@ impl Inner {
         loop {
             match live.hold_until(&|| ckpt.offered()) {
                 Ended::Stopped => return None,
-                Ended::Crashed(r) => {
-                    crate::logln!(
-                        "propel-engine serve: {} crashed: {}",
-                        r.instance.id,
-                        r.instance.error.as_ref().map_or("", |e| e.message.as_str())
-                    );
-                    return Some(r.instance);
+                Ended::Crashed(crash) => {
+                    ckpt.close(Some(crash.error.clone()));
+                    let why = crash.error.clone();
+                    let i = crash.end().instance;
+                    crate::logln!("propel-engine serve: {} crashed: {why}", i.id);
+                    return Some(i);
                 }
                 Ended::Interrupted(l) => {
                     let Some(job) = ckpt.take() else {

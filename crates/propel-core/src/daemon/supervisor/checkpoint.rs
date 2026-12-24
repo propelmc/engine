@@ -17,7 +17,8 @@
 //! ([`crate::vmm::snapshot_timeout`]), and the successor gets all of its time after it.
 //!
 //! Failure cleanup: refused before the pause, the VM is `ready` again and its gate live (held
-//! reconnects spliced back into it); after it, the dropped [`super::handoff::Handoff`] and
+//! reconnects spliced back into it), unless its server crashed, and then that is the answer
+//! ([`Slot::over`]); after it, the dropped [`super::handoff::Handoff`] and
 //! [`super::Reserved`] idle the gate (no client hangs), and the staging files and an uncommitted
 //! hot file are removed by their guards — but a parent's hot file it took over, which goes back
 //! to the parent as long as nothing was written to it ([`HotGuard`]). The instance's VM maps
@@ -30,7 +31,7 @@ use crate::boot::{stop_checkpoint, stop_requested, with_cancel};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::host::{Live as Vm, Placeholder, check_room};
-use crate::instance::{self, Reservation, SpawnSpec};
+use crate::instance::{self, Listed, Reservation, SpawnSpec};
 use crate::manifest::HotKind;
 use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
 use crate::snapshots::{self, Rehomed};
@@ -86,7 +87,8 @@ pub(super) struct Capture {
 
 /// An instance's checkpoint slot: the job its thread takes as soon as it is offered. Its thread
 /// closes it when it ends, so a job offered too late is refused at once (never left waiting
-/// for a thread that will not take it).
+/// for a thread that will not take it). If its server crashed it does so before the VM goes, and says why:
+/// a request that is waiting for the guest then finds the reason here ([`Slot::over`]).
 #[derive(Debug, Clone, Default)]
 pub(super) struct Slot(Arc<Mutex<SlotState>>);
 
@@ -94,6 +96,8 @@ pub(super) struct Slot(Arc<Mutex<SlotState>>);
 struct SlotState {
     job: Option<Job>,
     closed: bool,
+    /// What its server crashed of, if it did.
+    crash: Option<PropelError>,
 }
 
 impl Slot {
@@ -119,16 +123,20 @@ impl Slot {
         guard(&self.0).job.take()
     }
 
-    /// Whether the instance's thread has ended.
-    pub(super) fn closed(&self) -> bool {
-        guard(&self.0).closed
+    /// What a checkpoint of `l` is told once no job is taken any more: what its server crashed of, or that
+    /// it doesn't run.
+    pub(super) fn over(&self, l: &Listed) -> Option<PropelError> {
+        let g = guard(&self.0);
+        g.closed
+            .then(|| g.crash.clone().unwrap_or_else(|| not_running(l)))
     }
 
-    /// The thread ends: a waiting job is dropped (its request sees its sender go) and later
-    /// offers are refused.
-    pub(super) fn close(&self) {
+    /// The thread ends, or its server crashed (`crash`): a waiting job is dropped (its request sees its
+    /// sender go) and later offers are refused.
+    pub(super) fn close(&self, crash: Option<PropelError>) {
         let mut g = guard(&self.0);
         g.closed = true;
+        g.crash = g.crash.take().or(crash);
         g.job = None;
     }
 }
@@ -254,7 +262,8 @@ impl Drop for DiskAfter {
 
 impl Inner {
     /// The instance thread's side: the job run on its VM. An error with the VM handed back left
-    /// it `ready` (its clients let in again); one without came after the pause.
+    /// it `ready` (its clients let in again), or its memory is lost ([`Vm::memory_failure`]), and its own
+    /// loop ends it; one without came after the pause.
     pub(super) fn capture(
         &self,
         live: Vm,
@@ -280,9 +289,9 @@ impl Inner {
             }
             // No `prep` here: a full dump writes every byte whatever the GC freed, so it would only
             // lengthen the blink (`prep: true` runs it before the drain instead).
-            let (mut c, _) = Control::connect(&live.vsock(), CONTROL_TIMEOUT)?;
+            let (mut c, _) = Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested)?;
             // Where a restored instance's log starts, and the guest's clock at the snapshot point.
-            let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
+            let log_offset = crate::vm::log_end(&mut c, CONTROL_TIMEOUT);
             let health = c.call_unless::<HealthResult>(Op::Health, CONTROL_TIMEOUT, Some(&stop_requested));
             stop_checkpoint("before the checkpoint's pause")?;
             Ok((log_offset, health.ok().map(|h| h.uptime_ms)))
@@ -531,14 +540,14 @@ impl Inner {
             let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
             Control::connect(&uds, CONTROL_TIMEOUT)
                 .and_then(|(mut c, _)| crate::vm::settle(&l.id, &mut c, self.cfg.backend, PREP_TIMEOUT))
-                .map_err(|e| if job_slot.closed() { not_running(&l) } else { e })?;
+                .map_err(|e| job_slot.over(&l).unwrap_or(e))?;
             timings.prep = Some(ms(t));
         }
 
         // 2. The slot for the successor alone, 3. its players drained and their reconnects held
         // (with nobody to transfer, new connections are held all the same: handed off).
-        if job_slot.closed() {
-            return Err(not_running(&l));
+        if let Some(e) = job_slot.over(&l) {
+            return Err(e);
         }
         let succ_id = instance::instance_id();
         let reserved = self.pool.reserve(slot, &succ_id, &l.id)?;
@@ -572,9 +581,8 @@ impl Inner {
         // 4. Its metadata frozen for the successor (a PUT from here is refused, not lost), then
         // the instance's thread pauses, snapshots and kills its VM into the staging. A kill
         // from here still finds it, even once its VM is gone.
-        let Some((metadata, metadata_version)) = self.freeze_mds(&l.id) else {
-            return Err(not_running(&l));
-        };
+        let over = || job_slot.over(&l).unwrap_or_else(|| not_running(&l));
+        let (metadata, metadata_version) = self.freeze_mds(&l.id).ok_or_else(over)?;
         let _replacing = self.replacing(&l);
         // The instance's own room, held for its successor from before the pause: what its VM's
         // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
@@ -591,9 +599,7 @@ impl Inner {
             hold_until,
             done: tx,
         };
-        if job_slot.offer(job).is_err() {
-            return Err(not_running(&l));
-        }
+        job_slot.offer(job).map_err(|_| over())?;
         let wait = snapshot_limit + REPORT_MARGIN;
         let cap = match rx.recv_timeout(wait) {
             Ok(Ok(c)) => c,
@@ -602,7 +608,7 @@ impl Inner {
                 self.thaw_mds(&l.id);
                 return Err(e);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(not_running(&l)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(over()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Taken back unless its thread already runs it (then that thread lists it failed
                 // once it finds nobody waiting).
@@ -871,10 +877,19 @@ mod tests {
         (job, rx)
     }
 
+    fn listed() -> Listed {
+        Listed {
+            id: "ins_x".into(),
+            dir: "/x".into(),
+            record: None,
+            live: true,
+        }
+    }
+
     #[test]
     fn a_slot_hands_one_job_to_its_thread_and_refuses_once_closed() {
         let slot = Slot::default();
-        assert!(!slot.offered() && !slot.closed());
+        assert!(!slot.offered() && slot.over(&listed()).is_none());
         let (j, rx) = job();
         slot.offer(j).unwrap();
         assert!(slot.offered());
@@ -887,8 +902,9 @@ mod tests {
         // The thread ends with a job waiting: its request sees the sender go at once.
         let (j, rx) = job();
         slot.offer(j).unwrap();
-        slot.close();
-        assert!(slot.closed() && !slot.offered());
+        slot.close(None);
+        assert_eq!(slot.over(&listed()), Some(not_running(&listed())));
+        assert!(!slot.offered());
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -897,6 +913,24 @@ mod tests {
         let (j, _rx) = job();
         assert!(slot.offer(j).is_err());
         assert!(!slot.offered());
+    }
+
+    /// Its VM goes only after that, and with it whatever its request waits for: that one finds the reason.
+    #[test]
+    fn a_checkpoint_of_a_crashed_server_says_what_it_crashed_of() {
+        let slot = Slot::default();
+        let gone = PropelError::RemoteFetchFailed {
+            message: "the store is gone".into(),
+            chunk: Some(7),
+        };
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        slot.close(Some(gone.clone()));
+        assert!(rx.recv().is_err());
+        assert_eq!(slot.over(&listed()), Some(gone.clone()));
+        // Its thread ends a moment later.
+        slot.close(None);
+        assert_eq!(slot.over(&listed()), Some(gone));
     }
 
     #[test]

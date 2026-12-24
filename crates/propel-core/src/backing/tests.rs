@@ -68,7 +68,7 @@ fn pool_arithmetic() {
     assert_eq!(pages_for(1), 1);
     assert_eq!(min_pool_pages(), 2 * 1024);
     assert_eq!(trial_pool_pages(), 2 * 1024 + 64);
-    assert_eq!(instance_pool_pages(), 1024 + 64);
+    assert_eq!(instance_pool_pages(), 1024);
     // Hot pages count towards the need, but the trial always looks for one instance's room.
     assert_eq!(trial_pages(2112, 0, 1088), 2112);
     assert_eq!(trial_pages(2112, 1024, 1088), 1088);

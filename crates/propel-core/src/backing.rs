@@ -54,11 +54,11 @@ pub fn trial_pool_pages() -> u64 {
     min_pool_pages() + POOL_SLACK_PAGES
 }
 
-/// Pages one instance of the default recipe size takes, plus slack: what must be free beyond
-/// the hot snapshots for a restore to be admitted. The daemon makes this much room at start by
-/// evicting hot tiers that have a disk tier to re-warm from.
+/// Pages one instance of the default recipe size takes: what must be free beyond the hot snapshots for
+/// a restore to be admitted, which does without the slack where it can't be had. The daemon makes this
+/// much room at start by evicting hot tiers that have a disk tier to re-warm from.
 pub fn instance_pool_pages() -> u64 {
-    pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into()) + POOL_SLACK_PAGES
+    pages_for(crate::recipe::DEFAULT_MEMORY_MIB.into())
 }
 
 /// The free pages the probe's trial grows the pool for: what [`trial_pool_pages`] still needs

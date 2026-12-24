@@ -3206,7 +3206,9 @@ fn what_is_remembered_of_a_server_goes_when_it_wasnt_built_for_long() {
         crate::layers::remember(s, &key, &key, |_| ()).unwrap();
         let p = s.layers_record(&key);
         let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
-        std::fs::File::open(&p).unwrap().set_modified(at).unwrap();
+        // Windows lets nobody set it who can only read.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(at).unwrap();
         p
     };
     let (old, young) = (record(1, 31), record(2, 29));

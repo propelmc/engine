@@ -78,12 +78,20 @@ mod tests {
             }
         });
         let low = said.recv().unwrap();
+        // As much as a thread gets that asks for it itself. In a process that is held down as a whole (a CI
+        // runner's, `taskpolicy -c utility`) that is no more than the other class has.
+        let high = std::thread::spawn(|| {
+            // SAFETY: it changes the calling thread alone.
+            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
+            priority()
+        });
+        let high = high.join().unwrap();
         let now = || {
             ask.send(()).unwrap();
             said.recv().unwrap()
         };
         let raised = Raised::of(t.as_pthread_t());
-        assert!(now() > low);
+        assert_eq!(now(), high);
         drop(raised);
         assert_eq!(now(), low);
         drop(ask);

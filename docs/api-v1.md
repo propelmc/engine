@@ -1605,7 +1605,8 @@ goes back to the instance's snapshot, without them.
 | `timeout_ms` | integer | `60000` | how long the server may take, from when it has the files; at most `600000` |
 
 Plugins that need each other go into one request, in any order: they load in the order of their
-`depend` and `softdepend`. All of a request is at most 128 MiB, and stays in the guest's memory.
+`depend` and `softdepend`. A request is at most 500 jars and files and 128 MiB, which stay in the
+guest's memory.
 
 **Response:** `200` and
 
@@ -1621,15 +1622,17 @@ Plugins that need each other go into one request, in any order: they load in the
   only has a `paper-plugin.yml`, or a `bootstrapper` or `loader` in it (only a starting server takes
   these), or one whose `plugin.yml` beside it says something else; one whose dependency isn't there; one
   that is loaded already, in any version (nothing is unloaded or replaced); one that defines a permission
-  the server has, or that `bukkit.yml` takes a world's generator from; a jar without a `plugin.yml`. A
-  plugin that says `load: STARTUP` loads, and gets the worlds' events after them.
+  the server has, or that `bukkit.yml` takes a world's generator from; a jar without a `plugin.yml`; a
+  file whose `dest` is a directory there. A plugin that says `load: STARTUP` loads, and gets the
+  worlds' events after them.
 - `501 env_unsupported`: this server can't load any: it isn't Paper or Purpur, is still starting, or has
   too little room left for the files (`vm.run_mib`; a jar counts twice, as Paper may write a second copy).
 - `408 timeout`: the guest didn't take the files within 30 s. `500 internal`: they didn't arrive whole.
 - `422 plugin_load_failed`, with the end of the log in `details.log_tail`: the server has changed, and
   doesn't have all of the plugins. One didn't load or enable, or the server crashed or wasn't done within
   `timeout_ms`. If it still runs, that is for a look at it: it takes no more plugins and no checkpoint
-  (`422 plugin_load_failed`). `reset` it, or start another.
+  (`422 plugin_load_failed`). `reset` it, or start another. The same plugins may load the next time: they
+  fail for passing causes too, such as an outage while they download something.
 
 One request at a time: during a load, another one and a checkpoint are `409 in_use`. A `reset` and a `DELETE`
 don't wait: they end the load, which is `404` then. The client leaving doesn't end it.

@@ -13,7 +13,7 @@ use propel_proto::control::{
 };
 use propel_proto::guest::{FlushMechanism, GuestServer, LaunchConfig};
 use propel_proto::line::{Line, read_line};
-use propel_proto::plugins::{LOG_LINES, LoadPluginsResult, NotLoaded, PluginFile};
+use propel_proto::plugins::{LOG_BYTES, LOG_LINES, LoadPluginsResult, NotLoaded, PluginFile};
 use serde::Serialize;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -797,8 +797,6 @@ impl Guest {
 
     /// The last of what the server logged from `since` on, as events of request `id`.
     fn send_last_words(&self, id: u64, since: u64, w: &mut UnixStream) -> io::Result<()> {
-        /// How far back they reach: stack traces have long lines.
-        const BACK: u64 = 64 << 10;
         if self.java.status().state == JavaState::Exited {
             self.logs.wait_closed();
         } else {
@@ -809,7 +807,7 @@ impl Guest {
                 }
             }
         }
-        let mut lines = self.logs.last(LOG_LINES, since, BACK).into_iter().peekable();
+        let mut lines = self.logs.last(LOG_LINES, since, LOG_BYTES).into_iter().peekable();
         while let Some(l) = lines.next() {
             let event = Event::Log {
                 offset: l.offset,

@@ -66,6 +66,15 @@ final class Staged {
                 }
             }
         }
+        for (Path file : files) {
+            Path there = target(file);
+            if (Files.isDirectory(there)) throw new Refusal("the server has a directory " + there);
+            for (Path in = there.getParent(); !in.equals(to); in = in.getParent()) {
+                if (Files.exists(in) && !Files.isDirectory(in)) {
+                    throw new Refusal("the server has a file " + in + ", so there can be no " + there);
+                }
+            }
+        }
         for (PluginJar jar : jars) jar.yml.getProvides().forEach(n -> names.add(key(n)));
         for (String generator : generators()) {
             if (names.contains(generator)) {
@@ -107,10 +116,14 @@ final class Staged {
         return name.replace(' ', '_').toLowerCase(Locale.ENGLISH);
     }
 
+    private Path target(Path file) {
+        return to.resolve(from.relativize(file));
+    }
+
     /** Moves the files into {@code plugins}, then the jars, which so have them from the start. */
     void putInPlace() throws IOException {
         for (Path file : files) {
-            Path there = to.resolve(from.relativize(file));
+            Path there = target(file);
             Files.createDirectories(there.getParent());
             Files.move(file, there, StandardCopyOption.REPLACE_EXISTING);
         }

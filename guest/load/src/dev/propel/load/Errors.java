@@ -97,8 +97,9 @@ final class Errors extends AbstractAppender implements AutoCloseable {
     }
 
     /**
-     * What is behind the last error about the plugin, whose {@code jar} may be null, else behind the last
-     * with an exception, as {@code ": why"}; empty when nothing was logged.
+     * What is behind the last error about the plugin, whose {@code jar} may be null, as {@code ": why"}.
+     * If there is none, what is behind the last error with an exception, and that it is no more than that;
+     * empty when nothing was logged.
      */
     synchronized String about(PluginDescriptionFile yml, String jar) {
         Entry found = null;
@@ -106,7 +107,8 @@ final class Errors extends AbstractAppender implements AutoCloseable {
             boolean better = found == null || !found.isAbout(yml, jar);
             if (e.isAbout(yml, jar) || better && e.thrown() != null) found = e;
         }
-        return found == null ? "" : ": " + found.why();
+        if (found == null) return "";
+        return (found.isAbout(yml, jar) ? ": " : "; the last error logged is ") + found.why();
     }
 
     /** What is there from {@code plugins}, a line each. */

@@ -5,21 +5,28 @@
 //! 3. The host sends the files' bytes in the list's order, with nothing between or after them.
 //! 4. The guest checks every sha256 and has the agent in the server's JVM load them (`guest/load`).
 //!    If the server isn't what it was after that, and no better, the last lines that it logged since step
-//!    2 come first ([`crate::control::Event::Log`], at most [`LOG_LINES`]).
+//!    2 come first ([`crate::control::Event::Log`], at most [`LOG_LINES`] from the last [`LOG_BYTES`]).
 //! 5. Its reply is a [`LoadPluginsResult`].
 //!
 //! Two things matter of a load that came to nothing, and [`NotLoaded`] says both: whether the server is
-//! still what it was, and whether it is the plugins' doing. An error reply, at whatever step, means that
-//! nothing was changed and that it isn't: no agent, no room, a damaged file.
+//! still what it was, and whether it is the plugins' doing. Only both together are for good: the files
+//! were looked at, and no such server takes them. That plugins failed, or ended the server, says no more
+//! than whom to look at first; an outage may be behind it, or a guest short of memory. An error reply, at
+//! whatever step, means that nothing was changed and that it isn't the plugins: no agent, no room, a
+//! damaged file.
 
 use serde::{Deserialize, Serialize};
 
 /// The most that one request may carry: the files stay in the guest's RAM.
 pub const MAX_BYTES: u64 = 128 << 20;
+/// The most files of one request. Their list has to fit one control line.
+pub const MAX_FILES: usize = 500;
 /// The longest destination.
 pub const MAX_DEST: usize = 255;
 /// The most log lines that come with a load that failed.
 pub const LOG_LINES: usize = 100;
+/// How far back they reach: stack traces have long lines.
+pub const LOG_BYTES: u64 = 64 << 10;
 /// Where a server's plugins and their files are, relative to its directory.
 pub const DIR: &str = "plugins/";
 
@@ -66,8 +73,8 @@ pub struct NotLoaded {
     pub why: String,
     /// The server may have a part of them, and is no use any more. Else it is as it was.
     pub changed: bool,
-    /// The plugins' doing: such a server would do the same with the same files again. Never so when it
-    /// only took too long.
+    /// The plugins' doing, as far as that can be told: never when it only took too long. Such a server
+    /// does the same with the same files again if it wasn't changed, else it may.
     pub theirs: bool,
 }
 
@@ -111,22 +118,21 @@ pub fn dest_problem(dest: &str) -> Option<String> {
     None
 }
 
-/// Why `files` can't be one request, if so.
-pub fn request_problem(files: &[PluginFile]) -> Option<String> {
-    if !files.iter().any(|f| is_jar(&f.dest)) {
+/// Why files at `dests` can't be one request, whatever is in them, if so.
+pub fn dests_problem(dests: &[&str]) -> Option<String> {
+    if !dests.iter().any(|d| is_jar(d)) {
         return Some("there is no plugin to load".into());
     }
-    // The list has to fit one control line.
-    if crate::control::encoded_len(files) > crate::control::REPLY_BUDGET {
+    if dests.len() > MAX_FILES {
         return Some(format!(
-            "{} files are more than a running server takes at once",
-            files.len()
+            "{} files are more than the {MAX_FILES} a running server takes at once",
+            dests.len()
         ));
     }
-    if let Some(p) = files.iter().find_map(|f| dest_problem(&f.dest)) {
+    if let Some(p) = dests.iter().find_map(|d| dest_problem(d)) {
         return Some(p);
     }
-    let mut dests: Vec<&str> = files.iter().map(|f| f.dest.as_str()).collect();
+    let mut dests = dests.to_vec();
     dests.sort_unstable();
     for (i, d) in dests.iter().enumerate() {
         let inside = |later: &&str| {
@@ -138,15 +144,23 @@ pub fn request_problem(files: &[PluginFile]) -> Option<String> {
             return Some(format!("{d:?} and {other:?} can't both be there"));
         }
     }
+    None
+}
+
+/// Why `files` can't be one request, if so.
+pub fn request_problem(files: &[PluginFile]) -> Option<String> {
+    let dests: Vec<&str> = files.iter().map(|f| f.dest.as_str()).collect();
+    if let Some(p) = dests_problem(&dests) {
+        return Some(p);
+    }
     let total = files.iter().fold(0u64, |n, f| n.saturating_add(f.bytes));
-    if total > MAX_BYTES {
-        return Some(format!(
+    (total > MAX_BYTES).then(|| {
+        format!(
             "{} MiB of plugins and files are more than the {} MiB a running server takes",
             total.div_ceil(1 << 20),
             MAX_BYTES >> 20
-        ));
-    }
-    None
+        )
+    })
 }
 
 #[cfg(test)]
@@ -237,9 +251,15 @@ mod tests {
             let p = request_problem(&files).unwrap();
             assert!(p.contains(why), "{p}");
         }
-        let many: Vec<_> = (0..10_000)
+        // The longest names, of characters that JSON writes as two.
+        let most: Vec<_> = (0..MAX_FILES)
+            .map(|i| file(&format!("plugins/{i:03}{}.jar", "\"".repeat(MAX_DEST - 15)), 1))
+            .collect();
+        assert_eq!(request_problem(&most), None);
+        assert!(crate::control::encoded_len(&most) < crate::control::REPLY_BUDGET);
+        let more: Vec<_> = (0..=MAX_FILES)
             .map(|i| file(&format!("plugins/{i}.jar"), 1))
             .collect();
-        assert!(request_problem(&many).unwrap().contains("10000 files"));
+        assert!(request_problem(&more).unwrap().contains("501 files"));
     }
 }

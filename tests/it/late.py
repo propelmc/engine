@@ -197,6 +197,12 @@ def late(e, server, scratch, plugins=None):
     names, took["one_more"] = loaded(e, "late", [vault], problems=late_order)
     ok(names == ["Vault"], "what was loaded", names)
     refused(load(e, "late", [chunky]), 400, "invalid_argument", "Chunky")
+    # A file has no place where a directory is, nor under a file. The one before it isn't there either.
+    for dest in ("plugins/Chunky/more", "plugins/Chunky/more/notes.txt/more"):
+        files = [{**file, "dest": "plugins/Chunky/a.txt"}, {**file, "dest": dest}]
+        refused(load(e, "late", [made("More")], files), 400, "invalid_argument", "plugins/Chunky/more")
+    ok(e.shell("late", "ls /srv/server/plugins/Chunky/more /srv/server/plugins") and
+       "a.txt" not in e.shell("late", "ls /srv/server/plugins/Chunky"), "a refusal left a file")
 
     # A snapshot has them; what they were loaded into, reset, doesn't.
     point = e.json("snap", "late", "--name", base + "-point")["snapshot"]["id"]

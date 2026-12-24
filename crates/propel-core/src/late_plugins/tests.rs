@@ -24,17 +24,15 @@ fn vm() -> FakeVm {
     vm
 }
 
-/// `body`, bound for `dest`. Its file is gone already, as after a prune.
+/// `body`, bound for `dest`.
 fn file(dir: &Path, dest: &str, body: &[u8]) -> PluginFile {
     let sha256 = Sha256Hex::of(body);
     let path = dir.join(sha256.to_string());
     std::fs::write(&path, body).unwrap();
-    let file = File::open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
     PluginFile {
         dest: dest.into(),
         sha256,
-        file,
+        path,
         bytes: body.len() as u64,
     }
 }
@@ -93,7 +91,7 @@ fn a_refusal_is_the_plugins_doing_and_leaves_the_server_as_it_was() {
     let yml = file(d.path(), "plugins/A/config.yml", b"");
     let e = load(Path::new("/nonexistent"), &[yml], TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (false, true, ErrorCode::InvalidArgument));
-    assert!(e.error.to_string().contains("no plugin"));
+    assert!(e.is_refusal() && e.error.to_string().contains("no plugin"));
 }
 
 #[test]
@@ -121,6 +119,9 @@ fn what_changes_nothing_and_isnt_the_plugins_doing() {
     assert!(e.error.to_string().contains("has sha256"), "{e:?}");
     (jar[0].sha256, jar[0].bytes) = (right, 9);
     assert_eq!(facts(&run(&jar)), (false, false, ErrorCode::Internal));
+    // Pruned meanwhile.
+    std::fs::remove_file(&jar[0].path).unwrap();
+    assert_eq!(facts(&run(&jar)), (false, false, ErrorCode::Internal));
     // Nobody at all.
     jar[0].bytes = 3;
     let e = load(&d.path().join("v.sock"), &jar, TIMEOUT, go_on).unwrap_err();
@@ -143,6 +144,8 @@ fn a_failure_carries_what_the_server_logged() {
     });
     let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (true, true, ErrorCode::PluginLoadFailed));
+    // Whatever made it fail may be over by the next time.
+    assert!(!e.is_refusal());
     let PropelError::PluginLoadFailed { message, log_tail } = &e.error else {
         panic!("{e:?}")
     };
@@ -215,8 +218,8 @@ const JAR: usize = 300_000;
 
 /// A guest that greets as it should, then answers `load_plugins` with `answers`: one at once, the others
 /// when it has the plugin. An empty one is its end.
-fn scripted(dir: &Path, answers: &[&'static str]) -> PathBuf {
-    let answers = answers.to_vec();
+fn scripted(dir: &Path, answers: &[&str]) -> PathBuf {
+    let answers: Vec<String> = answers.iter().map(|&a| a.into()).collect();
     let uds = dir.join(format!("{}.sock", crate::store::op_id()));
     let l = UnixListener::bind(&uds).unwrap();
     std::thread::spawn(move || {
@@ -248,7 +251,7 @@ fn a_guest_that_answers_otherwise() {
     const SEND: &str = r#"{"id":2,"event":"send","log_offset":5}"#;
     let d = tempfile::tempdir().unwrap();
     let jar = [file(d.path(), "plugins/A.jar", &[7; JAR])];
-    let run = |answers: &[&'static str]| {
+    let run = |answers: &[&str]| {
         let uds = scripted(d.path(), answers);
         load(&uds, &jar, Duration::from_millis(600), go_on).unwrap_err()
     };
@@ -286,4 +289,41 @@ fn a_guest_that_answers_otherwise() {
     ]);
     assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed));
     assert_eq!(e.error.details().unwrap()["log_tail"][0], "A halts");
+    // Its log goes on and on: too many lines, or too long ones.
+    let log = |text: &str| format!(r#"{{"id":2,"event":"log","offset":5,"next":9,"text":"{text}"}}"#);
+    for (line, kept) in [(log("x"), LOG_LINES), (log(&"x".repeat(MAX_LOG / 2)), 2)] {
+        let mut answers = vec![SEND];
+        answers.resize(1000, &line);
+        let e = run(&answers);
+        assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed));
+        assert!(e.error.to_string().contains("had no end"), "{e:?}");
+        assert_eq!(
+            e.error.details().unwrap()["log_tail"].as_array().unwrap().len(),
+            kept
+        );
+    }
+}
+
+#[test]
+fn a_request_is_checked_before_its_blobs() {
+    let req = |files: serde_json::Value| -> LoadPluginsRequest {
+        serde_json::from_value(serde_json::json!({
+            "plugins": [{"sha256": "0".repeat(64), "file_name": "A.jar"}], "files": files,
+        }))
+        .unwrap()
+    };
+    let file = |dest: &str| serde_json::json!({"sha256": "0".repeat(64), "dest": dest});
+    let wanted = requested(&req(serde_json::json!([file("plugins/A/x.yml")]))).unwrap();
+    assert_eq!(wanted[1].0, "plugins/A/x.yml");
+    let many: Vec<_> = (0..plugins::MAX_FILES)
+        .map(|i| file(&format!("plugins/A/{i}")))
+        .collect();
+    for (files, why) in [
+        (serde_json::json!([file("ops.json")]), "isn't in plugins/"),
+        (many.into(), "501 files"),
+    ] {
+        let e = requested(&req(files)).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument);
+        assert!(e.to_string().contains(why), "{e}");
+    }
 }

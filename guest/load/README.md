@@ -9,15 +9,16 @@ With this agent a build can restore the same server without plugins and load the
 It ships on the runtime rootfs as `/opt/propel/propel-load-agent.jar`, and Paper and Purpur start with
 it (`-javaagent:…=/run/propel-load.sock`). The host sends the files to guest init (control
 `load_plugins`), which puts them into `.propel/late-plugins` in the server's directory and hands the
-agent that path. The agent answers a line per plugin and `ok`, or why not (`Loading`). The word it says
+agent that path. The agent answers a line per plugin and `ok`, or why not (`Answer`). The word it says
 that with tells two things: whether the server is still what it was, and whether it is the plugins'
-doing, so that the same ones would come to nothing again.
+doing. Only both, a refusal, is for good. Plugins fail for passing causes too: an outage while they
+download, or somebody's `/stop`.
 
 ## What it does
 
 1. **Checks**, on its own thread, with the server as it was: each jar has a `plugin.yml`, none is loaded
    or there already, whom they `depend` on is there, no permission of theirs is the server's, no world is
-   to come from them, and this server has every internal that is needed (`Internals`).
+   to come from them, no file is to take the place of a directory, and this server has every internal that is needed (`Internals`).
 2. **Moves** the plugins' files into `plugins/`, then the jars.
 3. **Starts them** on the server's thread, by what Paper does at a start and in its order (`LateStart`):
    all constructed, then `onLoad`; those with `load: STARTUP` enabled; the worlds announced to these; the
@@ -86,6 +87,7 @@ install itself, the server runs all the same and its log says so.
 
 `cargo xtask load-agent` builds `guest/propel-load-agent.jar` reproducibly with the pinned Temurin
 (`guest/agent/jdk.toml`), against the compile-only stubs in `stubs/` (never packaged), runs `check/`
-with it and writes `SHA256`; `--check` (CI) requires byte identity. Bukkit's API is called through the
+with it and writes `SHA256`; `--check` (CI) requires byte identity. Guest init's tests read
+`check/answers.txt` too, so both ends know the same words. Bukkit's API is called through the
 stubs, Paper's internals by reflection. `check/` has no server: what the agent does to one,
 `tests/it` checks on a real one.

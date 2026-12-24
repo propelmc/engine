@@ -24,7 +24,7 @@ const MAX_ANSWER: usize = 256 << 10;
 /// What the server keeps free for its own files when a request's are in place.
 const SPARE: u64 = 16 << 20;
 /// How long a JVM that has broken off its answer may take to exit.
-const EXIT_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Why nothing came of a request, the server being as it was.
 type Fail = (Code, String);
@@ -223,8 +223,9 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
     }
 }
 
-/// The agent's answer, of lines that begin with a word and a tab. When the plugins run: `loaded`, name
-/// and version of each, `problem` and what it is, and at last `ok`. Else one line:
+/// The agent's answer, as `guest/load`'s `Answer` writes it: lines that begin with a word and a tab. When
+/// the plugins run: `loaded`, name and version of each, `problem` and what it is, and at last `ok`. Else
+/// one line:
 ///
 /// | word | the server | the plugins' doing |
 /// |---|---|---|
@@ -381,10 +382,10 @@ mod tests {
     #[test]
     fn reads_the_agents_answers() {
         let parse = |t: &str| parse(t, Instant::now());
-        // As the agent writes them (`guest/load/check` matches the same lines).
-        let all = parse(
-            "loaded\tLuckPerms\t5.5.71\nloaded\tMy_Plugin\t1.0 \"b\"\nproblem\t[LuckPerms] no database\nok\n",
-        );
+        // What the agent writes, each word once: `guest/load/check` has it write the same.
+        let said = include_str!("../../../guest/load/check/answers.txt");
+        let (run, words) = said.split_once("ok\n").unwrap();
+        let all = parse(&format!("{run}ok\n"));
         let Ok(LoadPluginsResult::Loaded(l)) = all else {
             panic!("{all:?}")
         };
@@ -395,16 +396,14 @@ mod tests {
         );
         assert_eq!(l.problems, ["[LuckPerms] no database"]);
 
-        let unable = parse("unable\tthis server takes no plugins\n").unwrap_err();
+        let mut words = words.split_inclusive('\n');
+        let mut next = || parse(words.next().unwrap());
+        let unable = next().unwrap_err();
         assert_eq!(unable, (Code::Unsupported, "this server takes no plugins".into()));
-        for (word, changed, theirs) in [
-            ("refused", false, true),
-            ("failed", true, true),
-            ("broken", true, false),
-        ] {
-            let got = parse(&format!("{word}\tA needs B\n")).unwrap();
-            assert_eq!(got, not_loaded("A needs B", changed, theirs));
-        }
+        assert_eq!(next(), Ok(not_loaded("A needs B", false, true)), "refused");
+        assert_eq!(next(), Ok(not_loaded("A didn't enable", true, true)), "failed");
+        assert_eq!(next(), Ok(not_loaded("no memory", true, false)), "broken");
+        assert_eq!(words.next(), None);
         for bad in [
             "\n",
             "loaded\tA\t1\n",

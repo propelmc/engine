@@ -494,7 +494,7 @@ impl ResolvedRecipe {
             sha256: rs.sha256,
         }];
         for (role, dir, list) in [
-            (ArtifactRole::Plugin, "plugins/", &res.plugins),
+            (ArtifactRole::Plugin, propel_proto::plugins::DIR, &res.plugins),
             (ArtifactRole::Mod, "mods/", &res.mods),
         ] {
             for p in list {

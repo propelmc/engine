@@ -348,7 +348,7 @@ impl LogStore {
 
 /// How long an exited JVM's last output may take to get here: the pump closes the store at the pipe's
 /// end.
-const PUMP_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const PUMP_GRACE: Duration = Duration::from_secs(2);
 
 /// How far back [`LogStore::tail`] reads.
 pub const TAIL_BYTES: u64 = 16 << 10;

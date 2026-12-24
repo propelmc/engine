@@ -457,6 +457,10 @@ pub fn run() -> ! {
 
 /// How long the VM stays up for a reply after its JVM has exited.
 const REPLY_GRACE: Duration = Duration::from_secs(5);
+// A load that the exit ended has its answer by then: it waits for the exit, and for the last output.
+const _: () = assert!(
+    REPLY_GRACE.as_millis() >= crate::load::EXIT_GRACE.as_millis() + crate::logstore::PUMP_GRACE.as_millis()
+);
 
 /// How many of the server's last log lines go to the console when its JVM exits on its own.
 const EXIT_TAIL_LINES: usize = 40;

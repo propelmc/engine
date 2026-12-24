@@ -12,7 +12,8 @@
 //!
 //! Of a load that comes to nothing two facts matter, and [`LoadError`] has both: whether the server is
 //! still what it was, and whether it is the plugins' doing. The rest follows from these: what the API
-//! answers, whether the server is of any use, and what a build may remember.
+//! answers, whether the server is of any use, and what a build may remember. That is a refusal, which is
+//! for good ([`LoadError::is_refusal`]). A failure isn't: plugins that found no network fail too.
 
 use crate::console::strip_ansi;
 use crate::digest::Sha256Hex;
@@ -21,11 +22,11 @@ use crate::vsock::{self, CONNECT_RETRY, Control};
 use crate::{PropelError, Result};
 use propel_proto::api::{LoadPluginsRequest, MAX_LOAD_PLUGINS_TIMEOUT_MS};
 use propel_proto::control::{ControlError, ControlErrorCode, Event, GuestFrame, Op, Reply};
-use propel_proto::plugins::{self, LOG_LINES, LoadPluginsResult, NotLoaded};
+use propel_proto::plugins::{self, LOG_BYTES, LOG_LINES, LoadPluginsResult, NotLoaded};
 use propel_proto::vsock::CONTROL_PORT;
 use std::fs::File;
-use std::io::{Read, Seek};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use propel_proto::plugins::{LoadedPlugin, MAX_BYTES};
@@ -35,6 +36,8 @@ const TAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30
 /// How long the reply may take past the guest's own deadline.
 const REPLY_MARGIN: Duration = Duration::from_secs(10);
 const CHUNK: usize = 256 << 10;
+/// The most a guest may log with its answer: three bytes for each that isn't UTF-8.
+const MAX_LOG: usize = 3 * LOG_BYTES as usize;
 
 /// A file of the host's for the server's `plugins/`.
 #[derive(Debug)]
@@ -43,8 +46,9 @@ pub struct PluginFile {
     /// there before the first plugin loads. Not `plugins/update/`.
     pub dest: String,
     pub sha256: Sha256Hex,
-    /// Its content ([`crate::store::Store::open_blob`]). Open, so nobody has to keep a prune away.
-    pub file: File,
+    /// Its content ([`crate::store::Store::blob`]), opened as its turn comes: a request has more files
+    /// than a daemon may keep open. One that is gone by then ends the load before it changed anything.
+    pub path: PathBuf,
     pub bytes: u64,
 }
 
@@ -70,12 +74,17 @@ pub struct LoadError {
     /// Whether the server may have a part of the plugins. It is of no use any more then: end it, and
     /// make no snapshot of it.
     pub changed: bool,
-    /// Whether the same files would come to nothing in such a server again, which is worth
-    /// remembering. Never so for one that took too long, or was heard of no more.
+    /// Whether it is the plugins' doing, as far as that can be told. Never so for one that took too
+    /// long, or was heard of no more.
     pub theirs: bool,
 }
 
 impl LoadError {
+    /// Whether no such server takes these files, now or later.
+    pub fn is_refusal(&self) -> bool {
+        self.theirs && !self.changed
+    }
+
     /// Nothing was changed, and it isn't the plugins' doing.
     fn before(error: PropelError) -> LoadError {
         LoadError {
@@ -114,8 +123,8 @@ pub fn volume_refused(instance: &str, volume: &str) -> PropelError {
     }
 }
 
-/// Where each file of `req` goes and what it holds, by the names a build gives them. What is wrong with
-/// the destinations, [`load`] says.
+/// Where each file of `req` goes and what it holds, by the names a build gives them: checked, but for
+/// their sizes, which [`load`] does.
 pub fn requested(req: &LoadPluginsRequest) -> Result<Vec<(String, Sha256Hex)>> {
     if !(1..=MAX_LOAD_PLUGINS_TIMEOUT_MS).contains(&req.timeout_ms) {
         return Err(PropelError::InvalidArgument(format!(
@@ -135,7 +144,12 @@ pub fn requested(req: &LoadPluginsRequest) -> Result<Vec<(String, Sha256Hex)>> {
         Ok((dest, sha(&p.sha256)?))
     });
     let files = req.files.iter().map(|f| Ok((f.dest.clone(), sha(&f.sha256)?)));
-    jars.chain(files).collect()
+    let wanted = jars.chain(files).collect::<Result<Vec<_>>>()?;
+    let dests: Vec<&str> = wanted.iter().map(|(dest, _)| dest.as_str()).collect();
+    match plugins::dests_problem(&dests) {
+        Some(p) => Err(PropelError::InvalidArgument(p)),
+        None => Ok(wanted),
+    }
 }
 
 /// Loads `files` into the server of the running VM whose vsock socket is `uds`, and returns once they
@@ -156,7 +170,7 @@ pub fn load(
 
     // The server may have a part of them from here on, unless the guest says that it doesn't.
     let deadline = Instant::now() + timeout + REPLY_MARGIN;
-    let mut log = Vec::new();
+    let (mut log, mut log_bytes) = (Vec::new(), 0);
     let lost = |why: String, log| LoadError::failed(why, log, false);
     loop {
         let frame = match ctl.next_for(id, deadline, abort) {
@@ -183,9 +197,11 @@ pub fn load(
                 event: Event::Log { text, .. },
                 ..
             } => {
-                if log.len() < LOG_LINES {
-                    log.push(strip_ansi(&text));
+                log_bytes += text.len();
+                if log.len() == LOG_LINES || log_bytes > MAX_LOG {
+                    return Err(lost("the guest's log had no end".into(), log));
                 }
+                log.push(strip_ansi(&text));
                 continue;
             }
             // Its word that nothing was changed.
@@ -243,8 +259,7 @@ fn hand_over(
     let mut buf = vec![0; CHUNK];
     for f in files {
         let read = |e| PropelError::io("read", Path::new(&f.dest), e);
-        let mut from = &f.file;
-        from.rewind().map_err(read)?;
+        let mut from = File::open(&f.path).map_err(read)?;
         let mut left = f.bytes;
         while left > 0 {
             let want = usize::try_from(left).unwrap_or(CHUNK).min(CHUNK);

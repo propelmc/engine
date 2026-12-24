@@ -154,17 +154,18 @@ fn load(
     }
     let files = {
         let _store = store.lock_shared()?;
-        let open = |(dest, sha256): (String, Sha256Hex)| {
-            let (file, bytes) = store.open_blob(&sha256)?;
+        // There, and not to be pruned before they are sent.
+        let there = |(dest, sha256): (String, Sha256Hex)| {
+            let (_, bytes) = store.open_blob(&sha256)?;
             store.renew_blob(&sha256);
             Ok(PluginFile {
                 dest,
+                path: store.blob(&sha256),
                 sha256,
-                file,
                 bytes,
             })
         };
-        wanted.into_iter().map(open).collect::<Result<Vec<_>>>()?
+        wanted.into_iter().map(there).collect::<Result<Vec<_>>>()?
     };
     let mut server = ClaimedServer::new(table, l, ServerUse::Loading)?;
     let stop = server.stop.clone();

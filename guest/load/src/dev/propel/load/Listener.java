@@ -3,6 +3,7 @@ package dev.propel.load;
 import java.io.IOException;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.StandardProtocolFamily;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -15,8 +16,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * Where guest init asks. A request is one line, the directory with the files; the answer is that of
- * {@link Loading#load}. One request at a time.
+ * Where guest init asks. A request is one line, the directory with the files; the answer is an
+ * {@link Answer}, that of {@link Loading#load} if it gives one. One request at a time.
  */
 final class Listener implements Runnable {
     private static final int MAX_REQUEST = 4096;
@@ -47,8 +48,9 @@ final class Listener implements Runnable {
                 if (staged.isEmpty()) continue;
                 ByteBuffer answer = StandardCharsets.UTF_8.encode(answer(staged));
                 while (answer.hasRemaining()) client.write(answer);
-            } catch (IOException e) {
-                // The client has gone, or accept failed: don't spin if it keeps failing.
+            } catch (Throwable e) {
+                // The client has gone, or accept failed, or there is no memory just now. The thread has to
+                // go on, but not to spin if it keeps failing.
                 try {
                     Thread.sleep(10);
                 } catch (InterruptedException stop) {
@@ -69,18 +71,34 @@ final class Listener implements Runnable {
 
     /** {@link Loading}'s, which goes again with all its classes. */
     private String answer(String staged) {
+        OneRequest own = null;
+        boolean begun = false;
         try {
             ClassLoader server = serverLoader();
-            if (server == null) return "unable\tno Minecraft server has started in this JVM\n";
-            URL jar = LoadAgent.class.getProtectionDomain().getCodeSource().getLocation();
-            try (OneRequest own = new OneRequest(jar, server)) {
-                Class<?> loading = Class.forName("dev.propel.load.Loading", true, own);
-                return (String) loading.getMethod("load", Path.class).invoke(null, Path.of(staged));
-            }
+            if (server == null) return Answer.line(Answer.UNABLE, "no Minecraft server has started in this JVM");
+            Path files = Path.of(staged);
+            own = new OneRequest(LoadAgent.class.getProtectionDomain().getCodeSource().getLocation(), server);
+            Method load = Class.forName("dev.propel.load.Loading", true, own).getMethod("load", Path.class);
+            begun = true;
+            return (String) load.invoke(null, files);
         } catch (Throwable e) {
-            // Loading answers whatever goes wrong once it has begun to change something.
-            Throwable cause = e instanceof InvocationTargetException ? e.getCause() : e;
-            return "unable\tthe load agent: " + cause.toString().replaceAll("\\p{Cntrl}+", " ") + "\n";
+            return failed(begun, e instanceof InvocationTargetException ? e.getCause() : e);
+        } finally {
+            try {
+                if (own != null) own.close();
+            } catch (Throwable e) {
+                // A file that stays open. The answer is as true as before.
+            }
+        }
+    }
+
+    /** What went by {@link Loading}, which has an answer to all but the worst, may have changed anything. */
+    private static String failed(boolean begun, Throwable e) {
+        try {
+            return Answer.line(begun ? Answer.BROKEN : Answer.UNABLE, "the load agent: " + e);
+        } catch (Throwable again) {
+            // Made when the class was: nothing is needed for these.
+            return begun ? Answer.BROKEN + "\tthe load agent failed\n" : Answer.UNABLE + "\tthe load agent failed\n";
         }
     }
 

@@ -419,7 +419,7 @@ fn load_agent(check: bool, jdk: Option<PathBuf>) -> Result<()> {
 
 /// Builds the agent `jar_path`, whose argument is the socket it listens on, from `src/` of `dir` (with
 /// its `stubs/`, if it has any), like the guard agent, and runs `check_class` of `check/` with it in the
-/// pinned JDK.
+/// pinned JDK. Its arguments are the socket and `check/` itself, for what lies there besides.
 fn socket_agent(
     check: bool,
     jdk: Option<PathBuf>,
@@ -448,12 +448,20 @@ fn socket_agent(
     run(&mut jar)?;
 
     let check_classes = empty_dir(scratch.join("check"))?;
-    javac(&java_home, pin.major()?, &dir.join("check"), None, &check_classes)?;
+    let check_dir = dir.join("check");
+    javac(
+        &java_home,
+        pin.major()?,
+        &check_dir,
+        Some(&dir.join("src")),
+        &check_classes,
+    )?;
     // Relative: a socket's path has room for about 100 bytes.
     run(Command::new(java_home.join("bin/java"))
         .current_dir(&scratch)
         .arg("-javaagent:agent.jar=agent.sock")
-        .args(["-cp", "check", check_class, "agent.sock"]))?;
+        .args(["-cp", "check", check_class, "agent.sock"])
+        .arg(&check_dir))?;
 
     publish_jar(&root, check, &jar_out, jar_path, &dir.join("SHA256"), &pin, what)
 }

@@ -4,6 +4,7 @@
 use super::{Addressing, RemoteConfig};
 use crate::chunks::ChunkIndex;
 use crate::digest::Sha256Hex;
+use crate::first::First;
 use crate::manifest::{DiskTier, DiskTierState, Manifest};
 use crate::store::{self, Store};
 use serde_json::Map;
@@ -21,6 +22,11 @@ pub fn image() -> Vec<u8> {
     v[2 * PAGE as usize + 17] = 0x5a;
     v[4 * PAGE as usize + 99] = 3;
     v
+}
+
+/// What the snapshot's last wake asked for.
+pub fn first() -> First {
+    First::unknown(PAGE).next(vec![4, 0])
 }
 
 pub fn cfg() -> RemoteConfig {
@@ -48,8 +54,8 @@ pub fn chunks() -> (ChunkIndex, Vec<u8>) {
     (index, out)
 }
 
-/// Commits snapshot [`ID`] in `s`: a vmstate, a boot log, and [`image`]'s disk tier (no hot
-/// tier). Returns its manifest.
+/// Commits snapshot [`ID`] in `s`: a vmstate, a boot log, a list of what its last wake asked for
+/// ([`first`]), and [`image`]'s disk tier (no hot tier). Returns its manifest.
 pub fn commit(s: &Store) -> Manifest {
     commit_as(s, ID)
 }
@@ -62,6 +68,7 @@ pub fn commit_as(s: &Store, id: &str) -> Manifest {
     let vmstate = b"vmstate bytes".to_vec();
     std::fs::write(dir.join(store::VMSTATE), &vmstate).unwrap();
     std::fs::write(dir.join(store::BOOT_LOG), b"booted\n").unwrap();
+    first().write(&dir).unwrap();
     let (index, chunks) = chunks();
     let json = index.to_json();
     std::fs::write(dir.join(store::MEM_INDEX), &json).unwrap();

@@ -15,10 +15,11 @@
 //! its memory ([`crate::staging`]), and its players are gone or kicked. Then, `hibernating`, new
 //! connections wait for a few seconds: the world is flushed, what that left in the page cache dropped,
 //! and the server answers once more. Until here it is refused as if nothing had been, and a kill or a
-//! shutdown calls it off and flushes the world itself ([`Inner::flush_before_kill`]). From the pause on
-//! the VM is gone either way: its memory is dumped and compressed into a disk-tier-only snapshot, which
-//! is committed, then the volume (`committed_snapshot`, no lease), then the instance (`asleep`, in
-//! `instances.d`).
+//! shutdown calls it off and flushes the world itself ([`Inner::flush_before_kill`]). Only a server whose
+//! memory can't be served any more ([`Vm::lost`]) answers nothing: that ends each of these steps, and then
+//! the VM. From the pause on the VM is gone either way: its memory is dumped and compressed into a
+//! disk-tier-only snapshot, which is committed, then the volume (`committed_snapshot`, no lease), then the
+//! instance (`asleep`, in `instances.d`).
 //!
 //! An instance without a VM (`asleep`, `stopped`) lives in [`Table::sleeping`] and in
 //! `instances.d`; `kill` forgets it and never touches the volume.
@@ -872,7 +873,7 @@ impl Inner {
                             };
                         }
                         Err((Some(l), e)) => {
-                            let e = ctl.hibernate_ended(&id, e);
+                            let e = ctl.hibernate_ended(&id, l.memory_failure().unwrap_or(e));
                             // Players are no news: an idle server's keeper asks again and again.
                             if e.code() != propel_proto::ErrorCode::InUse {
                                 crate::logln!("propel-engine serve: hibernate {id}: refused: {e}");
@@ -923,11 +924,16 @@ impl Inner {
         let deadline = t0 + Duration::from_millis(job.req.timeout_ms.max(1));
         let phase = |p, m| job.phase(p, m);
         let mut timings = Timings::default();
-        let room = match self.while_ready(&live, job, mem_mib, deadline, &mut timings) {
+        // Up to the pause all of this waits for the guest, in vain once its memory is lost.
+        let lost = live.lost();
+        let room = with_cancel(lost.clone(), || {
+            self.while_ready(&live, job, mem_mib, deadline, &mut timings)
+        });
+        let room = match room {
             Ok(r) => r,
             Err(e) => return Err((Some(Box::new(live)), e)),
         };
-        let last = self.to_the_pause(&mut live, job, deadline, &mut timings);
+        let last = with_cancel(lost, || self.to_the_pause(&mut live, job, deadline, &mut timings));
         let last = match last.and_then(|l| ctl.pausing().map(|()| l)) {
             Ok(l) => l,
             Err(e) => return Err((Some(self.back_to_ready(live)), e)),

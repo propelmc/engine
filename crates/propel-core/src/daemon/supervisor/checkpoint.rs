@@ -26,6 +26,7 @@
 
 use super::plugins::{ClaimedServer, ServerUse};
 use super::{EvictingHot, Inner, Knobs, Order, guard, not_running, send_transfers};
+use crate::boot::{stop_checkpoint, stop_requested, with_cancel};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::host::{Live as Vm, Placeholder, check_room};
@@ -261,47 +262,39 @@ impl Inner {
         mem_mib: u32,
     ) -> std::result::Result<Capture, (Option<Box<Vm>>, PropelError)> {
         let id = live.record().instance.id.clone();
-        let back = |live: Vm, e: PropelError| {
-            live.open_clients();
-            (Some(Box::new(live)), e)
-        };
         // New connections wait from here (a drained gate is handed off already).
         live.hold_clients(job.hold_until);
-        // No player's session is in the snapshot: the server saw them all leave.
-        let gone = live
-            .status_when(PLAYERS_GONE, rules::nobody_online)
-            .and_then(|s| {
-                if rules::nobody_online(&s) {
-                    return Ok(());
-                }
-                Err(PropelError::InUse {
+        // Up to the pause all of this waits for the guest, in vain once its memory is lost.
+        let ready = with_cancel(live.lost(), || {
+            // No player's session is in the snapshot: the server saw them all leave.
+            let s = live.status_when(PLAYERS_GONE, rules::nobody_online)?;
+            if !rules::nobody_online(&s) {
+                return Err(PropelError::InUse {
                     kind: "instance".into(),
                     id: id.clone(),
                     dependents: vec![format!(
                         "the server still lists players {} s after they were drained",
                         PLAYERS_GONE.as_secs()
                     )],
-                })
-            });
-        if let Err(e) = gone {
-            return Err(back(live, e));
-        }
-        // No `prep` here: a full dump writes every byte whatever the GC freed, so it would only
-        // lengthen the blink (`prep: true` runs it before the drain instead).
-        let (mut c, _) = match Control::connect(&live.vsock(), CONTROL_TIMEOUT) {
-            Ok(c) => c,
-            Err(e) => return Err(back(live, e)),
+                });
+            }
+            // No `prep` here: a full dump writes every byte whatever the GC freed, so it would only
+            // lengthen the blink (`prep: true` runs it before the drain instead).
+            let (mut c, _) = Control::connect(&live.vsock(), CONTROL_TIMEOUT)?;
+            // Where a restored instance's log starts, and the guest's clock at the snapshot point.
+            let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
+            let health = c.call_unless::<HealthResult>(Op::Health, CONTROL_TIMEOUT, Some(&stop_requested));
+            stop_checkpoint("before the checkpoint's pause")?;
+            Ok((log_offset, health.ok().map(|h| h.uptime_ms)))
+        });
+        let (log_offset, uptime_ms) = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                live.open_clients();
+                let e = live.memory_failure().unwrap_or(e);
+                return Err((Some(Box::new(live)), e));
+            }
         };
-        // Where a restored instance's log starts, and the guest's clock at the snapshot point.
-        let log_offset = c.logs(u64::MAX, 1, CONTROL_TIMEOUT).map(|r| r.next).ok();
-        let uptime_ms = c
-            .call::<HealthResult>(Op::Health, CONTROL_TIMEOUT)
-            .ok()
-            .map(|h| h.uptime_ms);
-        drop(c);
-        if crate::boot::stop_requested() {
-            return Err(back(live, crate::boot::stopped("before the checkpoint's pause")));
-        }
         // Pause, snapshot, kill: the VM is gone either way from here, never resumed.
         let t = Instant::now();
         let pid = live.pid();

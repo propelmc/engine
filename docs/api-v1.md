@@ -402,7 +402,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `plugin_load_failed` | 422 | 9 | no | `{log_tail}` when there is one ([a plugin didn't load](#post-v1instancesidplugins) into a running server, or the server crashed or hung as it did; or a checkpoint of an instance that this happened to) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
-| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
+| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy: 3 requests of 2 s each for a chunk the server waits for (2 if what comes is corrupt), including those sent while it was still loaded ahead of the server, and 10 s of [stalls](#object-store) in all |
 | `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
 | `server_busy` | 503 `*` | 4 `*` | yes | `{instance, what, after_ms, retry_after_s}`: before its memory was to be saved (a hibernate or a checkpoint), the instance's server didn't do `what` within `after_ms`: `finish its garbage collection` (a checkpoint asks for one only with `prep`) or `answer a status ping`. It is in the middle of something and would come back too busy to answer, so nothing was saved: it runs on as it was |
 
@@ -737,13 +737,13 @@ world and snapshot in it**: show it with those words, and never run it unasked.
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock)), `503 capacity_exhausted`, `500 restore_failed` |
-| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy`, `500 restore_failed` |
+| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy` / `remote_fetch_failed`, `500 restore_failed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true`, `?force=true` | `200` `{"id","state":"gone"}` | `404`, `500 flush_failed` (a world it could not save; still running) |
-| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players; the [store](#the-store-lock)) / `snapshot_stale`, `503 server_busy` / `capacity_exhausted`, `500 flush_failed` |
+| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players; the [store](#the-store-lock)) / `snapshot_stale`, `503 server_busy` / `capacity_exhausted` / `remote_fetch_failed`, `500 flush_failed` |
 | `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted` / `remote_fetch_failed` / `remote_store_failed`, `500 boot_failed` |
 | `PUT /v1/instances/{id}/wake` | [WakePolicy](#wake-on-join) | `200` Instance | `400` (a bad policy), `404`, `409 durable_ineligible` (an instance without a volume) |
 | `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` / `durable_ineligible` (a checkpoint, a Folia or Velocity server) / `in_use` ([store](#the-store-lock)) |
@@ -1235,7 +1235,8 @@ pushes every hibernate snapshot in the background.
 snapshots/<fingerprint_hash as sha256-…>/<id>/vmstate
                                             /mem.index.json
                                             /mem.chunks       propel.chunks/v1, the disk tier's bytes
-                                            /boot.log
+                                            /boot.log         optional
+                                            /mem.first.json   optional: what the server asked for first when it last woke
                                             /manifest.json    uploaded last
 leases/<id>/<host_id>                       {"expires_at", "snapshot", "host"}
 ```
@@ -1250,24 +1251,41 @@ clocks may disagree by that much), so a host that dies pins a snapshot for at mo
 
 **Lazy restore.** A snapshot whose memory is only remote (`tiers.remote` ready, no hot or disk
 tier) restores with `memory_backing: "uffd-4k"`: the native userfaultfd handler pages each 2 MiB
-chunk in with a Range GET on a pool of 4 keep-alive connections, verifies its sha256 against the
-local `mem.index.json`, decompresses it and keeps 16 chunks in an LRU. Every fetched frame is
-also kept in an unlinked spill file on the store's disk, so a chunk is fetched once however often
-the guest comes back to it. Each request gets 2 s; a chunk gets 3 attempts (50 → 400 ms backoff,
-a corrupt frame retried once); and an instance's stalls — each chunk load's wait beyond 100 ms —
-get 10 s in all. Then:
+chunk in with a Range GET, verifies its sha256 against the local `mem.index.json` and decompresses
+it. Every fetched frame is also kept in an unlinked spill file on the daemon's disk, so a chunk is
+fetched once however often the guest comes back to it.
+
+A woken server asks for hundreds of chunks before it answers, so 16 threads load them ahead, each on
+a keep-alive connection of its own: those it asked for on its last wake (`mem.first.json`), or on a
+first wake the two after each it asks for. What it asks for itself always goes first, and one more
+thread loads nothing else. Without the list, or with a damaged one, the wake is only slower.
+
+Each request gets 2 s, and a chunk 3 requests (50 → 400 ms backoff, a corrupt frame retried once). A
+chunk that fails while it is loaded ahead is tried again when the server asks for it (a thread that
+fails twice in a row loads nothing ahead any more), but one it already waits for has failed for good.
+
+And the server may stall for 10 s in all. It stalls once it has waited for a chunk for longer than the
+store's distance explains: 8 times what the quickest answer so far took to begin (a load on a new
+connection takes about 7 round trips), but at least 100 ms and at most 1.5 s. However many chunks it
+waits for at once, only the time counts, and what is loaded ahead and nobody waits for never does.
+
+Too many loads at once make each of them slow, too, on a slow or shared link. So stalls while more than
+one chunk is loaded aren't taken from those 10 s. Instead half of the 16 threads stop for each 0.5 s of
+them, and fewer of the server's own requests are sent at once, until after 2.5 s it is one after the
+other. A store that is only far away keeps all 16. What a failure does:
 
 | failure | result |
 |---|---|
 | before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
 | after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
 | after the fork, an ephemeral instance | the VM is killed with `remote_fetch_failed` and `details.chunk`: a spawn still waiting for ready fails with it (the instance listed `failed`); a ready instance is `crashed` |
+| while a server is put to sleep or snapped, which asks for all of its memory | that ends at once with `503 remote_fetch_failed`, whatever step it was at: nothing is committed, and what was saved before stays. The VM is killed: a durable instance is `stopped` as above, with the world as it was last saved (all of it from `flush` on), an ephemeral one `failed` (`crashed` if it came before the pause) |
 | the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel-engine vm stop` / an upgrade on Windows); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
 
 #### `POST /v1/snapshots/{id}/push`
 
-Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks` and `boot.log`,
-then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
+Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks`, and `boot.log` and
+`mem.first.json` if it has them, then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
 tier still being written; a snapshot without one (`store: "memory"`) is `400`. Pushing a snapshot that is already there uploads only what is
 missing; a different snapshot under the same id is refused. A public snapshot pulled without
 `trust_publisher` is `400` (pushed, it would reach other hosts as this store's own): pull it
@@ -1283,8 +1301,10 @@ again with `trust_publisher` first.
 
 #### `POST /v1/snapshots/pull`
 
-Fetches a remote snapshot's manifest, `vmstate`, `mem.index.json` and `boot.log`, verifies them
-against the manifest, and commits it locally with its remote tier (and, with `chunks`, a disk tier).
+Fetches a remote snapshot's manifest, `vmstate` and `mem.index.json`, verifies them against the
+manifest, and commits it locally with its remote tier (and, with `chunks`, a disk tier). `boot.log` and
+`mem.first.json` come along if they are there; the manifest doesn't cover them, and nothing depends
+on them.
 A snapshot already here gains what it lacks.
 
 **Request (`PullRequest`, strict):**
@@ -1298,8 +1318,10 @@ A snapshot already here gains what it lacks.
 **Response:** `201` and the [Snapshot](#snapshot) when it is new here, `200` when it was here
 already.
 
-**Trust.** A pull verifies that every object matches its manifest, and every chunk its index —
-which proves the objects are the publisher's, not that the publisher is trustworthy. A snapshot is
+**Trust.** A pull verifies that every object a restore needs matches its manifest, and every chunk its
+index — which proves the objects are the publisher's, not that the publisher is trustworthy. The two
+it can do without are not covered: `boot.log` is only shown, and `mem.first.json` only says in which
+order the chunks are loaded, each still checked against the index. A snapshot is
 a whole machine: its `vmstate` names the drive files Firecracker reopens on load, and its memory
 runs as the guest. Pull only from a store or URL whose publisher you would let run a VM on this
 host; a public URL is a trust decision, the same as running its image. Until Propel runs
@@ -1564,12 +1586,12 @@ own.
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
 stop), the instance stays `ready`, its slot's held connections are let in and a hot tier it took
-over goes back to the parent snapshot. After the pause, the
-VM is gone: the slot's gate is idled (held clients are closed, never left hanging), the staging
-files and an uncommitted hot tier removed (one taken over still goes back if nothing was written to
-it yet; else the parent re-warms from its disk tier), and the instance is listed (`ls --all`) as `failed`
-with the error. A committed snapshot
-whose successor fails to restore stays (`500 restore_failed`; spawn it to retry).
+over goes back to the parent snapshot. After the pause, or once its memory can't be [fetched from the
+object store](#object-store) any more, the VM is gone: the slot's gate is idled (held clients are
+closed, never left hanging), the staging files and an uncommitted hot tier removed (one taken over
+still goes back if nothing was written to it yet; else the parent re-warms from its disk tier), and the
+instance is listed (`ls --all`) as `failed` with the error. A committed snapshot whose successor fails
+to restore stays (`500 restore_failed`; spawn it to retry).
 
 #### `PUT /v1/instances/{id}/metadata`
 
@@ -1814,7 +1836,8 @@ is more than Paper's own watchdog allows, which saves the world and stops the se
 [store](#the-store-lock) a `prune` holds for longer than 30 s or the budget, neither RAM nor disk for
 the memory): until then the instance is `ready`, its players play on and others can join, and nobody is
 kicked. From `flush` to `pause` it is a few seconds. A failure before `pause` leaves the instance
-`ready`; one after it leaves the instance `stopped`: its volume is intact and the next `wake`
+`ready`; one after it leaves the instance `stopped`, and so does memory that can't be [fetched from the
+object store](#object-store) any more at any step: its volume is intact and the next `wake`
 cold-boots it. A `kill` (or the daemon's stop) before `pause` calls the hibernate off, which then fails
 with `409 durable_ineligible`, and saves the world as always. So does a [wake](#post-v1instancesidwake),
 which keeps the instance up: the hibernate fails with `409 in_use`.
@@ -2172,9 +2195,9 @@ The chunk counters (`ChunkStats`), so a local and a remote wake compare on one h
 | `requests` | chunk reads (Range GETs for `remote`), retries included |
 | `retries` | reads repeated after a failed one |
 | `chunk_failures` | failed reads: a transport error, a timeout, a frame that failed its sha256 |
-| `stalls_over_100ms` | chunk loads that took over 100 ms |
-| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: how long loading a chunk took, in milliseconds |
-| `prefetch` | `{chunks, useful, wasted}`: chunks loaded before the server asked for them (`disk` only): those it asked for on its last wake, or on a first one those after each it asks for. What became of them isn't known: `useful` and `wasted` are 0 |
+| `stalls_over_100ms` | chunk loads that took over 100 ms, also those the server didn't wait for |
+| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: how long loading a chunk took, in milliseconds, whether the server waited for it or not |
+| `prefetch` | `{chunks, useful, wasted}`: chunks loaded before the server asked for them: those it asked for on its last wake, or on a first one those after each it asks for. What became of them isn't known: `useful` and `wasted` are 0 |
 
 ### Snapshot
 

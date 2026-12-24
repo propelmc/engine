@@ -1,4 +1,5 @@
 use super::*;
+use crate::first::{self, First};
 use crate::remote::mem::MemStore;
 use crate::remote::snapshot_prefix;
 use crate::remote::testkit::{self, ID};
@@ -64,7 +65,13 @@ fn pulls_manifest_vmstate_and_index_never_the_chunks() {
     let (m, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
     assert_eq!(
         r.downloaded,
-        ["manifest.json", "vmstate", "mem.index.json", "boot.log"]
+        [
+            "manifest.json",
+            "vmstate",
+            "mem.index.json",
+            "boot.log",
+            "mem.first.json"
+        ]
     );
     assert!(!r.already);
     assert!(
@@ -74,6 +81,7 @@ fn pulls_manifest_vmstate_and_index_never_the_chunks() {
     let dir = s.snapshot_dir(ID);
     assert!(dir.join("vmstate").exists() && dir.join("mem.index.json").exists());
     assert!(!dir.join("mem.chunks").exists());
+    assert_eq!(First::read(&dir, testkit::PAGE), testkit::first());
     let tiers = &m.artifacts.mem.tiers;
     assert_eq!(
         (tiers.hot.as_ref(), tiers.disk.as_ref()),
@@ -207,12 +215,111 @@ fn the_manifest_must_be_this_snapshot_with_a_ready_remote_tier() {
 }
 
 #[test]
-fn a_missing_boot_log_is_no_failure() {
+fn a_missing_optional_object_is_no_failure() {
     let (_d, s, os, src) = remote();
-    os.delete(&format!("{}/boot.log", src.prefix)).unwrap();
+    for (name, _) in crate::remote::OPTIONAL {
+        os.delete(&format!("{}/{name}", src.prefix)).unwrap();
+    }
     let (_, r) = pull(&s, &os, &src, ID, false, &no()).unwrap();
-    assert!(!r.downloaded.contains(&"boot.log".to_owned()));
-    assert!(!s.snapshot_dir(ID).join("boot.log").exists());
+    assert_eq!(r.downloaded, ["manifest.json", "vmstate", "mem.index.json"]);
+    for (name, _) in crate::remote::OPTIONAL {
+        assert!(!s.snapshot_dir(ID).join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_list_that_cant_be_used_only_makes_the_wake_slower() {
+    let too_large = vec![b' '; first::MAX_BYTES as usize + 1];
+    for (bad, kept) in [(&b"{\"format\":"[..], true), (&too_large, false)] {
+        let (_d, s, os, src) = remote();
+        let key = format!("{}/mem.first.json", src.prefix);
+        os.insert(&key, bad, jiff::Timestamp::now());
+        pull(&s, &os, &src, ID, false, &no()).unwrap();
+        let dir = s.snapshot_dir(ID);
+        assert_eq!(dir.join("mem.first.json").exists(), kept);
+        assert!(First::read(&dir, testkit::PAGE).is_unknown());
+    }
+}
+
+#[test]
+fn an_optional_object_is_asked_for_once_more_if_that_may_help() {
+    // How often it was asked for, and whether it is there.
+    let asked = |fail: Option<StoreError>, times: u32| {
+        let (_d, s, os, src) = remote();
+        os.clear_log();
+        let os = FailsAt {
+            inner: os,
+            name: "mem.first.json",
+            with: fail,
+            left: times.into(),
+        };
+        pull(&s, &os, &src, ID, false, &no()).unwrap();
+        let got = s.snapshot_dir(ID).join("mem.first.json").exists();
+        assert!(s.snapshot_dir(ID).join("boot.log").exists());
+        let log = os.inner.log();
+        let n = log.iter().filter(|l| l.key.ends_with("mem.first.json")).count() as u32;
+        (n + times - os.left.into_inner(), got)
+    };
+    let status = |status| {
+        Some(StoreError::Status {
+            key: "k".into(),
+            status,
+            body: String::new(),
+        })
+    };
+    assert_eq!(asked(None, 0), (1, true));
+    assert_eq!(asked(status(503), 1), (2, true));
+    assert_eq!(asked(status(503), 2), (2, false));
+    assert_eq!(asked(status(403), 1), (1, false), "it won't change its mind");
+}
+
+/// A store that answers the first `left` GETs of the objects called `name` `with` that.
+#[derive(Debug)]
+struct FailsAt {
+    inner: MemStore,
+    name: &'static str,
+    with: Option<StoreError>,
+    left: std::sync::atomic::AtomicU32,
+}
+
+impl crate::remote::RangeGet for FailsAt {
+    fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError> {
+        self.inner.get_range(key, off, len)
+    }
+}
+
+impl ObjectStore for FailsAt {
+    fn get(&self, key: &str) -> std::result::Result<Vec<u8>, StoreError> {
+        let left = self.left.load(Ordering::SeqCst);
+        match &self.with {
+            Some(e) if left > 0 && key.ends_with(self.name) => {
+                self.left.store(left - 1, Ordering::SeqCst);
+                Err(e.clone())
+            }
+            _ => self.inner.get(key),
+        }
+    }
+    fn get_to(&self, key: &str, dst: &mut dyn Write) -> std::result::Result<u64, StoreError> {
+        self.inner.get_to(key, dst)
+    }
+    fn put(
+        &self,
+        key: &str,
+        body: &mut dyn std::io::Read,
+        len: u64,
+        sha256: &Sha256Hex,
+    ) -> std::result::Result<(), StoreError> {
+        self.inner.put(key, body, len, sha256)
+    }
+    fn head(&self, key: &str) -> std::result::Result<Option<u64>, StoreError> {
+        self.inner.head(key)
+    }
+    fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<crate::remote::ObjectInfo>, StoreError> {
+        self.inner.list(prefix)
+    }
 }
 
 #[test]

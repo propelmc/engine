@@ -261,11 +261,12 @@ pub struct GvisorRestore {
     pub tmp_mib: u32,
 }
 
-/// A [`SpawnSpec`]'s page source and what keeps it pinned (a remote lease) while the instance
-/// lives.
+/// A [`SpawnSpec`]'s page source, what its server asks for first, and what keeps it pinned (a remote
+/// lease) while the instance lives.
 #[derive(Clone)]
 pub struct Pages {
     pub source: std::sync::Arc<dyn crate::pagesource::PageSource>,
+    pub first: crate::first::First,
     pub pin: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 

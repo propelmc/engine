@@ -14,7 +14,7 @@
 //! **Layout** (under the configured prefix):
 //!
 //! ```text
-//! snapshots/<fingerprint_hash>/<snapshot_id>/{vmstate, mem.index.json, mem.chunks, boot.log, manifest.json}
+//! snapshots/<fingerprint_hash>/<snapshot_id>/{vmstate, mem.index.json, mem.chunks, boot.log, mem.first.json, manifest.json}
 //! leases/<snapshot_id>/<host_id>        {"expires_at": …}
 //! ```
 //!
@@ -41,9 +41,11 @@ use jiff::Timestamp;
 use std::io::{Read, Write};
 use std::path::Path;
 
-/// Idle keep-alive connections an [`http::HttpStore`] keeps per host: demand faults are served
-/// one at a time per instance, so a few instances share them without a handshake each.
-pub const POOL: usize = 4;
+/// Idle keep-alive connections an [`http::HttpStore`] keeps per host. The threads that load a waking
+/// server's memory ([`chunks::HELPERS`]) hand theirs back all at once, and one that isn't kept costs the
+/// next request a handshake: with 4 of them, 480 chunks took 200 connections. This is for four servers
+/// that wake at the same time.
+pub const POOL: usize = 4 * chunks::HELPERS;
 
 /// Where an object store keeps what Propel pushes, and how to talk to it.
 #[derive(Clone, PartialEq, Eq)]
@@ -301,6 +303,18 @@ pub struct ObjectInfo {
 pub trait RangeGet: Send + Sync + std::fmt::Debug {
     /// `len` bytes of `key` from `off` (exactly: a shorter body is a transport error).
     fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError>;
+
+    /// The same, and how long the answer took to begin: as long as all of it, for one that can't tell.
+    fn get_range_timed(
+        &self,
+        key: &str,
+        off: u64,
+        len: u64,
+    ) -> std::result::Result<(Vec<u8>, std::time::Duration), StoreError> {
+        let began = std::time::Instant::now();
+        let b = self.get_range(key, off, len)?;
+        Ok((b, began.elapsed()))
+    }
 }
 
 /// The object store operations push, pull, leases and GC use. Keys are full keys in the
@@ -338,13 +352,24 @@ pub const SNAPSHOTS: &str = "snapshots";
 /// `leases/`, relative to the prefix.
 pub const LEASES: &str = "leases";
 /// The files of a remote snapshot, in upload order: the manifest last.
-pub const OBJECTS: [&str; 5] = [
+pub const OBJECTS: [&str; 6] = [
     crate::store::VMSTATE,
     crate::store::MEM_INDEX,
     crate::store::MEM_CHUNKS,
     crate::store::BOOT_LOG,
+    crate::first::FILE,
     crate::store::MANIFEST,
 ];
+/// Those a snapshot may be without, and what each may take on disk: `snapshots inspect` shows the boot log,
+/// and a wake is faster with the list of what its server asks for first. No restore needs them, and one that
+/// is missing or isn't what it should be never fails a push or a pull. So a new one can be added here: a
+/// daemon that doesn't know it doesn't fetch it, and its GC removes whatever is under a snapshot's prefix.
+pub const OPTIONAL: [(&str, u64); 2] = [
+    (crate::store::BOOT_LOG, SMALL_OBJECT_LIMIT),
+    (crate::first::FILE, crate::first::MAX_BYTES),
+];
+/// What an object that is read whole may take (a manifest, `mem.index.json`, a lease).
+pub const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
 
 /// A snapshot's key prefix: `<prefix>/snapshots/sha256-<fingerprint hash>/<id>`.
 pub fn snapshot_prefix(cfg: &RemoteConfig, fingerprint_hash: &crate::digest::Digest, id: &str) -> String {

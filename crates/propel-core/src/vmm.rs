@@ -122,6 +122,14 @@ impl Vm {
         check(self.running(), self.name(), self.dir(), what, tail)
     }
 
+    /// Why its memory can't be served any more, if so: the reason for whatever else fails with it.
+    pub fn memory_failure(&self) -> Option<PropelError> {
+        self.failed().map(|why| {
+            self.cause()
+                .unwrap_or_else(|| PropelError::Internal(format!("the UFFD handler failed: {why}")))
+        })
+    }
+
     /// Fails the restore once the VM is gone (checked first: its end explains memory that nobody
     /// reads any more), its memory can't be served, or a stop was requested.
     pub fn check_restoring(&self, what: &str) -> Result<()> {

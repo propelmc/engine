@@ -1,7 +1,7 @@
 //! The handler's Linux half: the handshake socket, the event loop and the ioctls. See the parent
 //! module for the protocol.
 
-use super::ahead::{Ahead, HELPERS, StopOnDrop};
+use super::ahead::{Ahead, IDLE, Next};
 use super::{
     BLOCK, Event, HUGE, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY, UFFDIO_COPY_MODE_DONTWAKE,
     UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE, block_size, decode, micros, parse_regions, percentiles,
@@ -18,7 +18,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -60,9 +60,10 @@ impl Counters {
     }
 }
 
-/// What the serving threads share with their owner.
-#[derive(Debug, Default)]
+/// What the serving threads share, and share with their owner.
+#[derive(Debug)]
 struct Shared {
+    source: Arc<dyn PageSource>,
     counters: Counters,
     /// Set once the guest's memory is about to be written down: no more huge pages.
     saving: Arc<AtomicBool>,
@@ -72,10 +73,65 @@ struct Shared {
     connected: AtomicBool,
     /// Firecracker's pid from `SO_PEERCRED`.
     peer_pid: AtomicU64,
-    /// Why the handler stopped serving (a fatal error); the VM can't run without it.
-    failed: Mutex<Option<String>>,
-    /// The page source's own error when a read failed (`remote_fetch_failed` names its chunk).
-    cause: Mutex<Option<PropelError>>,
+    /// Why the handler stopped serving, unless it was asked to; the VM can't run without it.
+    failed: Mutex<Option<Trouble>>,
+    /// Set once that is there, for those who wait for the VM.
+    lost: Arc<AtomicBool>,
+    /// Rung when it is over: the event loop polls the other end.
+    bell: OwnedFd,
+}
+
+impl Shared {
+    /// It, and the other end of its bell.
+    fn new(source: Arc<dyn PageSource>, first: Option<First>) -> io::Result<(Shared, OwnedFd)> {
+        let (rung, bell) = pipe()?;
+        let shared = Shared {
+            source,
+            counters: Counters::default(),
+            saving: Arc::default(),
+            ahead: first.map(Ahead::new),
+            connected: AtomicBool::new(false),
+            peer_pid: AtomicU64::new(0),
+            failed: Mutex::new(None),
+            lost: Arc::default(),
+            bell,
+        };
+        Ok((shared, rung))
+    }
+
+    fn failed(&self) -> MutexGuard<'_, Option<Trouble>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// It is over, for all threads at once: they begin nothing any more, and send no request again. `why`,
+    /// unless it was asked for, can be read from here on, not only once they have ended: a request under
+    /// way may still take seconds.
+    fn end(&self, why: Option<Trouble>) {
+        if let Some(why) = why {
+            self.failed().get_or_insert(why);
+            self.lost.store(true, Ordering::SeqCst);
+        }
+        if let Some(a) = &self.ahead {
+            a.stop();
+        }
+        ring(&self.bell);
+    }
+
+    /// Whether what is being loaded is still of use to anyone. (Without an [`Ahead`] the source is a file,
+    /// whose reads are over soon anyway.)
+    fn goes_on(&self) -> bool {
+        !self.ahead.as_ref().is_some_and(Ahead::stopped)
+    }
+
+    /// Does `work`, what one of its threads is for. If that fails, or panics, it is over: whatever ends but
+    /// for a requested stop leaves the guest's next fault unserved, and the supervisor is to kill the VM
+    /// instead of keeping it frozen.
+    fn run(&self, work: impl FnOnce() -> std::result::Result<(), Trouble>) {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        if let Err(why) = done.unwrap_or_else(|_| Err("the handler panicked".to_owned().into())) {
+            self.end(Some(why));
+        }
+    }
 }
 
 /// A running handler for one instance. Dropping it stops and joins its thread and closes the
@@ -83,8 +139,6 @@ struct Shared {
 #[derive(Debug)]
 pub struct UffdServer {
     shared: Arc<Shared>,
-    source: Arc<dyn PageSource>,
-    stop: OwnedFd,
     thread: Option<JoinHandle<()>>,
     path: PathBuf,
 }
@@ -145,31 +199,15 @@ impl UffdServer {
         listener
             .set_nonblocking(true)
             .map_err(|e| PropelError::io("configure", path, e))?;
-        let (stop_rx, stop_tx) = pipe().map_err(PropelError::internal)?;
-        let shared = Arc::new(Shared {
-            ahead: first.map(Ahead::new),
-            ..Shared::default()
-        });
+        let (shared, bell) = Shared::new(source, first).map_err(PropelError::internal)?;
+        let shared = Arc::new(shared);
         let s = shared.clone();
-        let src = source.clone();
         let thread = std::thread::Builder::new()
             .name("uffd".into())
-            .spawn(move || {
-                // Any end but a requested stop leaves the guest's next fault unserved: record it
-                // (a panic included) so the supervisor kills the VM instead of keeping it frozen.
-                let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    serve(&listener, &stop_rx, src.as_ref(), &s, handshake_timeout)
-                }))
-                .unwrap_or_else(|_| Err("the handler panicked".into()));
-                if let Err(e) = served {
-                    *s.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
-                }
-            })
+            .spawn(move || s.run(|| serve(&listener, &bell, &s, handshake_timeout)))
             .map_err(|e| PropelError::Internal(format!("uffd thread: {e}")))?;
         Ok(UffdServer {
             shared,
-            source,
-            stop: stop_tx,
             thread: Some(thread),
             path: path.to_path_buf(),
         })
@@ -199,20 +237,29 @@ impl UffdServer {
 
     /// Why the handler stopped serving, if it did.
     pub fn failed(&self) -> Option<String> {
-        self.shared
-            .failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.shared.failed().as_ref().map(|why| match why {
+            Trouble::Source(e) => e.to_string(),
+            Trouble::Kernel(why) => why.clone(),
+        })
+    }
+
+    /// Set as soon as [`UffdServer::failed`] says why: whoever waits for the VM then waits in vain.
+    pub fn lost(&self) -> Arc<AtomicBool> {
+        self.shared.lost.clone()
+    }
+
+    /// Ends it as a page that can't be read does.
+    #[cfg(test)]
+    pub fn fail(&self, e: PropelError) {
+        self.shared.end(Some(Trouble::Source(e)));
     }
 
     /// The page source's error behind [`UffdServer::failed`], when a read caused it.
     pub fn cause(&self) -> Option<PropelError> {
-        self.shared
-            .cause
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        match self.shared.failed().as_ref()? {
+            Trouble::Source(e) => Some(e.clone()),
+            Trouble::Kernel(_) => None,
+        }
     }
 
     /// No more blocks become huge pages: the guest's memory is about to be written down.
@@ -251,7 +298,7 @@ impl UffdServer {
             disk: None,
             remote: None,
         };
-        let mut chunks = self.source.chunk_stats(login);
+        let mut chunks = self.shared.source.chunk_stats(login);
         if let Some((_, c)) = &mut chunks {
             c.prefetch.chunks = get(&self.shared.counters.ahead);
         }
@@ -261,7 +308,7 @@ impl UffdServer {
 
 impl Drop for UffdServer {
     fn drop(&mut self) {
-        ring(&self.stop);
+        self.shared.end(None);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -269,17 +316,17 @@ impl Drop for UffdServer {
     }
 }
 
-/// Accepts Firecracker's connection and reads its handshake: the regions and the uffd.
+/// Accepts Firecracker's connection and reads its handshake: the regions and the uffd. `None`: `bell` rang.
 fn handshake(
     listener: &UnixListener,
-    stop: &OwnedFd,
+    bell: &OwnedFd,
     source_len: u64,
     timeout: Duration,
 ) -> std::result::Result<Option<(UnixStream, OwnedFd, Vec<Region>)>, String> {
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let stream = loop {
-        let ready = poll_in([listener.as_raw_fd(), stop.as_raw_fd()], Some(left()))
+        let ready = poll_in([listener.as_raw_fd(), bell.as_raw_fd()], Some(left()))
             .map_err(|e| format!("poll: {e}"))?;
         if ready[1] != 0 {
             return Ok(None);
@@ -300,7 +347,7 @@ fn handshake(
     let mut body = Vec::new();
     let mut uffd: Option<OwnedFd> = None;
     loop {
-        let ready = poll_in([stream.as_raw_fd(), stop.as_raw_fd()], Some(left()))
+        let ready = poll_in([stream.as_raw_fd(), bell.as_raw_fd()], Some(left()))
             .map_err(|e| format!("poll: {e}"))?;
         if ready[1] != 0 {
             return Ok(None);
@@ -496,34 +543,49 @@ impl Uffd<'_> {
     }
 }
 
-/// Outcome of serving one fault.
+/// Why a block wasn't served.
+#[derive(Debug, PartialEq)]
+enum Trouble {
+    /// The source couldn't read it: nobody has it, and it can be tried again.
+    Source(PropelError),
+    /// Nothing can be served any more.
+    Kernel(String),
+}
+
+impl From<String> for Trouble {
+    fn from(why: String) -> Trouble {
+        Trouble::Kernel(why)
+    }
+}
+
+/// Outcome of serving one block.
 #[derive(Debug, PartialEq, Eq)]
 enum Served {
     Yes,
-    /// Another thread is placing its block, and wakes whoever waits for it.
+    /// Another thread is placing it, and wakes whoever waits for it.
     Elsewhere,
+    /// The kernel put it off.
     Again,
-    Gone,
+    /// Nobody wants it (any more), so it wasn't read.
+    Left,
 }
 
 /// Where a block is: nobody placed it yet, a thread is placing it, it is in the guest's memory. It is
-/// `HERE` before its last wake-up: a fault read while it is `COMING` is woken by that.
+/// `HERE` before its last wake-up: a fault read while it is `COMING` is woken by that. If it becomes
+/// `MISSING` instead, whichever thread looks after such a fault ([`Server::waits`]) places it.
 const MISSING: u8 = 0;
 const COMING: u8 = 1;
 const HERE: u8 = 2;
 
 /// Serves one guest, from several threads at once: each block is placed by the one that claimed it.
 struct Server<'a> {
+    shared: &'a Shared,
     uffd: Uffd<'a>,
     regions: Vec<Region>,
     /// Per region, where each of its blocks is.
     blocks: Vec<Vec<AtomicU8>>,
     /// The size of its blocks ([`block_size`] of the source's and the region's page).
     sizes: Vec<u64>,
-    source: &'a dyn PageSource,
-    counters: &'a Counters,
-    cause: &'a Mutex<Option<PropelError>>,
-    ahead: Option<&'a Ahead>,
     /// Serves whole 2 MiB blocks as huge pages; `None` where it can't.
     huge: Option<Handover>,
     /// Faults in blocks that another thread is placing: which block, and since when.
@@ -540,16 +602,10 @@ struct Kept {
 }
 
 impl<'a> Server<'a> {
-    fn new(
-        uffd: Uffd<'a>,
-        regions: Vec<Region>,
-        source: &'a dyn PageSource,
-        counters: &'a Counters,
-        cause: &'a Mutex<Option<PropelError>>,
-    ) -> Server<'a> {
+    fn new(uffd: Uffd<'a>, regions: Vec<Region>, shared: &'a Shared) -> Server<'a> {
         let sizes: Vec<u64> = regions
             .iter()
-            .map(|r| block_size(source.block_size(), r.page_size))
+            .map(|r| block_size(shared.source.block_size(), r.page_size))
             .collect();
         let blocks = regions
             .iter()
@@ -562,14 +618,11 @@ impl<'a> Server<'a> {
             })
             .collect();
         Server {
+            shared,
             uffd,
             regions,
             blocks,
             sizes,
-            source,
-            counters,
-            cause,
-            ahead: None,
             huge: None,
             waiting: Mutex::default(),
         }
@@ -581,8 +634,21 @@ impl<'a> Server<'a> {
         Some((i, self.regions[i].block_index(addr, self.sizes[i]).0))
     }
 
-    /// Serves the fault at `addr`.
-    fn serve(&self, addr: u64, kept: &mut Kept) -> std::result::Result<Served, String> {
+    /// Answers the fault at `addr`, which waits since `since`. What the source can't read then ends the
+    /// handler: the guest needs it.
+    fn fault(&self, addr: u64, since: Instant, kept: &mut Kept) -> std::result::Result<Served, Trouble> {
+        loop {
+            let served = self.serve(addr, kept)?;
+            match served {
+                Served::Yes => self.shared.counters.waited(since),
+                Served::Elsewhere if !self.waits(addr, since) => continue,
+                _ => {}
+            }
+            return Ok(served);
+        }
+    }
+
+    fn serve(&self, addr: u64, kept: &mut Kept) -> std::result::Result<Served, Trouble> {
         let (i, at) = self
             .block_of(addr)
             .ok_or_else(|| format!("fault at {addr:#x} outside every guest region"))?;
@@ -590,41 +656,89 @@ impl<'a> Server<'a> {
         match self.claim(i, at) {
             MISSING => {
                 let (_, _, off) = r.block_for(addr, self.sizes[i]);
-                if let Some(a) = self.ahead {
+                if let Some(a) = &self.shared.ahead {
                     a.asked(off / self.sizes[i]);
                 }
-                self.place(i, at, addr, &mut kept.buf)
+                let placed = self.place(i, at, addr, &mut kept.buf, None);
+                if !matches!(placed, Ok(Served::Yes)) {
+                    self.blocks[i][at].store(MISSING, Ordering::SeqCst);
+                }
+                placed
             }
             COMING => Ok(Served::Elsewhere),
             _ => self.stale(&r, r.page_of(addr), kept),
         }
     }
 
-    /// The fault at `addr` waits since `since` for a block that another thread is placing.
-    fn waits(&self, addr: u64, since: Instant) {
+    fn waiting(&self) -> MutexGuard<'_, Vec<(usize, usize, Instant)>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The fault at `addr` waits since `since` for a block that another thread is placing. `false`: that
+    /// one gave it up, so it is to be served after all.
+    fn waits(&self, addr: u64, since: Instant) -> bool {
         let Some((i, at)) = self.block_of(addr) else {
-            return;
+            return true;
         };
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        // Asked with the lock held: whoever places it looks here after it is `HERE`.
+        let mut waiting = self.waiting();
+        // Asked with the lock held: whoever places it looks here after it is `HERE`, and whoever can't,
+        // before it is `MISSING` ([`Server::leave`]).
         match self.blocks[i][at].load(Ordering::SeqCst) {
-            HERE => self.counters.waited(since),
-            _ => waiting.push((i, at, since)),
+            HERE => self.shared.counters.waited(since),
+            COMING => {
+                waiting.push((i, at, since));
+                let (_, _, off) = self.regions[i].block_for(addr, self.sizes[i]);
+                self.shared.source.awaited(off);
+            }
+            _ => return false,
         }
+        true
+    }
+
+    /// Whether a fault waits for block `at` of region `i`, which another thread is placing.
+    fn awaited(&self, i: usize, at: usize) -> bool {
+        self.waiting().iter().any(|w| (w.0, w.1) == (i, at))
+    }
+
+    /// Block `at` of region `i`, which a helper was to place before anyone asked for it, is nobody's again.
+    /// `false`: a fault waits for it by now, so it stays the helper's.
+    fn leave(&self, i: usize, at: usize) -> bool {
+        let waiting = self.waiting();
+        if waiting.iter().any(|w| (w.0, w.1) == (i, at)) {
+            return false;
+        }
+        self.blocks[i][at].store(MISSING, Ordering::SeqCst);
+        true
     }
 
     /// Block `at` of region `i` is `HERE`: so is the end of the waits for it.
     fn arrived(&self, i: usize, at: usize) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        for (.., since) in waiting.extract_if(.., |w| (w.0, w.1) == (i, at)) {
-            self.counters.waited(since);
+        for (.., since) in self.waiting().extract_if(.., |w| (w.0, w.1) == (i, at)) {
+            self.shared.counters.waited(since);
         }
     }
 
-    /// Places page `page` of the source (counted in its blocks) before the guest asks for it, unless it
-    /// is all zero, another thread's or outside of its memory (`Elsewhere`).
-    fn load(&self, page: u64, buf: &mut Vec<u8>) -> std::result::Result<Served, String> {
-        let block = self.source.block_size();
+    /// Leaves the fault at `addr` to whichever thread is free first, if it is work: its block has to be
+    /// read, and nobody is at it.
+    fn hand_over(&self, addr: u64, since: Instant) -> bool {
+        let (Some(ahead), Some((i, at))) = (&self.shared.ahead, self.block_of(addr)) else {
+            return false;
+        };
+        let (_, _, off) = self.regions[i].block_for(addr, self.sizes[i]);
+        let work = self.blocks[i][at].load(Ordering::SeqCst) == MISSING && self.shared.source.stored(off);
+        if work {
+            ahead.fault(addr, since);
+        }
+        work
+    }
+
+    /// Helper number `k` places page `page` of the source (counted in its blocks) before the guest asks for
+    /// it, unless it is all zero, another thread's or outside of its memory (`Elsewhere`). `Left`: it
+    /// couldn't be read, or isn't to be any more, and is left for when the guest asks. If the guest does so
+    /// meanwhile, it is read as for any of its faults: to the end, which it is for the guest if that fails.
+    fn load(&self, page: u64, buf: &mut Vec<u8>, k: usize) -> std::result::Result<Served, Trouble> {
+        let source = &self.shared.source;
+        let block = source.block_size();
         let found = page.checked_mul(block).and_then(|off| {
             let i = self
                 .regions
@@ -632,15 +746,31 @@ impl<'a> Server<'a> {
                 .position(|r| (r.offset..r.offset + r.size).contains(&off))?;
             let r = &self.regions[i];
             let addr = r.base_host_virt_addr + (off - r.offset);
-            (self.sizes[i] == block && self.source.stored(off)).then_some((i, addr))
+            (self.sizes[i] == block && source.stored(off)).then_some((i, addr))
         });
         let Some((i, addr)) = found else {
             return Ok(Served::Elsewhere);
         };
         let at = self.regions[i].block_index(addr, block).0;
-        match self.claim(i, at) {
-            MISSING => self.place(i, at, addr, buf),
-            _ => Ok(Served::Elsewhere),
+        if self.claim(i, at) != MISSING {
+            return Ok(Served::Elsewhere);
+        }
+        let mut helper = Some(k);
+        loop {
+            let placed = self.place(i, at, addr, buf, helper);
+            match placed {
+                Ok(Served::Again) => self.blocks[i][at].store(MISSING, Ordering::SeqCst),
+                Ok(Served::Left) if helper.is_some() && !self.leave(i, at) => {
+                    helper = None;
+                    continue;
+                }
+                Err(Trouble::Source(e)) if self.leave(i, at) => {
+                    crate::logln!("uffd: a page wasn't loaded ahead of the guest: {e}");
+                    return Ok(Served::Left);
+                }
+                _ => {}
+            }
+            return placed;
         }
     }
 
@@ -651,14 +781,16 @@ impl<'a> Server<'a> {
         claimed.unwrap_or_else(|was| was)
     }
 
-    /// Places block `at` of region `i`, the one around `addr`, which this thread claimed.
+    /// Places block `at` of region `i`, the one around `addr`, which this thread claimed, and which stays
+    /// so unless it is `HERE` then. `helper`: which one does it ahead of the guest; `None`: the guest waits.
     fn place(
         &self,
         i: usize,
         at: usize,
         addr: u64,
         buf: &mut Vec<u8>,
-    ) -> std::result::Result<Served, String> {
+        helper: Option<usize>,
+    ) -> std::result::Result<Served, Trouble> {
         let r = self.regions[i];
         let (dst, len, off) = r.block_for(addr, self.sizes[i]);
         // A whole 2 MiB block becomes one huge page before the guest sees it: all of it placed as
@@ -668,20 +800,32 @@ impl<'a> Server<'a> {
             .huge
             .as_ref()
             .filter(|_| len == HUGE && dst.is_multiple_of(HUGE));
-        let placed = self.fill(&r, dst, len, off, huge.is_some(), buf);
-        if !matches!(placed, Ok(Served::Yes)) {
-            self.blocks[i][at].store(MISSING, Ordering::SeqCst);
-            return placed;
+        let source = &self.shared.source;
+        let wanted = || {
+            let of_use = helper.is_none_or(|k| {
+                let awaited = self.awaited(i, at);
+                if awaited {
+                    // Once more: the source may not have known of this read when the guest began to wait.
+                    source.awaited(off);
+                }
+                awaited || k < source.helpers()
+            });
+            of_use && self.shared.goes_on()
+        };
+        let read = |dst: &mut [u8]| source.read_while(off, dst, helper.is_some(), &wanted);
+        let placed = self.fill(&r, dst, len, off, huge.is_some(), buf, read)?;
+        if placed != Served::Yes {
+            return Ok(placed);
         }
         let collapsed = huge.map(|h| h.collapse(dst));
         match collapsed {
-            Some(true) => self.counters.huge.fetch_add(1, Ordering::Relaxed),
-            Some(false) => self.counters.small.fetch_add(1, Ordering::Relaxed),
+            Some(true) => self.shared.counters.huge.fetch_add(1, Ordering::Relaxed),
+            Some(false) => self.shared.counters.small.fetch_add(1, Ordering::Relaxed),
             None => 0,
         };
         // Before the guest runs on: it may answer at once.
-        if let Some(a) = self.ahead
-            && self.source.stored(off)
+        if let Some(a) = &self.shared.ahead
+            && self.shared.source.stored(off)
         {
             a.given(off / self.sizes[i]);
         }
@@ -694,8 +838,9 @@ impl<'a> Server<'a> {
         Ok(Served::Yes)
     }
 
-    /// Fills `len` bytes at `dst` with the source's from `off` on; `held`: as data, zeros too, and
-    /// waking nobody.
+    /// Fills `len` bytes at `dst` with the source's from `off` on, which `read` gets unless they are mapped
+    /// (`false`: it gave up); `held`: as data, zeros too, and waking nobody.
+    #[allow(clippy::too_many_arguments)]
     fn fill(
         &self,
         r: &Region,
@@ -704,16 +849,15 @@ impl<'a> Server<'a> {
         off: u64,
         held: bool,
         buf: &mut Vec<u8>,
-    ) -> std::result::Result<Served, String> {
+        read: impl Fn(&mut [u8]) -> Result<bool>,
+    ) -> std::result::Result<Served, Trouble> {
         let n = len as usize;
-        let data: &[u8] = match self.source.mapped(off, n) {
+        let data: &[u8] = match self.shared.source.mapped(off, n) {
             Some(d) => d,
             None => {
                 buf.resize(n.max(buf.len()), 0);
-                if let Err(e) = self.source.read_at(off, &mut buf[..n]) {
-                    let why = e.to_string();
-                    *self.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
-                    return Err(why);
+                if !read(&mut buf[..n]).map_err(Trouble::Source)? {
+                    return Ok(Served::Left);
                 }
                 &buf[..n]
             }
@@ -732,7 +876,7 @@ impl<'a> Server<'a> {
             };
             match fill_run(
                 &self.uffd,
-                self.counters,
+                &self.shared.counters,
                 r,
                 dst + at as u64,
                 run,
@@ -744,20 +888,24 @@ impl<'a> Server<'a> {
             }
         }
         if existed {
-            self.counters.eexist.fetch_add(1, Ordering::Relaxed);
+            self.shared.counters.eexist.fetch_add(1, Ordering::Relaxed);
         }
         Ok(Served::Yes)
     }
 
     /// A fault at `page` that was queued before its block woke its thread: the page is there, and the
     /// thread needs only be woken. If it asks again it wasn't, and gets that page.
-    fn stale(&self, r: &Region, page: u64, kept: &mut Kept) -> std::result::Result<Served, String> {
+    fn stale(&self, r: &Region, page: u64, kept: &mut Kept) -> std::result::Result<Served, Trouble> {
         let served = if kept.woken.insert(page) {
-            self.counters.eexist.fetch_add(1, Ordering::Relaxed);
+            self.shared.counters.eexist.fetch_add(1, Ordering::Relaxed);
             Served::Yes
         } else {
             let off = r.offset + (page - r.base_host_virt_addr);
-            self.fill(r, page, r.page_size, off, false, &mut kept.buf)?
+            let read = |dst: &mut [u8]| {
+                let wanted = || self.shared.goes_on();
+                self.shared.source.read_while(off, dst, false, &wanted)
+            };
+            self.fill(r, page, r.page_size, off, false, &mut kept.buf, read)?
         };
         let _ = self.uffd.range_op(UFFDIO_WAKE, page, r.page_size);
         Ok(served)
@@ -769,7 +917,7 @@ impl<'a> Server<'a> {
     /// a VM with a balloon must not have its memory loaded ahead ([`UffdServer::start`]).
     fn remove(&self, start: u64, end: u64) {
         let _ = self.uffd.range_op(UFFDIO_UNREGISTER, start, end - start);
-        self.counters.removes.fetch_add(1, Ordering::Relaxed);
+        self.shared.counters.removes.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -830,7 +978,7 @@ fn fill_run(
             Fill::Unregistered => at += r.page_size,
             // Nothing of this attempt was placed (`Partial` covers progress).
             Fill::Again => return Ok(Served::Again),
-            Fill::Gone => return Ok(Served::Gone),
+            Fill::Gone => return Err(GONE.into()),
         }
     }
     Ok(Served::Yes)
@@ -869,29 +1017,26 @@ fn read_events(fd: &OwnedFd, out: &mut Vec<Event>) -> std::result::Result<bool, 
 
 const GONE: &str = "Firecracker's memory is gone (its VM exited)";
 
-/// The thread: handshake, then the event loop, with [`HELPERS`] beside it while there is something to
-/// load ahead. `Ok` only for a requested stop: every other end (Firecracker's memory gone, the uffd
-/// closed, a fatal error) is an `Err` naming it.
+/// The number of the helper that loads nothing ahead, so that it is free for a fault while all others do.
+const FAULTS_ONLY: usize = usize::MAX;
+
+/// The thread: handshake, then the event loop, with helpers beside it if there is an [`Ahead`]: as many as
+/// the source wants ([`PageSource::helpers`]), and one for faults alone. `Ok` only for a requested stop:
+/// every other end (Firecracker's memory gone, the uffd closed, a fatal error) is an `Err` naming it.
 fn serve(
     listener: &UnixListener,
-    stop: &OwnedFd,
-    source: &dyn PageSource,
+    bell: &OwnedFd,
     shared: &Arc<Shared>,
     handshake_timeout: Duration,
-) -> std::result::Result<(), String> {
-    let Some((stream, uffd_fd, regions)) = handshake(listener, stop, source.len(), handshake_timeout)? else {
+) -> std::result::Result<(), Trouble> {
+    let len = shared.source.len();
+    let Some((stream, uffd_fd, regions)) = handshake(listener, bell, len, handshake_timeout)? else {
         return Ok(());
     };
     let pid = peer_pid(&stream);
     shared.peer_pid.store(u64::from(pid), Ordering::SeqCst);
     shared.connected.store(true, Ordering::SeqCst);
-    let mut srv = Server::new(
-        Uffd { fd: &uffd_fd },
-        regions,
-        source,
-        &shared.counters,
-        &shared.cause,
-    );
+    let mut srv = Server::new(Uffd { fd: &uffd_fd }, regions, shared);
     if srv.sizes.contains(&HUGE) {
         let s = shared.clone();
         match Handover::of("uffd", pid, shared.saving.clone(), move || {
@@ -901,99 +1046,93 @@ fn serve(
             Err(why) => crate::logln!("uffd: the guest stays on 4 KiB pages: {why}"),
         }
     }
-    srv.ahead = shared.ahead.as_ref();
-    let Some(ahead) = srv.ahead else {
-        return answer(&srv, stop, None);
+    let srv = &srv;
+    let Some(ahead) = &shared.ahead else {
+        return answer(srv, bell);
     };
-    // A helper that fails ends the event loop: a byte in the pipe, and why.
-    let (trouble, tell) = pipe().map_err(|e| format!("pipe: {e}"))?;
-    let why = Mutex::new(None);
     std::thread::scope(|s| {
-        let _stop = StopOnDrop(ahead);
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        for k in 0..HELPERS.min(cpus.saturating_sub(1)) {
-            let (srv, tell, why) = (&srv, &tell, &why);
-            let help = move || {
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| help(srv, ahead)))
-                    .unwrap_or_else(|_| Err("a helper of the handler panicked".into()));
-                if let Err(e) = done {
-                    why.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get_or_insert(e);
-                    ring(tell);
-                }
+        for k in (0..shared.source.helpers()).chain([FAULTS_ONLY]) {
+            let name = match k {
+                FAULTS_ONLY => "uffd-faults".to_owned(),
+                k => format!("uffd-ahead-{k}"),
             };
             // Without it the guest waits for its faults, no more.
             let _ = std::thread::Builder::new()
-                .name(format!("uffd-ahead-{k}"))
-                .spawn_scoped(s, help);
+                .name(name)
+                .spawn_scoped(s, move || shared.run(|| help(srv, ahead, k)));
         }
-        answer(&srv, stop, Some((&trouble, &why)))
-    })
+        // Whatever ends it ends the helpers too, which this waits for.
+        shared.run(|| answer(srv, bell));
+    });
+    Ok(())
 }
 
-/// Loads what is to be loaded ahead, until nothing is left of it.
-fn help(srv: &Server<'_>, ahead: &Ahead) -> std::result::Result<(), String> {
-    let mut buf = Vec::new();
-    while let Some(page) = ahead.take() {
+/// Helper number `k`: does what is to be done ([`Next`]) until it is over. Once the source wants fewer
+/// helpers, or it couldn't load two pages ahead in a row, it takes nothing but faults: the guest may never
+/// ask for those pages, and if the source reads nothing any more, its next fault says so. One failure is
+/// what a moment without an answer costs every helper at once.
+fn help(srv: &Server<'_>, ahead: &Ahead, mut k: usize) -> std::result::Result<(), Trouble> {
+    let counters = &srv.shared.counters;
+    let mut kept = Kept::default();
+    let mut left_one = false;
+    while let Some(next) = ahead.take(&mut kept.buf, k, || srv.shared.source.helpers()) {
         loop {
-            match srv.load(page, &mut buf)? {
-                Served::Yes => {
-                    srv.counters.ahead.fetch_add(1, Ordering::Relaxed);
-                }
-                Served::Elsewhere => {}
-                Served::Again if ahead.stopped() => return Ok(()),
-                Served::Again => {
-                    srv.counters.eagain.fetch_add(1, Ordering::Relaxed);
+            let served = match next {
+                Next::Fault(addr, since) => srv.fault(addr, since, &mut kept)?,
+                Next::Load(page) => srv.load(page, &mut kept.buf, k)?,
+            };
+            match (served, next) {
+                (Served::Again, _) if !ahead.stopped() => {
+                    counters.eagain.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(RETRY);
                     continue;
                 }
-                Served::Gone => return Err(GONE.into()),
+                (Served::Yes, Next::Load(_)) => {
+                    counters.ahead.fetch_add(1, Ordering::Relaxed);
+                    left_one = false;
+                }
+                (Served::Left, _) if left_one => k = FAULTS_ONLY,
+                (Served::Left, _) => left_one = true,
+                _ => {}
             }
             break;
+        }
+        if let Next::Fault(..) = next {
+            ahead.answered();
         }
     }
     Ok(())
 }
 
-/// The event loop: answers the guest's faults until `stop`, or until a helper writes to `trouble` why
-/// it can't go on.
-fn answer(
-    srv: &Server<'_>,
-    stop: &OwnedFd,
-    trouble: Option<(&OwnedFd, &Mutex<Option<String>>)>,
-) -> std::result::Result<(), String> {
-    let counters = srv.counters;
+/// The event loop: reads the guest's faults and answers those no helper is free for, until `bell` rings.
+fn answer(srv: &Server<'_>, bell: &OwnedFd) -> std::result::Result<(), Trouble> {
+    let counters = &srv.shared.counters;
     let uffd = srv.uffd.fd;
     let mut kept = Kept::default();
     let mut pending: Vec<(u64, Instant)> = Vec::new();
     let mut retry: Vec<(u64, Instant)> = Vec::new();
     let mut events = Vec::new();
     loop {
-        let wait = if pending.is_empty() { None } else { Some(RETRY) };
-        // `poll` passes over a negative descriptor.
-        let helpers = trouble.map_or(-1, |(t, _)| t.as_raw_fd());
-        let ready =
-            poll_in([uffd.as_raw_fd(), stop.as_raw_fd(), helpers], wait).map_err(|e| format!("poll: {e}"))?;
+        let wait = match kept.buf.capacity() {
+            _ if !pending.is_empty() => Some(RETRY),
+            0 => None,
+            _ => Some(IDLE),
+        };
+        let ready = poll_in([uffd.as_raw_fd(), bell.as_raw_fd()], wait).map_err(|e| format!("poll: {e}"))?;
         if ready[1] != 0 {
             return Ok(());
         }
-        if ready[2] != 0
-            && let Some((_, why)) = trouble
-        {
-            let why = why.lock().unwrap_or_else(PoisonError::into_inner).take();
-            return Err(why.unwrap_or_else(|| "a helper of the handler ended".into()));
+        if ready[0] == 0 && pending.is_empty() {
+            kept.buf = Vec::new();
+            continue;
         }
         if ready[0] & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(format!(
-                "the userfaultfd reported an error (poll revents {:#x})",
-                ready[0]
-            ));
+            return Err(format!("the userfaultfd reported an error (poll revents {:#x})", ready[0]).into());
         }
         let t = Instant::now();
         events.clear();
         if !read_events(uffd, &mut events)? {
-            return Err("the userfaultfd closed".into());
+            return Err("the userfaultfd closed".to_owned().into());
         }
         // Removes first: until they are read, every ioctl answers EAGAIN.
         for e in &events {
@@ -1006,15 +1145,22 @@ fn answer(
                 Event::Other(_) => {}
             }
         }
+        let mut fault = |addr, since| -> std::result::Result<(), Trouble> {
+            if srv.fault(addr, since, &mut kept)? == Served::Again {
+                counters.eagain.fetch_add(1, Ordering::Relaxed);
+                retry.push((addr, since));
+            }
+            Ok(())
+        };
         for (addr, since) in pending.drain(..) {
-            match srv.serve(addr, &mut kept)? {
-                Served::Yes => counters.waited(since),
-                Served::Elsewhere => srv.waits(addr, since),
-                Served::Again => {
-                    counters.eagain.fetch_add(1, Ordering::Relaxed);
-                    retry.push((addr, since));
-                }
-                Served::Gone => return Err(GONE.into()),
+            if !srv.hand_over(addr, since) {
+                fault(addr, since)?;
+            }
+        }
+        if let Some(ahead) = &srv.shared.ahead {
+            while let Some((addr, since)) = ahead.left_over(srv.shared.source.helpers()) {
+                fault(addr, since)?;
+                ahead.answered();
             }
         }
         std::mem::swap(&mut pending, &mut retry);
@@ -1155,19 +1301,14 @@ mod tests {
         }
 
         /// What the handler's thread would serve this memory with, on small pages.
-        fn server<'a>(
-            &'a self,
-            source: &'a dyn PageSource,
-            counters: &'a Counters,
-            cause: &'a Mutex<Option<PropelError>>,
-        ) -> Server<'a> {
+        fn server<'a>(&'a self, shared: &'a Shared) -> Server<'a> {
             let region = Region {
                 base_host_virt_addr: self.base as u64,
                 size: self.len as u64,
                 offset: 0,
                 page_size: 4096,
             };
-            Server::new(Uffd { fd: &self.uffd }, vec![region], source, counters, cause)
+            Server::new(Uffd { fd: &self.uffd }, vec![region], shared)
         }
 
         fn slice(&self) -> &[u8] {
@@ -1181,6 +1322,11 @@ mod tests {
             // SAFETY: unmapping our own mapping.
             unsafe { libc::munmap(self.mapped.0, self.mapped.1) };
         }
+    }
+
+    /// What the threads of a handler for `source` share.
+    fn shared(source: Arc<dyn PageSource>, first: Option<First>) -> Shared {
+        Shared::new(source, first).unwrap().0
     }
 
     fn wait_for(cond: impl Fn() -> bool) {
@@ -1539,9 +1685,10 @@ mod tests {
         }
     }
 
-    /// A chunk a helper can't read ends the handler, as one the server asked for does.
+    /// A chunk that can't be loaded ahead ends nothing. If the server does ask for it, that ends the
+    /// handler.
     #[test]
-    fn a_helper_that_fails_ends_the_handler() {
+    fn a_chunk_that_cant_be_read_matters_only_once_it_is_asked_for() {
         let d = tempfile::tempdir().unwrap();
         let img = vec![7u8; 3 * CHUNK];
         let mut out = Vec::new();
@@ -1554,11 +1701,316 @@ mod tests {
         };
         let sock = d.path().join("uffd.sock");
         let first = Some(UNKNOWN().next(vec![0, 2]));
-        let srv = UffdServer::start(&sock, src, first, Duration::from_secs(10)).unwrap();
+        let srv = UffdServer::start(&sock, src.clone(), first, Duration::from_secs(10)).unwrap();
         let _keep = vm.handshake(&sock);
+        let failures = || src.chunk_stats(None).unwrap().1.chunk_failures;
+        wait_for(|| srv.served().1 == 1 && failures() == 1);
+        assert_eq!(vm.slice()[CHUNK], 7);
+        assert_eq!((srv.failed(), srv.cause().is_some()), (None, false));
+        let base = vm.base as usize;
+        // SAFETY: memory of this test's own mapping; the thread ends before it does.
+        let asks = std::thread::spawn(move || unsafe { ((base + 2 * CHUNK) as *const u8).read_volatile() });
         wait_for(|| srv.failed().is_some());
         assert!(srv.failed().unwrap().contains("corrupt"), "{:?}", srv.failed());
         assert!(srv.cause().is_some());
+        drop(srv);
+        assert_eq!(
+            failures(),
+            2,
+            "once ahead, and once for good when it was asked for"
+        );
+        // Nobody serves it any more.
+        let (uffd, at) = (Uffd { fd: &vm.uffd }, (base + 2 * CHUNK) as u64);
+        assert_eq!(uffd.zero(at, 4096), Ok(Fill::Done));
+        assert_eq!(asks.join().unwrap(), 0);
+    }
+
+    /// How a load ends.
+    #[derive(Debug, Clone, Copy)]
+    enum Ends {
+        Read,
+        Failed,
+        /// As one that isn't wanted any more.
+        GivenUp,
+    }
+
+    /// A source whose every load waits until `n` have begun. The first ones end as `ends` says.
+    #[derive(Debug)]
+    struct Together {
+        inner: Counting,
+        n: usize,
+        ends: Vec<Ends>,
+        begun: Mutex<usize>,
+        more: std::sync::Condvar,
+        /// How often it was told that the guest waits for a load.
+        awaited: AtomicU64,
+    }
+
+    impl Together {
+        fn new(inner: Counting, (n, ends): (usize, &[Ends])) -> Arc<Together> {
+            Arc::new(Together {
+                inner,
+                n,
+                ends: ends.to_vec(),
+                begun: Mutex::new(0),
+                more: std::sync::Condvar::new(),
+                awaited: AtomicU64::new(0),
+            })
+        }
+
+        /// Which one this is, once enough have begun.
+        fn begin(&self) -> usize {
+            let mut begun = self.begun.lock().unwrap();
+            *begun += 1;
+            let k = *begun;
+            self.more.notify_all();
+            let waited = self
+                .more
+                .wait_timeout_while(begun, Duration::from_secs(10), |b| *b < self.n);
+            assert!(!waited.unwrap().1.timed_out(), "not {} at once", self.n);
+            k
+        }
+    }
+
+    impl PageSource for Together {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!("the handler says whether the guest waits")
+        }
+        fn read_while(&self, off: u64, dst: &mut [u8], _: bool, wanted: &dyn Fn() -> bool) -> Result<bool> {
+            let k = self.begin();
+            assert!(wanted());
+            match self.ends.get(k - 1).unwrap_or(&Ends::Read) {
+                Ends::Failed => Err(PropelError::Internal("on purpose".into())),
+                Ends::GivenUp => Ok(false),
+                Ends::Read => self.inner.read_at(off, dst).map(|()| true),
+            }
+        }
+        fn awaited(&self, _: u64) {
+            self.awaited.fetch_add(1, Ordering::SeqCst);
+        }
+        fn helpers(&self) -> usize {
+            3
+        }
+        fn block_size(&self) -> u64 {
+            self.inner.block_size()
+        }
+        fn stored(&self, off: u64) -> bool {
+            self.inner.stored(off)
+        }
+    }
+
+    /// The server's memory, the handler for it once its helpers are free, and its source.
+    fn together(
+        d: &Path,
+        loads: (usize, &[Ends]),
+        first: First,
+    ) -> Option<(FakeVm, UffdServer, Arc<Together>, UnixStream)> {
+        let (img, inner) = chunked_image();
+        let src = Together::new(inner, loads);
+        let vm = FakeVm::at(0, img.len())?;
+        let sock = d.join("uffd.sock");
+        let srv = UffdServer::start(&sock, src.clone(), Some(first), Duration::from_secs(10)).unwrap();
+        let keep = vm.handshake(&sock);
+        Some((vm, srv, src, keep))
+    }
+
+    /// Faults that come together are answered together: the helpers take what they are free for, and the
+    /// handler's own thread the rest.
+    #[test]
+    fn faults_dont_wait_for_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        // A list, so that no neighbours are loaded: of a page this memory doesn't have.
+        let Some((vm, srv, _src, _keep)) = together(d.path(), (4, &[]), UNKNOWN().next(vec![90])) else {
+            return;
+        };
+        wait_for(|| srv.shared.ahead.as_ref().unwrap().free() == 4);
+        std::thread::scope(|s| {
+            // Every chunk that isn't zero.
+            for c in [0, 2, 3, 4] {
+                let at = c * CHUNK + (64 << 10);
+                let m = vm.slice();
+                s.spawn(move || assert_eq!(m[at], (at % 251) as u8 + 1));
+            }
+        });
+        assert_eq!(srv.failed(), None);
+        assert_eq!(srv.served(), (4, 0));
+    }
+
+    /// A handler without helpers gives its buffer back once nothing was asked for in a while, and serves on.
+    #[test]
+    fn faults_are_served_after_a_pause_too() {
+        let (img, src) = chunked_image();
+        let Some(vm) = FakeVm::new(img.len()) else { return };
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("uffd.sock");
+        let srv = UffdServer::start(&sock, Arc::new(src), None, Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        assert_eq!(vm.slice()[0], img[0]);
+        std::thread::sleep(IDLE + Duration::from_millis(200));
+        assert!(vm.slice()[2 * CHUNK..3 * CHUNK] == img[2 * CHUNK..3 * CHUNK]);
+        assert_eq!(srv.failed(), None);
+    }
+
+    /// The handler of a server that asks for chunk 2 while that is loaded ahead, which ends as `ends` says,
+    /// and what the server read there (0: nothing).
+    fn asked_for_meanwhile(ends: Ends) -> Option<(UffdServer, Arc<Together>, u8)> {
+        let d = tempfile::tempdir().unwrap();
+        let (vm, srv, src, _keep) = together(d.path(), (2, &[ends]), UNKNOWN().next(vec![2]))?;
+        wait_for(|| *src.begun.lock().unwrap() == 1);
+        let at = 2 * CHUNK + (64 << 10);
+        let base = vm.base as usize;
+        // SAFETY: memory of this test's own mapping; the thread ends before it does.
+        let asks = std::thread::spawn(move || unsafe { ((base + at) as *const u8).read_volatile() });
+        wait_for(|| srv.served().0 == 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(*src.begun.lock().unwrap(), 1, "it is on its way");
+        src.begin();
+        wait_for(|| srv.failed().is_some() || srv.served().1 == 1);
+        if srv.failed().is_some() {
+            // Nobody serves it any more.
+            let uffd = Uffd { fd: &vm.uffd };
+            assert_eq!(uffd.zero((base + at) as u64, 4096), Ok(Fill::Done));
+        }
+        Some((srv, src, asks.join().unwrap()))
+    }
+
+    /// A chunk that is loaded ahead is the server's as soon as it asks for it: what is final then ends the
+    /// handler, instead of all its requests being sent once more.
+    #[test]
+    fn a_load_ahead_that_fails_once_the_server_waits_for_it_ends_the_handler() {
+        let Some((srv, src, _)) = asked_for_meanwhile(Ends::Failed) else {
+            return;
+        };
+        assert!(srv.failed().unwrap().contains("on purpose"));
+        assert!(srv.cause().is_some());
+        assert!(srv.lost().load(Ordering::SeqCst));
+        assert_eq!(*src.begun.lock().unwrap(), 2, "its one load, and this test's");
+    }
+
+    /// One that was given up just when the server asked for it is loaded all the same.
+    #[test]
+    fn a_load_given_up_as_the_server_asks_for_it_is_done_after_all() {
+        let Some((srv, src, read)) = asked_for_meanwhile(Ends::GivenUp) else {
+            return;
+        };
+        let at = 2 * CHUNK + (64 << 10);
+        assert_eq!(read, (at % 251) as u8 + 1);
+        assert_eq!(*src.inner.reads.lock().unwrap(), [(2 * CHUNK as u64, CHUNK)]);
+        assert_eq!((srv.served(), srv.failed()), ((1, 1), None));
+        assert!(!srv.lost().load(Ordering::SeqCst));
+    }
+
+    /// The source may not know of a load yet when the server begins to wait for it, but does before it sends
+    /// its request.
+    #[test]
+    fn a_source_is_told_again_that_the_server_waits() {
+        let Some((srv, src, _)) = asked_for_meanwhile(Ends::Read) else {
+            return;
+        };
+        assert_eq!(src.awaited.load(Ordering::SeqCst), 2);
+        assert_eq!((srv.served(), srv.failed()), ((1, 1), None));
+    }
+
+    /// How many of four chunks one helper tries to load ahead, and how many it does, if the first ones end as
+    /// `ends` says.
+    fn one_helper(ends: &[Ends]) -> Option<(usize, u64)> {
+        let (img, inner) = chunked_image();
+        let src = Together::new(inner, (1, ends));
+        let vm = FakeVm::at(0, img.len())?;
+        let shared = shared(src.clone(), Some(UNKNOWN().next(vec![0, 2, 3, 4])));
+        let ahead = shared.ahead.as_ref().unwrap();
+        let srv = vm.server(&shared);
+        std::thread::scope(|s| {
+            let helper = s.spawn(|| help(&srv, ahead, 0));
+            wait_for(|| ahead.free() == 1);
+            ahead.stop();
+            assert_eq!(helper.join().unwrap(), Ok(()));
+        });
+        let tried = *src.begun.lock().unwrap();
+        Some((tried, shared.counters.ahead.load(Ordering::Relaxed)))
+    }
+
+    #[test]
+    fn a_helper_is_given_up_after_two_failures_in_a_row() {
+        use Ends::{Failed, Read};
+        let Some(apart) = one_helper(&[Failed, Read, Failed]) else {
+            return;
+        };
+        assert_eq!(apart, (4, 2));
+        assert_eq!(one_helper(&[Read, Failed, Failed]), Some((3, 1)));
+    }
+
+    /// A source with a chunk that can't be read, and whose others take as long as they are wanted.
+    #[derive(Debug)]
+    struct Hangs {
+        inner: Counting,
+        hanging: AtomicU64,
+    }
+
+    impl PageSource for Hangs {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!("the handler says whether the guest waits")
+        }
+        fn read_while(&self, off: u64, _: &mut [u8], _: bool, wanted: &dyn Fn() -> bool) -> Result<bool> {
+            if off == 0 {
+                return Err(PropelError::Internal("on purpose".into()));
+            }
+            self.hanging.fetch_add(1, Ordering::SeqCst);
+            while wanted() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // A request under way.
+            std::thread::sleep(Duration::from_millis(500));
+            self.hanging.fetch_sub(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        fn helpers(&self) -> usize {
+            3
+        }
+        fn block_size(&self) -> u64 {
+            self.inner.block_size()
+        }
+        fn stored(&self, off: u64) -> bool {
+            self.inner.stored(off)
+        }
+    }
+
+    /// The supervisor hears of a failure where it arises, not once all other loads have ended; and those
+    /// are told.
+    #[test]
+    fn a_failure_is_known_at_once_and_ends_the_other_loads() {
+        let (img, inner) = chunked_image();
+        let src = Arc::new(Hangs {
+            inner,
+            hanging: AtomicU64::new(0),
+        });
+        let Some(vm) = FakeVm::at(0, img.len()) else {
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("uffd.sock");
+        let first = Some(UNKNOWN().next(vec![2, 3, 4]));
+        let srv = UffdServer::start(&sock, src.clone(), first, Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        let hanging = || src.hanging.load(Ordering::SeqCst);
+        wait_for(|| hanging() == 3);
+        let base = vm.base as usize;
+        // SAFETY: memory of this test's own mapping; the thread ends before it does.
+        let asks = std::thread::spawn(move || unsafe { (base as *const u8).read_volatile() });
+        wait_for(|| srv.failed().is_some());
+        assert_eq!(hanging(), 3, "their requests are still under way");
+        drop(srv);
+        assert_eq!(hanging(), 0);
+        // Nobody serves it any more.
+        let uffd = Uffd { fd: &vm.uffd };
+        assert_eq!(uffd.zero(base as u64, 4096), Ok(Fill::Done));
+        assert_eq!(asks.join().unwrap(), 0);
     }
 
     /// The last chunk of the list, taken while the kernel puts every placement off: the server may be
@@ -1569,9 +2021,9 @@ mod tests {
         let Some(vm) = FakeVm::at(0, img.len()) else {
             return;
         };
-        let (counters, cause) = (Counters::default(), Mutex::new(None));
-        let ahead = Ahead::new(UNKNOWN().next(vec![2]));
-        let srv = vm.server(&src, &counters, &cause);
+        let shared = shared(Arc::new(src), Some(UNKNOWN().next(vec![2])));
+        let (counters, ahead) = (&shared.counters, shared.ahead.as_ref().unwrap());
+        let srv = vm.server(&shared);
         let base = vm.base as usize;
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
         std::thread::scope(|s| {
@@ -1580,11 +2032,13 @@ mod tests {
             let gives_back = s
                 .spawn(move || unsafe { libc::madvise(base as *mut _, BLOCK as usize, libc::MADV_DONTNEED) });
             assert_ne!(poll_in([vm.uffd.as_raw_fd()], None).unwrap()[0], 0);
-            let helper = s.spawn(|| help(&srv, &ahead));
+            let helper = s.spawn(|| help(&srv, ahead, 0));
             wait_for(|| n(&counters.eagain) >= 3);
             assert_eq!(n(&counters.ahead), 0);
             assert!(read_events(srv.uffd.fd, &mut Vec::new()).unwrap());
             assert_eq!(gives_back.join().unwrap(), 0);
+            wait_for(|| n(&counters.ahead) == 1);
+            ahead.stop();
             assert_eq!(helper.join().unwrap(), Ok(()));
         });
         assert_eq!(n(&counters.ahead), 1);
@@ -1616,7 +2070,11 @@ mod tests {
         // SAFETY: memory of this test's own mapping; the thread ends before it does.
         let asks = std::thread::spawn(move || unsafe { (base as *const u8).read_volatile() });
         wait_for(|| srv.failed().is_some());
-        assert_eq!(srv.failed().unwrap(), "the handler panicked");
+        assert!(
+            srv.failed().unwrap().contains("the handler panicked"),
+            "{:?}",
+            srv.failed()
+        );
         drop(srv);
         // Nobody serves it any more.
         let uffd = Uffd { fd: &vm.uffd };
@@ -1629,16 +2087,17 @@ mod tests {
     #[test]
     fn whole_chunks_become_huge_pages() {
         let (img, src) = chunked_image();
-        become_huge(&img, &src);
+        become_huge(&img, Arc::new(src));
         // So do the blocks of a hot file, for a guest that is slow on small pages.
         let d = tempfile::tempdir().unwrap();
         let hot = d.path().join("hot.mem");
         std::fs::write(&hot, &img).unwrap();
-        become_huge(&img, &MappedFile::open(&hot).unwrap().in_blocks_of(HUGE));
+        let hot = MappedFile::open(&hot).unwrap().in_blocks_of(HUGE);
+        become_huge(&img, Arc::new(hot));
     }
 
-    fn become_huge(img: &[u8], src: &dyn PageSource) {
-        let shared = Arc::new(Shared::default());
+    fn become_huge(img: &[u8], src: Arc<dyn PageSource>) {
+        let shared = Arc::new(shared(src, None));
         let s = shared.clone();
         let me = match Handover::of("test", std::process::id(), Arc::default(), move || {
             s.counters.became_huge();
@@ -1650,7 +2109,7 @@ mod tests {
             return;
         };
         let counters = &shared.counters;
-        let mut srv = vm.server(src, counters, &shared.cause);
+        let mut srv = vm.server(&shared);
         srv.huge = Some(me);
         let base = vm.base as u64;
         // Chunk 0 holds a page already: a fault served before.
@@ -1699,8 +2158,9 @@ mod tests {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
-        let (counters, cause) = (Counters::default(), Mutex::new(None));
-        let mut srv = vm.server(&src, &counters, &cause);
+        let shared = shared(Arc::new(src), None);
+        let counters = &shared.counters;
+        let mut srv = vm.server(&shared);
         srv.huge = Some(gone);
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
         for c in 0..4 {
@@ -1728,8 +2188,10 @@ mod tests {
         let (img, src) = chunked_image();
         let len = img.len();
         let Some(vm) = FakeVm::new(len) else { return };
-        let (counters, cause) = (Counters::default(), Mutex::new(None));
-        let srv = vm.server(&src, &counters, &cause);
+        let src = Arc::new(src);
+        let shared = shared(src.clone(), None);
+        let counters = &shared.counters;
+        let srv = vm.server(&shared);
         let marker = vec![0xEEu8; 4096];
         // A present page in the middle of data chunk 0 and of zero chunk 1.
         let (p0, p1) = (
@@ -1771,27 +2233,23 @@ mod tests {
         );
         assert_eq!(src.reads.lock().unwrap().last(), Some(&(2 * CHUNK as u64, 4096)));
         assert_eq!(counters.eexist.load(Ordering::Relaxed), 4);
-        assert!(
-            srv.serve(vm.base as u64 + len as u64, &mut kept)
-                .unwrap_err()
-                .contains("outside")
-        );
+        let outside = srv.serve(vm.base as u64 + len as u64, &mut kept);
+        assert!(matches!(outside, Err(Trouble::Kernel(why)) if why.contains("outside")));
     }
 
     /// A source that fails its reads names its error for the supervisor.
     #[test]
-    fn a_failed_chunk_read_is_recorded_as_the_cause() {
+    fn a_failed_chunk_read_is_the_sources_error() {
         let (img, _) = chunked_image();
         let mut out = Vec::new();
         let index = crate::chunks::write_chunks(&img[..], CHUNK as u64, &mut out).unwrap();
         out[10] ^= 0xFF;
         let src = crate::pagesource::ChunkSource::new(index, out).unwrap();
         let Some(vm) = FakeVm::new(img.len()) else { return };
-        let (counters, cause) = (Counters::default(), Mutex::new(None));
-        let srv = vm.server(&src, &counters, &cause);
-        let e = srv.serve(vm.base as u64, &mut Kept::default()).unwrap_err();
-        assert!(e.contains("corrupt"), "{e}");
-        assert!(cause.lock().unwrap().is_some());
+        let shared = shared(Arc::new(src), None);
+        let srv = vm.server(&shared);
+        let failed = srv.serve(vm.base as u64, &mut Kept::default());
+        assert!(matches!(failed, Err(Trouble::Source(e)) if e.to_string().contains("corrupt")));
         assert_eq!(
             srv.blocks[0][0].load(Ordering::SeqCst),
             MISSING,

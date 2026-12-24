@@ -924,14 +924,16 @@ impl Inner {
     }
 
     /// The memory keeper's loop: the host's memory every so often ([`Keeper::nap`]); what Propel
-    /// holds of it every [`keeper::TEND_EVERY`], and as soon as the host gets short. No `k`: nothing it holds goes. The store is pruned every
-    /// [`keeper::PRUNE_EVERY`].
+    /// holds of it every [`keeper::TEND_EVERY`], and as soon as the host gets short. No `k`: no memory it holds
+    /// goes. The free space on the store's disk is looked at every [`keeper::LOOK_AT_DISK_EVERY`], and the store
+    /// pruned every [`keeper::PRUNE_EVERY`].
     fn keep(&self, mut k: Option<Keeper>) {
         let (mut tended, mut was_short, mut holds) = (None::<Instant>, false, true);
+        let mut looked_at_disk = Instant::now();
         let mut prune_at = Instant::now() + keeper::PRUNE_FIRST;
         loop {
             let nap = match &k {
-                None => prune_at.saturating_duration_since(Instant::now()),
+                None => keeper::LOOK_AT_DISK_EVERY,
                 Some(k) => k.nap(holds),
             };
             if self.keeper_stop.sleep(nap) {
@@ -944,6 +946,10 @@ impl Inner {
                     keeper::PRUNE_AGAIN
                 };
                 prune_at = Instant::now() + next;
+            }
+            if looked_at_disk.elapsed() >= keeper::LOOK_AT_DISK_EVERY {
+                looked_at_disk = Instant::now();
+                self.keep_disk_from_bases();
             }
             let Some(k) = k.as_mut() else { continue };
             let Some((_, mem)) = self.cache_room() else {
@@ -1029,14 +1035,8 @@ impl Inner {
             mem = self.cache_room().map_or(mem, |(_, m)| m);
         }
         // The bases go before anything of a user's.
-        for of in [Resource::Disk, Resource::Memory] {
-            while match of {
-                Resource::Disk => self.disk_is_short(),
-                Resource::Memory => k.is_short(mem),
-            } && self.tends(|| self.drop_a_base(Some(of))) == Some(true)
-            {
-                mem = self.cache_room().map_or(mem, |(_, m)| m);
-            }
+        while k.is_short(mem) && self.tends(|| self.drop_a_base(Some(Resource::Memory))) == Some(true) {
+            mem = self.cache_room().map_or(mem, |(_, m)| m);
         }
         // Nobody asks between the two, whose tier the list then wouldn't have.
         let (mut tiers, unwanted) = {

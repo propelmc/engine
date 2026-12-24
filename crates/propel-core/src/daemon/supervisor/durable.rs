@@ -472,10 +472,14 @@ impl DumpHost for Dumping<'_> {
         Staged::allocated_beside_hot(&kind, dir, copy, |to| EvictingHot(self.inner).stage(to, self.mem))
     }
     fn disk_space(&mut self, need: u64) -> Result<()> {
-        DiskDump::space(&self.inner.cfg.store.snapshots_dir(), need)
+        let store = &self.inner.cfg.store;
+        self.inner
+            .with_space_of_bases(|| DiskDump::space(&store.snapshots_dir(), need))
     }
     fn on_disk(&mut self) -> Result<Staged> {
-        Staged::on_disk(&self.inner.cfg.store, self.op, self.mem)
+        let store = &self.inner.cfg.store;
+        self.inner
+            .with_space_of_bases(|| Staged::on_disk(store, self.op, self.mem))
     }
 }
 

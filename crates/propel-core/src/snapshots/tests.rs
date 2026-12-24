@@ -3142,6 +3142,48 @@ fn bases_go_by_rules_of_their_own() {
     }
 }
 
+/// What a requested prune never removes, or was told to keep, it keeps of the bases too.
+#[test]
+fn a_requested_prune_keeps_the_bases_that_it_would_keep_as_snapshots() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let base = into_base(&fx, &fx.with_disk(None, 1, 1), 1024);
+    restored_ago(s, &base.id, 1);
+    let host = host_for(&base);
+    let pruned = |keep_stale, host: &HostFacts| {
+        let req = PruneRequest {
+            dry_run: true,
+            ..PruneRequest::new(false, keep_stale)
+        };
+        let r = prune(s, &req, Some(host), now(), &PlainDirs).unwrap();
+        let mut gone = reasons(&r);
+        gone.retain(|(what, _)| what.starts_with("snp_"));
+        (gone, r.warnings)
+    };
+    let nothing = (vec![], vec![]);
+    assert_eq!(pruned(false, &host), nothing);
+    // Another kernel's: no build here restores it again.
+    let mut newer = host.clone();
+    newer.host_kernel.release = "7.0.0".into();
+    let (gone, _) = pruned(false, &newer);
+    assert_eq!(gone, [(base.id.clone(), PruneReason::Superseded)]);
+    assert_eq!(pruned(true, &newer), nothing);
+    // Another backend's: one does once the host is switched back.
+    let mut gvisor = host.clone();
+    gvisor.vmm.name = "gvisor".into();
+    let (gone, warnings) = pruned(false, &gvisor);
+    assert!(gone.is_empty(), "{gone:?}");
+    assert!(
+        warnings[0].contains("built for the firecracker backend"),
+        "{warnings:?}"
+    );
+    // One that a newer version made is its to judge.
+    let mut newer = base.clone();
+    newer.state = SnapshotState::Other("dreaming".into());
+    write_manifest(s, &newer).unwrap();
+    assert_eq!(pruned(false, &host).0, []);
+}
+
 /// Whatever is short, a request gets the room of a base before that of anything of a user's.
 #[test]
 fn a_base_goes_before_the_users_hot_tiers() {
@@ -3196,6 +3238,50 @@ fn a_base_goes_before_the_users_hot_tiers() {
         drop_a_base(s, &[], None, now(), Some(Resource::Disk), &env),
         Some(cold.id)
     );
+}
+
+/// Nor may one keep a hibernate, a build or a checkpoint from the disk that these stage a dump on.
+#[test]
+fn a_base_gives_a_dump_its_space() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let (user, env) = (fx.with_disk(Some("a"), 1, 1), Counting::default());
+    let bases = [2, 3].map(|seed| {
+        let m = into_base(&fx, &fx.with_disk(None, seed, seed), u32::from(seed) << 10);
+        std::fs::write(s.snapshot_dir(&m.id).join("more"), vec![1; 4 << 20]).unwrap();
+        restored_ago(s, &m.id, seed.into());
+        m
+    });
+    let is_there = |m: &Manifest| s.snapshot_dir(&m.id).exists();
+    // Refused for as long as more than `left` bases are there.
+    let dump = |left: usize, need_mib: u64| {
+        with_space_of_bases(s, &env, || {
+            let there = bases.iter().filter(|m| is_there(m)).count();
+            if there > left {
+                return Err(hot::no_dump_space("/x", (need_mib << 20) + (1 << 30), 1 << 30));
+            }
+            Ok(there)
+        })
+    };
+    // All of them wouldn't do, or RAM is what is short.
+    assert!(dump(1, 9).is_err() && bases.iter().all(is_there));
+    let ram = || -> Result<()> {
+        Err(PropelError::CapacityExhausted {
+            unit: "MiB".into(),
+            resource: "RAM".into(),
+            need: 1,
+            available: 0,
+            retry_after_s: 1,
+        })
+    };
+    assert!(with_space_of_bases(s, &env, ram).is_err() && bases.iter().all(is_there));
+    // The longer unused first, and no more than it takes.
+    assert_eq!(dump(1, 5).unwrap(), 1);
+    assert!(is_there(&bases[0]) && !is_there(&bases[1]));
+    assert_eq!(dump(0, 1).unwrap(), 0);
+    // Nothing of a user's goes for it.
+    assert!(with_space_of_bases(s, &env, || Err::<(), _>(hot::no_dump_space("/x", 1, 0))).is_err());
+    assert_ne!(hot_state(&load(s, &user.id).unwrap()), HotState::None);
 }
 
 #[test]

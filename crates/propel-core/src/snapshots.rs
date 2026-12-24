@@ -13,7 +13,7 @@
 //!
 //! The bases of layered builds ([`crate::layers`]) are nobody's but Propel's. So whatever runs short, RAM or
 //! disk, for a request, a prune or by the keeper's looks, one that no build uses goes before anything else
-//! does: [`drop_a_base`] alone removes it, and [`crate::layers::surplus`] alone says which.
+//! does: [`drop_a_base`] or a prune removes it, and [`crate::layers::surplus`] alone says which.
 //!
 //! Forward compatibility: a manifest this build can't read (a newer schema, an I/O error) or one
 //! with values it doesn't know is never removed by `prune`, and while one exists nothing it might
@@ -1604,6 +1604,23 @@ pub fn evict_one_for(
     with_room_back(store, bytes, || evict_one(store, except, env)).map(|e| e.id)
 }
 
+/// Runs `attempt`, which takes space for a dump on the store's disk, again for as long as that is refused for
+/// space and a base goes for it, if there is enough of them. Hot tiers in RAM are no help there. The caller
+/// holds the store lock (shared).
+pub fn with_space_of_bases<T>(
+    store: &Store,
+    env: &dyn HotEnv,
+    attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    crate::instance::with_eviction(attempt, |short| {
+        let disk = Resource::Disk;
+        let is_enough = shortfall_mib(short).is_some_and(|mib| bases_mib(store, &[], disk) >= mib);
+        short_of(short) == disk
+            && is_enough
+            && drop_a_base(store, &[], None, Timestamp::now(), Some(disk), env).is_some()
+    })
+}
+
 /// `remove`, and then until `bytes` of what that frees are there.
 fn with_room_back<T>(store: &Store, bytes: u64, remove: impl FnOnce() -> T) -> T {
     // Hot tiers are on a disk on macOS alone, whose directory is only there.
@@ -1629,13 +1646,17 @@ pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) 
 
 /// What of the room that refusal `short` names can be had now, in MiB.
 fn can_go_mib(store: &Store, except: &[&str], short: &PropelError) -> u64 {
-    let bases = idle_bases(store, None, Timestamp::now(), Some(short_of(short))).unwrap_or_default();
-    let of_bases: u64 = bases
+    bases_mib(store, except, short_of(short)) + mib_of(&evictable_as(store, None), except)
+}
+
+/// How much of `what` the bases take that can go now, in MiB.
+fn bases_mib(store: &Store, except: &[&str], what: Resource) -> u64 {
+    let bases = idle_bases(store, None, Timestamp::now(), Some(what)).unwrap_or_default();
+    let taken = bases
         .iter()
         .filter(|(m, ..)| !except.contains(&m.id.as_str()))
-        .map(|(_, _, frees)| frees)
-        .sum();
-    (of_bases >> 20) + mib_of(&evictable_as(store, None), except)
+        .map(|(_, _, frees)| frees);
+    taken.sum::<u64>() >> 20
 }
 
 /// The idle hot tiers (but `except`'s) whose disk tier is still to be written, when evicting
@@ -2338,7 +2359,9 @@ fn prune_as(
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
     let entries = list(store)?;
-    let mut surplus: BTreeMap<_, _> = surplus_bases(store, &entries, host, now, short)
+    // With `keep_stale` a base that nothing here can use is a stale snapshot like any.
+    let judge = host.filter(|_| req.removes_stale());
+    let mut surplus: BTreeMap<_, _> = surplus_bases(store, &entries, judge, now, short)
         .into_iter()
         .collect();
     for e in entries {
@@ -2366,12 +2389,15 @@ fn prune_as(
         let el = eligibility(store, &m, host, now);
         let has = |k: IneligibleKind| el.reasons.iter().any(|r| r.kind == k);
         let unsupported = has(IneligibleKind::Unsupported);
-        let verdict: Option<(PruneReason, Option<String>)> = if let Some(why) = surplus.remove(&m.id) {
-            Some((PruneReason::Superseded, Some(format!("a base: {why}"))))
-        } else if m.state == SnapshotState::Invalid && !unasked {
+        // No rule for bases takes one that no snapshot goes for.
+        let of_this_backend = |_: &_| !stale_fields(&el).contains(&OTHER_BACKEND);
+        let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid && !unasked
+        {
             Some((PruneReason::Invalid, Some(format!("state {}", m.state))))
         } else if unsupported {
             None
+        } else if let Some(why) = surplus.remove(&m.id).filter(of_this_backend) {
+            Some((PruneReason::Superseded, Some(format!("a base: {why}"))))
         } else if is_lost(&m) && !unasked {
             Some((
                 PruneReason::Lost,

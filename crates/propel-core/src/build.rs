@@ -459,10 +459,14 @@ impl crate::staging::DumpHost for SnapshotVm<'_, '_> {
         Ok((Staged::beside_hot(kind, dir)?, copy))
     }
     fn disk_space(&mut self, need: u64) -> Result<()> {
-        snapshots::hot::DiskDump::space(&self.b.store.snapshots_dir(), need)
+        let Builder { store, hot_env, .. } = self.b;
+        snapshots::with_space_of_bases(store, *hot_env, || {
+            snapshots::hot::DiskDump::space(&store.snapshots_dir(), need)
+        })
     }
     fn on_disk(&mut self) -> Result<Staged> {
-        Staged::on_disk(self.b.store, self.op, self.mem)
+        let Builder { store, hot_env, .. } = self.b;
+        snapshots::with_space_of_bases(store, *hot_env, || Staged::on_disk(store, self.op, self.mem))
     }
 }
 

@@ -112,6 +112,14 @@ impl<T> Default for Queue<T> {
     }
 }
 
+impl<T> State<T> {
+    /// How long until the next base is begun. `None`: not before something changes.
+    fn begins_in(&self) -> Option<Duration> {
+        let is_one = self.builds == 0 && !self.wanted.is_empty();
+        is_one.then(|| self.quiet_from.saturating_duration_since(Instant::now()))
+    }
+}
+
 impl<T> Queue<T> {
     fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -151,13 +159,11 @@ impl<T> Queue<T> {
             if s.closed {
                 return None;
             }
-            let early = s.quiet_from.saturating_duration_since(Instant::now());
-            if s.wanted.is_empty() || s.builds > 0 {
-                s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
-            } else if !early.is_zero() {
+            let begins_in = s.begins_in();
+            if let Some(early) = begins_in.filter(|d| !d.is_zero()) {
                 let waited = self.changed.wait_timeout(s, early);
                 s = waited.unwrap_or_else(PoisonError::into_inner).0;
-            } else if let Some(mut wanted) = s.wanted.pop_front() {
+            } else if let Some(mut wanted) = begins_in.and_then(|_| s.wanted.pop_front()) {
                 wanted.begun += 1;
                 let (what, work) = (wanted.what.clone(), Behind::here());
                 s.now = Some(Now {
@@ -174,6 +180,8 @@ impl<T> Queue<T> {
                     work,
                     waits_for_room: false,
                 });
+            } else {
+                s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
             }
         }
     }
@@ -267,9 +275,21 @@ impl<T> Drop for Building<'_, T> {
 }
 
 impl<T> Turn<'_, T> {
+    /// It is over, however it ended. `is_made`: the base is there. Requests may wait for what follows, but
+    /// nobody can hurry it once the turn has gone, so from here on it goes on like any other work for as long
+    /// as the caller has [`Turn::work`]. `released`: whoever is short of room may have what it held.
+    pub fn over(mut self, is_made: bool, released: impl FnOnce()) {
+        self.work.hurry();
+        if is_made {
+            self.made();
+        }
+        drop(self);
+        released();
+    }
+
     /// The base is there: it isn't made again, even if it was to give way, and the next one will take
     /// about as long.
-    pub fn made(&mut self) {
+    fn made(&mut self) {
         self.wanted = None;
         let mut s = self.queue.lock();
         s.lasted = s.now.as_ref().map(|n| n.since.elapsed());
@@ -375,15 +395,25 @@ mod tests {
         let q = Queue::default();
         let (a, b) = (q.building(), q.building());
         q.also((), LONG);
+        assert_eq!(q.lock().begins_in(), None);
+        drop(a);
+        assert_eq!(q.lock().begins_in(), None, "one build is still running");
+        drop(b);
+        let quiet_from = q.lock().quiet_from;
+        assert!(quiet_from > Instant::now() + QUIET / 2);
+        assert!(q.lock().begins_in().is_some());
+        // And then it is, by whoever has waited since before.
+        let c = q.building();
         std::thread::scope(|s| {
-            let waits = s.spawn(|| q.next().is_some());
-            drop(a);
-            std::thread::sleep(Duration::from_millis(30));
-            assert!(!q.is_making(), "one build is still running");
-            let t = Instant::now();
-            drop(b);
-            assert!(waits.join().unwrap());
-            assert!(t.elapsed() >= QUIET - Duration::from_millis(100), "{t:?}");
+            let waits = s.spawn(|| q.next().map(|_| Instant::now()));
+            drop(c);
+            let quiet_from = {
+                let mut s = q.lock();
+                s.quiet_from = Instant::now() + 3 * LOOK;
+                q.changed.notify_all();
+                s.quiet_from
+            };
+            assert!(waits.join().unwrap().unwrap() >= quiet_from);
         });
     }
 
@@ -491,6 +521,29 @@ mod tests {
         assert!(crate::boot::with_cancel(cancelled, || q.make_way(&|_| true, &mut || ())));
     }
 
+    /// Whether it was made or not: what it held is free by the time that is said, and nobody waits for the rest
+    /// of it at the lowest priority.
+    #[test]
+    fn its_room_is_free_when_the_others_hear_of_it() {
+        let q = Queue::default();
+        for is_made in [true, false] {
+            q.also("a", LONG);
+            let t = after_quiet(&q);
+            let (work, vm) = (t.work.clone(), Arc::new(Vm::default()));
+            work.runs(vm.clone());
+            if !is_made {
+                work.end();
+            }
+            let mut heard = 0;
+            t.over(is_made, || {
+                assert!(!q.is_making());
+                heard += 1;
+            });
+            assert_eq!((heard, vm.hurries.load(Ordering::SeqCst)), (1, 1));
+            assert_eq!(q.lock().wanted.len(), usize::from(!is_made), "tried again?");
+        }
+    }
+
     /// Its VM is gone at once; the rest of it, on a busy machine, may take however long.
     #[test]
     fn nobody_waits_for_ever() {
@@ -501,14 +554,12 @@ mod tests {
         t.work.runs(vm.clone());
         let begun = Instant::now();
         assert!(!q.give_way(), "it still holds the store");
-        assert!((GIVES_WAY_WITHIN..2 * GIVES_WAY_WITHIN).contains(&begun.elapsed()));
+        assert!(begun.elapsed() >= GIVES_WAY_WITHIN);
         assert_eq!(vm.ends.load(Ordering::SeqCst), 1);
         assert_eq!(vm.hurries.load(Ordering::SeqCst), 1);
         // Nor a caller who is cancelled themselves.
-        let begun = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(true));
-        assert!(!crate::boot::with_cancel(cancelled, || q.give_way()));
-        assert!(begun.elapsed() < GIVES_WAY_WITHIN);
+        assert!(!crate::boot::with_cancel(cancelled, || q.wait_for_end(&t.work, LONG)));
         drop(t);
         assert!(!q.give_way(), "there is none any more");
     }

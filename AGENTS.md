@@ -190,8 +190,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   and what didn't work is remembered in one table with one end (`layers::Record`).
 - **Nobody waits for a base to be made**, unless that is the quicker way to their own build, and whoever
   waits for its end, or for a lock that it holds, doesn't wait long (`daemon::bases`, `behind::up_front`).
-- **An unused base goes before anything of the user's**, whatever runs short. `snapshots::drop_a_base` alone
-  removes one for room, and `layers::surplus` alone says which.
+- **An unused base goes before anything of the user's**, whatever runs short. `snapshots::drop_a_base` and a
+  prune remove one for room, and `layers::surplus` alone says which.
 - **An image that goes to other stores is named by its content** (`Store::content_key`), never by a bake key:
   a build would take it for its own.
 - **A hot file is written only while no VM maps it:** a parent's handed to its checkpoint

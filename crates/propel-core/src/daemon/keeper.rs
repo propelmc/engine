@@ -9,8 +9,9 @@
 //!   than plenty while programs stall on memory), whoever took it, until there is room again;
 //! - beyond the cache's share of the host's RAM ([`Limits::cache`]), but for the one used last.
 //!
-//! While the host is short, a base of layered builds goes before any of them
-//! ([`crate::snapshots::drop_a_base`]).
+//! While the host is short, a base of layered builds goes before any of them, if it takes some of what is
+//! short ([`crate::snapshots::drop_a_base`]). That is the disk, which is looked at for their sake alone where
+//! the hot tiers are in RAM: a base only takes that if somebody runs a server of it.
 //!
 //! One whose client said it no longer needs it (`POST /v1/snapshots/{id}/cool`) goes at once, or here
 //! as soon as its disk tier is written ([`unwanted`]).

@@ -1070,7 +1070,8 @@ expiry: a kernel, CPU or Propel upgrade changed its fingerprint, an image went m
 size, a volume moved on from a hibernate snapshot's generation; never one built for the other
 backend, whose `fingerprint.vmm.name` differs: a warning names it, and `snapshots rm` removes
 it). A [base](recipe.md#layered-builds) goes as it does when [the daemon prunes by
-itself](#what-the-daemon-prunes-by-itself), all of them on a disk that is nearly full too. An expired snapshot that is also
+itself](#what-the-daemon-prunes-by-itself), all of them on a disk that is nearly full too, and unless `keep_stale`
+one that no build can use here any more. An expired snapshot that is also
 stale is removed as stale unless `keep_stale` too. So an empty body cleans everything unusable but
 what changed within the grace.
 The CLI (`propel-engine snapshots prune`, `--keep-expired`, `--keep-stale`) sends `expired` and `stale`

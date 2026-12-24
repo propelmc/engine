@@ -69,7 +69,7 @@ impl Inner {
 
     /// Until the shutdown.
     fn make_bases(&self) {
-        while let Some(mut turn) = self.bases.next() {
+        while let Some(turn) = self.bases.next() {
             let without = turn.what.without.join(", ");
             if let Some(full) = self.no_room(u64::from(turn.what.recipe.vm.memory_mib) << 20) {
                 if turn.no_room() {
@@ -79,16 +79,9 @@ impl Inner {
             }
             let t = Instant::now();
             let made = crate::boot::with_cancel(turn.work.cancel.clone(), || self.make_base(&turn));
-            let gave_way = turn.work.is_ended();
-            // Requests may wait for what follows, and once the turn is over nobody can hurry it.
             let work = turn.work.clone();
-            work.hurry();
-            if matches!(made, Ok(Some(_))) {
-                turn.made();
-            }
-            drop(turn);
-            // Whoever is short of room may have it now, however this ended.
-            self.gate.released();
+            let gave_way = work.is_ended();
+            turn.over(matches!(made, Ok(Some(_))), || self.gate.released());
             match made {
                 Ok(None) => {}
                 Ok(Some(id)) => {
@@ -137,6 +130,17 @@ impl Inner {
     /// Whether the store's disk is nearly full.
     pub(super) fn disk_is_short(&self) -> bool {
         self.disk_room().is_some_and(|(l, now)| l.short_by(now) > 0)
+    }
+
+    /// Removes bases for as long as the disk is nearly full, whatever the memory keeper has to do.
+    pub(super) fn keep_disk_from_bases(&self) {
+        while self.disk_is_short() && self.tends(|| self.drop_a_base(Some(Resource::Disk))) == Some(true) {}
+    }
+
+    /// `attempt`, for which bases go if the disk is short of the space it takes
+    /// ([`snapshots::with_space_of_bases`]). The caller holds the store.
+    pub(super) fn with_space_of_bases<T>(&self, attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        snapshots::with_space_of_bases(&self.cfg.store, &self.hot_env(), attempt)
     }
 
     /// Removes the bases that the last one is one too many for. Later the store's own prune does it.

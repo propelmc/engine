@@ -61,7 +61,7 @@
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
 # netem` 4 Gbit / 1.5 ms each way: wake → Play of one volume from a local disk tier, lazily from
 # the store (Range GETs through userfaultfd) and after a whole download, 10 rounds each, lazy's
-# median below the download's; then a corrupt chunk (an ephemeral instance crashes naming it, a
+# median at most 0.9 of the download's; then a corrupt chunk (an ephemeral instance crashes naming it, a
 # volume's instance stops and its next wake cold-boots the world), an outage mid-session, a
 # missing chunk file or index refused before the fork (still asleep, generation kept), the lease
 # a lazy instance holds, and `snapshots prune --remote`.

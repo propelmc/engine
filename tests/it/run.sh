@@ -67,7 +67,7 @@
 #   run.sh it14fabric [N]        # IT-14 on Fabric (save-all flush) (variants.sh)
 #   run.sh it19a [N]             # remote paging (tests/it/remote.sh): wake → Play from a local disk
 #                                #   tier, lazily from an S3 store (4 Gbit, 1.5 ms) and after a whole
-#                                #   download, N rounds; lazy's median beats the download's
+#                                #   download, N rounds; lazy's median ≤ 0.9 × the download's
 #   run.sh it19b                 # remote failures: a corrupt chunk crashes (ephemeral) or stops (a
 #                                #   volume, then a cold boot), an outage mid-session, a pre-fork
 #                                #   failure keeps it asleep; leases; prune --remote

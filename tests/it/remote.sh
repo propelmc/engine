@@ -13,9 +13,9 @@
 #                      and the wake, reported apart: the verdict's dtr time is pull + wake → Play,
 #                      the strictest download-first time Propel has. Asserts whole-chunk paging
 #                      (at most 1.5 loads per stored chunk), lazy fetching fewer bytes before
-#                      login than the full chunk file, and uffd.disk / uffd.remote telemetry
-#                      populated; records lazy vs dtr medians (local chunks are loaded ahead of
-#                      the server, a store's aren't yet: lazy is gated against dtr once they are).
+#                      login than the full chunk file, its chunks loaded ahead of the server
+#                      with the list the snapshot was pushed with, uffd.disk / uffd.remote telemetry
+#                      populated, and lazy's median at most 0.9 of dtr's (0.70 on the CI runners).
 #   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
 #                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
 #                      the world; a store outage mid-session → the same; a missing chunk file or
@@ -312,6 +312,9 @@ cmd_it19a() {
         jq -e '.uffd.disk == null' "$s" > /dev/null || die "IT-19a lazy #$i: paged from a local disk tier"
         jq -e --argjson cb "$cb" '.uffd.remote.bytes_before_login < $cb' "$s" > /dev/null \
           || die "IT-19a lazy #$i: fetched all ${cb} chunk bytes before login (not lazy)"
+        jq -e '.uffd.remote.prefetch.chunks > 0' "$s" > /dev/null || die "IT-19a lazy #$i: nothing was loaded ahead"
+        s3ls snapshots/ | jq -e --arg id "$snap" 'any(.[]; .key | endswith("/" + $id + "/mem.first.json"))' > /dev/null \
+          || die "IT-19a lazy #$i: the push left mem.first.json out"
       else
         jq -e '.uffd.remote == null' "$s" > /dev/null || die "IT-19a $arm #$i: paged from the store"
       fi
@@ -341,10 +344,11 @@ cmd_it19a() {
     | tee "$IT/it19a.json" >> "$IT/results.jsonl"
   for arm in local lazy dtr; do log "IT-19a $arm wake → Play ms $(stats < "$IT/it19a-$arm.ms")"; done
   log "IT-19a dtr pull + warm, before any restore, ms $(stats < "$IT/it19a-dtr-warm.ms")"
-  # Serial demand-only Range GETs (~575 chunks × ~7 ms RTT) do not beat a single-stream bulk pull
-  # (~1.2 s) + a local wake, whose chunks are loaded ahead of the server; the lazy < dtr gate activates
-  # once a store's chunks are too.
   log "IT-19a verdict: local=${ml} ms, lazy=${mz} ms, dtr=${md} ms (pull+warm=${mw} ms), lazy_beats_dtr=$(jq -r .lazy_beats_dtr "$IT/it19a.json")"
+  # One chunk after the other (~480 of them, ~7 ms each) lost to a single-stream bulk pull (~0.9 s) and
+  # a local wake: 5480 ms against 1745. Loaded ahead, by several threads: 1215.
+  jq -e '.lazy_median_ms <= 0.9 * .download_then_restore_median_ms' "$IT/it19a.json" > /dev/null \
+    || die "IT-19a: a lazy wake (median ${mz} ms) isn't clearly faster than download-then-restore (${md} ms)"
 }
 
 cmd_it19b() {

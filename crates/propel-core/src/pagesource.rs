@@ -5,8 +5,8 @@
 //!   fault is one `UFFDIO_COPY` straight out of the mapping.
 //! - [`ChunkSource`]: the disk tier (`propel.chunks/v1`: per-2 MiB zstd-1 frames, zero pages
 //!   omitted, per-chunk sha256) read in place. It is the v0.2 `LocalCompressedChunks` seam, and
-//!   `RemoteChunks` (object storage, Range GETs over the same format) plugs in next to it without
-//!   touching the handler.
+//!   `RemoteChunks` (object storage, Range GETs over the same format) plugs in next to it: the handler
+//!   only asks it how many threads may load at once ([`PageSource::helpers`]).
 
 use crate::chunks::{ChunkIndex, FrameDecoder};
 use crate::fsx::ReadAt;
@@ -55,6 +55,16 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     /// Whether the source holds anything for the block at `off`: `false` for one it knows to be all zero.
     fn stored(&self, _off: u64) -> bool {
         true
+    }
+
+    /// How many threads may help the one that answers the guest's faults just now
+    /// ([`crate::uffd::ahead`]). Each asks before each block, and those that are too many leave for good.
+    ///
+    /// Unless the source knows better, as many as are of use where loading is work for a CPU: three are as
+    /// fast as seven, as each huge page is made with Firecracker's address space to itself.
+    fn helpers(&self) -> usize {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        cpus.saturating_sub(1).min(3)
     }
 
     /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first

@@ -79,6 +79,10 @@
 #                                #   1.21.11 and 1.21.4: four real ones and those that
 #                                #   tests/fixtures/late/build.sh made in DIR; refusals, a snap, a reset,
 #                                #   failures
+#   run.sh it24                  # servers that share their snapshot's memory (tests/it/shared.sh), as
+#                                #   on bare metal: 2 at once, a reset, a checkpoint and its fork, a
+#                                #   world's sleep and wake, a build; the hot files of the backing
+#                                #   before go at the daemon's start, there and back
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -117,6 +121,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/gvisor.sh"
 # shellcheck source=tests/it/tight.sh
 . "$here/tight.sh"
+# shellcheck source=tests/it/shared.sh
+. "$here/shared.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -2996,6 +3002,7 @@ deadline() {
     it19b) echo 1800 ;;
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
+    it24) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -3022,7 +3029,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | it23 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it21 | it23 | it24 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

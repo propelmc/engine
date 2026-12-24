@@ -505,15 +505,20 @@ pub fn open_lock_file(path: &Path) -> Result<File, std::io::Error> {
             .write(true)
             .open(path)
     };
-    // An uninstall, whose lock this one waits for, may remove the directory in the middle of it. What that
-    // looks like differs: not found, or there already, and on a Mac even an invalid argument.
+    past_an_uninstall(open)
+}
+
+/// `make`s a directory, or a file in one. An uninstall that the caller waits for may remove the directory in
+/// the middle of it. What that looks like differs: not found, or there already, and on a Mac even an invalid
+/// argument. So whatever fails is tried again, for 10 ms.
+pub fn past_an_uninstall<T, E>(make: impl Fn() -> Result<T, E>) -> Result<T, E> {
     for _ in 0..10 {
-        match open() {
+        match make() {
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            opened => return opened,
+            made => return made,
         }
     }
-    open()
+    make()
 }
 
 fn try_lock_path(path: &Path, kind: LockKind) -> Result<Option<FileLock>> {

@@ -1313,6 +1313,8 @@ impl Inner {
     pub(super) fn spawn_volume(self: &Arc<Self>, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
         self.yield_prewarm(None);
         let store = &self.cfg.store;
+        // All that it waits for room, a server image's too.
+        let deadline = crate::daemon::gate::deadline(req.wait_capacity_ms);
         let arg = req.volume.clone().unwrap_or_default();
         if req.count != 1 {
             return Err(PropelError::InvalidArgument(
@@ -1356,7 +1358,7 @@ impl Inner {
                     jiff::Timestamp::now(),
                 )?;
                 crate::logln!("propel-engine serve: creating volume {arg:?} from {}", m.id);
-                let m = self.as_template(m, crate::daemon::gate::deadline(req.wait_capacity_ms))?;
+                let m = self.as_template(m, deadline)?;
                 volume::create(
                     store,
                     &m,
@@ -1368,7 +1370,6 @@ impl Inner {
             Err(e) => return Err(e),
         };
         let started = instance::mono_ns();
-        let deadline = crate::daemon::gate::deadline(req.wait_capacity_ms);
         if let Some(l) = &taken {
             // Saved above, so this save is quick; a volume made for this spawn stays if it fails
             // (only `volumes rm` deletes one).

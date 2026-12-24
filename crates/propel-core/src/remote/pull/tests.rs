@@ -585,6 +585,13 @@ fn a_layered_snapshot_brings_its_server_image() {
     assert_eq!(image(&here, &got).unwrap(), testkit::SERVER_DIR);
     assert_eq!(std::fs::read_dir(here.images_dir()).unwrap().count(), 1);
 
+    // Without it the snapshot can't be restored: pulled again, it brings what is missing, and that alone.
+    std::fs::remove_file(&crate::remote::image_of(&got).unwrap().path).unwrap();
+    let (got, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
+    assert_eq!(r.downloaded, ["manifest.json", "server.ext4"]);
+    assert_eq!(image(&here, &got).unwrap(), testkit::SERVER_DIR);
+    assert!(pull(&here, &os, &src, ID, false, &no()).unwrap().1.already);
+
     // One that is here isn't written over: others may use it, and a restore checks it.
     let (_d, has_one) = testkit::store();
     let key = Store::content_key(&Sha256Hex::of(testkit::SERVER_DIR));

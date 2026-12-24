@@ -9,7 +9,8 @@
 //! checksum: whoever reads them expects anything in them. A layered snapshot's server image
 //! ([`super::image_of`]) comes along, checked against the manifest and so against its name, unless
 //! this store has it: no build ever takes it for one of its own. The commit is the local rule: a
-//! staging dir renamed into place, the manifest written last.
+//! staging dir renamed into place, the manifest written last. A snapshot that is here already gets
+//! what it lacks of all this.
 
 use super::chunks::{FetchPolicy, with_retries};
 use super::{ObjectStore, RemoteConfig, SMALL_OBJECT_LIMIT, StoreError, list_snapshots};
@@ -17,13 +18,13 @@ use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::digest::Sha256Hex;
 use crate::fsx::RemoveOnDrop;
-use crate::manifest::{DiskTier, DiskTierState, Manifest, RemoteTier};
+use crate::manifest::{DiskTier, DiskTierState, ImageRef, Manifest, RemoteTier};
 use crate::snapshots;
 use crate::store::{self, Store};
 use crate::{PropelError, Result};
 use serde_json::Map;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -344,7 +345,14 @@ fn download_chunks(
     })
 }
 
-/// Brings the server image that goes with `m` ([`super::image_of`]) by way of `dir`, unless it is here.
+/// The server image that goes with `m` ([`super::image_of`]) and where it belongs, if it isn't there.
+fn missing_image<'a>(store: &Store, m: &'a Manifest) -> Option<(&'a ImageRef, PathBuf)> {
+    let image = super::image_of(m)?;
+    let path = store.image(&Store::content_key(&image.sha256));
+    (!path.exists()).then_some((image, path))
+}
+
+/// Brings the [`missing_image`] by way of `dir`.
 fn fetch_image(
     store: &Store,
     os: &dyn ObjectStore,
@@ -353,13 +361,9 @@ fn fetch_image(
     m: &Manifest,
     report: &mut PullReport,
 ) -> Result<()> {
-    let Some(image) = super::image_of(m) else {
+    let Some((image, path)) = missing_image(store, m) else {
         return Ok(());
     };
-    let path = store.image(&Store::content_key(&image.sha256));
-    if path.exists() {
-        return Ok(());
-    }
     let (sha256, bytes) = download(os, src, dir, super::SERVER_IMAGE, image.bytes, report)?;
     if sha256 != image.sha256 || bytes != image.bytes {
         return Err(mismatch(
@@ -447,8 +451,8 @@ pub fn check_trust(src: &Source) -> Result<()> {
 }
 
 /// Pulls snapshot `id` from `src` into the local store (`chunks`: the whole memory too). A
-/// snapshot already here gains what it lacks — its chunks, or the remote tier — under its tier
-/// lock; one that is a different snapshot under the same id is refused. Takes no store lock:
+/// snapshot already here gains what it lacks — its chunks, its server image or the remote tier — under
+/// its tier lock; one that is a different snapshot under the same id is refused. Takes no store lock:
 /// the caller holds it (shared).
 pub fn pull(
     store: &Store,
@@ -485,7 +489,8 @@ pub fn pull(
         let want_chunks = chunks && !snapshots::disk_ready(&local);
         let want_tier = crate::eligibility::remote_ready(&local).is_none();
         let want_trust = untrusted_from(&local, &tier);
-        if !want_chunks && !want_tier && !want_trust {
+        let want_image = missing_image(store, &remote).is_some();
+        if !want_chunks && !want_tier && !want_trust && !want_image {
             report.already = true;
             report.ms = crate::boot::ms(t.elapsed());
             return Ok((local, report));
@@ -495,8 +500,9 @@ pub fn pull(
         // the files move in only under the tier lock (below).
         let tmp = store.snapshot_staging(&store::op_id());
         let _tmp = RemoveOnDrop::new(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| PropelError::io("create", &tmp, e))?;
+        fetch_image(store, os, src, &tmp, &remote, &mut report)?;
         let disk = if want_chunks {
-            std::fs::create_dir_all(&tmp).map_err(|e| PropelError::io("create", &tmp, e))?;
             download(os, src, &tmp, store::MEM_INDEX, SMALL_OBJECT_LIMIT, &mut report)?;
             let index = read_index(&tmp.join(store::MEM_INDEX), &tier, remote.artifacts.mem.bytes)
                 .map_err(|why| mismatch(src, store::MEM_INDEX, why))?;

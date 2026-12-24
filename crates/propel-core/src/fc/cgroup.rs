@@ -36,8 +36,8 @@ impl IdleCgroup {
         }
         let parent = root.join("propel");
         std::fs::create_dir_all(&parent)?;
-        enable_cpu(root)?;
-        enable_cpu(&parent)?;
+        enable("cpu", root)?;
+        enable("cpu", &parent)?;
         let path = root.join(DISK);
         std::fs::create_dir_all(&path)?;
         let idle = path.join("cpu.idle");
@@ -65,14 +65,14 @@ impl IdleCgroup {
     }
 }
 
-/// Enables the cpu controller for `dir`'s children, unless it is already.
-fn enable_cpu(dir: &Path) -> io::Result<()> {
+/// Enables `controller` for `dir`'s children, unless it is already.
+fn enable(controller: &str, dir: &Path) -> io::Result<()> {
     let ctl = dir.join("cgroup.subtree_control");
     let on = std::fs::read_to_string(&ctl)?;
-    if on.split_whitespace().any(|c| c == "cpu") {
+    if on.split_whitespace().any(|c| c == controller) {
         return Ok(());
     }
-    std::fs::write(&ctl, "+cpu")
+    std::fs::write(&ctl, format!("+{controller}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,8 +92,44 @@ impl InstanceCgroup {
             ));
         }
         let cg = InstanceCgroup::of(root, id);
+        let instances = root.join(BASE);
+        std::fs::create_dir_all(&instances)?;
+        // For what is counted there ([`InstanceCgroup::out_of_memory`], a sandbox's memory). Without it a VM
+        // runs as well.
+        let _ = [root, &root.join("propel"), &instances]
+            .into_iter()
+            .try_for_each(|dir| enable("memory", dir));
         std::fs::create_dir_all(&cg.path)?;
         Ok(cg)
+    }
+
+    /// Whether the kernel ended something in it because the machine (or a limit above it) was out of
+    /// memory: it counts that before the process is gone. `false` where it doesn't count.
+    pub fn out_of_memory(&self) -> bool {
+        let events = self.path.join("memory.events");
+        once_there_is_memory(|| std::fs::read_to_string(&events)).is_ok_and(|s| oom_kills(&s) > 0)
+    }
+
+    /// Runs `write`, for which a process in it writes much to a disk, and lets it have about `more` bytes of
+    /// file pages at a time: past that it is slowed down to what the kernel gets back. Where the kernel
+    /// doesn't count, it just runs.
+    pub fn slowed_past<T>(&self, more: u64, write: impl FnOnce() -> T) -> T {
+        let high = self.path.join("memory.high");
+        let read = |file| std::fs::read_to_string(self.path.join(file)).ok();
+        // What is in its file pages already makes room for the new ones. The kernel goes on counting those of a
+        // deleted file for a second or two, though not in `memory.current`: so no less than all the rest.
+        let kept = || {
+            let now: u64 = read("memory.current")?.trim().parse().ok()?;
+            let stat = read("memory.stat")?;
+            let rest = count(&stat, "anon ") + count(&stat, "shmem ");
+            Some(now.saturating_sub(file_pages(&stat)).max(rest))
+        };
+        let set = kept().is_some_and(|b| std::fs::write(&high, (b + more).to_string()).is_ok());
+        let done = write();
+        if set {
+            let _ = std::fs::write(&high, "max");
+        }
+        done
     }
 
     /// Instance `id`'s cgroup under `root`, whether or not it exists.
@@ -135,6 +171,37 @@ impl InstanceCgroup {
     }
 }
 
+/// What `read` says, asked again for up to two seconds while there is no memory for the answer: in a cgroup
+/// with a limit (a container) that has nothing left, the kernel lets even opening a file fail, until it has
+/// back the memory of what it ended.
+fn once_there_is_memory<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match read() {
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The `oom_kill` count of a `memory.events`.
+fn oom_kills(events: &str) -> u64 {
+    count(events, "oom_kill ")
+}
+
+/// The bytes of files in the page cache, of a `memory.stat` (tmpfs isn't among them: it can't be dropped).
+fn file_pages(stat: &str) -> u64 {
+    count(stat, "active_file ") + count(stat, "inactive_file ")
+}
+
+/// What `text` says after `name`, at the start of a line.
+fn count(text: &str, name: &str) -> u64 {
+    let n = text.lines().find_map(|l| l.strip_prefix(name));
+    n.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
 /// Every leftover instance cgroup (reconcile: a crashed daemon's VMs).
 pub fn leftovers(root: &Path) -> Vec<InstanceCgroup> {
     let Ok(rd) = std::fs::read_dir(root.join(BASE)) else {
@@ -153,6 +220,32 @@ pub fn leftovers(root: &Path) -> Vec<InstanceCgroup> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_count_is_asked_for_again_while_there_is_no_memory_for_it() {
+        let asked = |refusals: usize, errno: i32| {
+            let mut n = 0;
+            let done = once_there_is_memory(|| {
+                n += 1;
+                let refused = n <= refusals;
+                if refused {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(())
+                }
+            });
+            (n, done.map_err(|e| e.raw_os_error()))
+        };
+        assert_eq!(asked(0, libc::ENOMEM), (1, Ok(())));
+        assert_eq!(asked(3, libc::ENOMEM), (4, Ok(())));
+        // Nobody counts there: that is an answer.
+        assert_eq!(asked(3, libc::ENOENT), (1, Err(Some(libc::ENOENT))));
+        let (n, last) = asked(usize::MAX, libc::ENOMEM);
+        assert!(
+            n > 1 && last == Err(Some(libc::ENOMEM)),
+            "not for ever: {n} times, {last:?}"
+        );
+    }
+
     /// A plain directory stands in for cgroupfs: `create`, `procs`, `leftovers` and the rmdir
     /// path behave the same; the kill fallback reads `cgroup.procs`.
     #[test]
@@ -168,7 +261,39 @@ mod tests {
         let cg = InstanceCgroup::create(d.path(), "ins_a").unwrap();
         assert_eq!(cg.path, d.path().join("propel/instances/ins_a"));
         assert_eq!(cg.procs(), Vec::<i32>::new());
+        // What it counts, where it does.
+        assert!(!cg.out_of_memory());
+        let events =
+            |oom, kills| format!("low 0\nhigh 0\nmax 9\noom {oom}\noom_kill {kills}\noom_group_kill 7\n");
+        for (events, ended) in [(events(0, 0), false), (events(3, 0), false), (events(3, 1), true)] {
+            std::fs::write(cg.path.join("memory.events"), events).unwrap();
+            assert_eq!(cg.out_of_memory(), ended);
+        }
+        std::fs::remove_file(cg.path.join("memory.events")).unwrap();
+        // A limit for as long as something is written, where it counts what is taken.
+        let high = || std::fs::read_to_string(cg.path.join("memory.high")).ok();
+        assert_eq!(cg.slowed_past(50, high), None);
+        std::fs::write(cg.path.join("memory.current"), "1000\n").unwrap();
+        let stat =
+            |inactive| format!("anon 90\nfile 900\nshmem 700\ninactive_file {inactive}\nactive_file 50\n");
+        let deleted = 800; // still counted
+        for (inactive, limit) in [(150, "850"), (150 + deleted, "840")] {
+            std::fs::write(cg.path.join("memory.stat"), stat(inactive)).unwrap();
+            assert_eq!(cg.slowed_past(50, high).unwrap(), limit);
+        }
+        assert_eq!(high().unwrap(), "max");
+        for f in ["memory.current", "memory.stat", "memory.high"] {
+            std::fs::remove_file(cg.path.join(f)).unwrap();
+        }
+        // The memory controller is asked for all the way down.
+        let control = |dir: &str| d.path().join(dir).join("cgroup.subtree_control");
+        for dir in ["", "propel", BASE] {
+            std::fs::write(control(dir), "cpu").unwrap();
+        }
         InstanceCgroup::create(d.path(), "ins_b").unwrap();
+        for dir in ["", "propel", BASE] {
+            assert_eq!(std::fs::read_to_string(control(dir)).unwrap(), "+memory", "{dir}");
+        }
         assert_eq!(leftovers(d.path()).len(), 2);
         // A real cgroup dir only holds kernel files; rmdir of a non-empty stand-in fails until
         // the timeout.

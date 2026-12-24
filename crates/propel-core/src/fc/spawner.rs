@@ -1,14 +1,15 @@
 //! `fc-spawner` (spec §3.2): the thread that forks Firecracker.
 //!
 //! In the child, before `execve`: `prctl(PR_SET_PDEATHSIG, SIGKILL)`, `setns` into the slot's
-//! network namespace, and (optionally) joining the instance cgroup; std's `Command` has already
-//! done the `chdir` into the instance directory and moved the child into its own process group,
-//! so a terminal's Ctrl-C reaches only Propel, which stops the VM in order. `PDEATHSIG` fires
-//! when the *forking thread* dies, not the process — forking from a pool thread would kill VMs
+//! network namespace, (optionally) joining the instance cgroup, and its [`crate::oom`] score; std's
+//! `Command` has already done the `chdir` into the instance directory and moved the child into its own
+//! process group, so a terminal's Ctrl-C reaches only Propel, which stops the VM in order. `PDEATHSIG`
+//! fires when the *forking thread* dies, not the process — forking from a pool thread would kill VMs
 //! whenever that thread retires — so every fork happens on a dedicated thread that lives exactly
 //! as long as its [`Spawner`]. Each `Spawner` owns one such thread; dropping it ends the thread
 //! and SIGKILLs every VM it started.
 
+use crate::oom::Who;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -29,6 +30,8 @@ pub struct SpawnSpec {
     pub cgroup: Option<PathBuf>,
     /// stdout+stderr (Firecracker's serial console). `None`: `/dev/null`.
     pub output: Option<File>,
+    /// When the kernel ends it, short of memory.
+    pub oom: Who,
 }
 
 type Request = (SpawnSpec, Sender<io::Result<Child>>);
@@ -72,8 +75,9 @@ fn spawn_one(spec: SpawnSpec, parent: libc::pid_t) -> io::Result<Child> {
         .process_group(0);
     let netns_fd = netns.as_ref().map(AsRawFd::as_raw_fd);
     let cgroup_fd = cgroup.as_ref().map(AsRawFd::as_raw_fd);
+    let mark = crate::oom::marking(spec.oom);
     // SAFETY: the closure runs between fork and exec and only makes async-signal-safe syscalls
-    // (prctl, getppid, setns, write) on descriptors opened before the fork; it never allocates
+    // (prctl, getppid, setns, open, write, close); it never allocates
     // (the forking process is multi-threaded, so the allocator's lock may be held by a thread
     // that no longer exists in the child) — every error is a raw errno.
     unsafe {
@@ -95,6 +99,7 @@ fn spawn_one(spec: SpawnSpec, parent: libc::pid_t) -> io::Result<Child> {
             {
                 return Err(io::Error::last_os_error());
             }
+            mark();
             Ok(())
         });
     }
@@ -155,6 +160,7 @@ mod tests {
             netns: None,
             cgroup: None,
             output: None,
+            oom: Who::Helper,
         }
     }
 
@@ -169,12 +175,15 @@ mod tests {
     }
 
     #[test]
-    fn children_start_in_the_cwd_with_output_and_a_clean_signal_mask() {
+    fn children_start_in_the_cwd_with_output_a_clean_signal_mask_and_their_oom_score() {
         let s = Spawner::start().unwrap();
         let d = tempfile::tempdir().unwrap();
         let mut sp = spec(
             "sh",
-            &["-c", "grep '^SigBlk' /proc/self/status; pwd; echo err >&2"],
+            &[
+                "-c",
+                "grep '^SigBlk' /proc/self/status; cat /proc/$$/oom_score_adj; pwd; echo err >&2",
+            ],
         );
         sp.cwd = d.path().to_path_buf();
         sp.output = Some(File::create(d.path().join("out")).unwrap());
@@ -184,7 +193,7 @@ mod tests {
             text.contains(&d.path().canonicalize().unwrap().display().to_string()),
             "{text}"
         );
-        assert!(text.contains("SigBlk:\t0000000000000000"), "{text}");
+        assert!(text.contains("SigBlk:\t0000000000000000\n1000\n"), "{text}");
         assert!(text.ends_with("err\n"), "stderr shares the output: {text}");
     }
 

@@ -1,5 +1,7 @@
 use super::testing::{put, record};
 use super::*;
+use crate::room::Loads;
+use propel_proto::api::RoomPolicy;
 
 const A: &str = "ins_01JQ7Z0000000000000000000A";
 const B: &str = "ins_01JQ7Z1111111111111111111B";
@@ -40,6 +42,7 @@ fn spec() -> SpawnSpec {
         hot: "/h".into(),
         memory_backing: MemoryBacking::Uffd4k,
         mem_mib: 2048,
+        loads: Loads::Bytes(830 << 20),
         ports: vec![25565, 8100],
         egress: propel_proto::guest::LaunchEgress::Nat,
         slot: None,
@@ -223,44 +226,100 @@ fn find_takes_ids_prefixes_and_names() {
     );
 }
 
+fn whole(b: MemoryBacking, mem_mib: u32) -> Reservation {
+    crate::room::of_server(RoomPolicy::Full, b, mem_mib, Loads::Nothing)
+}
+
+const MIB: u64 = 1 << 20;
+
+/// A server of 2 GiB, counted as expected, whose start loads `loads` MiB.
+fn server(loads: u64, fc_pid: Option<u32>) -> Reservation {
+    Reservation::Server {
+        bytes: 2 << 30,
+        loads: loads * MIB,
+        fc_pid,
+    }
+}
+
 #[test]
-fn reservations_are_the_worst_case_of_each_backing() {
+fn a_reservation_keeps_what_it_is_for_as_its_process_starts() {
     assert_eq!(
-        Reservation::for_backing(MemoryBacking::Hugetlb2m, 2048),
-        Reservation::Hugepages {
-            pages: 1024,
-            fc_pid: None
-        }
-    );
-    assert_eq!(
-        Reservation::for_backing(MemoryBacking::Hugetlb2m, 2049),
+        whole(MemoryBacking::Hugetlb2m, 2049),
         Reservation::Hugepages {
             pages: 1025,
             fc_pid: None
         }
     );
-    for b in [MemoryBacking::Uffd4k, MemoryBacking::File4k] {
+    let json = |r: Reservation| serde_json::to_value(r.with_pid(9)).unwrap();
+    for (r, on_disk) in [
+        (
+            whole(MemoryBacking::Hugetlb2m, 4),
+            serde_json::json!({"resource": "hugepages", "pages": 2, "fc_pid": 9}),
+        ),
+        (
+            whole(MemoryBacking::Uffd4k, 1),
+            serde_json::json!({"resource": "ram", "bytes": 1 << 20, "fc_pid": 9}),
+        ),
+        (
+            server(3, None),
+            serde_json::json!({"resource": "server", "bytes": 2u64 << 30, "loads": 3 << 20, "fc_pid": 9}),
+        ),
+    ] {
+        assert_eq!(json(r), on_disk);
         assert_eq!(
-            Reservation::for_backing(b, 2048),
-            Reservation::Ram {
-                bytes: 2 << 30,
-                fc_pid: None
-            }
+            serde_json::from_value::<Reservation>(on_disk).unwrap(),
+            r.with_pid(9)
         );
     }
-    let r = Reservation::for_backing(MemoryBacking::Hugetlb2m, 4).with_pid(9);
+    // Once its server answers it has loaded what it was to load, all of it or not. The others count as before.
+    let up = server(1536, Some(9)).started();
+    assert_eq!(up.left(1000 * MIB), (0, 512 * MIB));
+    assert_eq!(server(1536, Some(9)).left(1000 * MIB), (0, 1048 * MIB));
+    for b in [
+        MemoryBacking::Hugetlb2m,
+        MemoryBacking::Uffd4k,
+        MemoryBacking::Memfd,
+    ] {
+        assert_eq!(whole(b, 2048).started(), whole(b, 2048));
+    }
+}
+
+#[test]
+fn a_refusal_says_why_a_server_counts_with_less_than_its_memory() {
+    let sys = PoolHost {
+        ram: Some(2000 * MIB),
+        pool: 0.into(),
+        grown: 0.into(),
+        writes: Default::default(),
+    };
+    let refused = |r: Reservation| {
+        admit_on(&sys, &|| (0, 1000 * MIB + 1), r)
+            .unwrap_err()
+            .to_string()
+    };
     assert_eq!(
-        r,
-        Reservation::Hugepages {
-            pages: 2,
-            fc_pid: Some(9)
-        }
+        refused(server(0, None)),
+        "capacity exhausted: 4 KiB guest RAM (512 MiB for it + 1001 MiB promised to other VMs and copies, \
+         not yet used, + 512 MiB kept free for the host; a server of 2048 MiB counts with 512 MiB to grow) \
+         needs 2025 MiB, 2000 MiB available"
     );
-    let r = Reservation::for_backing(MemoryBacking::Uffd4k, 1).with_pid(9);
-    assert_eq!(
-        serde_json::to_value(r).unwrap(),
-        serde_json::json!({"resource": "ram", "bytes": 1 << 20, "fc_pid": 9})
+    let e = refused(server(830, None));
+    assert!(
+        e.contains("(1342 MiB for it + ")
+            && e.contains(
+                "; a server of 2048 MiB counts with the 830 MiB its start loads and 512 MiB to grow)"
+            )
+            && e.contains("needs 2855 MiB"),
+        "{e}"
     );
+    // Whole after all: nothing to explain.
+    for r in [server(1536, None), whole(MemoryBacking::File4k, 2048)] {
+        let e = refused(r);
+        assert!(
+            e.contains("(2048 MiB for it + ") && !e.contains("counts with"),
+            "{e}"
+        );
+    }
 }
 
 /// Firecracker's guest memory on a hugetlbfs hot file after a restore, in the kernel's
@@ -310,14 +369,20 @@ fn outstanding_is_the_unconsumed_promise_per_resource() {
             bytes: 1 << 30,
             fc_pid: None,
         },
+        // Room to grow by, for as long as it has any, and what it hasn't loaded yet.
+        server(830, Some(4)),
+        server(0, Some(5)),
     ];
     let used = |r: &Reservation| match r {
         Reservation::Hugepages { fc_pid: Some(1), .. } => 100,
         Reservation::Hugepages { fc_pid: Some(2), .. } => 5000,
         Reservation::Ram { fc_pid: Some(3), .. } => 1 << 30,
+        Reservation::Server { fc_pid: Some(4), .. } => 400 * MIB,
+        Reservation::Server { fc_pid: Some(5), .. } => 1800 * MIB,
         _ => 0,
     };
-    assert_eq!(outstanding(&live, &used), (924, (1 << 30) + (1 << 30)));
+    let servers = (430 + 512) * MIB + 248 * MIB;
+    assert_eq!(outstanding(&live, &used), (924, (1 << 30) + (1 << 30) + servers));
     assert_eq!(outstanding(&[], &used), (0, 0));
 }
 
@@ -333,6 +398,12 @@ fn ram_admission_needs_the_promise_the_others_and_headroom() {
         "capacity exhausted: 4 KiB guest RAM (2048 MiB for it + 2048 MiB promised to other VMs \
          and copies, not yet used, + 512 MiB kept free for the host) needs 4608 MiB, 4607 MiB \
          available"
+    );
+    // Each part is rounded up, and the sum is theirs.
+    let e = ram_admits(0, 1, 1, RamUse::Guest4k).unwrap_err().to_string();
+    assert!(
+        e.contains("(1 MiB for it + 1 MiB promised") && e.contains("needs 514 MiB"),
+        "{e}"
     );
     // Nothing promised: nothing said of it.
     let e = ram_admits(gib, 0, 4112 << 20, RamUse::Build).unwrap_err();
@@ -355,17 +426,11 @@ fn ram_admission_needs_the_promise_the_others_and_headroom() {
         assert!(!s.contains("4 KiB guest") || what == RamUse::Guest4k, "{s}");
     }
     assert_eq!(
-        RamUse::of(&Reservation::for_backing(MemoryBacking::Uffd4k, 1)),
+        RamUse::of(&whole(MemoryBacking::Uffd4k, 1)),
         Some(RamUse::Guest4k)
     );
-    assert_eq!(
-        RamUse::of(&Reservation::for_backing(MemoryBacking::Memfd, 1)),
-        Some(RamUse::Sandbox)
-    );
-    assert_eq!(
-        RamUse::of(&Reservation::for_backing(MemoryBacking::Hugetlb2m, 1)),
-        None
-    );
+    assert_eq!(RamUse::of(&whole(MemoryBacking::Memfd, 1)), Some(RamUse::Sandbox));
+    assert_eq!(RamUse::of(&whole(MemoryBacking::Hugetlb2m, 1)), None);
 }
 
 #[test]
@@ -668,7 +733,7 @@ fn a_record_names_itself_to_the_metadata_service() {
 
 #[test]
 fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
-    let r = Reservation::for_backing(MemoryBacking::Memfd, 2048);
+    let r = whole(MemoryBacking::Memfd, 2048);
     assert_eq!(
         r,
         Reservation::Sandbox {

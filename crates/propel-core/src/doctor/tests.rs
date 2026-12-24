@@ -123,6 +123,74 @@ fn a_daemon_with_a_static_pool_is_asked_about() {
 }
 
 #[test]
+fn how_servers_are_counted_and_how_much_is_left() {
+    use crate::daemon::Backend;
+    use propel_proto::api::{BackendId, Health, MemoryBacking, MemoryInfo, RoomPolicy};
+    let health = |backend, mode, room, available_mib, short| {
+        let mut h = crate::daemon::fake::FakeBackend::new().health();
+        h.backend = backend;
+        h.memory_backing.mode = mode;
+        h.memory = Some(MemoryInfo {
+            room,
+            available_mib,
+            promised_mib: 1024,
+            short,
+        });
+        h
+    };
+    let row = |h: &Health| room_check(h).unwrap();
+    let fc = BackendId::Firecracker;
+    let (small, big) = (MemoryBacking::File4k, MemoryBacking::Hugetlb2m);
+    let (expected, full) = (RoomPolicy::Expected, RoomPolicy::Full);
+
+    let c = row(&health(fc, small, expected, Some(9000), false));
+    assert_eq!((c.id.as_str(), c.status), ("room", Status::Pass));
+    assert!(
+        c.summary
+            .ends_with("a quarter of its memory to grow (--room expected)"),
+        "{}",
+        c.summary
+    );
+    let detail = c.detail.unwrap();
+    assert!(
+        detail.contains("9000 MiB available") && detail.contains("1024 MiB promised"),
+        "{detail}"
+    );
+    // Each way of counting has its own words.
+    let c = row(&health(fc, small, full, Some(9000), false));
+    assert!(
+        c.summary
+            .ends_with("all of its memory free to start (--room full)"),
+        "{}",
+        c.summary
+    );
+    let c = row(&health(fc, big, expected, Some(9000), false));
+    assert!(
+        c.summary.contains("in 2 MiB pages; one that wakes"),
+        "{}",
+        c.summary
+    );
+    let c = row(&health(
+        BackendId::Gvisor,
+        MemoryBacking::Memfd,
+        full,
+        Some(9000),
+        false,
+    ));
+    assert!(!c.summary.contains("--room"), "it has no choice: {}", c.summary);
+
+    let c = row(&health(fc, small, expected, Some(200), true));
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(c.summary, "nearly out of memory: 200 MiB available");
+    assert!(c.fix.unwrap().contains("stop a server"));
+    // A Mac doesn't say how much there is; an older daemon says nothing.
+    let mut h = health(BackendId::Hvf, small, expected, None, false);
+    assert!(row(&h).detail.is_none());
+    h.memory = None;
+    assert!(room_check(&h).is_none());
+}
+
+#[test]
 fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
     use crate::snapshots::hot::Share;
     let row = |huge, blocks| hot_files_row(Ok(Share { huge, blocks }));

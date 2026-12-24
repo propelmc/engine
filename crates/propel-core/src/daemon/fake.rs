@@ -97,6 +97,8 @@ pub struct FakeState {
     pub remote_unset: bool,
     /// Background pushes `health` reports.
     pub pushes_pending: u32,
+    /// `Health.memory.short`.
+    pub memory_short: bool,
     /// What `health` reports runs instances (the daemon in WSL2 picks gVisor without KVM).
     pub backend: propel_proto::api::BackendId,
 }
@@ -414,6 +416,12 @@ impl Backend for FakeBackend {
                 mode: MemoryBacking::Hugetlb2m,
                 reason: "fake".into(),
             },
+            memory: Some(propel_proto::api::MemoryInfo {
+                room: Default::default(),
+                available_mib: Some(8192),
+                promised_mib: 0,
+                short: s.memory_short,
+            }),
             hugepages: HugepageInfo {
                 policy: HugepagePolicy::Dynamic,
                 total: 0,

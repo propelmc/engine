@@ -431,11 +431,8 @@ fn try_plan<H: PlanHost>(
 /// `forks` instances of reservation `fork` each, plus `extra_ram` (a tmpfs hot tier to re-warm).
 /// A checkpoint's successor needs nothing: it takes over its predecessor's.
 pub fn room(fork: Reservation, forks: u32, extra_ram: u64) -> (u64, u64) {
-    let n = u64::from(forks);
-    match fork {
-        Reservation::Hugepages { pages, .. } => (pages * n, extra_ram),
-        Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => (0, extra_ram + bytes * n),
-    }
+    let (n, (pages, bytes)) = (u64::from(forks), fork.need());
+    (pages * n, extra_ram + bytes * n)
 }
 
 /// Whether a server's status JSON (as SLP answers it) says nobody is online: the server saw

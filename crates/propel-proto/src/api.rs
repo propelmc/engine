@@ -182,6 +182,48 @@ pub enum HugepagePolicy {
     Static,
 }
 
+/// How much of its `memory` a server in ordinary memory (4 KiB pages) counts with against the host's
+/// RAM (`propel-engine serve --room`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPolicy {
+    /// What it uses, and some room to grow.
+    #[default]
+    Expected,
+    /// All of it, whether it uses it or not.
+    Full,
+}
+
+impl RoomPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoomPolicy::Expected => "expected",
+            RoomPolicy::Full => "full",
+        }
+    }
+}
+
+impl std::fmt::Display for RoomPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The host's RAM as the daemon counts with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryInfo {
+    /// How servers in ordinary memory are counted. (Those in 2 MiB pages, `hugetlb-2m`, count whole
+    /// either way; so do gVisor's, whose daemon says `full`.)
+    pub room: RoomPolicy,
+    /// `MemAvailable` now. Absent on macOS, where nothing is refused for RAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_mib: Option<u64>,
+    /// What servers, builds and copies were promised of it and haven't taken yet.
+    pub promised_mib: u64,
+    /// So little is available that the kernel may soon end a server. `true` until it is over.
+    pub short: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSummary {
     pub arch: String,
@@ -240,6 +282,9 @@ pub struct Health {
     pub backend: BackendId,
     pub host: HostSummary,
     pub memory_backing: MemoryBackingInfo,
+    /// Absent from a daemon that predates `--room` (every server counts with all of its memory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryInfo>,
     pub hugepages: HugepageInfo,
     pub slots: SlotInfo,
     pub instances: u32,
@@ -2623,6 +2668,12 @@ mod tests {
             (4, 1, 1)
         );
         let _: ReconcileReport = serde_json::from_value(json!({})).unwrap();
+        assert!(h.memory.is_none(), "a daemon that predates `--room`");
+        let m: MemoryInfo =
+            rt(json!({"room":"expected","available_mib":7000,"promised_mib":1024,"short":false}));
+        assert_eq!((m.room, m.room.as_str()), (RoomPolicy::Expected, "expected"));
+        let m: MemoryInfo = rt(json!({"room":"full","promised_mib":0,"short":true}));
+        assert_eq!((m.available_mib, m.room.to_string()), (None, "full".into()));
     }
 
     #[test]

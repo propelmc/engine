@@ -33,6 +33,7 @@ use crate::fsx::RemoveOnDrop;
 use crate::instance::host::{Live as Vm, Placeholder, check_room};
 use crate::instance::{self, Listed, Reservation, SpawnSpec};
 use crate::manifest::HotKind;
+use crate::room::{self, Loads};
 use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
 use crate::snapshots::{self, Rehomed};
 use crate::staging::{self, Staged};
@@ -482,7 +483,9 @@ impl Inner {
         }
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
-        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        // How much of its memory isn't zero is known once it is dumped.
+        let loads = Loads::of_restore(self.cfg.backing.mode, 0);
+        let fork = room::of_server(self.cfg.room, self.cfg.backing.mode, mem_mib, loads);
         let ctx = PlanCtx {
             parent: &parent.id,
             source: &l.id,

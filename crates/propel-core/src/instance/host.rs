@@ -22,7 +22,7 @@ use crate::net::forward::Forwarder;
 use crate::net::groups::Groups;
 use crate::net::slots::{Slot, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
-use crate::store::{Store, hot_lock_path, instances_dir};
+use crate::store::{hot_lock_path, instances_dir};
 use crate::vmm::{
     API_TIMEOUT, LOAD_TIMEOUT, Place, Started, Vm, consumed, guest_crashed, relabel, restore_failure,
 };
@@ -71,17 +71,12 @@ pub fn live_reservations(root: &Path, except: &[&str]) -> Vec<Reservation> {
         .collect()
 }
 
-/// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) were promised and
-/// haven't consumed. With them what the hot files that servers map may still take, once for all of the
-/// servers on one ([`crate::snapshots::hot::unfilled`]).
+/// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) are promised and
+/// haven't taken. With them what is promised to the hot files that servers map, once for all of the
+/// servers on one ([`crate::snapshots::hot::promised_to_mapped`]).
 pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
     let (pages, ram) = outstanding(&live_reservations(root, except), &consumed);
-    let files = match root.parent() {
-        Some(run) if crate::snapshots::hot::mapped() => {
-            crate::snapshots::hot::unfilled(&Store::new(Path::new(""), run).shm_hot_dir())
-        }
-        _ => 0,
-    };
+    let files = root.parent().map_or(0, crate::snapshots::hot::promised_to_mapped);
     (pages, ram + files)
 }
 
@@ -98,7 +93,16 @@ pub struct Admission {
 impl Admission {
     /// Records Firecracker's pid, so others read what it has consumed.
     pub fn set_pid(&mut self, pid: u32) {
-        self.res = self.res.with_pid(pid);
+        self.now(self.res.with_pid(pid));
+    }
+
+    /// Its server answers, with all of its memory that it asked for there ([`Reservation::started`]).
+    pub fn started(&mut self) {
+        self.now(self.res.started());
+    }
+
+    fn now(&mut self, res: Reservation) {
+        self.res = res;
         let _ = crate::fsx::write_json_volatile(&self.dir.join(RESERVED), &self.res, 0o644);
     }
 
@@ -157,6 +161,10 @@ pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<A
 /// [`admit`], taking over the room `over` held for it ([`hold_room`]): the placeholder goes
 /// under the same lock the admission takes, so nothing admitted meanwhile (a build's hot tier,
 /// a warm) gets what it held. Taken even when the admission is refused.
+///
+/// RAM it held isn't checked again: it was there when it was held, or its predecessor had it
+/// ([`Reservation::has_ram_for`]). On a host short of memory a check would end a server that only starts
+/// over, and leaves the host with more than it had.
 pub fn admit_over(
     run_dir: &Path,
     dir: &Path,
@@ -172,7 +180,9 @@ pub fn admit_over(
     // build, a warm or a spawn take it meanwhile.
     let held = over.as_ref().map(Placeholder::name);
     let except: Vec<&str> = std::iter::once(id).chain(held.as_deref()).collect();
-    super::admit_on(&pool, &|| outstanding_here(&root, &except), res)?;
+    if !over.as_ref().is_some_and(|p| p.res.has_ram_for(&res)) {
+        super::admit_on(&pool, &|| outstanding_here(&root, &except), res)?;
+    }
     crate::fsx::write_json_volatile(&dir.join(RESERVED), &res, 0o644)?;
     drop(over.take());
     Ok(Admission {
@@ -712,6 +722,12 @@ impl Live {
         self.arrive(spec)?;
         let now = Instant::now();
         self.held.vm().settle();
+        // Over a network the rest comes in for minutes: promised until it is there.
+        if !self.held.vm().loads_over_network()
+            && let Some(a) = &mut self.held.admission
+        {
+            a.started();
+        }
         if let Some(f) = &self.held.forwarder {
             f.live(self.targets.clone());
         }
@@ -1044,6 +1060,32 @@ mod tests {
         assert_eq!(a.reservation(), res);
     }
 
+    /// RAM that was held isn't checked again, so what starts over on a host short of memory starts; more
+    /// than that is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_held_is_never_refused_and_more_is() {
+        let run = tempfile::tempdir().unwrap();
+        let id = super::super::instance_id();
+        let dir = instances_dir(run.path()).join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        // More than any host has.
+        let of = |bytes| Reservation::Server {
+            bytes,
+            loads: 0,
+            fc_pid: None,
+        };
+        let huge = 1 << 50;
+        let admit = |over: &mut Option<Placeholder>, res| admit_over(run.path(), &dir, &id, res, over);
+        let refused = |r: Result<Admission>| r.err().map(|e| e.code());
+        let full = Some(propel_proto::ErrorCode::CapacityExhausted);
+
+        assert_eq!(refused(admit(&mut None, of(huge))), full);
+        let held = || Some(hold_room(run.path(), of(huge)).unwrap());
+        assert_eq!(refused(admit(&mut held(), of(huge))), None);
+        assert_eq!(refused(admit(&mut held(), of(2 * huge))), full);
+    }
+
     /// What a build's VM has taken of its room isn't promised any more, and all of it is again
     /// once the VM is about to go.
     #[cfg(target_os = "linux")]
@@ -1183,9 +1225,19 @@ mod tests {
                 fc_pid: Some(7)
             }
         );
-        let on_disk: Reservation =
-            serde_json::from_slice(&std::fs::read(d.path().join(RESERVED)).unwrap()).unwrap();
-        assert_eq!(on_disk, a.reservation());
+        let on_disk = || -> Reservation {
+            serde_json::from_slice(&std::fs::read(d.path().join(RESERVED)).unwrap()).unwrap()
+        };
+        assert_eq!(on_disk(), a.reservation());
+        // A server that answers is told of the same way.
+        let of = |loads| Reservation::Server {
+            bytes: 2 << 30,
+            loads,
+            fc_pid: Some(7),
+        };
+        a.res = of(1 << 30);
+        a.started();
+        assert_eq!((on_disk(), a.reservation()), (of(0), of(0)));
         drop(a);
         assert!(!d.path().join(RESERVED).exists());
     }

@@ -16,7 +16,9 @@ use crate::instance::{
 };
 use crate::net::groups::Program;
 use crate::net::slots::Slot;
+use crate::oom::Who;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
+use crate::snapshots::hot::Mapped;
 use crate::thp::Pages;
 use crate::uffd::linux::UffdServer;
 use crate::vm::{SnapshotFiles, StagingDir};
@@ -57,10 +59,13 @@ pub struct Vm {
     /// What makes a booted guest's memory huge pages.
     memory: Option<Pages>,
     uffd: Option<UffdServer>,
+    /// The hot file that Firecracker maps, if it does.
+    hot: Option<Mapped>,
     /// A gVisor sandbox's host side (its netns, state, image dir).
     sandbox: Option<Sandbox>,
     cgroup: Option<InstanceCgroup>,
     spawner: Option<Spawner>,
+    oom: Who,
 }
 
 impl Drop for Vm {
@@ -92,9 +97,11 @@ impl Vm {
             child: None,
             memory: None,
             uffd: None,
+            hot: None,
             sandbox: None,
             cgroup,
             spawner: None,
+            oom: Who::of_vm(p.id),
         };
         Ok((vm, serial))
     }
@@ -117,6 +124,7 @@ impl Vm {
                 netns,
                 cgroup: self.cgroup(),
                 output: Some(serial),
+                oom: self.oom,
             })
             .map_err(|e| PropelError::Internal(format!("spawn {}: {e}", self.name())))?;
         self.pid = child.id();
@@ -182,19 +190,19 @@ impl Vm {
             // A stop, or a VM that died, explains the wait's end better than the wait itself.
             vm.check("before the boot", &[])
                 .err()
-                .unwrap_or_else(|| boot_failure(m, p.dir, &[]))
+                .unwrap_or_else(|| boot_failure(vm.why(m), p.dir, &[]))
         })?;
         let api = vm.api(API_TIMEOUT);
-        let put = |api: &FcApi, c: &config::Call| {
+        let put = |vm: &Vm, api: &FcApi, c: &config::Call| {
             api.put_unless(c.path, &c.body, &stop_requested).map_err(|e| {
                 let stopped = stop_checkpoint("during the boot").err();
-                stopped.unwrap_or_else(|| boot_failure(format!("{}: {e}", c.path), p.dir, &[]))
+                stopped.unwrap_or_else(|| boot_failure(vm.why(format!("{}: {e}", c.path)), p.dir, &[]))
             })
         };
         let calls = cfg.calls();
         let (start, configure) = calls.split_last().expect("calls end with InstanceStart");
         let t = Instant::now();
-        configure.iter().try_for_each(|c| put(&api, c))?;
+        configure.iter().try_for_each(|c| put(&vm, &api, c))?;
         let configure = t.elapsed();
         let memory = u64::from(cfg.mem_mib) << 20;
         let slow = crate::backing::small_pages_slow(crate::probe::env());
@@ -202,7 +210,7 @@ impl Vm {
         vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, hold));
         let api = vm.api(API_TIMEOUT + hold);
         let at = Instant::now();
-        put(&api, start)?;
+        put(&vm, &api, start)?;
         let run = at.elapsed();
         Ok((
             vm,
@@ -220,6 +228,12 @@ impl Vm {
         let (mut vm, serial) = Vm::new(p)?;
         if let Some(g) = &spec.gvisor {
             return vm.restore_gvisor(p, spec, g, serial, started);
+        }
+        if spec.memory_backing == MemoryBacking::Hugetlb2m {
+            vm.oom = Who::PooledServer;
+        }
+        if spec.memory_backing == MemoryBacking::File4k {
+            vm.hot = Mapped::open(&spec.hot).ok();
         }
         if spec.memory_backing == MemoryBacking::Uffd4k {
             // A durable wake pages its memory straight out of the disk tier's chunks: nothing of an
@@ -260,7 +274,7 @@ impl Vm {
         let spawn = vm.firecracker(p, serial, started)?.map_err(|m| {
             vm.check_restoring("before the snapshot load")
                 .err()
-                .unwrap_or_else(|| restore_failure(m, p.dir))
+                .unwrap_or_else(|| restore_failure(vm.why(m), p.dir))
         })?;
         let at = Instant::now();
         vm.api(LOAD_TIMEOUT)
@@ -277,7 +291,7 @@ impl Vm {
                 let ended = || vm.check_restoring("during the snapshot load").err();
                 vm.cause()
                     .or_else(|| if refused { None } else { ended() })
-                    .unwrap_or_else(|| restore_failure(e.to_string(), p.dir))
+                    .unwrap_or_else(|| restore_failure(vm.why(e.to_string()), p.dir))
             })?;
         let run = at.elapsed();
         vm.check_restoring("during the snapshot load")?;
@@ -373,6 +387,11 @@ impl Vm {
         running(self.pid)
     }
 
+    /// Whether the kernel ended it because the machine was out of memory.
+    pub fn out_of_memory(&self) -> bool {
+        self.cgroup.as_ref().is_some_and(InstanceCgroup::out_of_memory)
+    }
+
     /// `None` while it runs, else how it ended.
     pub fn exited(&mut self) -> Option<ExitStatus> {
         self.child.as_mut()?.try_wait().ok().flatten()
@@ -402,7 +421,17 @@ impl Vm {
     /// a dump may lack pages.
     fn while_served(&self, call: impl FnOnce(&dyn Fn() -> bool) -> Result<()>) -> Result<()> {
         let done = call(&|| self.failed().is_some());
-        self.memory_failure().map_or(done, Err)
+        self.memory_failure()
+            .map_or(done, Err)
+            .map_err(|e| self.explain(e))
+    }
+
+    /// `e`, which came of the VM's end where the kernel ended it for want of memory: then that is the error.
+    fn explain(&self, e: PropelError) -> PropelError {
+        match self.out_of_memory() {
+            true => self.crashed(String::new()),
+            false => e,
+        }
     }
 
     /// Its server answers: what it asked for until now is what it asks for first ([`Vm::first`]).
@@ -410,6 +439,11 @@ impl Vm {
         if let Some(u) = &self.uffd {
             u.settle();
         }
+    }
+
+    /// Whether what it hasn't got of its memory yet comes over a network.
+    pub fn loads_over_network(&self) -> bool {
+        self.uffd.as_ref().is_some_and(UffdServer::over_network)
     }
 
     /// What it asked for first of its memory, for its next wake to load ahead, or for the next server of its
@@ -450,7 +484,7 @@ impl Vm {
         let timeout = snapshot_timeout(mem_mib, dst.is_on_disk());
         if let Some(sb) = &self.sandbox {
             // Like Firecracker's snapshot/create: the whole memory is written.
-            sb.checkpoint(dst.path(), timeout)?;
+            self.as_fast_as_the_disk(dst, || sb.checkpoint(dst.path(), timeout))?;
             let (vmstate, mem, meta) = crate::gvisor::host::checkpoint_files(dst.path());
             return Ok(SnapshotFiles {
                 vmstate,
@@ -460,12 +494,18 @@ impl Vm {
             });
         }
         // It reads the whole memory, what the guest never asked for too.
-        self.while_served(|lost| {
-            // A dump to disk takes long enough that a kill or the daemon's shutdown must not wait for it.
-            let stop = || lost() || dst.is_on_disk() && stop_requested();
-            self.api(timeout)
-                .put_unless("/snapshot/create", &config::snapshot_body(dst), &stop)
-                .map_err(PropelError::internal)
+        let dump = || {
+            self.while_served(|lost| {
+                // A dump to disk takes long enough that a kill or the daemon's shutdown must not wait for it.
+                let stop = || lost() || dst.is_on_disk() && stop_requested();
+                self.api(timeout)
+                    .put_unless("/snapshot/create", &config::snapshot_body(dst), &stop)
+                    .map_err(PropelError::internal)
+            })
+        };
+        self.as_fast_as_the_disk(dst, || match &self.hot {
+            Some(hot) => hot.keeping_holes(dump),
+            None => dump(),
         })?;
         Ok(SnapshotFiles {
             vmstate: dst.vmstate(),
@@ -473,6 +513,23 @@ impl Vm {
             pages_meta: None,
             create_ms: ms(t.elapsed()),
         })
+    }
+
+    /// Runs `dump` to `dst`, slowed down to the disk where [`crate::room::dump_may_take`] says so. Not of a
+    /// server in 2 MiB pages: they aren't counted in its cgroup, and the kernel slows down by how far one is
+    /// past its limit in proportion to that. Next to nothing being in there, it all but stops.
+    fn as_fast_as_the_disk<T>(&self, dst: &StagingDir, dump: impl FnOnce() -> T) -> T {
+        let may_take = || {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+            crate::room::dump_may_take(crate::instance::mem_available(&meminfo)?)
+        };
+        match &self.cgroup {
+            Some(cg) if dst.is_on_disk() && self.oom != Who::PooledServer => match may_take() {
+                Some(bytes) => cg.slowed_past(bytes, dump),
+                None => dump(),
+            },
+            _ => dump(),
+        }
     }
 
     /// SIGKILLs and reaps it; how it ended (`None`: it already was).
@@ -576,9 +633,11 @@ pub fn consumed(r: &Reservation) -> u64 {
                 .map(|s| hugetlb_anon_pages(&s))
                 .unwrap_or(0)
         }
-        Reservation::Ram { fc_pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/status"))
-            .map(|s| anon_bytes(&s))
-            .unwrap_or(0),
+        Reservation::Ram { fc_pid: Some(p), .. } | Reservation::Server { fc_pid: Some(p), .. } => {
+            std::fs::read_to_string(format!("/proc/{p}/status"))
+                .map(|s| anon_bytes(&s))
+                .unwrap_or(0)
+        }
         Reservation::Sandbox { pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/cgroup"))
             .ok()
             .and_then(|c| {
@@ -648,9 +707,11 @@ mod tests {
             child: None,
             memory: None,
             uffd: Some(uffd),
+            hot: None,
             sandbox: None,
             cgroup: None,
             spawner: None,
+            oom: Who::Server,
         });
         let api = std::os::unix::net::UnixListener::bind(d.path().join(config::API_SOCK)).unwrap();
         let weak = Arc::downgrade(&vm);
@@ -667,6 +728,38 @@ mod tests {
             }
         });
         (d, vm)
+    }
+
+    /// The kernel's own count says so, whatever ended with the VM: what is told is why, in its place.
+    #[test]
+    fn a_vm_that_the_kernel_ended_for_want_of_memory_says_so() {
+        use propel_proto::ErrorCode::GuestCrashed;
+        let hier = tempfile::tempdir().unwrap();
+        std::fs::write(hier.path().join("cgroup.controllers"), "memory").unwrap();
+        let (_d, vm) = dumping(|uffd| {
+            uffd.fail(PropelError::Internal("nobody reads it any more".into()));
+            false
+        });
+        let mut vm = Arc::into_inner(vm).unwrap();
+        vm.cgroup = Some(InstanceCgroup::create(hier.path(), "ins_a").unwrap());
+        let say = |e: PropelError| (e.code(), e.to_string());
+        let (_, before) = say(vm.crashed("firecracker exited (signal: 9)".into()));
+        assert!(before.contains("exited (signal: 9)"), "{before}");
+        assert!(!vm.out_of_memory());
+
+        let events = vm.cgroup().unwrap().join("memory.events");
+        std::fs::write(events, "oom 1\noom_kill 1\n").unwrap();
+        let (code, why) = say(vm.crashed("firecracker exited (signal: 9)".into()));
+        assert!(code == GuestCrashed && why.contains(crate::oom::ENDED), "{why}");
+        assert!(!why.contains("signal"), "{why}");
+        // A start that it ended, and a dump that lost its memory with it.
+        let (_, why) = say(vm.check("during the boot", &[]).unwrap_err());
+        assert!(
+            why.contains(crate::oom::ENDED) && why.contains("during the boot"),
+            "{why}"
+        );
+        let (code, why) = say(vm.explain(PropelError::Internal("connection reset".into())));
+        assert!(code == GuestCrashed && why.contains(crate::oom::ENDED), "{why}");
     }
 
     /// The store is gone, and with it a page that only the dump asks for.

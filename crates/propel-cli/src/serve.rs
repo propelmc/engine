@@ -8,7 +8,7 @@ use propel_core::backing::{self, BackingDecision, BackingInput, BackingRequest};
 use propel_core::probe::{self, HostFacts};
 use propel_core::store::{CLAIM_WAIT, Daemon, DaemonLock};
 use propel_core::{PropelError, Result};
-use propel_proto::api::{BackendId, HostSummary};
+use propel_proto::api::{BackendId, HostSummary, RoomPolicy};
 use std::path::{Path, PathBuf};
 
 pub fn backing_request(a: MemoryBackingArg) -> BackingRequest {
@@ -248,7 +248,8 @@ pub fn summary(f: &HostFacts) -> HostSummary {
 }
 
 /// The instance cap when `--max-instances` isn't given (spec §3.3: `min(slots, 8)`; 4 × 4-vCPU Paper VMs
-/// that all generate chunks are clean on a runner with 4 CPUs, IT-5).
+/// that all generate chunks are clean on a runner with 4 CPUs, IT-5). It is about CPUs and network slots:
+/// how many the memory holds is each admission's to say, `propel_core::room`.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const DEFAULT_MAX_INSTANCES: u32 = 8;
 
@@ -257,6 +258,15 @@ pub const DEFAULT_MAX_INSTANCES: u32 = 8;
 pub fn max_instances(a: &ServeArgs) -> u32 {
     a.max_instances
         .unwrap_or_else(|| a.slots.min(DEFAULT_MAX_INSTANCES))
+}
+
+/// How its servers are counted (`--room`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn room(a: &ServeArgs) -> RoomPolicy {
+    match a.room {
+        crate::cli::RoomArg::Expected => RoomPolicy::Expected,
+        crate::cli::RoomArg::Full => RoomPolicy::Full,
+    }
 }
 
 /// The Unix socket it listens on.
@@ -490,6 +500,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
         host,
         summary: p.summary,
         backing: p.decision,
+        room: room(a),
         static_hugepages: a.hugepages == crate::cli::HugepagesArg::Static,
         max_instances: max_instances(a),
         max_asleep: a.max_asleep,

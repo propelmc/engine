@@ -42,6 +42,7 @@
 
 mod checkpoint;
 mod durable;
+mod memory;
 mod plugins;
 mod reconcile;
 mod remote;
@@ -65,11 +66,12 @@ use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
 use crate::first::First;
 use crate::instance::host::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
-use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
+use crate::instance::{self, Listed, Record, Recorder, SpawnSpec};
 use crate::manifest::{HotKind, Manifest};
 use crate::net::groups::Groups;
 use crate::net::slots::{SlotNet, lock_dir};
 use crate::pagesource::PageSource;
+use crate::room::{self, Loads};
 use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
 use crate::vm::StagingDir;
@@ -82,7 +84,8 @@ use propel_proto::api::{
     HibernateRequest, HostSummary, HugepageInfo, HugepagePolicy, Instance, InstanceState, LoadPluginsRequest,
     LoadPluginsResponse, LogEvent, MemoryBacking, MemoryBackingInfo, MetadataVersion, Network, PruneRequest,
     PruneResponse, PullRequest, PushRequest, ReconcileReport, ResetRequest, ResolvePluginsRequest,
-    ResolvePluginsResponse, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest, features,
+    ResolvePluginsResponse, RoomPolicy, SlotInfo, Snapshot, Volume, WaitMode, WakePolicy, WakeRequest,
+    features,
 };
 use propel_proto::guest::LaunchEgress;
 use serde_json::Value;
@@ -118,6 +121,8 @@ pub struct DaemonConfig {
     pub summary: HostSummary,
     /// The memory backing every restore uses (§6.2: decided once, at startup).
     pub backing: BackingDecision,
+    /// `--room`: how servers in ordinary memory are counted ([`crate::room`]).
+    pub room: RoomPolicy,
     /// `--hugepages static`: never grow or shrink the pool.
     pub static_hugepages: bool,
     /// The instance cap (`--max-instances`): the slot pool's size.
@@ -317,6 +322,8 @@ struct Inner {
     /// The memory keeper's thread, and what ends it ([`Inner::start_keeper`]).
     keeper: Mutex<Option<JoinHandle<()>>>,
     keeper_stop: Stop,
+    /// Whether the host is nearly out of memory ([`Inner::start_watch`]).
+    watch: Mutex<crate::room::Watch>,
     /// When an instance or a build last ended ([`Inner::quiet`]).
     last_work_ended: Mutex<Instant>,
     _daemon_lock: crate::store::DaemonLock,
@@ -509,11 +516,15 @@ impl Supervisor {
     /// building its slots, and resumes pending disk tiers. What runs in its directories is ended, so
     /// they are its own by then: `daemon_lock` says so.
     pub fn start(mut cfg: DaemonConfig, daemon_lock: crate::store::DaemonLock) -> Result<Supervisor> {
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::oom::protect_daemon() {
+            crate::logln!("propel-engine serve: out of memory, the kernel may end this daemon too ({e})");
+        }
         crate::hugepool::set_static(cfg.static_hugepages);
         let hot_kind = cfg.backing.hot_kind();
         // On macOS servers map a file on disk, which needs none of what one in RAM does.
         let maps_tmpfs = cfg.backing.mode == MemoryBacking::File4k && hot_kind == HotKind::Tmpfs;
-        snapshots::hot::set_mapped(maps_tmpfs);
+        snapshots::hot::set_mapped(maps_tmpfs.then_some(cfg.room));
         cfg.vmm = crate::vmm::settle(&cfg.vmm, &cfg.store.run)?;
         #[cfg(target_os = "macos")]
         leave_out_of_backups(&cfg.store);
@@ -650,6 +661,7 @@ impl Supervisor {
             unwanted: Mutex::default(),
             keeper: Mutex::new(None),
             keeper_stop: Stop::default(),
+            watch: Mutex::default(),
             last_work_ended: Mutex::new(Instant::now()),
             _daemon_lock: daemon_lock,
         });
@@ -684,6 +696,8 @@ impl Supervisor {
             inner.start_prewarm();
         }
         inner.start_keeper();
+        #[cfg(target_os = "linux")]
+        inner.start_watch();
         #[cfg(target_os = "macos")]
         inner.start_clocks();
         Ok(Supervisor { inner })
@@ -1262,10 +1276,17 @@ impl Inner {
             Some(_) => m.fingerprint.memory_mib,
             None => u32::try_from(mem >> 20).unwrap_or(u32::MAX),
         };
-        let each = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        let backing = self.cfg.backing.mode;
+        let loads = Loads::of_restore(backing, m.artifacts.mem.nonzero_bytes);
+        let each = room::of_server(self.cfg.room, backing, mem_mib, loads);
         let (pages, ram) = crate::checkpoint::room(each, count, hot_ram);
         let what = instance::RamUse::of(&each).unwrap_or(instance::RamUse::TmpfsHot);
-        crate::instance::host::check_room(self.run(), hot_pages + pages, ram, what, &[]).map(drop)
+        crate::instance::host::check_room(self.run(), hot_pages + pages, ram, what, &[])
+            .map(drop)
+            .map_err(|e| match hot_ram >> 20 {
+                0 => each.explains(e),
+                hot => each.explains(e.noting(format_args!("{hot} MiB of it for the snapshot's memory"))),
+            })
     }
 
     /// Whether `m`'s memory is only in the object store (no hot file, no ready disk tier): its
@@ -1363,6 +1384,7 @@ impl Inner {
             instances: crate::store::instances_dir(self.run()),
             cgroup: self.cfg.cgroup,
             gvisor: self.cfg.gvisor.clone(),
+            noted: Default::default(),
         }
     }
 
@@ -1482,8 +1504,8 @@ impl Inner {
             b.rebuild(stale, &mut |phase, msg| {
                 crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
             })
-        })?;
-        Ok(built.manifest)
+        });
+        Ok(built.map_err(|e| hv.noted.explain(e))?.manifest)
     }
 
     fn spec(&self, p: &Plan, name: Option<String>, slot: Option<u16>, k: &Knobs) -> SpawnSpec {
@@ -1493,6 +1515,11 @@ impl Inner {
             image_dir: self.cfg.store.shm().join(crate::gvisor::IMAGES_DIR).join(&id),
             ..g
         });
+        // A lazy remote restore is served by the UFFD handler, whatever the backing.
+        let backing = match p.hot {
+            Some(_) => self.cfg.backing.mode,
+            None => MemoryBacking::Uffd4k,
+        };
         SpawnSpec {
             id,
             name,
@@ -1502,17 +1529,13 @@ impl Inner {
             program: self.cfg.vmm.clone(),
             vmstate: self.cfg.store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
             hot: p.hot.as_ref().map(|h| h.path.clone()).unwrap_or_default(),
-            // A lazy remote restore is served by the UFFD handler, whatever the backing.
-            memory_backing: if p.hot.is_some() {
-                self.cfg.backing.mode
-            } else {
-                propel_proto::api::MemoryBacking::Uffd4k
-            },
+            memory_backing: backing,
             // gVisor's memory file is its pages, not the guest's memory.
             mem_mib: match &gvisor {
                 Some(_) => m.fingerprint.memory_mib,
                 None => u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
             },
+            loads: Loads::of_restore(backing, m.artifacts.mem.nonzero_bytes),
             ports: m.guest.ports.iter().map(|p| p.guest).collect(),
             egress: match m.guest.egress {
                 crate::recipe::Egress::Nat => LaunchEgress::Nat,
@@ -1659,15 +1682,7 @@ impl Inner {
                 ports: spec.ports.len(),
             })?;
             let a = instance::with_eviction(
-                || {
-                    admit_over(
-                        self.run(),
-                        dir,
-                        &spec.id,
-                        Reservation::for_backing(spec.memory_backing, spec.mem_mib),
-                        held,
-                    )
-                },
+                || admit_over(self.run(), dir, &spec.id, spec.reservation(self.cfg.room), held),
                 |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
             )?;
             let (slot, forwarder, release) = lease.into_parts();
@@ -1891,8 +1906,7 @@ impl Inner {
     /// successor `spec` before the old VM goes: a build, a warm or a spawn admitted meanwhile
     /// can't take what the kill frees. `None` (nothing held) if it can't be recorded.
     fn hold_for_successor(&self, spec: &SpawnSpec) -> Option<Placeholder> {
-        let res = Reservation::for_backing(spec.memory_backing, spec.mem_mib);
-        crate::instance::host::hold_room(self.run(), res)
+        crate::instance::host::hold_room(self.run(), spec.reservation(self.cfg.room))
             .inspect_err(|e| crate::logln!("propel-engine serve: {}: its room isn't held: {e}", spec.id))
             .ok()
     }
@@ -2040,8 +2054,7 @@ impl Inner {
         // expression would live until the struct finishes and self-deadlock on the same thread.
         let builds = guard(&self.builds).len();
         let busy = self.busy();
-        let reserved =
-            crate::instance::host::outstanding_here(&crate::store::instances_dir(self.run()), &[]).0;
+        let (reserved, promised) = crate::instance::host::outstanding_here(&self.cfg.store.instances(), &[]);
         Health {
             status: HealthStatus::Ok,
             version: self.cfg.version.clone(),
@@ -2053,6 +2066,7 @@ impl Inner {
                 mode: self.cfg.backing.mode,
                 reason: self.cfg.backing.reason.clone(),
             },
+            memory: Some(self.memory(promised)),
             hugepages: HugepageInfo {
                 policy: if self.cfg.static_hugepages {
                     HugepagePolicy::Static
@@ -2307,7 +2321,8 @@ impl Backend for Supervisor {
                 &opts,
                 progress,
             )
-        })?;
+        });
+        let built = built.map_err(|e| hv.noted.explain(e))?;
         let mut s = convert::snapshot(
             &inner.cfg.store,
             &built.manifest,

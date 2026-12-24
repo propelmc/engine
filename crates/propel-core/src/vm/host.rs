@@ -31,6 +31,8 @@ pub struct HostVms {
     /// gVisor instead: sandboxes from this runtime (`program`, `kernel` and `rootfs`
     /// unused).
     pub gvisor: Option<crate::gvisor::Runtime>,
+    /// Whether the kernel ended one of its VMs for want of memory.
+    pub noted: crate::oom::Noted,
 }
 
 impl HostVms {
@@ -60,6 +62,7 @@ impl HostVms {
             },
             fail_on_log: s.fail_on_log.clone(),
             started: s.started.clone(),
+            noted: self.noted.clone(),
         }
     }
 
@@ -333,6 +336,7 @@ mod tests {
             instances: "/run/propel/instances".into(),
             cgroup: true,
             gvisor: None,
+            noted: Default::default(),
         };
         let spec = VmSpec {
             id: "bld-1".into(),

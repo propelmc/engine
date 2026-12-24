@@ -232,6 +232,11 @@ impl UffdServer {
         self.shared.source.settled();
     }
 
+    /// Whether its memory comes over a network ([`PageSource::over_network`]).
+    pub fn over_network(&self) -> bool {
+        self.shared.source.over_network()
+    }
+
     /// What it asked for first ([`UffdServer::settle`]).
     pub fn first(&self) -> Option<First> {
         self.shared.ahead.as_ref()?.learned()

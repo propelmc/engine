@@ -39,6 +39,7 @@ use crate::instance::host::{ColdBoot, Ended, Live as Vm, cold_boot, hold_lock, r
 use crate::instance::{self, Record, Recorder, SpawnSpec};
 use crate::manifest::HotKind;
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
+use crate::room::Loads;
 use crate::snapshots::HibernateReport;
 use crate::snapshots::hot::{DiskDump, Hold, HotEnv};
 use crate::staging::{Admitted, DumpHost, DumpOf, Staged};
@@ -506,13 +507,14 @@ impl Inner {
             WakePath::Restore(m, _) => self.kept_hot().map(|k| store.hot_path(&k, &m.id)),
             WakePath::ColdBoot(_) => None,
         };
-        let (snapshot, vmstate, chunks, backing, log_offset, mem) = match path {
+        let (snapshot, vmstate, chunks, backing, loads, log_offset, mem) = match path {
             WakePath::Restore(m, backing) => (
                 m.id.clone(),
                 store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
                 // No local disk tier: the memory pages in from the object store (`pages`).
                 (hot.is_none() && crate::snapshots::disk_ready(m)).then(|| store.snapshot_dir(&m.id)),
                 *backing,
+                Loads::of_restore(*backing, m.artifacts.mem.nonzero_bytes),
                 m.stats
                     .get(crate::build::SNAPSHOT_LOG_OFFSET)
                     .and_then(serde_json::Value::as_u64),
@@ -523,6 +525,7 @@ impl Inner {
                 PathBuf::new(),
                 None,
                 MemoryBacking::File4k,
+                Loads::Whole,
                 None,
                 template.artifacts.mem.bytes,
             ),
@@ -538,6 +541,7 @@ impl Inner {
             hot: hot.unwrap_or_default(),
             memory_backing: backing,
             mem_mib: u32::try_from(mem >> 20).unwrap_or(u32::MAX),
+            loads,
             ports: durable::ports(&b.vol),
             egress: durable::egress(&b.vol),
             slot: b.want_slot,
@@ -1469,6 +1473,7 @@ impl Inner {
             hot: PathBuf::new(),
             memory_backing: MemoryBacking::File4k,
             mem_mib: 0,
+            loads: Loads::Nothing,
             ports: Vec::new(),
             egress: durable::egress(vol),
             slot: None,

@@ -569,6 +569,21 @@ fn setup_fails_when_the_import_does() {
     assert!(e.to_string().contains("the disk is full"), "{e}");
 }
 
+/// `wsl.exe` may say that all is well when it isn't: nothing is installed in a distro that isn't there.
+#[test]
+fn setup_fails_when_the_imported_distro_isnt_listed() {
+    let p = Pc::absent();
+    p.wsl.st().imports_nothing = true;
+    let e = p.b.setup(false, &mut |_| {}).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Internal);
+    assert!(e.to_string().contains("propel isn't listed"), "{e}");
+    let calls = p.wsl.calls();
+    assert!(calls.last().unwrap().starts_with("--list"), "{calls:?}");
+    // Once it is there, a second run goes on.
+    p.wsl.st().imports_nothing = false;
+    p.b.setup(false, &mut |_| {}).unwrap();
+}
+
 #[test]
 fn the_real_bridge_reaches_7171_with_the_mirrored_token() {
     let d = tempfile::tempdir().unwrap();

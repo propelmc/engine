@@ -304,16 +304,30 @@ fn config_sets_the_idle_timeout() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.json()["status"], "running");
     assert!(at(&p, "spawn ") < at(&p, &root_call(&idle_script("2h".parse().unwrap()))));
-    // WSL2 sizes its own VM: no flag for it.
-    for bad in [
-        &["vm", "config", "--memory", "8"][..],
-        &["vm", "config", "--idle-timeout", "30s"],
-        &["vm", "config", "--idle-timeout", "soon"],
-    ] {
-        assert_eq!(p.run(bad).code, 2, "{bad:?}");
+    for bad in ["30s", "soon"] {
+        assert_eq!(p.run(&["vm", "config", "--idle-timeout", bad]).code, 2, "{bad}");
     }
-    let r = Pc::absent().run(&["vm", "config", "--idle-timeout", "2h"]);
-    assert_eq!(r.code, 5);
+    // WSL2 sizes its own VM: who asks for it here learns where.
+    p.wsl.st().calls.clear();
+    for size in [
+        &["--memory", "8"][..],
+        &["--cpus", "4", "--disk", "80", "--idle-timeout", "2h"],
+    ] {
+        let r = p.run(&[&["vm", "config"], size].concat());
+        assert_eq!(r.code, 2, "{size:?}");
+        assert!(r.err.contains(r"%UserProfile%\.wslconfig"), "{}", r.err);
+    }
+    assert!(p.wsl.calls().is_empty(), "{:?}", p.wsl.calls());
+}
+
+/// Whoever reads the answer tells a PC that isn't set up by it.
+#[test]
+fn config_needs_a_distro_to_show_as_well() {
+    for args in [&["--json"][..], &["--idle-timeout", "2h", "--json"]] {
+        let r = Pc::absent().run(&[&["vm", "config"], args].concat());
+        assert_eq!(r.code, 5, "{args:?}");
+        assert_eq!(r.error().error.code, ErrorCode::NotFound);
+    }
 }
 
 #[test]

@@ -284,6 +284,8 @@ pub struct WslState {
     pub input: Vec<Vec<u8>>,
     /// A call containing the key fails with the error.
     pub fail: Vec<(&'static str, propel_core::PropelError)>,
+    /// `--import` succeeds, and there is no distro all the same.
+    pub imports_nothing: bool,
     /// `/etc/wsl.conf` in the distro.
     pub wsl_conf: String,
     /// `propel.service` is installed and enabled (the install script ran).
@@ -309,6 +311,7 @@ impl Default for WslState {
             exists: false,
             running: false,
             wsl_version: 2,
+            imports_nothing: false,
             state: None,
             other: false,
             calls: Vec::new(),
@@ -514,7 +517,7 @@ impl crate::wsl::exe::Wslctl for FakeWsl {
                 String::new()
             }),
             ["--import", "propel", _dir, _rootfs, "--version", "2"] => {
-                s.exists = true;
+                s.exists = !s.imports_nothing;
                 s.running = false;
                 s.wsl_conf = ROOTFS_WSL_CONF.into();
                 Ok(String::new())

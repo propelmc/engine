@@ -1041,6 +1041,9 @@ pub enum VmCmd {
     /// Set when the distro stops by itself. (Its CPUs and memory are WSL2's own setting:
     /// `%UserProfile%\.wslconfig`.)
     Config {
+        /// Never taken, but answered with where that is set.
+        #[arg(long = "memory", aliases = ["cpus", "disk"], hide = true, value_name = "N")]
+        size: Vec<String>,
         /// Stop the distro after this long unused (`15m`, `1h`; `off` never does).
         #[arg(long, value_name = "DUR|off")]
         idle_timeout: Option<crate::wsl::guest::IdleTimeout>,

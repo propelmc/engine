@@ -131,10 +131,15 @@ fn run_with(b: &WslBridge, c: &VmCmd, say: &mut dyn FnMut(&str)) -> Result<Done>
         VmCmd::Status => {}
         VmCmd::Shell { command } => return shell(b, command, say).map(|()| Done::Rendered),
         VmCmd::Destroy { force } => return destroy(b, *force, say).map(Done::Destroyed),
-        VmCmd::Config { idle_timeout: None } => {}
+        VmCmd::Config { size, .. } if !size.is_empty() => {
+            return Err(PropelError::InvalidArgument(SIZE_IS_WSLS.into()));
+        }
         VmCmd::Config {
             idle_timeout: Some(t),
+            ..
         } => set_idle(b, *t, say)?,
+        // To show, as to set, there has to be one.
+        VmCmd::Config { .. } => drop(existing(b)?),
         VmCmd::Upgrade { force } => upgrade(b, *force, say)?,
     }
     b.status().map(|s| Done::Status(Box::new(s)))
@@ -326,6 +331,9 @@ pub fn backend_line(b: &str) -> String {
         other => other.to_owned(),
     }
 }
+
+/// Where the distro's size is set.
+const SIZE_IS_WSLS: &str = "WSL2 sizes the VM its distros share: set processors= and memory= under [wsl2] in %UserProfile%\\.wslconfig, then `wsl --shutdown` (the disk grows by itself)";
 
 /// How Windows gives WSL2 `/dev/kvm`.
 pub const NESTED_HINT: &str =

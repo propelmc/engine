@@ -3,7 +3,11 @@ use super::*;
 use propel_proto::guest::{LaunchEgress, LaunchNetwork};
 
 fn launch() -> LaunchConfig {
-    LaunchConfig::new(crate::resolved::jvm_args(1024, &["-Dx=1".into()]))
+    LaunchConfig::new(crate::resolved::jvm_args(
+        Default::default(),
+        1024,
+        &["-Dx=1".into()],
+    ))
 }
 
 #[test]

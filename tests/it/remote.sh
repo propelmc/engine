@@ -96,7 +96,7 @@ remote_daemon() {
     || { health | jq .remote >&2; die "the daemon doesn't report the store"; }
   # A Firecracker daemon offers every feature, the remote tier among them.
   health | jq -e '.backend == "firecracker" and .features == ["blobs", "guest.renew_entropy", "instances.checkpoint",
-    "instances.checkpoint_lean", "instances.clock_from", "instances.clock_offset", "instances.metadata", "instances.owner", "networks",
+    "instances.checkpoint_lean", "instances.clock_from", "instances.clock_offset", "instances.metadata", "instances.owner", "instances.plugins", "networks",
     "plugins.resolve", "snapshots.cool", "snapshots.fail_on_log", "snapshots.prune_grace", "snapshots.remote", "snapshots.wait_capacity", "volumes"]' > /dev/null \
     || { health | jq .features >&2; die "Firecracker's Health.features"; }
 }

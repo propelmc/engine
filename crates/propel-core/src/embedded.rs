@@ -4,6 +4,7 @@
 //!   first token of `guest/agent/SHA256`.
 //! - [`FLUSH_JAR`]: `guest/propel-flush.jar`, checked the same way against `guest/flush/SHA256`.
 //! - [`RENEW_JAR`]: `guest/propel-renew-agent.jar`, against `guest/renew/SHA256`.
+//! - [`LOAD_JAR`]: `guest/propel-load-agent.jar`, against `guest/load/SHA256`.
 //! - [`GUEST_INIT`]: the static-musl `propel-guest-init` named by `PROPEL_GUEST_INIT` at build
 //!   time (`cargo xtask dist`), or zero bytes in a plain `cargo build`.
 
@@ -30,6 +31,7 @@ mod tests {
             ("agent", AGENT_JAR, AGENT_SHA256),
             ("flush", FLUSH_JAR, FLUSH_SHA256),
             ("renew", RENEW_JAR, RENEW_SHA256),
+            ("load", LOAD_JAR, LOAD_SHA256),
         ] {
             let pin = format!("{}/../../guest/{dir}/SHA256", env!("CARGO_MANIFEST_DIR"));
             let pin = std::fs::read_to_string(pin).unwrap();

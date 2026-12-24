@@ -133,6 +133,10 @@ cmd_it21() {
   refused_code "IT-21 volumes create" 8 env_unsupported "$IT/it21-vol" sudo "$P" --json volumes create "$SNAP" --name it21
   refused_code "IT-21 push" 8 env_unsupported "$IT/it21-push" sudo "$P" --json snapshots push "$SNAP"
   refused_code "IT-21 pull" 8 env_unsupported "$IT/it21-pull" sudo "$P" --json snapshots pull "$(jq -r .id "$IT/it21-snapshot.json")"
+  sudo curl -sS --max-time 10 --unix-socket "$SOCK" -H 'content-type: application/json' \
+    -d "{\"plugins\": [{\"sha256\": \"$(printf '0%.0s' {1..64})\", \"file_name\": \"A.jar\"}]}" \
+    "http://propel/v1/instances/$(id_of "$f")/plugins" | jq -e '.error.code == "env_unsupported"' > /dev/null \
+    || die "IT-21: plugins for a running server"
   # An extra port 52 would forward host users to the sandbox's control server.
   mkdir -p "$IT/it21-p52"
   printf '%s\n' 'name = "it21-p52"' '[server]' 'type = "paper@26.3#273"' 'eula = true' \

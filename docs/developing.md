@@ -103,22 +103,26 @@ The daemon runs on the Mac as you, and each server is a VM of its own on Hypervi
 
 Up to version 0.3 the daemon ran in a Linux VM that Propel made with Lima (`propel-vm`, under `~/.propel/lima`). Nothing uses it any more, and nothing is taken over from it: snapshots are made again by a build, but a world in one of its volumes is only there. While the VM is there, `propel-engine setup`, `doctor` and `uninstall` say so, with the commands below. None of them changes it, not even `uninstall --purge`.
 
-Its servers may still run, and nothing of this version sees or ends them. This does, and saves their worlds:
+Its servers may still run, and nothing of this version sees or ends them. This stops them and the VM, and saves the worlds in its volumes first (the world of a server without a volume ends with the server, as always):
 
 ```bash
-LIMA_HOME=~/.propel/lima limactl stop propel-vm
+LIMA_HOME=~/.propel/lima sh -ec 'limactl shell --workdir / propel-vm sudo systemctl stop propel.socket propel.service; limactl stop propel-vm'
 ```
 
-To keep a world, copy it out:
+`limactl stop` alone isn't enough: Lima ends the VM after a few seconds, whether the worlds are saved or not.
+
+To keep a world, copy its volume out. The daemon is stopped for that, so that nothing writes to it and the VM doesn't switch itself off meanwhile:
 
 ```bash
 export LIMA_HOME=~/.propel/lima
 limactl start propel-vm
-limactl shell propel-vm sudo sh -c 'grep -H "\"name\"" /var/lib/propel/volumes/*/volume.json'   # which vol_… it is
-limactl shell propel-vm sudo sh -c 'mount -o loop /var/lib/propel/volumes/vol_…/disk.ext4 /mnt && tar -C /mnt -c world; umount /mnt' > world.tar
+in_vm() { limactl shell --workdir / propel-vm sudo sh -ec "$1"; }
+in_vm 'systemctl stop propel.socket propel.service'
+in_vm 'grep -H "\"name\"" /var/lib/propel/volumes/*/volume.json'   # which vol_… it is
+in_vm 'mount -o loop,ro /var/lib/propel/volumes/vol_…/disk.ext4 /mnt; tar -C /mnt -c .; umount /mnt' > world.tar && tar -tf world.tar
 ```
 
-The volume's disk is the server's directory, so other files come out the same way. A recipe whose `[world]` names the unpacked directory builds a snapshot with that world, and `propel-engine spawn --volume NAME` starts a new volume from it.
+The archive has the server's whole directory. Look for `world/level.dat` in the list, and for `world_nether` and `world_the_end`, which some servers keep beside it. A recipe whose `[world]` names the unpacked `world` builds a snapshot with that world, and `propel-engine spawn --volume NAME` starts a new volume from it. `[world]` takes one directory: the other two, if there are any, are in the archive only.
 
 This deletes the VM **with every world and snapshot in it**, and what Propel 0.3 kept beside it:
 

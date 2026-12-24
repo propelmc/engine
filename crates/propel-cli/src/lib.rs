@@ -276,7 +276,7 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
 }
 
 /// `e` with [`wsl::WSL_MEMORY_HINT`] when it is the daemon in WSL2 running out of memory
-/// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.
+/// (`capacity_exhausted` for anything but its instance slots and its disk) and has no hint of its own.
 pub(crate) fn capacity_hint(e: PropelError) -> PropelError {
     if e.code() != ErrorCode::CapacityExhausted || hint(&e).is_some() {
         return e;
@@ -288,7 +288,7 @@ pub(crate) fn capacity_hint(e: PropelError) -> PropelError {
         .and_then(|d| d.get("resource"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // Only memory is what a bigger VM gives: never slots or instances. A request refused while
+    // Only memory is what a bigger VM gives: never slots, instances or disk space. A request refused while
     // queued names what the one ahead of it is short of, and gets the hint when that is memory.
     let unit = o
         .details
@@ -299,6 +299,7 @@ pub(crate) fn capacity_hint(e: PropelError) -> PropelError {
     if matches!(unit, "slots" | "instances")
         || resource.starts_with("instances")
         || resource.contains("slots")
+        || resource.starts_with(propel_core::snapshots::hot::DUMP_SPACE)
     {
         return e;
     }

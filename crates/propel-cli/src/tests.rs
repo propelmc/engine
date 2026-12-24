@@ -1255,11 +1255,12 @@ fn the_memory_hint_goes_only_on_memory_refusals_without_a_hint() {
     assert_eq!(hint(&e).as_deref(), Some(crate::wsl::WSL_MEMORY_HINT));
     assert_eq!(e.code(), ErrorCode::CapacityExhausted);
     assert_eq!(e.retry_after_s(), Some(5), "still retryable after {} s", 5);
-    for slots in [
+    for other in [
         "instances: all 8 of this daemon's slots are in use",
         "network slots: every slot is locked",
+        "space for a memory dump in /var/lib/propel/snapshots/.staging",
     ] {
-        assert_eq!(hint(&capacity_hint(cap(slots))), None, "{slots}");
+        assert_eq!(hint(&capacity_hint(cap(other))), None, "{other}");
     }
     // A spawn refused while queued behind a request short of memory: the hint; behind one
     // short of slots, or of a turn it never got: none.

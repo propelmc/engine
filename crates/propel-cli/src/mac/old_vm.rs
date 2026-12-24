@@ -18,6 +18,10 @@ pub const DOCS: &str =
 /// with the last one. And all of it does if `limactl` can't delete the VM.
 const DELETE: &str = r#"cd "$0"; ! command -v limactl >/dev/null || LIMA_HOME=$0 limactl delete --force propel-vm; rm -rf propel-vm propel-vm.yaml .propel-bridge.lock ../bin/propel-linux-aarch64; ls | grep -qv "^_" || rm -rf _*; cd ..; rmdir lima 2>/dev/null || :"#;
 
+/// What stops the VM. Its daemon first, which saves the worlds in its volumes for as long as that takes:
+/// told to stop the VM alone, Lima gives the guest a few seconds and then ends it.
+const STOP: &str = "limactl shell --workdir / propel-vm sudo systemctl stop propel.socket propel.service; limactl stop propel-vm";
+
 /// What of those versions there is beside the VM, below the home.
 const BESIDE: [&str; 3] = [
     "lima/propel-vm.yaml",
@@ -28,7 +32,7 @@ const BESIDE: [&str; 3] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OldVm {
     pub path: PathBuf,
-    /// The command that stops it, its servers' worlds saved.
+    /// The command that stops it, the worlds in its volumes saved.
     pub stop: String,
     /// The command that deletes it, with every world and snapshot in it.
     pub delete: String,
@@ -54,7 +58,7 @@ impl OldVm {
         [
             "not used any more, but its worlds and snapshots are only in it, and servers may still run there"
                 .to_owned(),
-            format!("to stop it: {}", self.stop),
+            format!("to stop it, with the worlds in its volumes saved: {}", self.stop),
             format!("to save a world from it: {}", self.docs),
             format!(
                 "to delete it, with every world and snapshot in it: {}",
@@ -66,7 +70,7 @@ impl OldVm {
 
 /// `lima` as a word of a shell's.
 fn stop(lima: &str) -> String {
-    format!("LIMA_HOME={lima} limactl stop propel-vm")
+    format!("LIMA_HOME={lima} sh -ec '{STOP}'")
 }
 
 fn delete(lima: &str) -> String {

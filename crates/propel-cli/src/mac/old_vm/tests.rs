@@ -101,13 +101,26 @@ fn its_commands_do_what_is_said_of_them() {
             let old = OldVm::find(&home).unwrap();
             let lima = home.join("lima");
             let all = listed(&home);
-            let asked = |what: &str| match limactl {
-                Some(_) => format!("{}\n{what} propel-vm\n", lima.display()),
+            let asked = |what: &[&str]| match limactl {
+                Some(_) => what
+                    .iter()
+                    .map(|w| format!("{}\n{w}\n", lima.display()))
+                    .collect(),
                 None => String::new(),
             };
-            assert_eq!(sh(&old.stop, limactl), (limactl.is_some(), asked("stop")));
+            let stops = [
+                "shell --workdir / propel-vm sudo systemctl stop propel.socket propel.service",
+                "stop propel-vm",
+            ];
+            assert_eq!(sh(&old.stop, limactl), (limactl.is_some(), asked(&stops)));
+            // The VM runs on when its daemon can't be stopped: that one may still be saving.
+            let (ok, got) = sh(&old.stop, Some(1));
+            assert!(!ok && got.ends_with("propel.service\n"), "{got}");
             assert_eq!(listed(&home), all);
-            assert_eq!(sh(&old.delete, limactl), (true, asked("delete --force")));
+            assert_eq!(
+                sh(&old.delete, limactl),
+                (true, asked(&["delete --force propel-vm"]))
+            );
             assert_eq!(listed(&home), ["bin", "bin/propel", "volumes", "volumes/v"]);
         }
     }

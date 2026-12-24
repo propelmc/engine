@@ -254,12 +254,20 @@ impl Vm {
         Some(boot_failure(why.clone(), &self.dir, &[]))
     }
 
-    /// Not counted: the kernel serves them.
-    pub fn demand_faults(&self) -> Option<u64> {
+    /// Nothing to learn, as [`Vm::first`].
+    pub fn settle(&self) {}
+
+    /// None: a wake maps its whole memory file.
+    pub fn first(&self) -> Option<crate::first::First> {
         None
     }
 
-    /// None, as [`Vm::demand_faults`].
+    /// Not counted: the kernel serves them.
+    pub fn served(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// None, as [`Vm::served`].
     pub fn stats(&self, _: Option<Instant>) -> Option<UffdStats> {
         None
     }

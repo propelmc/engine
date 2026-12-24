@@ -63,6 +63,11 @@ fn env() -> Env {
 
 const UFFD: Option<MemoryBacking> = Some(MemoryBacking::Uffd4k);
 
+/// What the server asked for first when it last woke.
+fn asked() -> crate::first::First {
+    crate::first::First::unknown(2 << 20).next(vec![1, 0])
+}
+
 /// Hibernates `e.vol` at its current generation: a committed snapshot and the volume pointing
 /// at it, as a hibernate leaves them.
 fn hibernate(e: &Env) -> Manifest {
@@ -103,6 +108,7 @@ fn hibernate_as(e: &Env, kept: Option<&HotKind>) -> Manifest {
         &mut m,
         &vmstate,
         staged.dump(&files),
+        Some(&asked()),
         &crate::store::op_id(),
         kept.map(|k| {
             (
@@ -239,7 +245,9 @@ fn a_committed_snapshot_is_disk_tier_only_and_restorable_from_chunks() {
     );
     assert_eq!(m.stats[crate::build::SNAPSHOT_LOG_OFFSET], json!(42));
     // The chunks serve the memory back, page for page.
-    let src = crate::pagesource::ChunkSource::open(&e.store.snapshot_dir(&m.id)).unwrap();
+    let dir = e.store.snapshot_dir(&m.id);
+    assert_eq!(crate::first::First::read(&dir, 2 << 20), asked());
+    let src = crate::pagesource::ChunkSource::open(&dir).unwrap();
     use crate::pagesource::PageSource;
     assert_eq!(src.len(), 4 << 20);
     let mut buf = vec![0u8; 4096];

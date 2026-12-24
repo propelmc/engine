@@ -7,6 +7,7 @@ use crate::fc::api::FcApi;
 use crate::fc::cgroup::{self, InstanceCgroup};
 use crate::fc::config::{self, BootConfig};
 use crate::fc::spawner::{SpawnSpec as Fork, Spawner};
+use crate::first::First;
 use crate::gvisor::host::Sandbox;
 use crate::gvisor::{GvisorBoot, SandboxSpec};
 use crate::instance::{
@@ -223,9 +224,14 @@ impl Vm {
             // A durable wake pages its memory straight out of the disk tier's chunks: nothing of an
             // asleep instance stays in RAM.
             // A lazy remote restore's source was opened before the fork (`spec.pages`).
+            let mut first = None;
             let source: Arc<dyn PageSource> = match (&spec.pages, &spec.chunks) {
                 (Some(p), _) => p.source.clone(),
-                (None, Some(chunks)) => Arc::new(ChunkSource::open(chunks)?),
+                (None, Some(chunks)) => {
+                    let source = ChunkSource::open(chunks)?;
+                    first = Some(First::read(chunks, source.block_size()));
+                    Arc::new(source)
+                }
                 (None, None) => {
                     let hot = MappedFile::open(&spec.hot)?;
                     Arc::new(match spec.huge_blocks {
@@ -237,6 +243,7 @@ impl Vm {
             vm.uffd = Some(UffdServer::start(
                 &p.dir.join(crate::uffd::SOCKET),
                 source,
+                first,
                 API_TIMEOUT + LOAD_TIMEOUT,
             )?);
         }
@@ -370,10 +377,23 @@ impl Vm {
             .filter(|e| e.code() == propel_proto::ErrorCode::RemoteFetchFailed)
     }
 
-    /// How many of its page faults were served from its snapshot so far. `None`: nothing serves
-    /// them but the kernel.
-    pub fn demand_faults(&self) -> Option<u64> {
-        self.uffd.as_ref().map(UffdServer::demand_faults)
+    /// Its server answers: what it asked for until now is what it asks for first ([`Vm::first`]).
+    pub fn settle(&self) {
+        if let Some(u) = &self.uffd {
+            u.settle();
+        }
+    }
+
+    /// What it asked for first of its memory, for its next wake to load ahead. `None`: nothing served
+    /// it from chunks.
+    pub fn first(&self) -> Option<First> {
+        self.uffd.as_ref()?.first()
+    }
+
+    /// How many of its page faults were served from its snapshot so far, and how many chunks before
+    /// any. `None`: nothing serves them but the kernel.
+    pub fn served(&self) -> Option<(u64, u64)> {
+        self.uffd.as_ref().map(UffdServer::served)
     }
 
     /// Where its memory came from so far; `login`: when its first player joined.

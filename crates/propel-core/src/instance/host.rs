@@ -688,6 +688,7 @@ impl Live {
         }
         self.arrive(spec)?;
         let now = Instant::now();
+        self.held.vm().settle();
         if let Some(f) = &self.held.forwarder {
             f.live(self.targets.clone());
         }
@@ -734,15 +735,16 @@ impl Live {
 
     fn refresh_stats(&mut self) -> bool {
         let vm = self.held.vm();
-        let Some(faults) = vm.demand_faults() else {
+        let Some((faults, ahead)) = vm.served() else {
             return false;
         };
         if self.record.instance.uffd.as_ref().is_some_and(|s| {
+            let chunks = s.remote.as_ref().or(s.disk.as_ref());
             s.demand_faults == faults
-                && s.remote
-                    .as_ref()
-                    .or(s.disk.as_ref())
-                    .is_none_or(|c| c.bytes_before_login.is_some() || self.first_joined().is_none())
+                && chunks.is_none_or(|c| {
+                    c.prefetch.chunks == ahead
+                        && (c.bytes_before_login.is_some() || self.first_joined().is_none())
+                })
         }) {
             return false;
         }
@@ -836,6 +838,11 @@ impl Live {
             .forwarder
             .as_ref()
             .and_then(|f| f.handle().first_joined())
+    }
+
+    /// What it asked for first of its memory when it woke, for its next wake.
+    pub fn first(&self) -> Option<crate::first::First> {
+        self.held.vm().first()
     }
 
     /// The players its slot's forwarder has spliced in.

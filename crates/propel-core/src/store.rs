@@ -13,7 +13,7 @@
 //!             patched/sha256-<key>.json          its record, written last ([`crate::paperclip`])
 //!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
-//!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json}
+//!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json,mem.first.json}
 //!             snapshots/<id>/restored           empty: its mtime is when an instance restored
 //!                                               from it last came up
 //!             snapshots/.staging/<op>/          a snapshot being committed

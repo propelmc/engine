@@ -180,6 +180,28 @@ pub fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Res
     Ok(())
 }
 
+/// Bytes that several threads read at the same time, each where it wants.
+pub trait ReadAt: Send + Sync {
+    /// Fills `buf` with the bytes from `off` on.
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()>;
+}
+
+impl ReadAt for File {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        read_exact_at(self, buf, off)
+    }
+}
+
+#[cfg(test)]
+impl ReadAt for Vec<u8> {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        let from = usize::try_from(off).unwrap();
+        let bytes = self.get(from..from + buf.len());
+        buf.copy_from_slice(bytes.ok_or(std::io::ErrorKind::UnexpectedEof)?);
+        Ok(())
+    }
+}
+
 /// Writes all of `buf` to `f` at offset `off` (`pwrite`; see [`read_exact_at`]).
 pub fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
     while !buf.is_empty() {

@@ -71,12 +71,14 @@ impl ChunkIndex {
         self.page_bytes.min(self.total_bytes - start)
     }
 
+    /// Where stored page `idx` is in `pages`; `None` for an omitted (all-zero) page.
+    pub fn position(&self, idx: u64) -> Option<usize> {
+        self.pages.binary_search_by_key(&idx, |e| e.idx).ok()
+    }
+
     /// Stored page `idx`'s entry; `None` for an omitted (all-zero) page.
     pub fn frame(&self, idx: u64) -> Option<&ChunkEntry> {
-        self.pages
-            .binary_search_by_key(&idx, |e| e.idx)
-            .ok()
-            .map(|pos| &self.pages[pos])
+        self.position(idx).map(|pos| &self.pages[pos])
     }
 
     /// Total compressed bytes in `mem.chunks`.
@@ -419,7 +421,7 @@ pub fn write_chunks_parallel(
 }
 
 /// Decodes single stored pages of an index from its `mem.chunks` file by position (no shared
-/// cursor): each thread of a parallel rehydrate keeps its own.
+/// cursor): each thread of a parallel rehydrate, or of a wake, has its own.
 pub struct FrameDecoder {
     zstd: zstd::bulk::Decompressor<'static>,
     frame: Vec<u8>,
@@ -445,7 +447,7 @@ impl FrameDecoder {
         &mut self,
         index: &ChunkIndex,
         pos: usize,
-        src: &std::fs::File,
+        src: &impl crate::fsx::ReadAt,
         out: &mut [u8],
     ) -> Result<(), ChunkError> {
         let e = &index.pages[pos];
@@ -460,7 +462,7 @@ impl FrameDecoder {
         }
         // `len` is bounded by validate().
         self.frame.resize(e.len as usize, 0);
-        match crate::fsx::read_exact_at(src, &mut self.frame, off) {
+        match src.read_exact_at(&mut self.frame, off) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
                 return Err(corrupt(format!("truncated: fewer than {} bytes", e.len)));
@@ -527,7 +529,7 @@ impl<R: Read + Seek> ChunkReader<R> {
                 out.len()
             )));
         }
-        let Ok(pos) = self.index.pages.binary_search_by_key(&idx, |e| e.idx) else {
+        let Some(pos) = self.index.position(idx) else {
             out.fill(0);
             return Ok(false);
         };

@@ -27,6 +27,7 @@ use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
 use crate::digest::Sha256Hex;
 use crate::eligibility::{Eligibility, FsProbe, HostFacts};
+use crate::first::First;
 use crate::fsx::{RemoveOnDrop, remove_any};
 use crate::manifest::{DiskTier, DiskTierState, HotKind, HotTier, Manifest, SnapshotState};
 use crate::resolved::ResolvedRecipe;
@@ -72,7 +73,8 @@ pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {
 /// snapshot `m` with a disk tier only — the memory compressed into `propel.chunks/v1` beside the
 /// vmstate, moved there, in `snapshots/.staging/<op>` — committed like any snapshot (renamed into
 /// place, the manifest written last). `m` brings its identity, fingerprint and guest; this fills in
-/// its artifacts. Before the commit nothing is visible, and a failure leaves nothing behind.
+/// its artifacts. `first`: what the server asked for first of its memory when it last woke, which goes
+/// beside it. Before the commit nothing is visible, and a failure leaves nothing behind.
 ///
 /// Where hot files are on disk (`hot`, [`HotKind::takes_ram`]) the dump becomes the
 /// snapshot's hot tier instead, its disk tier `pending` for a background job: the wake maps it
@@ -82,6 +84,7 @@ pub fn commit_hibernate(
     m: &mut Manifest,
     vmstate: &Path,
     dump: hot::Dump<'_>,
+    first: Option<&First>,
     op: &str,
     hot: Option<(&HotKind, &dyn HotEnv)>,
 ) -> Result<HibernateReport> {
@@ -96,6 +99,10 @@ pub fn commit_hibernate(
         .map_err(|e| PropelError::io("read", mem, e))?
         .len();
     m.artifacts.mem.tiers.hot = None;
+    // Only a hint: the server's memory isn't given up for it.
+    if let Some(Err(e)) = first.map(|f| f.write(&staging)) {
+        crate::logln!("hibernate {}: its next wake isn't loaded ahead: {e}", m.id);
+    }
     m.stats
         .insert(crate::staging::STAT.to_owned(), json!(dump.place()));
     let Some((kind, env)) = hot else {

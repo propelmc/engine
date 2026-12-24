@@ -14,8 +14,8 @@
 #                      the strictest download-first time Propel has. Asserts whole-chunk paging
 #                      (at most 1.5 loads per stored chunk), lazy fetching fewer bytes before
 #                      login than the full chunk file, and uffd.disk / uffd.remote telemetry
-#                      populated; records lazy vs dtr medians (serial demand-only paging without
-#                      prefetch is gated against dtr once recorded prefetch lands).
+#                      populated; records lazy vs dtr medians (local chunks are loaded ahead of
+#                      the server, a store's aren't yet: lazy is gated against dtr once they are).
 #   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
 #                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
 #                      the world; a store outage mid-session → the same; a missing chunk file or
@@ -342,8 +342,8 @@ cmd_it19a() {
   for arm in local lazy dtr; do log "IT-19a $arm wake → Play ms $(stats < "$IT/it19a-$arm.ms")"; done
   log "IT-19a dtr pull + warm, before any restore, ms $(stats < "$IT/it19a-dtr-warm.ms")"
   # Serial demand-only Range GETs (~575 chunks × ~7 ms RTT) do not beat a single-stream bulk pull
-  # (~1.2 s) + local disk wake (~1.4 s) without prefetch; the lazy < dtr gate activates once
-  # recorded prefetch lands, while this verdict records the unprefetched baseline.
+  # (~1.2 s) + a local wake, whose chunks are loaded ahead of the server; the lazy < dtr gate activates
+  # once a store's chunks are too.
   log "IT-19a verdict: local=${ml} ms, lazy=${mz} ms, dtr=${md} ms (pull+warm=${mw} ms), lazy_beats_dtr=$(jq -r .lazy_beats_dtr "$IT/it19a.json")"
 }
 

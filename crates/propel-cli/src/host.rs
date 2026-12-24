@@ -155,7 +155,12 @@ pub fn assets_status(ctx: &Ctx, arch: Arch, backend: BackendId) -> AssetsStatus 
 
 pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     use crate::cli::BackendArg;
-    let report = match ctx.probe(ProbeDepth::Full) {
+    // Propel's own VMs need no Lima, so its programs aren't run to look at one.
+    let depth = match native_wanted(ctx, a.backend) {
+        Ok(true) if cfg!(target_os = "macos") => ProbeDepth::Quick,
+        _ => ProbeDepth::Full,
+    };
+    let report = match ctx.probe(depth) {
         HostSnapshot::Linux(f) => {
             // Doctor reports on the backend asked for, even where it can't run.
             let backend = match a.backend {

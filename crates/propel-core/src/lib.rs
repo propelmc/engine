@@ -14,7 +14,7 @@
 //!   [`setup`]: `propel-engine setup`'s host integration (group, udev rule, systemd units).
 //! - The boot stack: [`boot`] (a cold boot, end to end), [`vmm`] (the program that runs one VM),
 //!   [`fc`] (Firecracker's API, config, spawner and cgroups), [`net`] (slots and the forwarder), [`vsock`] (host end of the STEP and
-//!   control channels), [`console`] (ANSI stripping for `--expect`), [`mc`] (the Server List Ping
+//!   control channels), [`late_plugins`] (plugins for a server that runs), [`console`] (ANSI stripping for `--expect`), [`mc`] (the Server List Ping
 //!   client).
 
 pub mod assets;
@@ -43,6 +43,7 @@ pub mod hugepool;
 pub mod instance;
 pub mod jar;
 pub mod jcs;
+pub mod late_plugins;
 pub mod lock;
 pub mod log;
 pub mod macos;

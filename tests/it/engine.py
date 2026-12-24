@@ -1,0 +1,114 @@
+"""What the tests in Python share: `propel-engine` as they run it, and how they say that one failed."""
+
+import contextlib
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import time
+
+
+class Failed(Exception):
+    pass
+
+
+def ok(cond, what, *more):
+    if not cond:
+        raise Failed(" ".join([what, *(repr(m) for m in more)]))
+
+
+def until(cond, what, secs=10):
+    end = time.monotonic() + secs
+    while True:
+        got = cond()
+        if got:
+            return got
+        ok(time.monotonic() < end, f"not within {secs} s: {what}")
+        time.sleep(0.01)
+
+
+class Engine:
+    """The program at `exe`, with the daemon of `home`, or without one the system's."""
+
+    def __init__(self, exe, home=None):
+        self.exe, self.home = exe, home
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("PROPEL_")}
+        if home:
+            self.env["PROPEL_HOME"] = home
+            self.env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"  # macOS' own programs, nobody else's
+        self.socket = os.path.join(home, "run/propel.sock") if home else "/run/propel/propel.sock"
+
+    def run(self, *args, code=0, timeout=300):
+        r = subprocess.run([self.exe, *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+        ok(code is None or r.returncode == code, f"{args}: exit {r.returncode}", r.stdout[-600:], r.stderr[-900:])
+        return r
+
+    def json(self, *args, **kw):
+        return json.loads(self.run("--json", *args, **kw).stdout)
+
+    def api(self, method, path, body=None, headers=None, timeout=300):
+        """The daemon's answer to one request over its socket: the status and the JSON. A `body` that
+        isn't bytes is sent as JSON."""
+        c = http.client.HTTPConnection("propel", timeout=timeout)
+        c.sock = socket.socket(socket.AF_UNIX)
+        c.sock.settimeout(timeout)
+        c.sock.connect(self.socket)
+        with contextlib.closing(c):
+            if not isinstance(body, bytes) and method != "GET":
+                body, headers = json.dumps(body or {}).encode(), {"content-type": "application/json"}
+            c.request(method, "/v1" + path, body, headers or {})
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+
+    def health(self):
+        """What the daemon says of itself, which no command prints."""
+        return self.api("GET", "/health")[1]
+
+    def one(self, *args):
+        """The one server that a command answers with."""
+        got = self.json(*args)
+        return got[0] if isinstance(got, list) else got
+
+    def spawn(self, snap, name, *args):
+        return self.one("spawn", snap, "--name", name, *args)
+
+    def get(self, name):
+        return next((i for i in self.json("ls") if i["name"] == name), None)
+
+    def shell(self, name, script, code=0):
+        """`script` in the guest, by its bash."""
+        r = self.json("exec", "--shell", name, "--timeout", "40s", "--", "bash", "-c", script)
+        ok(code is None or r["status"] == code, f"in {name}: {script}", r)
+        return r["stdout"].strip()
+
+    def daemon(self):
+        """The pid of the daemon that listens in this home, without starting one."""
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.connect(self.socket)
+            return s.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+        except OSError:
+            return None
+        finally:
+            s.close()
+
+    def vms(self):
+        """The VM hosts of this home."""
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        mine = os.path.realpath(os.path.join(self.home, "run/vm-host"))
+        return [int(l.split()[0]) for l in out.splitlines() if mine in l]
+
+    def end_daemon(self, sig=signal.SIGTERM):
+        pid = self.daemon()
+        if pid:
+            os.kill(pid, sig)
+
+            def gone():
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+
+            until(gone, "the daemon ends", 60)

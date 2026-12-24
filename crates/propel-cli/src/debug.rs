@@ -13,7 +13,7 @@ use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
 use propel_proto::api::ClockFrom;
 use propel_proto::control::Op;
-use propel_proto::guest::{DEFAULT_NAT_DNS, LaunchConfig, LaunchEgress, LaunchNetwork};
+use propel_proto::guest::{DEFAULT_NAT_DNS, GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -153,9 +153,13 @@ fn control(ctx: &Ctx, a: &DebugControlArgs, out: &mut dyn Write) -> Result<()> {
         PropelError::InvalidArgument(format!("{:?} is not a control request: {e}", a.request))
     })?;
     if op.is_stream() {
-        return Err(PropelError::InvalidArgument(
-            "logs.follow streams: use `propel-engine debug logs --follow`".into(),
-        ));
+        return Err(PropelError::InvalidArgument(match op {
+            Op::LogsFollow { .. } => "logs.follow streams: use `propel-engine debug logs --follow`".into(),
+            op => format!(
+                "{} takes more than one line: it is part of the API only",
+                op.name()
+            ),
+        }));
     }
     let (mut c, _) = Control::connect(&uds(ctx, &a.instance)?, dur(a.timeout))?;
     let v: Value = c.call(op, dur(a.timeout))?;
@@ -225,7 +229,11 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
             ..LaunchNetwork::default()
         },
     };
-    let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(heap, &a.java_args));
+    let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(
+        GuestServer::Paper,
+        heap,
+        &a.java_args,
+    ));
     launch.debug_exec = true;
     launch.network = network;
     launch

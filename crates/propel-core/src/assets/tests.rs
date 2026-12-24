@@ -6,6 +6,7 @@ pub(crate) fn payload() -> GuestPayload {
         agent_jar: b"jar".to_vec(),
         flush_jar: b"flush".to_vec(),
         renew_jar: b"renew".to_vec(),
+        load_jar: b"load".to_vec(),
     }
 }
 
@@ -249,6 +250,9 @@ fn assets_hash_covers_every_input() {
     p.payload.renew_jar.push(0);
     variants.push(p);
     let mut p = base.clone();
+    p.payload.load_jar.push(0);
+    variants.push(p);
+    let mut p = base.clone();
     p.rootfs_build += 1;
     variants.push(p);
     let mut p = base.clone();
@@ -313,12 +317,14 @@ fn assets_hash_golden() {
             "guard_agent": crate::digest::Sha256Hex::of(b"jar"),
             "flush_plugin": crate::digest::Sha256Hex::of(b"flush"),
             "renew_agent": crate::digest::Sha256Hex::of(b"renew"),
+            "load_agent": crate::digest::Sha256Hex::of(b"load"),
         },
         "rootfs": {
             "guest_init": { "path": "sbin/propel-guest-init", "mode": 0o755 },
             "guard_agent": { "path": "opt/propel/propel-guard-agent.jar", "mode": 0o644 },
             "flush_plugin": { "path": "opt/propel/propel-flush.jar", "mode": 0o644 },
             "renew_agent": { "path": "opt/propel/propel-renew-agent.jar", "mode": 0o644 },
+            "load_agent": { "path": "opt/propel/propel-load-agent.jar", "mode": 0o644 },
             "files": {
                 "etc/hostname": { "sha256": crate::digest::Sha256Hex::of(b"propel-guest\n"), "mode": 0o644 },
                 "opt/propel/java.security.override": {
@@ -560,8 +566,9 @@ fn gvisor_store_layout() {
 }
 
 #[test]
-fn a_recipe_may_not_name_either_of_propels_agents() {
-    for jar in [propel_proto::guest::AGENT_JAR, propel_proto::guest::RENEW_JAR] {
+fn a_recipe_may_not_name_any_of_propels_agents() {
+    use propel_proto::guest::{AGENT_JAR, LOAD_JAR, RENEW_JAR};
+    for jar in [AGENT_JAR, RENEW_JAR, LOAD_JAR] {
         assert!(rootfs::AGENT_FILE_STEMS.iter().any(|s| jar.contains(s)), "{jar}");
     }
 }

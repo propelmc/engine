@@ -355,7 +355,7 @@ Each entry of `java.args` must start with `-`; it is then trimmed and refused if
 | `-XX:+AlwaysPreTouch` | exact | Pulls the whole heap back in on every restore. |
 | `-XX:G1PeriodicGCInterval…` | prefix | Pulls the whole heap back in on wake. |
 | `-Xms…`, `-Xmx…`, `-XX:MaxHeapSize=…`, `-XX:InitialHeapSize=…`, `-XX:MinHeapSize=…` | prefix | Set the heap with `java.heap`. |
-| `-javaagent:…` whose value contains `propel-guard-agent` or `propel-renew-agent` | prefix + substring | Propel always installs its own agents; a second copy rewrites the same classes again. |
+| `-javaagent:…` whose value contains `propel-guard-agent`, `propel-renew-agent` or `propel-load-agent` | prefix + substring | Propel always installs its own agents; a second copy does the same work again. |
 | `-Djava.security.properties=…` | prefix | Propel owns `java.security.properties` (the DNS cache TTL override). |
 | `-XX:+UseSerialGC…`, `-XX:+UseParallelGC…`, `-XX:+UseShenandoahGC…` | prefix | Only G1 is measured for snapshot/restore in v0.1. |
 
@@ -552,7 +552,7 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 | Value | Derived as |
 |---|---|
 | Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000 -DPaper.WorkerThreadCount=<vcpus − 1, at least 3>`. |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000 -DPaper.WorkerThreadCount=<vcpus − 1, at least 3>`. |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |
@@ -788,26 +788,29 @@ With the server patched, Propel skips the bake boot when nothing needs it: no pl
 `"nat"`, so the snapshot boot can, and `vm.run_mib` ≥ 256 MiB for what a first start writes. `snapshot.bake = false` goes single-boot with plugins all the same (they get no egress on their first start), and `snapshot.bake = true` asks for the bake boot. The image is packed as is, and the
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
-image has a bake key of its own, and its `server.properties` pins `level-seed` (derived from
-that key) unless the recipe sets one, so a volume created from it generates the same world on its
-first start. A single-boot image starts from a cached base world (below) only when the recipe
-sets `level-seed` itself: a cached world generated from another seed would make the image's
-content depend on the cache.
+image has a bake key of its own.
+
+### One world per recipe
+
+Unless the recipe sets `level-seed` or brings its own `[world]`, every image's `server.properties`
+pins a `level-seed`. It is derived from the server, its properties and its files, but from nothing in
+`plugins/`. So all of these have the same world: a baked image and a single-boot one, a build with
+other plugins or other settings for them, and a volume created from the snapshot, on its first start.
 
 ### Base world cache
 
 A Paper-family bake keeps the world it generated (with `warmup_join`, after one join loaded the
 spawn chunks; players' files and the session lock dropped) in `worlds/`, keyed by everything that
-shapes a fresh world except the plugins: the server, every property, every file and seed,
-Propel's default files and `assets_hash`. A later bake of the same key — a plugin added or
-updated — starts from that world instead of generating one. A world is neither kept nor reused
-when the recipe brings its own `[world]`, has mods, or has a plugin that may shape the world
-before it exists (`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it is reused only
-while every plugin it ran with is still in the recipe — exactly those plugins, for a pre-joined
-world, whose joined chunks were generated with every plugin enabled (a plugin added since may
-populate new chunks). `snapshots prune` removes patched servers
-and worlds that no remaining snapshot's recipe would reuse, once past its grace (10 minutes by
-default), and the daemon removes them by itself after 3 days.
+shapes a fresh world except the plugins: what the [seed](#one-world-per-recipe) is derived from, and
+`assets_hash`. A later build of the same key — a plugin added or updated — starts from that world
+instead of generating one, a single-boot one too. A world is neither kept nor reused when the recipe
+brings its own `[world]`, has mods, or has a plugin that may shape the world before it exists
+(`load: STARTUP`, or a Paper plugin's `bootstrapper`), and it is reused only while every plugin it ran
+with is still in the recipe, with the same files in `plugins/` — exactly those plugins, for a
+pre-joined world, whose joined chunks were generated with every plugin enabled (a plugin added since
+may populate new chunks). `snapshots prune` removes patched servers and worlds that no remaining
+snapshot's recipe would reuse, once past its grace (10 minutes by default), and the daemon removes
+them by itself after 3 days.
 
 ### What re-bakes and what only re-snapshots
 

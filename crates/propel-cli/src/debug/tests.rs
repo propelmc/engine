@@ -400,11 +400,14 @@ fn a_directory_boot_plans_its_launch_config() {
     assert_eq!(launch.network.dns, propel_proto::guest::DEFAULT_NAT_DNS);
     assert_eq!(
         launch.java.args,
-        propel_core::resolved::jvm_args(1024, &["-Dx=1".into()])
+        propel_core::resolved::jvm_args(Default::default(), 1024, &["-Dx=1".into()])
     );
     let super::Server::Dir { launch, .. } = parse(&["--memory-mib", "4096"]) else {
         panic!()
     };
     assert_eq!(launch.network, propel_proto::guest::LaunchNetwork::default());
-    assert_eq!(launch.java.args, propel_core::resolved::jvm_args(2048, &[]));
+    assert_eq!(
+        launch.java.args,
+        propel_core::resolved::jvm_args(Default::default(), 2048, &[])
+    );
 }

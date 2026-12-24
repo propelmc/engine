@@ -61,6 +61,7 @@
       "-XX:+UseG1GC",
       "-javaagent:/opt/propel/propel-guard-agent.jar",
       "-javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock",
+      "-javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock",
       "-Dsun.net.inetaddr.ttl=0",
       "-Djava.security.properties=/opt/propel/java.security.override",
       "-XX:-G1UseAdaptiveIHOP",

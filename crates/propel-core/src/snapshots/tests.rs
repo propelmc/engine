@@ -1715,11 +1715,38 @@ fn a_manifest_naming_an_image_outside_the_store_is_unusable_and_kept() {
         .find(|e| e.id == m.id)
         .unwrap();
     assert!(matches!(entry.manifest, Err((Unusable::Unknown, _))));
-    // Never restored, and never pruned for it either (a store reached by another spelling of
-    // its path keeps an asleep instance's snapshot): kept, with a warning.
+    // Never restored, and never pruned for it either (a store that was moved keeps an asleep
+    // instance's snapshot): kept, with a warning.
     let r = prune(&fx.store, &PruneRequest::default(), None, now(), &PlainDirs).unwrap();
     assert!(fx.store.snapshot_dir(&m.id).join(crate::store::MANIFEST).exists());
     assert!(r.warnings.iter().any(|w| w.contains(&m.id)), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_snapshot_that_cannot_be_used_is_removed_by_its_id_or_the_start_of_it() {
+    let fx = Fx::new();
+    let broken = |name: &str, n: u8| {
+        let mut m = fx.snapshot(Some(name), n, n);
+        m.artifacts.images[1].path = "/elsewhere/images/sha256-ab.ext4".into();
+        write_manifest(&fx.store, &m).unwrap();
+        m.id
+    };
+    let (a, b) = (broken("a", 1), broken("b", 2));
+    std::fs::write(fx.store.snapshot_dir(&b).join(crate::store::MANIFEST), "{").unwrap();
+    let whole = fx.snapshot(Some("c"), 3, 3).id;
+    let gone = |id: &str| !fx.store.snapshot_dir(id).exists();
+    // By name there is none, and what doesn't tell them apart removes none.
+    for arg in ["a", &a[..8]] {
+        assert!(rm(&fx.store, arg, None, &PlainDirs).is_err(), "{arg}");
+    }
+    assert!(!gone(&a) && !gone(&b) && !gone(&whole));
+    // `ls` shows as much of an id as tells it from the others.
+    let short = (8..=a.len())
+        .map(|n| &a[..n])
+        .find(|p| !b.starts_with(p) && !whole.starts_with(p));
+    assert_eq!(rm(&fx.store, short.unwrap(), None, &PlainDirs).unwrap().0, a);
+    assert_eq!(rm(&fx.store, &b, None, &PlainDirs).unwrap().0, b);
+    assert!(gone(&a) && gone(&b) && !gone(&whole));
 }
 
 #[test]

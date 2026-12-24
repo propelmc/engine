@@ -18,7 +18,8 @@ use crate::recipe::{
 use crate::velocity;
 use crate::{PropelError, Result};
 use propel_proto::api::BackendId;
-use propel_proto::guest::{LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
+use propel_proto::guest::{GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
+use propel_proto::plugins;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -148,11 +149,7 @@ impl Artifact {
     /// Whether the server loads it as a plugin: one of the recipe's, or a jar that `[[files]]` or
     /// `seed_files` place in `plugins/`.
     pub fn is_plugin_jar(&self) -> bool {
-        self.role == ArtifactRole::Plugin
-            || self
-                .dest
-                .strip_prefix("plugins/")
-                .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+        self.role == ArtifactRole::Plugin || plugins::is_jar(&self.dest)
     }
 }
 
@@ -298,9 +295,10 @@ pub struct ResolvedRecipe {
     pub snapshot: ResolvedSnapshot,
 }
 
-/// Propel's fixed JVM flags followed by the recipe's (spec §4.2).
-pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
+/// Propel's fixed JVM flags for a `server`, followed by the recipe's (spec §4.2).
+pub fn jvm_args(server: GuestServer, heap_mib: u32, extra: &[String]) -> Vec<String> {
     jvm_args_on(
+        server,
         BackendId::Firecracker,
         crate::recipe::DEFAULT_VCPUS,
         heap_mib,
@@ -313,7 +311,13 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
 /// costs the memory it uses, in pages of 16 KiB, it also starts with a small heap and gives back what it no
 /// longer needs. (With 2 MiB pages, or behind gVisor, that saves nothing: a heap of one size is quicker
 /// there.)
-pub fn jvm_args_on(backend: BackendId, vcpus: u32, heap_mib: u32, extra: &[String]) -> Vec<String> {
+pub fn jvm_args_on(
+    server: GuestServer,
+    backend: BackendId,
+    vcpus: u32,
+    heap_mib: u32,
+    extra: &[String],
+) -> Vec<String> {
     let mib = |mib| crate::recipe::MemSize { mib };
     let heap = mib(heap_mib);
     let lean = backend == BackendId::Hvf;
@@ -328,9 +332,18 @@ pub fn jvm_args_on(backend: BackendId, vcpus: u32, heap_mib: u32, extra: &[Strin
             rootfs::RENEW_PATH,
             propel_proto::guest::RENEW_SOCKET
         ),
+    ];
+    if server.loads_plugins_late() {
+        args.push(format!(
+            "-javaagent:/{}={}",
+            rootfs::LOAD_PATH,
+            propel_proto::guest::LOAD_SOCKET
+        ));
+    }
+    args.extend([
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
         format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
-    ];
+    ]);
     if lean {
         args.extend(
             [
@@ -484,7 +497,7 @@ impl ResolvedRecipe {
             sha256: rs.sha256,
         }];
         for (role, dir, list) in [
-            (ArtifactRole::Plugin, "plugins/", &res.plugins),
+            (ArtifactRole::Plugin, propel_proto::plugins::DIR, &res.plugins),
             (ArtifactRole::Mod, "mods/", &res.mods),
         ] {
             for p in list {
@@ -581,7 +594,13 @@ impl ResolvedRecipe {
             vm: recipe.vm.clone(),
             java: ResolvedJava {
                 heap_mib,
-                args: jvm_args_on(backend, recipe.vm.vcpus, heap_mib, &recipe.java.args),
+                args: jvm_args_on(
+                    kind.guest(),
+                    backend,
+                    recipe.vm.vcpus,
+                    heap_mib,
+                    &recipe.java.args,
+                ),
             },
             network: ResolvedNetwork {
                 ports: recipe.network.ports.clone(),
@@ -730,6 +749,27 @@ impl ResolvedRecipe {
     /// inputs on the same runtime assets always reuse one baked image.
     pub fn bake_key(&self, assets_hash: &Digest) -> Digest {
         self.bake_key_with(assets_hash, &self.launch_config(), ImageKind::Baked)
+    }
+
+    /// The server that is left of it without its plugins: nothing is in `plugins/`, no jar and no file.
+    pub fn without_plugins(&self) -> ResolvedRecipe {
+        let mut r = self.clone();
+        r.artifacts.retain(|a| !a.dest.starts_with(plugins::DIR));
+        r
+    }
+
+    /// What decides the world this server generates, as far as the recipe does and unless a plugin has
+    /// a hand in it: the server [without its plugins](Self::without_plugins), its properties and its
+    /// files. The seed that an image pins and the key of a cached world both come from this, so a recipe
+    /// has one world whichever plugins it lists.
+    pub fn world_content(&self) -> Value {
+        let r = self.without_plugins();
+        json!({
+            "server": r.server,
+            "properties": r.properties,
+            "artifacts": r.artifacts,
+            "defaults": r.default_files(),
+        })
     }
 
     /// The bake key of an image that starts with `launch` and is of `kind`.

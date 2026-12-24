@@ -307,20 +307,31 @@ impl LogStore {
         g.end() > offset || g.closed
     }
 
+    /// Waits, at most [`PUMP_GRACE`], until all that an exited JVM still had to say is here.
+    pub fn wait_closed(&self) {
+        self.wait_beyond(u64::MAX, PUMP_GRACE);
+    }
+
     /// The last `n` complete lines (fewer if the store holds fewer), oldest first: what the
-    /// host's crash report shows once the JVM is gone. Reads at most [`TAIL_BYTES`] back; a
-    /// line cut by that window is left out.
+    /// host's crash report shows once the JVM is gone. Reads at most [`TAIL_BYTES`] back.
     pub fn tail(&self, n: usize) -> Vec<String> {
-        let (earliest, end) = {
+        let last = self.last(n, 0, TAIL_BYTES);
+        last.into_iter().map(|l| l.text).collect()
+    }
+
+    /// The last `n` complete lines from offset `since` on, oldest first. Reads at most `back` bytes
+    /// back; a line cut by that window is left out.
+    pub fn last(&self, n: usize, since: u64, back: u64) -> Vec<LogLine> {
+        let (oldest, end) = {
             let g = self.lock();
-            (g.earliest(), g.end())
+            (g.earliest().max(since), g.end())
         };
-        let from = end.saturating_sub(TAIL_BYTES).max(earliest);
+        let from = end.saturating_sub(back).max(oldest);
         // One read stays within a segment: keep reading across a rotation up to `end`.
         let mut lines = Vec::new();
         let mut at = from;
         while at < end {
-            match self.read(at, TAIL_BYTES) {
+            match self.read(at, back) {
                 Ok((l, next)) if next > at => {
                     lines.extend(l);
                     at = next;
@@ -328,13 +339,16 @@ impl LogStore {
                 _ => break,
             }
         }
-        if from > earliest && !lines.is_empty() {
+        if from > oldest && !lines.is_empty() {
             lines.remove(0); // most likely the end of a line that started before `from`
         }
-        let skip = lines.len().saturating_sub(n);
-        lines.into_iter().skip(skip).map(|l| l.text).collect()
+        lines.split_off(lines.len().saturating_sub(n))
     }
 }
+
+/// How long an exited JVM's last output may take to get here: the pump closes the store at the pipe's
+/// end.
+pub(crate) const PUMP_GRACE: Duration = Duration::from_secs(2);
 
 /// How far back [`LogStore::tail`] reads.
 pub const TAIL_BYTES: u64 = 16 << 10;

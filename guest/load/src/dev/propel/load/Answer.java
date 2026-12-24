@@ -1,0 +1,52 @@
+package dev.propel.load;
+
+/**
+ * What the agent answers, which guest init reads ({@code load::parse}). When the plugins run, lines of
+ * {@link #loaded} and {@link #problem}, and then {@link #OK}. Else one {@link #line} with one of four
+ * words, by whether the server is still what it was and whether it is the plugins' doing:
+ *
+ * <table>
+ * <caption>Words</caption>
+ * <tr><td>{@link #UNABLE}</td><td>as it was</td><td>not theirs</td></tr>
+ * <tr><td>{@link #REFUSED}</td><td>as it was</td><td>theirs</td></tr>
+ * <tr><td>{@link #FAILED}</td><td>changed</td><td>theirs</td></tr>
+ * <tr><td>{@link #BROKEN}</td><td>changed</td><td>not theirs</td></tr>
+ * </table>
+ *
+ * <p>Only a refusal is for good. Plugins fail for passing causes too, as an outage while they download.
+ */
+public final class Answer {
+    public static final String UNABLE = "unable";
+    public static final String REFUSED = "refused";
+    public static final String FAILED = "failed";
+    public static final String BROKEN = "broken";
+    public static final String OK = "ok\n";
+
+    /** Guest init reads 256 KiB of an answer at most. */
+    private static final int MAX_REASON = 2000;
+
+    private static final int MAX_PROBLEM = 500;
+
+    private Answer() {}
+
+    public static String loaded(String name, String version) {
+        return "loaded\t" + clean(name) + '\t' + clean(version) + '\n';
+    }
+
+    public static String problem(String what) {
+        return line("problem", what, MAX_PROBLEM);
+    }
+
+    public static String line(String word, String why) {
+        return line(word, why, MAX_REASON);
+    }
+
+    private static String line(String word, String text, int most) {
+        String said = clean(text);
+        return word + '\t' + said.substring(0, Math.min(said.length(), most)) + '\n';
+    }
+
+    private static String clean(String text) {
+        return text.replaceAll("\\p{Cntrl}+", " ");
+    }
+}

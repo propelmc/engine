@@ -44,7 +44,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:74926eba8864a640b28d7452b4190b585ee47307e909795aff5dfacae2b948b9";
+const GOLDEN_RECIPE_HASH: &str = "sha256:d6823bc90e8c01cd4bc800c03dcf383b94a7bd2c7427b67e6e8d51e6e6ca9c30";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -228,6 +228,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
             "-XX:+UseG1GC",
             "-javaagent:/opt/propel/propel-guard-agent.jar",
             "-javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock",
+            "-javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock",
             "-Dsun.net.inetaddr.ttl=0",
             "-Djava.security.properties=/opt/propel/java.security.override",
             "-XX:-G1UseAdaptiveIHOP",
@@ -259,15 +260,32 @@ fn derives_the_exact_jvm_args_and_defaults() {
             (ArtifactRole::World, "world"),
         ]
     );
-    let extra = jvm_args(1536, &["-Da=b".into()]);
+    let extra = jvm_args(GuestServer::Fabric, 1536, &["-Da=b".into()]);
     assert_eq!(&extra[..2], ["-Xms1536M", "-Xmx1536M"]);
     assert_eq!(extra.last().unwrap(), "-Da=b");
+    // Only who can load plugins late has the agent for it.
+    for (server, has) in [
+        (GuestServer::Paper, true),
+        (GuestServer::Purpur, true),
+        (GuestServer::Folia, false),
+        (GuestServer::Fabric, false),
+        (GuestServer::Vanilla, false),
+        (GuestServer::Velocity, false),
+    ] {
+        let args = jvm_args(server, 1024, &[]);
+        let agent = |name: &str| args.iter().any(|a| a.contains(name));
+        assert!(agent("propel-guard-agent") && agent("propel-renew-agent"));
+        assert_eq!(agent("propel-load-agent"), has, "{server:?}");
+    }
 }
 
 #[test]
 fn a_server_on_macos_starts_small_and_gives_back() {
-    let on = |backend, heap| jvm_args_on(backend, 2, heap, &["-Da=b".into()]);
-    assert_eq!(on(BackendId::Gvisor, 1024), jvm_args(1024, &["-Da=b".into()]));
+    let on = |backend, heap| jvm_args_on(GuestServer::Paper, backend, 2, heap, &["-Da=b".into()]);
+    assert_eq!(
+        on(BackendId::Gvisor, 1024),
+        jvm_args(GuestServer::Paper, 1024, &["-Da=b".into()])
+    );
     for (heap, start, new) in [
         (128, "-Xms128M", "-XX:MaxNewSize=128M"),
         (1024, "-Xms192M", "-XX:MaxNewSize=128M"),
@@ -284,7 +302,7 @@ fn a_server_on_macos_starts_small_and_gives_back() {
     }
     for (vcpus, workers) in [(1, 3), (4, 3), (6, 5)] {
         let want = format!("-DPaper.WorkerThreadCount={workers}");
-        assert!(jvm_args_on(BackendId::Hvf, vcpus, 1024, &[]).contains(&want));
+        assert!(jvm_args_on(GuestServer::Paper, BackendId::Hvf, vcpus, 1024, &[]).contains(&want));
     }
     let text = spec_example();
     let recipe = Recipe::from_toml(&text, None).unwrap();
@@ -495,6 +513,38 @@ fn the_launch_config_carries_args_network_tmpfs_and_debug_exec() {
         ["1.1.1.1".parse::<std::net::Ipv4Addr>().unwrap()]
     );
     assert!(!nat.debug_exec);
+}
+
+#[test]
+fn a_recipe_has_one_world_whatever_its_plugins() {
+    // The example has a plugin and a file for it in `plugins/`; without them the bake runs offline.
+    let full = resolved(&spec_example());
+    let bare = full.without_plugins();
+    assert!(bare.artifacts.len() + 1 < full.artifacts.len());
+    assert!(!bare.artifacts.iter().any(|a| a.dest.starts_with("plugins/")));
+    assert_eq!(bare.world_content(), full.world_content());
+    // Nor does it change with what a world has nothing to do with.
+    for (from, to) in [
+        ("heap = \"1G\"", "heap = \"768M\""),
+        ("memory_mib = 2048", "memory_mib = 4096"),
+        ("egress = \"none\"", "egress = \"nat\""),
+    ] {
+        let other = resolved(&spec_example().replace(from, to));
+        assert_eq!(other.world_content(), full.world_content(), "{from} → {to}");
+    }
+
+    let other = resolved(&spec_example().replace("\"view-distance\" = 6", "\"view-distance\" = 8"));
+    assert_ne!(other.world_content(), full.world_content(), "its properties");
+    let mut other = full.clone();
+    other.server.sha256 = sha(9);
+    assert_ne!(other.world_content(), full.world_content(), "its server");
+    let mut other = full.clone();
+    other.artifacts.push(Artifact {
+        role: ArtifactRole::File,
+        dest: "world/datapacks/a.zip".into(),
+        sha256: sha(9),
+    });
+    assert_ne!(other.world_content(), full.world_content(), "its files");
 }
 
 #[test]

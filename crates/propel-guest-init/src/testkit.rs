@@ -72,9 +72,26 @@ pub fn renew_agent(
     asked
 }
 
+/// A load agent on `socket` that answers each request's directory with `answer`; how many it got.
+pub fn load_agent(socket: &Path, answer: impl Fn(&Path) -> String + Send + 'static) -> Arc<AtomicU32> {
+    let asked = Arc::new(AtomicU32::new(0));
+    let l = UnixListener::bind(socket).unwrap();
+    let n = asked.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut dir = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut dir);
+            n.fetch_add(1, Ordering::SeqCst);
+            let _ = s.write_all(answer(Path::new(dir.trim_end())).as_bytes());
+        }
+    });
+    asked
+}
+
 /// A run-mode [`Guest`] whose files live under `dir` and whose `jcmd` is `jcmd`. Its metadata
 /// service state is fresh (version 0) and written to `dir/`[`MDS_STATE_FILE`]. Nobody listens on its
-/// `renew_socket` until [`renew_agent`].
+/// `renew_socket` until [`renew_agent`], nor on its `load_socket` until [`load_agent`].
 pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool, jcmd: PathBuf) -> Guest {
     let mut launch = LaunchConfig::new(vec!["-Xmx1G".into()]);
     launch.debug_exec = debug_exec;
@@ -94,9 +111,11 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool,
             jcmd,
             server_dir: dir.join("server"),
             renew_socket: dir.join("renew.sock"),
+            load_socket: dir.join("load.sock"),
         },
         shutdown: Arc::new(Shutdown::default()),
         mds: Arc::new(Mds::new(Some(dir.join(MDS_STATE_FILE)))),
+        loading: std::sync::Mutex::new(()),
     }
 }
 

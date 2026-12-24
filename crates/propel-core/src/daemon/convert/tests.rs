@@ -106,7 +106,7 @@ fn snapshots_are_served_with_eligibility_hot_state_size_and_last_restore() {
 
     // A broken neighbour is listed, never eligible.
     std::fs::create_dir_all(store.snapshot_dir("snp_01JQ7Z0000000000000000000B")).unwrap();
-    let all = list(&store, &host, now).unwrap();
+    let all = list(&store, &host, now, false).unwrap();
     assert_eq!(all.len(), 2);
     let b = all
         .iter()
@@ -120,4 +120,11 @@ fn snapshots_are_served_with_eligibility_hot_state_size_and_last_restore() {
         snapshot(&store, &m, &host, now).hot_state.as_deref(),
         Some("missing")
     );
+
+    // One of Propel's own is there for who asks.
+    m.extra
+        .insert(crate::layers::BASE_WITHOUT.into(), json!(["Mine"]));
+    snapshots::write_manifest(&store, &m).unwrap();
+    assert_eq!(list(&store, &host, now, false).unwrap().len(), 1);
+    assert_eq!(list(&store, &host, now, true).unwrap().len(), 2);
 }

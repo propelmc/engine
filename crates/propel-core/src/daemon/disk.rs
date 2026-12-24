@@ -347,6 +347,13 @@ impl DiskJobs {
         true
     }
 
+    /// Waits until the job of snapshot `id` has ended, or `stop` says so.
+    pub fn wait_for(&self, id: &str, stop: impl Fn() -> bool) {
+        while self.lock().contains_key(id) && !stop() {
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// Jobs running now.
     pub fn pending(&self) -> u32 {
         u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
@@ -382,7 +389,7 @@ impl DiskJobs {
 /// threads it starts inherit, and `rushed` changes nothing. On macOS each thread sets its own: the
 /// class of work nobody waits for, which may run on the slow cores alone, or the default one while
 /// `rushed` (a request waits for the result). `setpriority` would renice the whole process there.
-fn set_priority(rushed: bool) {
+pub(super) fn set_priority(rushed: bool) {
     #[cfg(target_os = "linux")]
     // SAFETY: setpriority on the calling thread.
     unsafe {

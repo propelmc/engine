@@ -1062,10 +1062,11 @@ fn by(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = Manife
 /// Of `ms`, the snapshot a pre-warm considers: the most recently used ([`last_used`]) that a
 /// re-warm could serve (ephemeral, its disk tier ready). Whether it needs one is the caller's.
 pub fn prewarm_candidate(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Option<Manifest> {
-    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier.
-    let ms = ms
-        .into_iter()
-        .filter(|m| m.lifecycle != crate::manifest::Lifecycle::Durable && disk_ready(m));
+    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier. Nobody waits for a
+    // base.
+    let ms = ms.into_iter().filter(|m| {
+        m.lifecycle != crate::manifest::Lifecycle::Durable && !crate::layers::is_base(m) && disk_ready(m)
+    });
     by_last_used(store, ms).pop()
 }
 
@@ -1809,7 +1810,7 @@ pub enum PruneReason {
     Stale,
     /// `--verify` found a file whose content isn't the manifest's.
     Corrupt,
-    /// Beyond `--keep-last` for its name.
+    /// Beyond `--keep-last` for its name, or a base that no build is likely to use.
     Superseded,
     /// A hot file no snapshot records.
     OrphanHot,
@@ -2060,12 +2061,13 @@ pub const UNASKED_GRACE: std::time::Duration = std::time::Duration::from_secs(3 
 enum Asker<'a> {
     /// A request's ([`prune`]).
     Request,
-    /// Nobody's: the daemon's own ([`prune_unasked`]), which ends between two removals once the
-    /// flag is set.
-    Daemon(&'a AtomicBool),
+    /// Nobody's: the daemon's own ([`prune_unasked`]), which ends between two removals once
+    /// `stop` is set. `short` as for [`crate::layers::surplus`].
+    Daemon { stop: &'a AtomicBool, short: bool },
 }
 
-/// What the daemon prunes by itself: snapshots that expired more than [`UNASKED_GRACE`] ago,
+/// What the daemon prunes by itself: snapshots that expired more than [`UNASKED_GRACE`] ago, bases that no
+/// build is likely to use ([`crate::layers::surplus`]; `short`: the disk is nearly full),
 /// leftovers of interrupted operations (hot files no snapshot records among them), and recipes,
 /// images, blobs and caches that nothing references and that haven't changed for as long. Never a
 /// snapshot for another reason (stale, invalid, lost, its manifest damaged): those may still be
@@ -2075,6 +2077,7 @@ pub fn prune_unasked(
     store: &Store,
     now: Timestamp,
     dry_run: bool,
+    short: bool,
     env: &dyn HotEnv,
     stop: &AtomicBool,
 ) -> Result<PruneReport> {
@@ -2084,7 +2087,7 @@ pub fn prune_unasked(
         grace_s: Some(UNASKED_GRACE.as_secs()),
         ..PruneRequest::default()
     };
-    prune_as(store, &req, None, now, env, Asker::Daemon(stop))
+    prune_as(store, &req, None, now, env, Asker::Daemon { stop, short })
 }
 
 /// [`prune`] or [`prune_unasked`].
@@ -2101,7 +2104,7 @@ fn prune_as(
         store,
         items: Vec::new(),
     };
-    let unasked = matches!(asker, Asker::Daemon(_));
+    let unasked = matches!(asker, Asker::Daemon { .. });
     // A snapshot that expired before this goes.
     let expired_by = if unasked {
         let kept = jiff::SignedDuration::try_from(UNASKED_GRACE).map_err(PropelError::internal)?;
@@ -2176,7 +2179,10 @@ fn prune_as(
     };
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
-    for e in list(store)? {
+    let entries = list(store)?;
+    let short = matches!(asker, Asker::Daemon { short: true, .. });
+    let mut surplus = surplus_bases(store, &entries, host, now, short);
+    for e in entries {
         let m = match e.manifest {
             Ok(m) => m,
             Err((unusable, err))
@@ -2201,8 +2207,9 @@ fn prune_as(
         let el = eligibility(store, &m, host, now);
         let has = |k: IneligibleKind| el.reasons.iter().any(|r| r.kind == k);
         let unsupported = has(IneligibleKind::Unsupported);
-        let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid && !unasked
-        {
+        let verdict: Option<(PruneReason, Option<String>)> = if let Some(why) = surplus.remove(&m.id) {
+            Some((PruneReason::Superseded, Some(format!("a base: {why}"))))
+        } else if m.state == SnapshotState::Invalid && !unasked {
             Some((PruneReason::Invalid, Some(format!("state {}", m.state))))
         } else if unsupported {
             None
@@ -2271,12 +2278,11 @@ fn prune_as(
     // 3. --keep-last N per name (unnamed snapshots group by recipe).
     if let Some(n) = req.keep_last {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        // Hibernate snapshots are retired by their volume's generation, never by count.
-        for (i, m) in survivors
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.lifecycle != crate::manifest::Lifecycle::Durable)
-        {
+        // Hibernate snapshots are retired by their volume's generation, never by count, and bases have
+        // rules of their own.
+        let by_count =
+            |m: &Manifest| m.lifecycle != crate::manifest::Lifecycle::Durable && !crate::layers::is_base(m);
+        for (i, m) in survivors.iter().enumerate().filter(|(_, m)| by_count(m)) {
             let key = m
                 .name
                 .clone()
@@ -2427,11 +2433,20 @@ fn prune_as(
     if let Some(w) = grace.warning() {
         warnings.push(w);
     }
+    // 6. What is remembered of servers that weren't built for long.
+    let long = Grace::new(now, crate::layers::RECORD_KEPT);
+    for p in children(&store.layers_dir()) {
+        if is_temp(&p) {
+            plan.path(p, PruneReason::Leftover);
+        } else if !long.young(&p) {
+            plan.path(p, PruneReason::Unreferenced);
+        }
+    }
 
     if !req.dry_run {
         let mut done = 0;
         for (action, _) in &plan.items {
-            if matches!(asker, Asker::Daemon(stop) if stop.load(Ordering::SeqCst)) {
+            if matches!(asker, Asker::Daemon { stop, .. } if stop.load(Ordering::SeqCst)) {
                 break;
             }
             match action {
@@ -2451,6 +2466,44 @@ fn prune_as(
         kept: survivors.into_iter().map(|m| m.id).collect(),
         warnings,
     })
+}
+
+/// [`crate::layers::surplus`] of the snapshots `all`. Without `host` nobody can say which of them are of no
+/// use here.
+fn surplus_bases(
+    store: &Store,
+    all: &[Entry],
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short: bool,
+) -> BTreeMap<String, &'static str> {
+    let all: Vec<Manifest> = all
+        .iter()
+        .filter_map(|e| e.manifest.as_ref().ok())
+        .cloned()
+        .collect();
+    let usable = |m: &Manifest| {
+        m.state == SnapshotState::Ready && (host.is_none() || eligibility(store, m, host, now).is_eligible())
+    };
+    crate::layers::surplus(store, &all, &usable, now, short)
+}
+
+/// Removes the bases that `store` keeps for nothing, which [`prune_unasked`] would do some time. The caller
+/// holds the store lock exclusively. Answers their ids.
+pub fn drop_surplus_bases(
+    store: &Store,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    env: &dyn HotEnv,
+) -> Result<Vec<String>> {
+    let instances = crate::instance::list_here(&store.instances());
+    let is_idle = |id: &String| crate::instance::dependents_in(&instances, id).next().is_none();
+    let surplus = surplus_bases(store, &list(store)?, host, now, false);
+    let gone: Vec<String> = surplus.into_keys().filter(is_idle).collect();
+    for id in &gone {
+        remove(store, id, load(store, id).ok().as_ref(), env)?;
+    }
+    Ok(gone)
 }
 
 /// Plans the removal of `paths` whose key (of their file name) isn't `live`, but those under a
@@ -2586,6 +2639,9 @@ pub struct Row {
     pub eligible: bool,
     /// The fields that make it ineligible here (`host` when this host can't be known).
     pub ineligible: Vec<String>,
+    /// Of a base: the plugins it is without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_without: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -2626,6 +2682,7 @@ impl Row {
             remote: m.artifacts.mem.tiers.remote.as_ref().map(|r| r.state.clone()),
             eligible,
             ineligible,
+            base_without: crate::layers::base_without(m),
             error: None,
         }
     }
@@ -2648,6 +2705,7 @@ impl Row {
             remote: None,
             eligible: false,
             ineligible: Vec::new(),
+            base_without: None,
             error: Some(error),
         }
     }

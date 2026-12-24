@@ -531,6 +531,7 @@ as an empty list).
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
 | `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |
 | `snapshots.fail_on_log` | `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work | yes | yes | yes |
+| `snapshots.layers` | [layered builds](recipe.md#layered-builds): `snapshot.layers` in a recipe, `layering` on a [snapshot](#snapshot), `?bases=true` on `GET /v1/snapshots` | yes | no | yes |
 | `snapshots.prune_grace` | `grace_s` on `POST /v1/snapshots/prune`: unreferenced files changed (uploaded, asked for) within the grace are kept, so a [prune can run beside other work](#a-prune-beside-other-work) | yes | yes | yes |
 | `snapshots.remote` | remote tiers: push, pull and restores paged from an [object store](#object-store) | yes | no | no |
 | `snapshots.wait_capacity` | `wait_capacity_ms` on `POST /v1/snapshots`: a build [waits for room](#waiting-for-room) | yes | yes | yes |
@@ -613,8 +614,8 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
                "instances.clock_from", "instances.clock_offset", "instances.metadata",
                "instances.owner", "instances.plugins", "networks", "plugins.resolve",
-               "snapshots.cool", "snapshots.fail_on_log", "snapshots.prune_grace",
-               "snapshots.remote", "snapshots.wait_capacity", "volumes"]
+               "snapshots.cool", "snapshots.fail_on_log", "snapshots.layers",
+               "snapshots.prune_grace", "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
 
@@ -727,7 +728,7 @@ world and snapshot in it**: show it with those words, and never run it unasked.
 | `POST /v1/blobs` | raw bytes + `Propel-Sha256` header | `201` `{"sha256","bytes"}` | `400` missing header or hash mismatch, `409 in_use` |
 | `POST /v1/plugins/resolve` | [ResolvePluginsRequest](#post-v1pluginsresolve) | `200` [ResolvePluginsResponse](#post-v1pluginsresolve) | `400` (a malformed request, a local path), `422 recipe_invalid` (an unknown project or version, a bad `lock`), `409 in_use`, `503 download_failed` |
 | `POST /v1/snapshots` | [CreateSnapshotRequest](#post-v1snapshots) | `201` Snapshot, `200` Snapshot with `cached: true`, or an NDJSON stream | `422 recipe_invalid`, `400`, `409 in_use`, `503 capacity_exhausted` / `download_failed`, `500 boot_failed` / `step_failed` |
-| `GET /v1/snapshots` | — | `200` `[Snapshot]` | |
+| `GET /v1/snapshots` | `?bases=true` | `200` `[Snapshot]` | `400` |
 | `GET /v1/snapshots/{id}` | — | `200` Snapshot | `404` |
 | `DELETE /v1/snapshots/{id}` | `?force=true` | `200` `{"removed":[id],"freed_bytes"}` | `409 in_use`, `404` |
 | `POST /v1/snapshots/prune` | [PruneRequest](#post-v1snapshotsprune) | `200` prune report (remote: [RemotePruneResponse](#remote-gc)) | `400`, `409 in_use`, `503 remote_store_failed` |
@@ -1021,6 +1022,10 @@ of the Propel runtime`.
 or unusable is listed as `{"id": …, "state": "broken", "error": "<why>", "eligible": false,
 "ineligible_reasons": []}`. `error` is `"no manifest"` when the manifest is missing.
 
+The bases of [layered builds](recipe.md#layered-builds) are Propel's own and not among them. With
+`?bases=true` they are: each has `base_without`, the names of the plugins that it is without. Everything
+else about them is as for any snapshot, also under its id in the other routes.
+
 #### `GET /v1/snapshots/{id}`
 
 `200` Snapshot. Returns `404 not_found` when no snapshot matches.
@@ -1081,6 +1086,8 @@ A few minutes after its start and every 6 hours, the daemon removes
 - snapshots that expired more than 3 days ago (until then [`rebuild_stale`](#post-v1instances) can
   rebuild them);
 - the leftovers of interrupted operations, and hot files no snapshot records;
+- [bases](recipe.md#layered-builds) that no build used for 3 days, that a newer one of the same server
+  replaced or that are more than two, and all of them when the disk is nearly full;
 - unreferenced recipes, images, blobs and caches that haven't changed for 3 days.
 
 It never removes a snapshot for another reason (stale, invalid, lost, superseded, its manifest
@@ -1119,7 +1126,7 @@ daemon sends the full report:
 | `removed` | `[string]` | snapshot ids, and paths relative to the store (`images/…`, `blobs/sha256/…`, `blobs/sha512/…`, `blobs/sha1/…`, `blobs/servers/…`, `recipes/…`) |
 | `freed_bytes` | integer | |
 | `dry_run` | bool | |
-| `details` | `[{what, reason, bytes, detail?}]` | one per removed item. `reason` is one of `leftover`, `broken`, `invalid`, `lost`, `expired`, `stale`, `corrupt`, `superseded`, `orphan_hot`, `unreferenced` |
+| `details` | `[{what, reason, bytes, detail?}]` | one per removed item. `reason` is one of `leftover`, `broken`, `invalid`, `lost`, `expired`, `stale`, `corrupt`, `superseded` (a [base](recipe.md#layered-builds) too that isn't kept any more, whatever the request says of snapshots), `orphan_hot`, `unreferenced` |
 | `kept` | `[string]` | the snapshot ids that remain |
 | `warnings` | `[string]` | what was left alone and why |
 
@@ -1936,7 +1943,7 @@ instance holding its lease. Killing or crashing an instance never deletes its vo
 
 | field | type | default | |
 |---|---|---|---|
-| `from_snapshot` | string | required | the snapshot whose server image becomes the world: a built snapshot, not a hibernate one, nor a checkpoint (`409 durable_ineligible`: its world is in its memory, not its server image) |
+| `from_snapshot` | string | required | the snapshot whose server image becomes the world (of a [layered](recipe.md#layered-builds) one, the server image of its recipe with every plugin in it, which is made first, once, in some seconds): a built snapshot, not a hibernate one, nor a checkpoint (`409 durable_ineligible`: its world is in its memory, not its server image) |
 | `name` | string | none | `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `vol_`; unique (`409 name_conflict`) |
 | `size_mib` | integer | `8192` | the disk's size; at least the image's |
 
@@ -2222,6 +2229,8 @@ newer writer added are preserved. The API adds:
 | `hot_state` | `"present"` \| `"missing"` \| `"none"` | `missing`: recorded, but its file is gone (a reboot). `none`: evicted, or handed over to a [checkpoint](#a-checkpoints-memory). Either way a spawn re-warms it from the disk tier |
 | `bytes` | integer | bytes it occupies (its directory plus its hot file) |
 | `last_restored_at` | string, optional | RFC 3339 UTC, nanoseconds (like `created_at`): when an instance restored from it last came up — a spawn, reset or checkpoint once ready, or a wake that restored a hibernate snapshot. Absent when none has (a build is not a restore). Kept across daemon restarts, gone with the snapshot. To evict the least recently used, order by `last_restored_at`, else `created_at`, as the daemon's own hot-tier eviction does |
+| `layering` | object, optional | how its plugins came into it, below. Absent without plugins, and from an older engine's build |
+| `base_without` | `[string]`, optional | it is a [base](recipe.md#layered-builds), without these plugins. Only [`GET /v1/snapshots?bases=true`](#get-v1snapshots) lists it |
 | `lock` | object, optional | `POST /v1/snapshots` only: this resolution's `propel.lock` |
 | `lock_changed` | bool, optional | `POST /v1/snapshots` only: write `lock` to `propel.lock`. Omitted when `false` |
 
@@ -2245,6 +2254,18 @@ A snapshot whose memory is only in an object store other than the daemon's (and 
 instance whose hibernate snapshot is ineligible for that reason alone (a daemon started without
 `--remote-url`) is refused its wake (`invalid_argument`, naming the flag) and stays asleep, rather
 than cold-booting without the RAM it slept with.
+
+**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, reason?, detail?}`. With
+`used: true` this is a [layered build](recipe.md#layered-builds): the plugins `late` (their names, in the
+order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
+since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
+start, a line each. Else every plugin started with the server, for the `reason` (a word, see
+[the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
+
+```json
+"layering": {"used": true, "base": "snp_01MAKAGPJMXAMDFY902NNYZPTH", "late": ["MyPlugin"]}
+"layering": {"used": false, "reason": "no_base", "detail": "there is no base without MyPlugin yet"}
+```
 
 **`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
 store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?,

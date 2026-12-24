@@ -640,6 +640,8 @@ struct Fx {
     seen: Arc<Mutex<Vec<String>>>,
     /// The daemon's admission through its capacity gate (none: refused at once).
     admission: std::cell::RefCell<Option<crate::daemon::gate::BuildAdmission>>,
+    clones: Cell<Option<layered::CloneFrom>>,
+    bases: Option<Box<dyn layered::Bases>>,
 }
 
 const RECIPE: &str = r#"plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
@@ -695,6 +697,8 @@ impl Fx {
             break_commit: std::cell::Cell::new(false),
             seen: Arc::default(),
             admission: std::cell::RefCell::default(),
+            clones: Cell::new(None),
+            bases: None,
         }
     }
 
@@ -728,6 +732,8 @@ impl Fx {
             hot_env: &self.pool,
             admission: admission.map(|a| a as &dyn Admission),
             defer_disk_tier: self.defer.get(),
+            clones: self.clones.get(),
+            bases: self.bases.as_deref(),
         }
     }
 
@@ -3330,3 +3336,5 @@ mod fast {
         fx.assert_clean();
     }
 }
+
+mod layers;

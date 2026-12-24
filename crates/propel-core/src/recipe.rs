@@ -458,6 +458,10 @@ pub struct SnapshotSpec {
     /// gives it, or a bake that the server itself needs does). Default: Propel decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bake: Option<bool>,
+    /// `false`: every plugin starts with the server, also where only a few changed since the last build
+    /// ([`crate::layers`]). Says how it is built, not what it is, so it is in no hash. Default: `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<bool>,
 }
 
 impl Default for SnapshotSpec {
@@ -471,6 +475,7 @@ impl Default for SnapshotSpec {
             debug_exec: true,
             warmup_join: None,
             bake: None,
+            layers: None,
         }
     }
 }

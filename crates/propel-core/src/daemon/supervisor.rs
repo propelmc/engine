@@ -40,6 +40,7 @@
 //! tier can re-warm are dropped (nothing would free them once the daemon is gone; the next start
 //! pre-warms the last used) and the hugepage pool goes back to its baseline.
 
+mod bases;
 mod checkpoint;
 mod durable;
 mod plugins;
@@ -310,6 +311,9 @@ struct Inner {
     groups: Arc<Groups>,
     /// The start's pre-warm while it runs ([`Inner::start_prewarm`]).
     prewarm: Mutex<Option<PrewarmJob>>,
+    /// The bases to make, and the thread that does ([`Inner::start_base_maker`]).
+    bases: super::bases::Queue<crate::build::layered::WantedBase>,
+    base_maker: Mutex<Option<JoinHandle<()>>>,
     /// Held by the memory keeper while it holds the store, and by [`Inner::lock_alone`].
     tending: Mutex<()>,
     /// The hot tiers to drop once their disk tier is written ([`keeper::unwanted`]).
@@ -646,6 +650,8 @@ impl Supervisor {
             mds: super::inflight::InFlight::new(),
             groups,
             prewarm: Mutex::new(None),
+            bases: Default::default(),
+            base_maker: Mutex::new(None),
             tending: Mutex::new(()),
             unwanted: Mutex::default(),
             keeper: Mutex::new(None),
@@ -684,6 +690,7 @@ impl Supervisor {
             inner.start_prewarm();
         }
         inner.start_keeper();
+        inner.start_base_maker();
         #[cfg(target_os = "macos")]
         inner.start_clocks();
         Ok(Supervisor { inner })
@@ -879,8 +886,9 @@ impl Inner {
     }
 
     /// The store, taken alone ([`Store::lock_exclusive`]: one try). The memory keeper's short
-    /// holds are waited for rather than refused as someone's work.
+    /// holds are waited for rather than refused as someone's work, and a base being made gives way.
     fn lock_alone(&self) -> Result<StoreLock> {
+        self.bases.give_way();
         let _tending = guard(&self.tending);
         self.cfg.store.lock_exclusive()
     }
@@ -955,13 +963,15 @@ impl Inner {
     /// something to remove. A request that wants it alone meanwhile waits for it
     /// ([`Inner::lock_alone`]), as one that shares it does.
     fn prune_unasked(&self) -> bool {
-        let in_use = || !guard(&self.builds).is_empty() || self.background_jobs() > 0;
+        let in_use =
+            || !guard(&self.builds).is_empty() || self.background_jobs() > 0 || self.bases.is_making();
         if in_use() {
             return false;
         }
         let prune = |dry_run| {
             let (now, stop) = (jiff::Timestamp::now(), &self.keeper_stop.flag);
-            snapshots::prune_unasked(&self.cfg.store, now, dry_run, &self.lingering_env(), stop)
+            let (short, env) = (self.disk_is_short(), self.lingering_env());
+            snapshots::prune_unasked(&self.cfg.store, now, dry_run, short, &env, stop)
         };
         let r = match prune(true) {
             Ok(r) if r.removed.is_empty() => return true,
@@ -1332,8 +1342,8 @@ impl Inner {
         &'a self,
         http: &'a crate::assets::download::Http,
         hv: &'a crate::vm::host::HostVms,
-        env: &'a EvictingHot<'a>,
-        admission: &'a BuildAdmission,
+        env: &'a dyn snapshots::hot::HotEnv,
+        admission: Option<&'a BuildAdmission>,
     ) -> crate::build::Builder<'a> {
         crate::build::Builder {
             store: &self.cfg.store,
@@ -1349,8 +1359,10 @@ impl Inner {
             host: &self.cfg.host,
             hot_kind: self.cfg.backing.hot_kind(),
             hot_env: env,
-            admission: Some(admission),
+            admission: admission.map(|a| a as &dyn crate::build::Admission),
             defer_disk_tier: true,
+            clones: self.clones(),
+            bases: Some(self),
         }
     }
 
@@ -1438,7 +1450,7 @@ impl Inner {
     }
 
     /// Runs `f` as a build: counted in `prepares_in_flight`, cancelled by `cancel` or a shutdown.
-    fn as_build(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<Built>) -> Result<Built> {
+    fn as_build<T>(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.refuse_if_shut()?;
         // A build needs its room more than a guess does.
         self.yield_prewarm(None);
@@ -1449,18 +1461,66 @@ impl Inner {
             &self.gate,
             cancel,
             || {
+                let _building = self.bases.building();
                 let r = f();
-                // While it still counts as a build: the store's own prune takes what nothing is
-                // writing for leftovers.
-                if let Ok(b) = &r
-                    && snapshots::disk_pending(&b.manifest)
-                {
-                    self.disk.start(&b.manifest.id);
-                }
                 self.work_ends();
                 r
             },
         )
+    }
+
+    /// [`Inner::as_build`] of a snapshot. Its disk tier is written afterwards, and the base that it wants
+    /// made after that.
+    fn as_snapshot_build(&self, cancel: Arc<AtomicBool>, f: impl FnOnce() -> Result<Built>) -> Result<Built> {
+        self.as_build(cancel, || {
+            let t = Instant::now();
+            let mut b = f()?;
+            if let Some(base) = b.wants_base.take() {
+                self.bases.want(base.server, base, t.elapsed());
+            }
+            // While it still counts as a build: the store's own prune takes what nothing is writing for
+            // leftovers.
+            if snapshots::disk_pending(&b.manifest) {
+                self.disk.start(&b.manifest.id);
+            }
+            Ok(b)
+        })
+    }
+
+    /// `m` as a volume is made from it: with a server image that has all its plugins. A layered snapshot's
+    /// is its base's, so its recipe's own is made now (as a build, waiting for room until `deadline`), unless
+    /// it is there. The caller holds the store.
+    fn as_template(&self, mut m: Manifest, deadline: Option<Instant>) -> Result<Manifest> {
+        // A world made of a base is somebody's, and so are its snapshots.
+        m.extra.remove(crate::layers::BASE_WITHOUT);
+        // A checkpoint makes no volume, whatever its image.
+        if !crate::layers::is_layered(&m) || crate::checkpoint::is_checkpoint(&m) {
+            return Ok(m);
+        }
+        let http = crate::assets::download::Http::new(self.cfg.transport.clone());
+        let (hv, env) = (self.hypervisor(), EvictingHot(self));
+        let admission = BuildAdmission {
+            gate: self.gate.clone(),
+            deadline,
+        };
+        let b = self.builder(&http, &hv, &env, Some(&admission));
+        crate::logln!(
+            "propel-engine serve: a server image of {} with all its plugins",
+            m.id
+        );
+        let (path, meta) = self.as_build(crate::boot::current_cancel(), || {
+            self.bases.give_way();
+            b.own_image(&m, &mut |phase, msg| {
+                crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
+            })
+        })?;
+        let servers = m.artifacts.images.iter_mut();
+        for i in servers.filter(|i| i.role == crate::manifest::ImageRole::Server) {
+            i.path = path.to_string_lossy().into_owned();
+            (i.bytes, i.sha256) = (meta.bytes, meta.sha256);
+        }
+        m.extra.remove(crate::layers::LAYERING);
+        Ok(m)
     }
 
     /// `--rebuild-stale`: a fresh snapshot of the stale one's recorded recipe, waiting for room
@@ -1473,13 +1533,13 @@ impl Inner {
             gate: self.gate.clone(),
             deadline,
         };
-        let b = self.builder(&http, &hv, &env, &admission);
+        let b = self.builder(&http, &hv, &env, Some(&admission));
         crate::logln!(
             "propel-engine serve: {} is stale here; rebuilding it from its recorded recipe",
             stale.id
         );
         // Cancelled with the spawn: its client going away takes the rebuild out of the gate too.
-        let built = self.as_build(crate::boot::current_cancel(), || {
+        let built = self.as_snapshot_build(crate::boot::current_cancel(), || {
             b.rebuild(stale, &mut |phase, msg| {
                 crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
             })
@@ -1900,8 +1960,11 @@ impl Inner {
 
     /// Short of room (refusal `short`): drops the least recently used idle hot tier
     /// ([`snapshots::evict_one_for`]) but those in `except` (what the operation restores from).
-    /// Whether one went.
+    /// Whether one went. Sooner than that a base that is being made gives way.
     fn evict_idle_hot(&self, except: &[&str], short: &PropelError) -> bool {
+        if self.bases.give_way() {
+            return true;
+        }
         let store = &self.cfg.store;
         let Ok(_store) = store.try_lock_shared() else {
             return false;
@@ -2294,8 +2357,8 @@ impl Backend for Supervisor {
         let http = crate::assets::download::Http::new(inner.cfg.transport.clone());
         let hv = inner.hypervisor();
         let env = EvictingHot(inner);
-        let b = inner.builder(&http, &hv, &env, &admission);
-        let built = inner.as_build(cancel, || {
+        let b = inner.builder(&http, &hv, &env, Some(&admission));
+        let built = inner.as_snapshot_build(cancel, || {
             b.build(
                 crate::build::BuildInput {
                     recipe: &recipe,
@@ -2321,9 +2384,9 @@ impl Backend for Supervisor {
         Ok(s)
     }
 
-    fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
+    fn list_snapshots(&self, bases: bool) -> Result<Vec<Snapshot>> {
         let c = &self.inner.cfg;
-        convert::list(&c.store, &c.host, jiff::Timestamp::now())
+        convert::list(&c.store, &c.host, jiff::Timestamp::now(), bases)
     }
 
     fn get_snapshot(&self, arg: &str) -> Result<Snapshot> {
@@ -3021,6 +3084,7 @@ impl Backend for Supervisor {
             c.store(true, Ordering::SeqCst);
         }
         inner.yield_prewarm(None);
+        inner.bases.close();
         inner.disk.cancel_all();
         let threads: Vec<JoinHandle<()>> = {
             let mut t = guard(&inner.table);
@@ -3045,6 +3109,9 @@ impl Backend for Supervisor {
                 .0;
         }
         drop(b);
+        if let Some(h) = guard(&inner.base_maker).take() {
+            let _ = h.join();
+        }
         // Every instance is gone: nothing here depends on a remote lease any more.
         if let Some(r) = &inner.cfg.remote {
             r.shutdown();

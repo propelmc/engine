@@ -1087,7 +1087,7 @@ fn the_daemons_own_prune_takes_only_what_expired_long_ago() {
     std::fs::write(&manifest, &whole[..whole.len() / 2]).unwrap();
 
     let go = AtomicBool::new(false);
-    let own = |dry_run| prune_unasked(s, now(), dry_run, &PlainDirs, &go).unwrap();
+    let own = |dry_run| prune_unasked(s, now(), dry_run, false, &PlainDirs, &go).unwrap();
     let what = |r: &PruneReport| -> Vec<String> { r.removed.iter().map(|p| p.what.clone()).collect() };
     let dry = own(true);
     assert!(load(s, &old.id).is_ok() && what(&dry).contains(&old.id));
@@ -1124,7 +1124,7 @@ fn the_daemons_own_prune_takes_only_what_expired_long_ago() {
     let again = own(false);
     assert!(again.removed.is_empty(), "{:?}", again.removed);
     // A clock before the epoch's first days is no reason to panic.
-    assert!(prune_unasked(s, Timestamp::MIN, true, &PlainDirs, &go).is_err());
+    assert!(prune_unasked(s, Timestamp::MIN, true, false, &PlainDirs, &go).is_err());
 }
 
 // prune runs in the Linux daemon (its report names `/`-separated paths, and Windows can't rename an open file).
@@ -3036,4 +3036,89 @@ fn a_crash_during_a_hand_over_leaves_only_orphans() {
         let r = ensure_hot(s, &mut now, Some(&HotKind::Tmpfs), &PlainDirs, &mut |_| Ok(())).unwrap();
         assert!(r.warm_ms.is_some());
     }
+}
+
+/// `m` as the base of a server whose memory is so large.
+fn into_base(fx: &Fx, m: &Manifest, memory_mib: u32) -> Manifest {
+    let mut r: ResolvedRecipe = serde_json::from_slice(&recipe_record(Sha256Hex([1; 32]))).unwrap();
+    r.vm.memory_mib = memory_mib;
+    let mut m = m.clone();
+    m.fingerprint.recipe_hash = r.recipe_hash();
+    m.fingerprint_hash = m.fingerprint.hash().unwrap();
+    m.name = None;
+    m.extra.insert(crate::layers::BASE_WITHOUT.into(), json!(["A"]));
+    let dir = fx.store.recipe_dir(&m.fingerprint.recipe_hash);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(store::RECIPE_JSON), serde_json::to_vec(&r).unwrap()).unwrap();
+    write_manifest(&fx.store, &m).unwrap();
+    m
+}
+
+#[test]
+fn bases_go_by_rules_of_their_own() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let base = |seed: u8, memory_mib| into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
+    let bases = [base(1, 1024), base(2, 1024), base(3, 2048), base(4, 3072)];
+    for (m, ago) in bases.iter().zip([5, 4, 3, 90]) {
+        restored_ago(s, &m.id, ago);
+    }
+    let host = host_for(&bases[0]);
+    // Nobody waits for one of them after a start.
+    assert!(prewarm_candidate(s, bases.iter().cloned()).is_none());
+
+    // The older one of a server, and the third's.
+    let by_request = |req: PruneRequest| prune(s, &req, Some(&host), now(), &PlainDirs).unwrap();
+    let dry = by_request(PruneRequest {
+        dry_run: true,
+        keep_last: Some(1),
+        ..PruneRequest::default()
+    });
+    let mut want = [&bases[0], &bases[3]].map(|m| (m.id.clone(), PruneReason::Superseded));
+    want.sort();
+    let mut said = reasons(&dry);
+    said.retain(|(_, why)| *why == PruneReason::Superseded);
+    said.sort();
+    assert_eq!(said, want, "{dry:?}");
+
+    // One that an instance runs from stays for now.
+    let live = live_instance(s, &bases[0]);
+    let drop_them = || drop_surplus_bases(s, Some(&host), now(), &PlainDirs).unwrap();
+    assert_eq!(drop_them(), [bases[3].id.clone()]);
+    drop(live);
+    std::fs::remove_dir_all(s.instances()).unwrap();
+    assert_eq!(drop_them(), [bases[0].id.clone()]);
+    assert_eq!(drop_them(), [""; 0]);
+
+    // The daemon's own prune takes them for a full disk too.
+    let go = AtomicBool::new(false);
+    let own = |short| prune_unasked(s, now(), false, short, &PlainDirs, &go).unwrap();
+    assert!(own(false).removed.is_empty());
+    let r = own(true);
+    assert_eq!(
+        r.removed
+            .iter()
+            .filter(|p| p.reason == PruneReason::Superseded)
+            .count(),
+        2
+    );
+    assert!(r.removed[0].detail.as_deref().unwrap().contains("nearly full"));
+}
+
+#[test]
+fn what_is_remembered_of_a_server_goes_when_it_wasnt_built_for_long() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let record = |n: u8, days: u64| {
+        let key = crate::digest::Digest([n; 32]);
+        crate::layers::remember(s, &key, |_| ()).unwrap();
+        let p = s.layers_record(&key);
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        std::fs::File::open(&p).unwrap().set_modified(at).unwrap();
+        p
+    };
+    let (old, young) = (record(1, 31), record(2, 29));
+    let go = AtomicBool::new(false);
+    prune_unasked(s, Timestamp::now(), false, false, &PlainDirs, &go).unwrap();
+    assert!(!old.exists() && young.exists());
 }

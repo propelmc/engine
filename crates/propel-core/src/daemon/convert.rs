@@ -75,10 +75,12 @@ pub fn broken(id: &str, error: &PropelError) -> Snapshot {
     Snapshot::new(o, false, Vec::new())
 }
 
-/// Every snapshot in the store, oldest first, broken ones included.
-pub fn list(store: &Store, host: &HostFacts, now: Timestamp) -> Result<Vec<Snapshot>> {
+/// Every snapshot in the store, oldest first, broken ones included; Propel's own `bases` only if asked for.
+pub fn list(store: &Store, host: &HostFacts, now: Timestamp, bases: bool) -> Result<Vec<Snapshot>> {
+    let is_listed = |e: &snapshots::Entry| bases || !e.manifest.as_ref().is_ok_and(crate::layers::is_base);
     Ok(snapshots::list(store)?
         .into_iter()
+        .filter(is_listed)
         .map(|e| match &e.manifest {
             Ok(m) => snapshot(store, m, host, now),
             Err((_, err)) => broken(&e.id, err),

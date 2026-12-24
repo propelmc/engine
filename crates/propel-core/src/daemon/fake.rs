@@ -574,11 +574,13 @@ impl Backend for FakeBackend {
         Ok(s)
     }
 
-    fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
-        Ok(self
-            .enter("list_snapshots", "list_snapshots".into())?
-            .snapshots
-            .clone())
+    fn list_snapshots(&self, bases: bool) -> Result<Vec<Snapshot>> {
+        let call = if bases {
+            "list_snapshots bases"
+        } else {
+            "list_snapshots"
+        };
+        Ok(self.enter("list_snapshots", call.into())?.snapshots.clone())
     }
 
     fn get_snapshot(&self, arg: &str) -> Result<Snapshot> {

@@ -593,8 +593,13 @@ async fn a_spawn_whose_client_stays_is_not_cancelled() {
 async fn snapshot_routes_resolve_names_and_refuse_removing_one_in_use() {
     let fake = FakeBackend::new();
     let r = app(&fake);
-    let g = send(&r, "GET", "/v1/snapshots", None, &[]).await;
-    assert_eq!(g.json().as_array().unwrap().len(), 1);
+    for (query, call) in [("", "list_snapshots"), ("?bases=true", "list_snapshots bases")] {
+        let g = send(&r, "GET", &format!("/v1/snapshots{query}"), None, &[]).await;
+        assert_eq!(g.json().as_array().unwrap().len(), 1);
+        assert_eq!(fake.state().calls.last().map(String::as_str), Some(call));
+    }
+    let g = send(&r, "GET", "/v1/snapshots?bases=some", None, &[]).await;
+    assert_eq!(g.code(), "invalid_argument");
     let g = send(&r, "GET", "/v1/snapshots/lp-demo", None, &[]).await;
     assert_eq!(g.json()["id"], SNAPSHOT_ID);
     assert_eq!(g.json()["eligible"], true);

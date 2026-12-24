@@ -97,6 +97,7 @@ settle     = "500ms"            # default: "3s" without warmup_join, and for all
 warmup_join = true              # default: on unless online-mode or white-list is on
 prep       = true
 # bake     = true               # true: never a single-boot build; false: one despite plugins
+# layers   = false              # false: every plugin starts with the server, also when only one changed
 max_age    = "7d"
 debug_exec = true
 ```
@@ -112,7 +113,7 @@ The repository has real recipes in `examples/junit-ci/propel.toml`,
 
 ```text
 $ propel-engine build
-error[recipe_invalid]: invalid recipe ./propel.toml: unknown field `settel`, expected one of `ready`, `warmup`, `settle`, `prep`, `max_age`, `debug_exec`, `warmup_join` (at byte 99)
+error[recipe_invalid]: invalid recipe ./propel.toml: unknown field `settel`, expected one of `ready`, `warmup`, `settle`, `prep`, `max_age`, `debug_exec`, `warmup_join`, `bake`, `layers` (at byte 99)
 ```
 
 A recipe that uses a [shorthand form](#plugin-shorthand) is rewritten before it is parsed. Its
@@ -394,6 +395,7 @@ the recipe's `egress`.
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. Without it the guest's kernel also boots without `init_on_free=1`, which only `prep` needs: 1.6–4 s sooner, for a disk tier that compresses less well. |
 | `bake` | boolean | Propel decides | `true`: always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. `false`: a single-boot build also with plugins that get no egress, for ones that download nothing on their first start. Where a single boot is impossible for another reason (no patched Paperclip, `vm.run_mib` too small), the server is baked all the same, without egress where the server itself needs none. |
+| `layers` | boolean | `true` | `false`: no [layered build](#layered-builds), so every plugin starts with the server. It says how to build, not what, so it is in no hash; but a layered snapshot that is there isn't used then. |
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore; the daemon removes it 3 days later. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel-engine exec --shell`). It is written into `launch.json`. |
 
@@ -769,7 +771,8 @@ files the bake writes (`defaults`: path → content), and the whole `launch.json
 `run_mib` / `tmp_mib`, and `debug_exec`. The image is stored as `images/sha256-<key>.ext4`. A build
 whose key already has an image reuses it, and concurrent builds of one key bake it only once.
 `assets_hash` covers Propel's pinned runtime inputs and guest payload, so a Propel release that
-changes them re-bakes everything.
+changes them re-bakes everything. The key of a [base's](#layered-builds) image also has a mark of its
+store in it: snapshots made of the base take that image to other stores, where nothing else has its name.
 
 ### Patched once, started directly
 
@@ -789,6 +792,54 @@ With the server patched, Propel skips the bake boot when nothing needs it: no pl
 snapshot boot is the server's first start (world generation included); the build reads `single
 boot: no bake`, and the snapshot's `stats.image` is `first_start` (`baked` otherwise). Such an
 image has a bake key of its own.
+
+### Layered builds
+
+When only a few plugins changed since the last build of a server, Propel doesn't start the whole server
+again. It restores a *base*, a snapshot of the server without these plugins, loads them into it while it
+runs, and makes the new snapshot of that: some 3 s instead of 13 to 30 on an M3 Pro. This needs nothing in
+the recipe, and works for Paper and Purpur on every backend but gVisor.
+
+- **The first build with a change makes no use of it.** Its server starts as always. Afterwards, once no
+  build has run for two seconds, the daemon makes a base without the plugins that changed, in the
+  background and behind everything else that runs. A plugin that changed in one of the last five builds
+  stays out of the bases, and so does whatever loads after it: who names it in `depend`, `softdepend` or its
+  Paper counterparts, or is named in its `loadbefore`.
+- **A plugin is its jar and its files.** A changed `plugins/X/config.yml` loads `X` anew, with the new
+  file. Anything else that changes makes it another server, which starts from the beginning: `server.properties`,
+  a file outside `plugins/`, a file in `plugins/` that is in no plugin's folder, the memory.
+- **The warmup commands, `settle` and `--fail-on-log`** come after the plugins, as in any build. The warmup
+  join is the base's.
+
+The server is to be the one that a start would have given. So a build is whole where that is in doubt:
+
+| `reason` | Why every plugin started with the server |
+|---|---|
+| `first_build` | This server wasn't built before. |
+| `no_base` | There is no base yet that goes with these plugins. One is made after this build. |
+| `no_room` | There is none, and no room to make one: the disk is nearly full, or the host is short of memory. |
+| `needs_start` | A plugin that changed has a `bootstrapper` or `loader`, or no `plugin.yml`, or a file that a running server can't take. |
+| `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. With `egress = "nat"` or `snapshot.bake = false` this doesn't apply. Or the recipe has `snapshot.bake = true`. |
+| `load_failed` | The plugins didn't load into the running server, or logged what `--fail-on-log` looks for. The build started the whole server instead. |
+| `refused` | The server refused to load them. |
+| `failed_before` | A plugin didn't load into a running server before, as it is now. From then on it is in the base, and tried again once it changes or an hour later. |
+| `base_failed` | The base couldn't be restored. |
+| `too_big` | The plugins that changed have more than 128 MiB or 500 files. |
+| `plugin_files` | A file in `plugins/` changed that is in no plugin's folder. |
+| `update_folder`, `unclear_plugin` | There is a `plugins/update/`, or a jar whose plugin can't be told. |
+| `ready_log`, `java_args`, `server_files` | `snapshot.ready` waits for a line of the log, `java.args` names a file in `plugins/`, or the recipe has a `permissions.yml` or `help.yml`, which a server reads only once. |
+| `server_type`, `backend` | Not Paper or Purpur, or a host that can't restore a server for a build. |
+| `disabled` | `snapshot.layers = false`, or `--no-layers`. |
+
+The build says so in a line (`whole build: …`), and the snapshot in [`layering`](api-v1.md#snapshots):
+which plugins were loaded late, into which base, and the errors that they logged as they came.
+`propel-engine snapshots inspect` shows it. What a plugin may notice is that worlds, commands and the other
+plugins are there before it, as after any [load into a running server](api-v1.md#post-v1instancesidplugins).
+If one doesn't bear that but doesn't fail either, set `snapshot.layers = false`.
+
+Propel keeps at most two bases, one per server, and removes one that no build used for three days, or when
+the disk is nearly full. `propel-engine snapshots ls --bases` lists them. No snapshot needs its base once it is
+made: a volume and a `snapshots push` bring a server directory with every plugin or the base's.
 
 ### One world per recipe
 

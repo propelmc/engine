@@ -2008,7 +2008,7 @@ impl HotEnv for SystemHot {
     }
     fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<Hold>> {
         self.room_evicting(parts, what, &mut |e| {
-            crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
+            self.evict && crate::snapshots::evict_one_for(&self.store, &[], self, e).is_some()
         })
     }
     /// Whatever kind was released, pages the pool grew that no hot file or live instance needs

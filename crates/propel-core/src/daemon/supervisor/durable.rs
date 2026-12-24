@@ -1356,6 +1356,7 @@ impl Inner {
                     jiff::Timestamp::now(),
                 )?;
                 crate::logln!("propel-engine serve: creating volume {arg:?} from {}", m.id);
+                let m = self.as_template(m, crate::daemon::gate::deadline(req.wait_capacity_ms))?;
                 volume::create(
                     store,
                     &m,
@@ -1910,6 +1911,7 @@ impl Inner {
             Some(&self.cfg.host),
             jiff::Timestamp::now(),
         )?;
+        let m = self.as_template(m, None)?;
         let size = req.size_mib.unwrap_or(propel_proto::api::DEFAULT_VOLUME_MIB);
         let v = volume::create(store, &m, req.name.as_deref(), size, &volume::E2fsVolumes)?;
         Ok(v.view(None))

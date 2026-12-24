@@ -3,7 +3,7 @@
 
 use super::{API_TIMEOUT, LOAD_TIMEOUT, Place, Started, fresh_logs, restore_failure, snapshot_timeout};
 use crate::boot::{boot_failure, ms, stop_checkpoint, stop_requested};
-use crate::fc::api::FcApi;
+use crate::fc::api::{FcApi, FcError};
 use crate::fc::cgroup::{self, InstanceCgroup};
 use crate::fc::config::{self, BootConfig};
 use crate::fc::spawner::{SpawnSpec as Fork, Spawner};
@@ -264,10 +264,13 @@ impl Vm {
                 &|| vm.failed().is_some(),
             )
             // Firecracker touches guest memory while it loads (device state): a remote chunk that
-            // couldn't be fetched ends the load, and is the reason.
+            // couldn't be fetched ends the load, and is the reason. So is what Firecracker itself says is
+            // wrong: it exits right after.
             .map_err(|e| {
+                let refused = matches!(e, FcError::Status { .. });
+                let ended = || vm.check_restoring("during the snapshot load").err();
                 vm.cause()
-                    .or_else(|| vm.check_restoring("during the snapshot load").err())
+                    .or_else(|| if refused { None } else { ended() })
                     .unwrap_or_else(|| restore_failure(e.to_string(), p.dir))
             })?;
         let run = at.elapsed();
@@ -374,8 +377,8 @@ impl Vm {
         self.uffd.as_ref()?.failed()
     }
 
-    /// The page source's `remote_fetch_failed` behind that: it names the chunk, which explains the
-    /// VM's end better than the handler's stop.
+    /// The page source's `remote_fetch_failed` behind that, which is that whatever else came of it: it names
+    /// the chunk, and only the store's state decides whether trying again helps.
     pub fn cause(&self) -> Option<PropelError> {
         self.uffd
             .as_ref()?
@@ -697,6 +700,40 @@ mod tests {
         });
         let dumped = vm.snapshot(&StagingDir::new("/staging"), 1024);
         assert_eq!(dumped.unwrap_err(), fetch_failed());
+    }
+
+    /// Whoever hears of it, a restore, a server in use or its dump, hears the same of a store that failed. Of
+    /// any other end each says what it was to it.
+    #[test]
+    fn a_vm_whose_memory_is_lost_says_why() {
+        use propel_proto::ErrorCode::{GuestCrashed, RemoteFetchFailed, RestoreFailed};
+        let code = |e: PropelError| (e.code(), e.to_string());
+        let (_d, vm) = dumping(|_| true);
+        assert!(vm.check_restoring("before it").is_err(), "it doesn't run");
+        assert_eq!(code(vm.crashed("it exited".into())).0, GuestCrashed);
+
+        vm.uffd.as_ref().unwrap().fail(fetch_failed());
+        assert_eq!(vm.memory_failure(), Some(fetch_failed()));
+        assert_eq!(vm.crashed("it exited".into()), fetch_failed());
+        assert_eq!(vm.check_restoring("before it"), Err(fetch_failed()));
+        assert_eq!(fetch_failed().code(), RemoteFetchFailed);
+
+        // A chunk on the disk is damaged.
+        let (_d, vm) = dumping(|_| true);
+        let mut vm = Arc::into_inner(vm).unwrap();
+        vm.uffd
+            .as_ref()
+            .unwrap()
+            .fail(PropelError::Internal("chunk 7 is damaged".into()));
+        let (gone, why) = code(vm.memory_failure().unwrap());
+        assert!(gone == GuestCrashed && why.contains("exited"), "{why}");
+        vm.pid = std::process::id();
+        let (crashed, why) = code(vm.memory_failure().unwrap());
+        assert!(crashed == GuestCrashed && why.contains("chunk 7"), "{why}");
+        let (restored, why) = code(vm.check_restoring("before it").unwrap_err());
+        assert!(restored == RestoreFailed && why.contains("chunk 7"), "{why}");
+        // Not this process.
+        vm.pid = 0;
     }
 
     /// A `runsc` running in an instance dir is the instance's: a script of that name (its comm)

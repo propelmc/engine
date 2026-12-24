@@ -199,6 +199,45 @@ fn binding_a_taken_port_names_it_and_drop_stops_listening() {
     });
 }
 
+/// A program that is being started has copies of all open ports until it runs. Such a copy is waited for, a
+/// port that is somebody else's isn't.
+#[test]
+fn a_port_this_process_just_closed_is_waited_for_and_somebody_elses_is_not() {
+    let theirs = |p| TcpListener::bind((Ipv4Addr::LOCALHOST, p));
+    let ours = |ports: &[u16]| Forwarder::bind(Ipv4Addr::LOCALHOST, ports);
+    let (port, second) = (18_000..18_400)
+        .step_by(2)
+        .find_map(|p| ours(&[p]).and_then(|_| theirs(p + 1)).ok().map(|l| (p, l)))
+        .expect("two free ports in 18000..18400");
+    // (Any of the tries, as the machine may be busy.)
+    let at_once = (0..20).any(|_| {
+        let t = Instant::now();
+        let e = ours(&[port + 1]).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        t.elapsed() < Duration::from_millis(10)
+    });
+    assert!(at_once);
+    // Of two ports the second is taken: the first was open, and is closed again.
+    for ports in [&[port][..], &[port, port + 1]] {
+        let mut copy = None;
+        wait_until(|| {
+            drop(ours(ports));
+            copy = theirs(port).ok();
+            copy.is_some()
+        });
+        let closed = Instant::now();
+        let program = std::thread::spawn(move || {
+            std::thread::sleep(COPY_LIVES / 5);
+            drop(copy);
+        });
+        let f = ours(&[port]);
+        program.join().unwrap();
+        // (A machine that slept through the wait proves nothing.)
+        assert!(f.is_ok() || closed.elapsed() >= COPY_LIVES, "{f:?}");
+    }
+    drop(second);
+}
+
 /// Somebody's own server listens on every address: its local players must not end up here.
 #[test]
 fn a_port_somebody_serves_on_every_address_is_taken() {

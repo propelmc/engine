@@ -4,7 +4,7 @@
 
 use crate::Out;
 use crate::cli::SetupArgs;
-use crate::ctx::{Ctx, HostSnapshot, ProbeDepth};
+use crate::ctx::{Ctx, HostSnapshot, Platform, ProbeDepth};
 use crate::ui::{Spinner, Style};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::assets::{
@@ -96,19 +96,11 @@ pub fn render_doctor(out: &mut dyn Write, r: &DoctorReport, s: Style, verbose: b
     render_checks(out, &r.checks, s, verbose)?;
     w(out, "")?;
     let fails = r.checks.iter().filter(|c| c.status == Status::Fail).count();
-    if fails == 0 && r.backend == Some(BackendId::Hvf) {
+    if fails == 0 && h.os == Os::Macos {
         w(
             out,
             format!(
                 "{} this Mac can run Propel (its daemon starts on demand and ends when unused).",
-                s.ok("Ready:")
-            ),
-        )
-    } else if fails == 0 && h.os == Os::Macos {
-        w(
-            out,
-            format!(
-                "{} this Mac can run Propel (its Linux VM, propel-vm, starts on demand and sleeps when unused).",
                 s.ok("Ready:")
             ),
         )
@@ -155,12 +147,7 @@ pub fn assets_status(ctx: &Ctx, arch: Arch, backend: BackendId) -> AssetsStatus 
 
 pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     use crate::cli::BackendArg;
-    // Propel's own VMs need no Lima, so its programs aren't run to look at one.
-    let depth = match native_wanted(ctx, a.backend) {
-        Ok(true) if cfg!(target_os = "macos") => ProbeDepth::Quick,
-        _ => ProbeDepth::Full,
-    };
-    let report = match ctx.probe(depth) {
+    let report = match ctx.probe(ProbeDepth::Full) {
         HostSnapshot::Linux(f) => {
             // Doctor reports on the backend asked for, even where it can't run.
             let backend = match a.backend {
@@ -171,23 +158,15 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
             };
             doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend)
         }
-        HostSnapshot::Macos(m) if native_wanted(ctx, a.backend)? => crate::native::doctor(ctx, &m),
         HostSnapshot::Macos(m) => {
-            let mut r = doctor::macos_report(&m);
-            if let Some(b) = &ctx.bridge {
-                let lima_ok = r
-                    .checks
-                    .iter()
-                    .any(|c| c.id == "lima" && c.status == Status::Pass);
-                r.extend(crate::vm::doctor_checks(b.as_ref(), lima_ok));
-            }
-            r
+            crate::mac::has_backend(a.backend)?;
+            crate::mac::doctor(ctx, &m)
         }
         HostSnapshot::Windows(wf) => {
             let mut r = doctor::windows_report(&wf);
-            if let Some(b) = &ctx.bridge {
+            if let Platform::Wsl(b) = &ctx.platform {
                 let wsl_ok = r.checks.iter().any(|c| c.id == "wsl" && c.status == Status::Pass);
-                r.extend(crate::vm::doctor_checks(b.as_ref(), wsl_ok));
+                r.extend(crate::vm::doctor_checks(b, wsl_ok));
             }
             r
         }
@@ -231,26 +210,12 @@ pub struct SetupResult {
     /// What of the system was set up for the daemon; absent on macOS, where nothing is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<SystemReport>,
+    /// The Lima VM of earlier versions, if this Mac still has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_vm: Option<crate::mac::OldVm>,
 }
 
-/// Whether `--backend` means Propel's own VMs on this Mac: asked for (`hvf`), or `auto` where they are
-/// set up ([`crate::native`]); else the Lima VM, which they take the place of: naming what runs in it
-/// is refused then.
-fn native_wanted(ctx: &Ctx, arg: crate::cli::BackendArg) -> Result<bool> {
-    use crate::cli::BackendArg;
-    match arg {
-        BackendArg::Hvf => Ok(true),
-        BackendArg::Auto => Ok(ctx.native),
-        BackendArg::Firecracker | BackendArg::Gvisor if ctx.native => Err(PropelError::EnvUnsupported {
-            message: "this Mac runs Propel's own VMs; Firecracker and gVisor run in the Lima VM instead"
-                .into(),
-            remedy: Some("propel-engine uninstall, then propel-engine setup".into()),
-        }),
-        BackendArg::Firecracker | BackendArg::Gvisor => Ok(false),
-    }
-}
-
-/// The client's machine and its checks, as `doctor` shows them; fails if one of them did.
+/// A Mac's or a PC's checks, as `doctor` shows them; fails if one of them did.
 fn show_host(out: &mut dyn Write, r: &DoctorReport, o: Out) -> Result<()> {
     if !o.json && !o.quiet {
         let s = o.style();
@@ -264,32 +229,28 @@ fn show_host(out: &mut dyn Write, r: &DoctorReport, o: Out) -> Result<()> {
     r.failure().map_or(Ok(()), Err)
 }
 
-/// `propel-engine setup` on macOS and Windows: the host checked (`r`, doctor's report), then the
-/// bridge's VM set up with this build's daemon ([`crate::bridge::VmBridge::setup`]). `missing`
-/// is the error (and remedy) without a bridge: a fake probe of the other platform.
-#[allow(clippy::too_many_arguments)]
-fn bridge_setup(
+/// `propel-engine setup` on Windows: the host checked, then the WSL2 distro set up with this build's
+/// daemon ([`crate::wsl::WslBridge::setup`]).
+fn windows_setup(
     ctx: &Ctx,
-    r: &DoctorReport,
-    shape: propel_core::macos::VmShape,
-    missing: (&str, &str),
+    wf: &propel_core::windows::WinFacts,
     a: &SetupArgs,
     o: Out,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    show_host(out, r, o)?;
+    show_host(out, &doctor::windows_report(wf), o)?;
     if !o.json && !o.quiet {
         w(out, "")?;
     }
-    let b = ctx.bridge.as_ref().ok_or_else(|| PropelError::EnvUnsupported {
-        message: missing.0.into(),
-        remedy: Some(missing.1.into()),
-    })?;
+    let Platform::Wsl(b) = &ctx.platform else {
+        return Err(PropelError::EnvUnsupported {
+            message: "the WSL2 bridge is part of the Windows build of propel-engine".into(),
+            remedy: Some("run `propel-engine setup` on the Windows PC itself".into()),
+        });
+    };
     let mut sp = Spinner::new(o.ui, o.quiet || o.json, err);
-    let report = b.setup(shape, a.force, &mut |msg| {
-        sp.step(msg);
-    })?;
+    let report = b.setup(a.force, &mut |msg| sp.step(msg))?;
     sp.finish_phase(None);
     drop(sp);
     if o.json {
@@ -301,46 +262,6 @@ fn bridge_setup(
     crate::vm::setup_lines(&report, o.style())
         .iter()
         .try_for_each(|l| w(out, l))
-}
-
-fn macos_setup(
-    ctx: &Ctx,
-    m: &propel_core::macos::MacFacts,
-    a: &SetupArgs,
-    o: Out,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<()> {
-    let r = doctor::macos_report(m);
-    let shape = propel_core::macos::VmShape::default_for(m);
-    let missing = (
-        "the Lima bridge is part of the macOS build of propel-engine",
-        "run `propel-engine setup` on the Mac itself",
-    );
-    bridge_setup(ctx, &r, shape, missing, a, o, out, err)
-}
-
-/// WSL2 sizes its VM from `.wslconfig`: the shape is unused there.
-fn windows_setup(
-    ctx: &Ctx,
-    wf: &propel_core::windows::WinFacts,
-    a: &SetupArgs,
-    o: Out,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<()> {
-    let r = doctor::windows_report(wf);
-    let shape = propel_core::macos::VmShape {
-        cpus: wf.cpus.unwrap_or(0),
-        memory_gib: 0,
-        disk_gib: 0,
-        nested: true,
-    };
-    let missing = (
-        "the WSL2 bridge is part of the Windows build of propel-engine",
-        "run `propel-engine setup` on the Windows PC itself",
-    );
-    bridge_setup(ctx, &r, shape, missing, a, o, out, err)
 }
 
 /// The backend `--backend` names on this host: `auto` is Firecracker where KVM works (or works
@@ -487,14 +408,15 @@ impl Assets {
             elapsed_ms: 0,
             runtime: done.runtime,
             system: None,
+            old_vm: None,
         })
     }
 }
 
-/// `propel-engine setup --backend hvf`: the assets of Propel's own VMs. Nothing of the system is
-/// touched: with them in place the next command starts the daemon by itself ([`crate::native`]). One
-/// that runs is replaced if it is idle.
-fn native_setup(
+/// `propel-engine setup` on a Mac: the runtime assets of its VMs. Nothing of the system is touched:
+/// with them in place the next command starts the daemon by itself ([`crate::mac`]). One that runs is
+/// replaced if it is idle.
+fn mac_setup(
     ctx: &Ctx,
     m: &propel_core::macos::MacFacts,
     a: &SetupArgs,
@@ -503,20 +425,22 @@ fn native_setup(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    crate::native::usable(ctx)?;
-    // Before anything else makes them: they are to be this user's alone.
-    ctx.store().make_dirs()?;
-    let mut r = crate::native::doctor(ctx, m);
+    crate::mac::has_backend(a.backend)?;
+    crate::mac::usable(ctx)?;
+    let mut r = crate::mac::doctor(ctx, m);
     // What this installs, and brings up to date.
     r.checks
         .retain(|c| c.status != Status::Skip && !matches!(c.id.as_str(), "e2fsprogs" | "assets" | "daemon"));
     show_host(out, &r, o)?;
+    // Before anything else makes them: they are to be this user's alone.
+    ctx.store().make_dirs()?;
     let mut result = Assets::plan(ctx, a.assets_lock.as_deref(), Arch::Aarch64, BackendId::Hvf)?
         .install(ctx, a, o, err)?;
     let assets_secs = t0.elapsed().as_secs_f64();
-    let daemon = crate::native::refresh(ctx)?;
+    let daemon = crate::mac::refresh(ctx)?;
     let elapsed = t0.elapsed();
     result.elapsed_ms = elapsed.as_millis() as u64;
+    result.old_vm = crate::mac::OldVm::find(&ctx.propel_home);
     if o.json {
         return crate::emit_json(out, &result);
     }
@@ -543,32 +467,13 @@ fn native_setup(
         elapsed.as_secs_f64(),
         o.style(),
         o.verbose > 0,
-    )?;
-    if ctx.bridge_home().is_some_and(|d| d.is_dir()) {
-        w(
-            out,
-            "The Lima VM an earlier setup made is no longer used. It still holds its own snapshots and worlds: `propel-engine vm status` shows it, `propel-engine vm destroy --force` deletes it with them.",
-        )?;
-    }
-    Ok(())
+    )
 }
 
 pub fn setup(ctx: &Ctx, a: &SetupArgs, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
     let t0 = Instant::now();
-    let native = native_wanted(ctx, a.backend);
-    // A Mac's Lima, looked for only where its VM is to be set up.
-    let depth = match native {
-        Ok(false) if cfg!(target_os = "macos") => ProbeDepth::Full,
-        _ => ProbeDepth::Quick,
-    };
-    let facts = match ctx.probe(depth) {
-        HostSnapshot::Macos(m) => {
-            return if native? {
-                native_setup(ctx, &m, a, t0, o, out, err)
-            } else {
-                macos_setup(ctx, &m, a, o, out, err)
-            };
-        }
+    let facts = match ctx.probe(ProbeDepth::Quick) {
+        HostSnapshot::Macos(m) => return mac_setup(ctx, &m, a, t0, o, out, err),
         HostSnapshot::Windows(_) if a.backend == crate::cli::BackendArg::Hvf => {
             return Err(hvf_needs_a_mac());
         }

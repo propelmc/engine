@@ -1,18 +1,17 @@
 //! The `propel-engine` CLI. [`run`] is the whole program, with its output streams injected so tests
 //! can drive it in-process; `main` only wires stdio and the exit code.
 
-pub mod bridge;
 pub(crate) mod build;
 pub(crate) mod cli;
 pub(crate) mod client;
 pub(crate) mod connect;
 pub mod ctx;
 pub(crate) mod debug;
+pub(crate) mod handshake;
 pub(crate) mod host;
 pub(crate) mod instances;
-pub mod lima;
 pub(crate) mod logfilter;
-pub mod native;
+pub mod mac;
 pub(crate) mod networks;
 pub(crate) mod ping;
 pub(crate) mod serve;
@@ -276,18 +275,9 @@ pub(crate) fn emit_json<T: Serialize>(out: &mut dyn Write, v: &T) -> Result<()> 
     writeln!(out, "{s}").map_err(PropelError::internal)
 }
 
-/// What helps when the macOS VM is out of memory for another instance.
-pub(crate) const MAC_MEMORY_HINT: &str = "propel-engine vm config --memory 8GiB";
-
-/// `e` with [`MAC_MEMORY_HINT`] when it is the bridged daemon running out of memory
+/// `e` with [`wsl::WSL_MEMORY_HINT`] when it is the daemon in WSL2 running out of memory
 /// (`capacity_exhausted` for anything but its instance slots) and has no hint of its own.
-#[cfg(test)]
-pub(crate) fn mac_capacity_hint(e: PropelError) -> PropelError {
-    capacity_hint(e, MAC_MEMORY_HINT)
-}
-
-/// `e` with the bridge's memory hint `with` (see [`mac_capacity_hint`]).
-pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
+pub(crate) fn capacity_hint(e: PropelError) -> PropelError {
     if e.code() != ErrorCode::CapacityExhausted || hint(&e).is_some() {
         return e;
     }
@@ -316,27 +306,24 @@ pub(crate) fn capacity_hint(e: PropelError, with: &str) -> PropelError {
         Some(serde_json::Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     };
-    d.insert("hint".into(), with.into());
+    d.insert("hint".into(), wsl::WSL_MEMORY_HINT.into());
     o.details = Some(serde_json::Value::Object(d));
     PropelError::Reported(o)
 }
 
 fn dispatch(cli: Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    let bridged = ctx.daemon_bridge().filter(|_| cli.global.host.is_none());
     let r = dispatch_cmd(&cli, ctx, o, out, err);
-    match bridged {
-        Some(b) => r.map_err(|e| capacity_hint(e, b.memory_hint())),
-        None => r,
+    match &ctx.platform {
+        ctx::Platform::Wsl(_) if cli.global.host.is_none() => r.map_err(capacity_hint),
+        _ => r,
     }
 }
 
 fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn Write) -> Result<()> {
-    use bridge::Policy::{Lenient, Strict};
-    // What a sleeping VM is called (only a bridge's VM sleeps).
-    let vm = ctx.bridge.as_ref().map_or("the VM", |b| b.name());
+    use handshake::Policy::{Lenient, Strict};
     let host = cli.global.host.as_ref();
     let client = |p, err: &mut dyn Write| client::connect(ctx, host, p, o, err);
-    // What only reads or ends instances never wakes a sleeping macOS VM: none run in it.
+    // What only reads or ends instances never wakes a sleeping WSL2 distro: none run in it.
     let awake = |p, err: &mut dyn Write| client::connect_awake(ctx, host, p, o, err);
     match &cli.cmd {
         Cmd::Version => version(ctx, o, out),
@@ -372,39 +359,41 @@ fn dispatch_cmd(cli: &Cli, ctx: &Ctx, o: Out, out: &mut dyn Write, err: &mut dyn
         },
         Cmd::Kill(a) => match awake(Lenient, err)? {
             Some(c) => instances::kill(&c, a, o, out),
-            None => instances::kill_asleep(a, vm, o, out),
+            None => instances::kill_asleep(a, o, out),
         },
         Cmd::Exec(a) => {
             a.target().map_err(PropelError::InvalidArgument)?;
             instances::exec(&client(Strict, err)?, a, o, out, err)
         }
         Cmd::Logs(a) => instances::logs(&client(Strict, err)?, a, o, out),
-        // An address needs no daemon (and no VM).
+        // An address needs no daemon.
         Cmd::Ping(a) if a.target.as_deref().and_then(ping::address).is_some() => {
             ping::ping(&Client::new(ctx, host), a, o, out)
         }
         Cmd::Ping(a) => match awake(Strict, err)? {
             Some(c) => ping::ping(&c, a, o, out),
-            None => ping::ping_asleep(a, vm),
+            None => ping::ping_asleep(a),
         },
         Cmd::Debug(c) => debug::run(ctx, c, o, out, err),
-        Cmd::Vm(c) => match &ctx.bridge {
-            Some(b) => vm::run(b.as_ref(), c, o, out, err),
-            None => Err(PropelError::EnvUnsupported {
-                message: "`propel-engine vm` manages the macOS Lima bridge and the Windows WSL2 bridge"
-                    .into(),
-                remedy: Some("on Linux the daemon runs natively: `sudo propel-engine setup`".into()),
-            }),
-        },
+        Cmd::Vm(c) => {
+            let ctx::Platform::Wsl(b) = &ctx.platform else {
+                return Err(PropelError::EnvUnsupported {
+                    message: "`propel-engine vm` manages the WSL2 distro the daemon runs in on Windows; here it runs on the computer itself".into(),
+                    remedy: mac::OldVm::find(&ctx.propel_home)
+                        .map(|old| format!("to remove the Lima VM of earlier versions: {}", old.remove)),
+                });
+            };
+            vm::run(b, c, o, out, err)
+        }
     }
 }
 
 fn version(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
-    // Only a Mac set up without a VM makes disks itself.
-    let e2fsprogs = ctx.native.then(propel_core::tool::Source::find).flatten();
+    // Elsewhere they are the system's.
+    let on_mac = matches!(ctx.platform, ctx::Platform::Mac);
+    let e2fsprogs = on_mac.then(propel_core::tool::Source::find).flatten();
     let v = propel_proto::api::VersionInfo {
-        linux_aarch64_sha256: bridge::Payload::embedded().sha256.map(str::to_owned),
-        linux_x86_64_sha256: bridge::Payload::embedded_x86_64().sha256.map(str::to_owned),
+        linux_x86_64_sha256: wsl::Payload::embedded().sha256.map(str::to_owned),
         e2fsprogs: e2fsprogs.as_ref().map(|s| s.dir().display().to_string()),
         ..propel_core::version_info(env!("PROPEL_BUILD_ID_RESOLVED"))
     };
@@ -421,17 +410,9 @@ fn version(ctx: &Ctx, o: Out, out: &mut dyn Write) -> Result<()> {
         v.version, v.build_id, v.api, v.agent_sha256
     )
     .map_err(PropelError::internal)?;
-    match (&v.linux_aarch64_sha256, cfg!(target_os = "macos")) {
-        (Some(s), _) => line(out, format!("  lima-vm     {s} (linux-aarch64 daemon)")),
-        (None, true) => line(
-            out,
-            "  lima-vm     stub (dev build; `cargo xtask dist --target aarch64-apple-darwin` embeds the daemon)",
-        ),
-        (None, false) => Ok(()),
-    }?;
-    if ctx.native {
+    if on_mac {
         let which = e2fsprogs.map_or_else(
-            || format!("none (`{}` installs them)", propel_core::doctor::NATIVE_SETUP),
+            || "none (`propel-engine setup` installs them)".to_owned(),
             |s| s.to_string(),
         );
         line(out, format!("  e2fsprogs   {which}"))?;

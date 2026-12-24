@@ -217,7 +217,7 @@ pub trait Backend: Send + Sync + 'static {
 /// The one rule every [`Backend::busy`] applies: a live instance, a build in flight, a
 /// background job (a disk tier still being written, a push still uploading or waiting to
 /// retry) or a network group (the daemon's memory is all that has it) keeps an idle-exit daemon up.
-/// Idle exit (and `--idle-poweroff` after it) never cuts any of them short.
+/// Idle exit never cuts any of them short.
 pub fn busy_with(live_instances: usize, builds: usize, background_jobs: u32, networks: bool) -> bool {
     live_instances > 0 || builds > 0 || background_jobs > 0 || networks
 }

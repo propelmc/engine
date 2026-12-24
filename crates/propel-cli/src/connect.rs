@@ -2,15 +2,15 @@
 //! this host's daemon, for software that talks to the HTTP API itself. One short-lived run that
 //! prints a [`Connection`] and exits: no proxy, nothing left running but the daemon.
 //!
-//! - **macOS, Windows** (a [`VmBridge`]): [`VmBridge::ensure`] — the VM started if it sleeps (its
+//! - **Windows** ([`WslBridge`]): [`WslBridge::ensure`] — the distro started if it sleeps (its
 //!   progress lines on stderr), an idle daemon of another build upgraded — then the daemon's API
 //!   token mirrored to its owner-only file again (a client that got `401` runs `connect` once
 //!   more). The endpoint is the token-authenticated TCP API. `--no-start` is
-//!   [`VmBridge::probe`], which changes nothing: no lock, no start, no upgrade, no token
-//!   mirrored. A sleeping VM is `running: false` and left asleep, and a daemon of another build
-//!   is reported as it is.
-//! - **macOS, the daemon on the Mac itself** ([`crate::native`]): as on Linux, its Unix socket, the
-//!   daemon started if none runs and an idle one of another build replaced.
+//!   [`WslBridge::probe`], which changes nothing: no lock, no start, no upgrade, no token
+//!   mirrored. A sleeping distro is `running: false` and left asleep, and a daemon of another
+//!   build is reported as it is.
+//! - **macOS** ([`crate::mac`]): the daemon's Unix socket, once an idle daemon of another build is
+//!   replaced and one started if none runs. `--no-start` does neither.
 //! - **Linux** (the daemon's Unix socket, or `--host` / `PROPEL_HOST`): `GET /v1/health`, which
 //!   socket activation (or, for root without systemd, a session daemon) answers. `--no-start`
 //!   never wakes a daemon ([`awake_local`]): when the target is the socket `propel.socket`
@@ -26,10 +26,11 @@
 //! socket, which needs none, when `PROPEL_API_TOKEN` supplies it, and for an `http://` host
 //! with no readable token file).
 
-use crate::bridge::{Policy, VmBridge};
 use crate::cli::{ConnectArgs, Host};
 use crate::client::{Client, Target};
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Platform};
+use crate::handshake::Policy;
+use crate::wsl::WslBridge;
 use crate::{Out, emit_json, line};
 use propel_core::setup::{DAEMON_SOCKET, SERVICE_PATH, SERVICE_UNIT, SOCKET_PATH};
 use propel_core::{PropelError, Result};
@@ -61,7 +62,7 @@ pub struct Connection {
     /// `Health.features` (empty when not running).
     pub features: Vec<String>,
     /// A daemon that isn't running starts on the next request (socket activation, a session
-    /// daemon, a sleeping VM): what the human output says.
+    /// daemon, a sleeping distro): what the human output says.
     #[serde(skip)]
     pub on_demand: bool,
 }
@@ -125,36 +126,29 @@ pub fn connect(
     o: Out,
     err: &mut dyn Write,
 ) -> Result<Connection> {
-    match (host, ctx.daemon_bridge()) {
-        (None, Some(b)) => bridged(b.as_ref(), no_start, o, err),
-        _ => {
-            if ctx.native && host.is_none() && !no_start {
-                crate::client::connect(ctx, None, Policy::Strict, o, err)?;
-            }
-            direct(ctx, host, no_start)
+    if host.is_none() {
+        match &ctx.platform {
+            Platform::Wsl(b) => return bridged(b, no_start, o, err),
+            Platform::Mac if no_start => crate::mac::set_up(&ctx.store())?,
+            Platform::Mac => drop(crate::client::connect(ctx, None, Policy::Strict, o, err)?),
+            Platform::Linux => {}
         }
     }
+    direct(ctx, host, no_start)
 }
 
-fn bridged(b: &dyn VmBridge, no_start: bool, o: Out, err: &mut dyn Write) -> Result<Connection> {
-    let token = b.token_path();
+fn bridged(b: &WslBridge, no_start: bool, o: Out, err: &mut dyn Write) -> Result<Connection> {
+    let there = |h| Connection::new(b.url(), Some(b.token_path()), &b.build_id, h, true);
     if no_start {
-        let h = b.probe()?;
-        return Ok(Connection::new(b.api_url(), Some(token), b.build_id(), h, true));
+        return Ok(there(b.probe()?));
     }
     let mut sp = crate::ui::Spinner::new(o.ui, o.quiet, err);
     let h = b.ensure(Policy::Strict, &mut |m| sp.step(m))?;
     sp.finish_phase(None);
     drop(sp);
-    // Every time: the token may have changed with a new distro or VM.
+    // Every time: a distro that was set up again has a new token.
     b.mirror_token()?;
-    Ok(Connection::new(
-        b.api_url(),
-        Some(token),
-        b.build_id(),
-        Some(h),
-        true,
-    ))
+    Ok(there(Some(h)))
 }
 
 fn direct(ctx: &Ctx, host: Option<&Host>, no_start: bool) -> Result<Connection> {

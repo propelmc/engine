@@ -4,7 +4,7 @@
 //!   `mmap` — hugetlbfs has no `write(2)` — with the pool grown first and read back, never
 //!   overcommitted ([`crate::hugepool`]).
 //! - **tmpfs** (UFFD backing): `/run/propel/shm/hot/<id>.mem`; staged in RAM, the dump is renamed into it.
-//! - **disk** (macOS itself): `hot/<id>.mem` in the home, a sparse file; staged beside it, the dump is
+//! - **disk** (macOS): `hot/<id>.mem` in the home, a sparse file; staged beside it, the dump is
 //!   renamed into it. It takes disk space rather than RAM: what of it is in the file cache the
 //!   system can have back.
 //!
@@ -27,8 +27,8 @@
 //!
 //! The 2 MiB pool is grown when the hot file is created, after the snapshot VM is gone — never
 //! ahead of (or overlapping) the boot: the snapshot VM's own memory, its staging file and the
-//! pool would then all be resident at once (a third more peak memory, which a small host or the
-//! macOS VM doesn't have), and pages grown before their file maps them are free pages that a
+//! pool would then all be resident at once (a third more peak memory, which a small host doesn't
+//! have), and pages grown before their file maps them are free pages that a
 //! concurrent spawn's admission may take (holding `hot.lock` from boot to install instead would
 //! stall every spawn for the whole build).
 

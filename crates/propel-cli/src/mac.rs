@@ -1,30 +1,32 @@
-//! Propel on a Mac without a Linux VM around its daemon: once `propel-engine setup --backend hvf` has
-//! installed what its own microVMs run ([`installed`]), the daemon runs on the Mac itself, as its
-//! user, and the Lima bridge is out of the way of every command.
+//! Propel on a Mac (spec §5.5): the daemon runs on the Mac itself, as its user, and every server in a
+//! microVM of its own (Hypervisor.framework), once `propel-engine setup` has installed what those run
+//! ([`installed`]).
 //!
 //! Nothing starts it at login. A command that finds none starts it
 //! ([`Client`]'s session daemon: `serve --session --idle-exit`), which takes a fraction of a second, and
 //! it ends by itself once unused. What it knows is on disk: the next one goes on from there.
 //!
 //! A daemon outlives the command that started it, so it may be of another build than this one, after an
-//! upgrade. [`connect`] settles that as the bridges do ([`crate::bridge::verdict`]): an idle one is
-//! replaced, a busy one is `version_mismatch` except for what drains it (`ls`, `kill`). Whether it is idle
-//! it decides itself ([`propel_core::daemon::listen::END_IF_UNUSED`]). The runtime assets are of the build
-//! that installed them, too, and those it starts its servers with stay the same for as long as it runs: this
-//! build's are installed before the next one starts.
+//! upgrade. [`connect`] settles that ([`crate::handshake`]). Whether it is idle it decides itself
+//! ([`propel_core::daemon::listen::END_IF_UNUSED`]). The runtime assets are of the build that installed
+//! them, too, and those it starts its servers with stay the same for as long as it runs: this build's are
+//! installed before the next one starts.
 
-use crate::bridge::{Policy, Verdict};
+use crate::cli::BackendArg;
 use crate::client::{Client, STOP_WAIT};
 use crate::ctx::Ctx;
+use crate::handshake::{Policy, Verdict, busy_of};
 use crate::host::Assets;
 use propel_core::assets::AssetStore;
 use propel_core::assets::installed::InstalledAssets;
+use propel_core::daemon::listen::SOCKET_FILE;
 use propel_core::doctor::{Check, DoctorReport, Status};
 use propel_core::fsx::FileLock;
 use propel_core::manifest::Arch;
-use propel_core::store::DaemonLock;
+use propel_core::store::{DaemonLock, Store};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{BackendId, Health};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,41 +41,84 @@ const SUCCESSOR: Duration = Duration::from_secs(2);
 const DECIDES_WITHIN: Duration =
     propel_core::daemon::listen::END_IF_UNUSED_WITHIN.saturating_add(Duration::from_millis(700));
 
-/// Whether this Mac runs Propel by itself: `setup --backend hvf` leaves the record of what it
-/// installed under `home`.
+/// Whether Propel is set up on this Mac: `setup` leaves the record of what it installed under `home`.
 pub fn installed(home: &Path) -> bool {
     cfg!(target_os = "macos") && AssetStore::new(home).installed_lock_for(BackendId::Hvf).is_file()
 }
 
-/// Refuses to go on where a daemon of this Mac's own would have nothing to run servers with: another
-/// command uninstalled it meanwhile. (No other system's daemon is a Mac's own.)
-pub fn set_up(home: &Path) -> Result<()> {
-    if !cfg!(target_os = "macos") || installed(home) {
+/// Refuses where a Mac's daemon would have nothing to run servers with: Propel was never set up in
+/// `store`'s home, or another command has uninstalled it meanwhile.
+pub fn set_up(store: &Store) -> Result<()> {
+    if !cfg!(target_os = "macos") || installed(&store.home) {
         return Ok(());
     }
-    Err(PropelError::EnvUnsupported {
-        message: "Propel isn't set up on this Mac any more".into(),
-        remedy: Some(propel_core::doctor::NATIVE_SETUP.into()),
+    Err(PropelError::DaemonUnreachable {
+        host: format!("unix:{}", store.run.join(SOCKET_FILE).display()),
+        message: "Propel isn't set up on this Mac: run `propel-engine setup`".into(),
     })
 }
 
-/// What there is of it to uninstall ([`left`]).
+/// Refuses a `--backend` other than a Mac's own.
+pub fn has_backend(arg: BackendArg) -> Result<()> {
+    match arg {
+        BackendArg::Auto | BackendArg::Hvf => Ok(()),
+        BackendArg::Firecracker | BackendArg::Gvisor => Err(PropelError::EnvUnsupported {
+            message: "Firecracker and gVisor need Linux; on macOS Propel runs its own microVMs".into(),
+            remedy: Some("leave --backend out, or use hvf".into()),
+        }),
+    }
+}
+
+/// The Linux VM that earlier versions ran the daemon in, with Lima. Nothing uses or removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OldVm {
+    pub path: PathBuf,
+    /// The command that removes it, and all else of those versions.
+    pub remove: String,
+}
+
+impl OldVm {
+    /// The one under `home`, if its directory is there. (Lima may be gone, so it isn't asked.)
+    pub fn find(home: &Path) -> Option<OldVm> {
+        const NAME: &str = "propel-vm";
+        let lima = home.join("lima");
+        let path = lima.join(NAME);
+        let word = |p: &Path| {
+            let p = p.display().to_string();
+            let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
+            if p.chars().all(plain) {
+                p
+            } else {
+                format!("'{}'", p.replace('\'', r"'\''"))
+            }
+        };
+        path.is_dir().then(|| OldVm {
+            path,
+            remove: format!(
+                "LIMA_HOME={0} limactl delete --force {NAME}; rm -rf {0} {1}",
+                word(&lima),
+                word(&home.join("bin/propel-linux-aarch64"))
+            ),
+        })
+    }
+}
+
+/// What there is of Propel to uninstall ([`left`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Left {
     /// What `setup` installed, or as much of it as one that was cut short did.
     pub set_up: bool,
     /// Snapshots, images or volumes, which an uninstall without `--purge` leaves too.
     pub data: bool,
+    /// Those, or anything else that only `--purge` removes: a cache, the API token.
+    pub kept: bool,
 }
 
-/// What there is of it. (A Mac whose client goes to a VM keeps none of this beside it.)
 pub fn left(ctx: &Ctx) -> Left {
-    if !ctx.native && !(cfg!(target_os = "macos") && ctx.bridge.is_some()) {
-        return Left::default();
-    }
     Left {
-        set_up: ctx.native || AssetStore::new(&ctx.propel_home).runtime.is_dir(),
+        set_up: AssetStore::new(&ctx.propel_home).runtime.is_dir(),
         data: ctx.store().has_data(),
+        kept: ctx.store().has_kept(),
     }
 }
 
@@ -114,13 +159,14 @@ fn has_installed(ctx: &Ctx, h: &Health) -> bool {
 }
 
 fn verdict(ctx: &Ctx, h: &Health, policy: Policy) -> Verdict {
-    crate::bridge::verdict(h, current(ctx, h), true, policy)
+    crate::handshake::verdict(h, current(ctx, h), true, policy)
 }
 
 /// The client for this Mac's daemon, once it is of this build ([module docs](self)). One that isn't
 /// running is started by the first request.
 pub fn connect(ctx: &Ctx, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<Client> {
     usable(ctx)?;
+    set_up(&ctx.store())?;
     let c = Client::new(ctx, None);
     let mut alone = None;
     // Asked to end, it had something to do.
@@ -162,7 +208,7 @@ pub fn connect(ctx: &Ctx, policy: Policy, say: &mut dyn FnMut(&str)) -> Result<C
             // It serves this build's commands well enough meanwhile.
             Verdict::Replace if h.build_id == BUILD => return Ok(c),
             Verdict::Replace | Verdict::Refuse => {
-                let what = crate::vm::busy_of(&h, &asked).unwrap_or_else(|| IN_USE.to_owned());
+                let what = busy_of(&h, &asked).unwrap_or_else(|| IN_USE.to_owned());
                 return Err(PropelError::VersionMismatch {
                     client: BUILD.to_owned(),
                     daemon: h.build_id,
@@ -213,7 +259,7 @@ pub fn refresh(ctx: &Ctx) -> Result<String> {
     if h.build_id == BUILD && h.api == propel_proto::API_VERSION && has_installed(ctx, &h) {
         return Ok("running".to_owned());
     }
-    let busy = crate::vm::busy_of(&h, &c);
+    let busy = busy_of(&h, &c);
     if busy.is_none() && stop(ctx, false)?.is_some() {
         return Ok("replaced: starts with the next command".to_owned());
     }
@@ -223,11 +269,11 @@ pub fn refresh(ctx: &Ctx) -> Result<String> {
     ))
 }
 
-/// `doctor`'s report where the daemon runs on the Mac itself.
+/// `doctor`'s report on a Mac.
 pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
     let home = std::iter::successors(Some(ctx.propel_home.as_path()), |p| p.parent()).find(|p| p.exists());
     let record = InstalledAssets::read_for(&AssetStore::new(&ctx.propel_home), BackendId::Hvf);
-    let mut r = propel_core::doctor::macos_native_report(
+    let mut r = propel_core::doctor::macos_report(
         m,
         propel_core::macos::hypervisor(),
         propel_core::tool::Source::find().as_ref(),
@@ -235,6 +281,13 @@ pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
         home.and_then(propel_core::snapshots::hot::fs_space),
         crate::host::assets_status(ctx, Arch::Aarch64, BackendId::Hvf),
     );
+    if let Some(old) = OldVm::find(&ctx.propel_home) {
+        let what = format!(
+            "not used any more, but its snapshots and volumes are still in it; to remove it: {}",
+            old.remove
+        );
+        r.extend(vec![Check::new("old_vm", "Earlier Lima VM", Status::Warn, what)]);
+    }
     let row = |status, summary: String| Check::new("daemon", "Daemon", status, summary);
     if let Err(e) = usable(ctx) {
         let fix = match &e {
@@ -245,10 +298,7 @@ pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
         r.extend(vec![what.fix(fix)]);
         return r;
     }
-    let again = format!(
-        "propel-engine uninstall --force && {}",
-        propel_core::doctor::NATIVE_SETUP
-    );
+    let again = "propel-engine uninstall --force && propel-engine setup";
     r.extend(vec![match awake(ctx) {
         Ok(None) if installed(&ctx.propel_home) => {
             match ctx.store().holder().ok().flatten().and_then(|h| h.pid()) {
@@ -280,7 +330,7 @@ pub fn doctor(ctx: &Ctx, m: &propel_core::macos::MacFacts) -> DoctorReport {
 /// Where the daemon listens.
 #[cfg(unix)]
 fn socket(ctx: &Ctx) -> PathBuf {
-    ctx.run_dir.join(propel_core::daemon::listen::SOCKET_FILE)
+    ctx.run_dir.join(SOCKET_FILE)
 }
 
 /// The daemon, if it runs, whatever its build and API.
@@ -313,7 +363,8 @@ pub fn awake(ctx: &Ctx) -> Result<Option<(Health, Client)>> {
 /// Held while the daemon is looked at to be replaced, so that no other command starts or ends one
 /// meanwhile.
 fn replacing(ctx: &Ctx) -> Result<FileLock> {
-    crate::client::start_lock(&ctx.store(), || set_up(&ctx.propel_home))
+    let store = ctx.store();
+    crate::client::start_lock(&store, || set_up(&store))
 }
 
 /// Ends the daemon, if one runs, and waits until it is gone, its worlds saved. That is a daemon's own
@@ -420,9 +471,9 @@ fn listener(path: &Path) -> Option<i32> {
     (r == 0 && pid > 1).then_some(pid)
 }
 
-/// `propel-engine uninstall` where the daemon runs on the Mac itself ([`crate::uninstall`]): it is
-/// ended, then what it keeps in its run directory and its runtime assets go, and with `purge` its data;
-/// nothing else in the same directories does. `idle` refuses, once no command can start or end one any more.
+/// `propel-engine uninstall` on a Mac ([`crate::uninstall`]): the daemon is ended, then what it keeps
+/// in its run directory and its runtime assets go, and with `purge` its data; nothing else in the same
+/// directories does. `idle` refuses, once no command can start or end one any more.
 /// What was removed, and what purged.
 pub fn remove(
     ctx: &Ctx,
@@ -453,17 +504,7 @@ fn remove_within(
         dependents: vec![IN_USE.to_owned()],
     })?;
     let store = ctx.store();
-    let purged = if purge {
-        let mut purged = store.remove_data()?;
-        let token = ctx.propel_home.join(propel_core::daemon::listen::TOKEN_FILE);
-        // One beside a VM is that VM's.
-        if !ctx.bridge_home().is_some_and(|d| d.is_dir()) && propel_core::fsx::remove_existing(&token)? {
-            purged.push(token);
-        }
-        purged
-    } else {
-        Vec::new()
-    };
+    let purged = if purge { store.remove_data()? } else { Vec::new() };
     store.remove_run()?;
     // The record last: until then this Mac is set up, and a run after one that was cut short goes on.
     let assets = AssetStore::new(&ctx.propel_home);

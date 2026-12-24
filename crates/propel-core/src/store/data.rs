@@ -4,7 +4,7 @@
 
 use super::{IMAGE_TMP_PREFIX, OP_ID_PREFIX, STAGING, Store, is_id, is_snapshot_id};
 use crate::assets::AssetStore;
-use crate::daemon::listen::{SOCKET_ENDING, SOCKET_FILE};
+use crate::daemon::listen::{SOCKET_ENDING, SOCKET_FILE, TOKEN_FILE};
 use crate::digest::Digest;
 use crate::instance::is_instance_id;
 use crate::volume::{NAMES_LOCK, STAGING_PREFIX, is_volume_id};
@@ -33,7 +33,7 @@ struct Kept {
     files: &'static [&'static str],
 }
 
-/// The home, but for the runtime assets. (The API token isn't in it: on macOS it may be a VM's.)
+/// The home, but for the runtime assets.
 const HOME: Kept = Kept {
     dirs: &[
         ("blobs/servers", crate::resolve::known::is_key),
@@ -59,6 +59,7 @@ const HOME: Kept = Kept {
         ("worlds", is_cached),
     ],
     files: &[
+        TOKEN_FILE,
         crate::daemon::sweep::LEGACY_LAST_USED,
         crate::remote::HOST_ID_FILE,
         super::STORE_LOCK,
@@ -152,6 +153,13 @@ fn named(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<Option<Vec<PathBuf
     Ok(Some(found))
 }
 
+/// Whether [`Kept::remove_from`] would find something in `dir`, or remove it as it is empty (or it can't
+/// be told).
+fn holds(dir: &Path, own: Own) -> bool {
+    let empty = || std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+    own_in(dir, own).map_or(true, |found| found.is_some_and(|f| !f.is_empty() || empty()))
+}
+
 impl Kept {
     /// Removes it all from `base`. What somebody else put in the same directories stays, and those
     /// directories with it. The files and directories directly in `base` that it was, or was in.
@@ -203,6 +211,12 @@ impl Store {
                 Ok(found) => found.is_some_and(|f| !f.is_empty()),
                 Err(_) => true,
             })
+    }
+
+    /// Whether [`Store::remove_data`] has anything to remove: the data, or what is only kept for it.
+    pub fn has_kept(&self) -> bool {
+        let file = |name: &&str| self.home.join(name).is_file();
+        HOME.files.iter().any(file) || HOME.dirs.iter().any(|(d, own)| holds(&self.home.join(d), *own))
     }
 
     /// Removes the daemon's data, which none may be using ([`Store::claim`]): its snapshots, images and
@@ -258,6 +272,7 @@ mod tests {
             s.snapshot_staging("op_1").join("mem"),
             s.verified_dir().join(format!("{}.json", "0a".repeat(32))),
             s.lock_file(),
+            s.home.join(TOKEN_FILE),
             s.home.join(crate::remote::HOST_ID_FILE),
             s.home.join(crate::daemon::sweep::LEGACY_LAST_USED),
             crate::instance::persisted_dir(s).join(format!("{}.json", new_id("ins_"))),
@@ -286,14 +301,22 @@ mod tests {
     fn all_of_the_data_goes_and_nothing_of_anybody_elses() {
         let d = tempfile::tempdir().unwrap();
         let s = Store::new(&d.path().join("home"), &d.path().join("run"));
-        assert!(!s.has_data() && s.remove_data().unwrap().is_empty(), "no home");
+        let nothing = || !s.has_data() && !s.has_kept() && s.remove_data().unwrap().is_empty();
+        assert!(nothing(), "no home");
         everything(&s);
-        assert!(s.has_data());
+        assert!(s.has_data() && s.has_kept());
         let was = listed(&s);
         let gone: Vec<_> = s.remove_data().unwrap();
         assert_eq!(gone, was.iter().map(|n| s.home.join(n)).collect::<Vec<_>>());
         assert!(listed(&s).is_empty(), "{:?}", listed(&s));
-        assert!(!s.has_data());
+        assert!(nothing());
+        // What a daemon that never made anything leaves: no data, but all of it goes.
+        std::fs::create_dir(s.home.join("snapshots")).unwrap();
+        assert!(!s.has_data() && s.has_kept());
+        assert_eq!(s.remove_data().unwrap(), [s.home.join("snapshots")]);
+        std::fs::write(s.home.join(TOKEN_FILE), "x").unwrap();
+        assert!(!s.has_data() && s.has_kept());
+        assert_eq!(s.remove_data().unwrap(), [s.home.join(TOKEN_FILE)]);
 
         // A home that has more in it, under the same names.
         let own = everything(&s);
@@ -329,7 +352,7 @@ mod tests {
                 "worlds"
             ]
         );
-        assert!(!s.has_data() && s.remove_data().unwrap().is_empty());
+        assert!(nothing());
         // A file where a directory of Propel's would be isn't Propel's.
         std::fs::write(s.home.join("recipes"), "theirs").unwrap();
         assert!(s.remove_data().unwrap().is_empty() && s.home.join("recipes").is_file());

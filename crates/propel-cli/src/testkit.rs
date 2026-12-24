@@ -46,7 +46,7 @@ pub fn short_dir() -> tempfile::TempDir {
     }
 }
 
-/// The record `setup --backend hvf` leaves in `home`, by which a Mac runs Propel itself.
+/// The record `setup` leaves in a Mac's `home`.
 #[cfg(unix)]
 pub fn set_up(home: &Path) {
     let record =
@@ -95,26 +95,20 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start() -> Daemon {
-        Daemon::serve(FakeBackend::new(), None, None)
-    }
-
-    /// A daemon over `fake`, listening on `unix` (a Lima VM's forwarded socket).
-    #[cfg(unix)]
-    pub fn start_on(unix: &Path, fake: Arc<FakeBackend>) -> Daemon {
-        Daemon::serve(fake, Some(unix), None)
+        Daemon::serve(FakeBackend::new(), None)
     }
 
     /// A daemon over `fake` whose API token is the one at `token` (created on its first start):
     /// a WSL distro's daemon, restarted with the token it had.
     pub fn start_with_token(token: &Path, fake: Arc<FakeBackend>) -> Daemon {
-        Daemon::serve(fake, None, Some(token))
+        Daemon::serve(fake, Some(token))
     }
 
-    fn serve(fake: Arc<FakeBackend>, unix: Option<&Path>, token: Option<&Path>) -> Daemon {
+    fn serve(fake: Arc<FakeBackend>, token: Option<&Path>) -> Daemon {
         let dir = short_dir();
         let ctx = Ctx::for_tests(dir.path());
         let cfg = ListenConfig {
-            unix: unix.map_or_else(|| ctx.run_dir.join("propel.sock"), Path::to_path_buf),
+            unix: ctx.run_dir.join("propel.sock"),
             http: Some("127.0.0.1:0".parse().unwrap()),
             token_path: token.map_or_else(|| ctx.propel_home.join(TOKEN_FILE), Path::to_path_buf),
             group: None,
@@ -224,248 +218,11 @@ impl Drop for Daemon {
     }
 }
 
-#[cfg(unix)]
-/// The contents of a fake `limactl`'s world.
-#[derive(Debug, Default)]
-pub struct LimaState {
-    pub exists: bool,
-    pub running: bool,
-    /// `limactl ARGS` per call, in order.
-    pub calls: Vec<String>,
-    /// A call containing the key fails with the error.
-    pub fail: Vec<(&'static str, propel_core::PropelError)>,
-    /// What `list` reports instead of `Running`/`Stopped`.
-    pub status: Option<&'static str>,
-    /// The build id the daemon reports once the install script ran.
-    pub installs_build: Option<String>,
-    /// How many more `start`s leave the daemon down (a VM whose daemon doesn't answer).
-    pub dead_starts: u32,
-    /// What `attach` (`vm shell`) exits with.
-    pub attach_status: i32,
-    /// The guest's API token.
-    pub token: String,
-    /// `propel.service` crash-looped into `start-limit-hit` ([`FakeLima::crash`]): the daemon is
-    /// down, systemd reports both units failed (with `journal`), and a start of the VM brings
-    /// it back no more, until the install script resets the units and restarts it.
-    pub crashed: bool,
-    /// What `journalctl -u propel.service` shows.
-    pub journal: Vec<String>,
-}
-
-#[cfg(unix)]
-/// A scripted `limactl` whose VM "runs" a fake daemon on the bridge's socket: `start` serves it,
-/// `stop`/`delete` end it, the install script sets its build id. `list` answers with the real
-/// captured `limactl list --json` line (status adjusted).
-pub struct FakeLima {
-    pub state: std::sync::Mutex<LimaState>,
-    pub fake: Arc<FakeBackend>,
-    pub socket: std::path::PathBuf,
-    daemon: std::sync::Mutex<Option<Daemon>>,
-}
-
-#[cfg(unix)]
-pub const LIMA_LIST: &str = include_str!("../tests/golden/limactl-list-2.3.1.ndjson");
-
-#[cfg(unix)]
-impl FakeLima {
-    pub fn new(socket: &Path) -> Arc<FakeLima> {
-        Arc::new(FakeLima {
-            state: std::sync::Mutex::new(LimaState {
-                token: "guest-token".into(),
-                ..LimaState::default()
-            }),
-            fake: FakeBackend::new(),
-            socket: socket.to_path_buf(),
-            daemon: std::sync::Mutex::new(None),
-        })
-    }
-
-    /// A VM that exists and runs this daemon (`build`).
-    pub fn running(socket: &Path, build: &str) -> Arc<FakeLima> {
-        let l = FakeLima::new(socket);
-        l.fake.state().build_id = Some(build.into());
-        {
-            let mut s = l.st();
-            s.exists = true;
-            s.running = true;
-        }
-        l.serve();
-        l
-    }
-
-    pub fn st(&self) -> std::sync::MutexGuard<'_, LimaState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    pub fn calls(&self) -> Vec<String> {
-        self.st().calls.clone()
-    }
-
-    /// Calls that open an SSH session (`copy`, `shell`).
-    pub fn ssh_calls(&self) -> usize {
-        self.calls()
-            .iter()
-            .filter(|c| c.starts_with("copy ") || c.starts_with("shell "))
-            .count()
-    }
-
-    pub fn serve(&self) {
-        std::fs::create_dir_all(self.socket.parent().unwrap()).unwrap();
-        let mut d = self.daemon.lock().unwrap();
-        if d.is_none() {
-            *d = Some(Daemon::start_on(&self.socket, self.fake.clone()));
-        }
-    }
-
-    pub fn halt(&self) {
-        self.daemon.lock().unwrap().take();
-    }
-
-    /// The daemon exits at start (exit 8) until systemd gives up on it ([`LimaState::crashed`]).
-    pub fn crash(&self, journal: &[&str]) {
-        {
-            let mut s = self.st();
-            s.crashed = true;
-            s.journal = journal.iter().map(|l| (*l).to_owned()).collect();
-        }
-        self.halt();
-    }
-
-    /// What [`crate::lima::DIAGNOSE_SCRIPT`] prints in this VM.
-    fn diagnosis(s: &LimaState) -> String {
-        let (svc, sock) = if s.crashed {
-            (
-                ("failed", "start-limit-hit"),
-                ("failed", "service-start-limit-hit"),
-            )
-        } else {
-            (("activating", "success"), ("active", "success"))
-        };
-        let mut out = format!(
-            "Id=propel.service\nActiveState={}\nResult={}\n\nId=propel.socket\nActiveState={}\nResult={}\n{}\n",
-            svc.0,
-            svc.1,
-            sock.0,
-            sock.1,
-            crate::lima::JOURNAL_MARK
-        );
-        for l in &s.journal {
-            out.push_str(l);
-            out.push('\n');
-        }
-        out
-    }
-}
-
-#[cfg(unix)]
-impl std::fmt::Debug for FakeLima {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FakeLima")
-            .field("socket", &self.socket)
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(unix)]
-impl crate::lima::Limactl for FakeLima {
-    fn run(&self, args: &[&str]) -> propel_core::Result<String> {
-        let line = args.join(" ");
-        let (start, stop) = {
-            let mut s = self.st();
-            s.calls.push(line.clone());
-            if let Some((_, e)) = s.fail.iter().find(|(k, _)| line.contains(k)) {
-                return Err(e.clone());
-            }
-            match args[0] {
-                "list" => {
-                    if !s.exists {
-                        return Ok(String::new());
-                    }
-                    let status = s.status.unwrap_or(if s.running { "Running" } else { "Stopped" });
-                    return Ok(
-                        LIMA_LIST.replace("\"status\":\"Stopped\"", &format!("\"status\":\"{status}\""))
-                    );
-                }
-                "create" => s.exists = true,
-                "start" => s.running = true,
-                "stop" => s.running = false,
-                "delete" => {
-                    s.exists = false;
-                    s.running = false;
-                }
-                "shell" if line.contains("sudo cat") => return Ok(format!("{}\n", s.token)),
-                "shell" if line.contains(crate::lima::DIAGNOSE_SCRIPT) => {
-                    if !s.running {
-                        return Err(propel_core::PropelError::Internal(format!(
-                            "`limactl {line}` failed: instance is not running"
-                        )));
-                    }
-                    return Ok(FakeLima::diagnosis(&s));
-                }
-                "shell" if line.contains(crate::lima::INSTALL_SCRIPT) => {
-                    if let Some(b) = s.installs_build.clone() {
-                        self.fake.state().build_id = Some(b);
-                    }
-                    // `systemctl reset-failed …; systemctl restart propel.service`.
-                    if std::mem::take(&mut s.crashed) {
-                        s.journal.clear();
-                        drop(s);
-                        self.serve();
-                        return Ok(String::new());
-                    }
-                }
-                _ => {}
-            }
-            let start = args[0] == "start" && s.dead_starts == 0 && !s.crashed;
-            if args[0] == "start" {
-                s.dead_starts = s.dead_starts.saturating_sub(1);
-            }
-            (start, matches!(args[0], "stop" | "delete"))
-        };
-        if start {
-            self.serve();
-        }
-        if stop {
-            self.halt();
-        }
-        Ok(String::new())
-    }
-
-    fn attach(&self, args: &[&str]) -> propel_core::Result<i32> {
-        let mut s = self.st();
-        s.calls.push(args.join(" "));
-        Ok(s.attach_status)
-    }
-}
-
-#[cfg(unix)]
-/// A bridge to `lima`'s VM under `home`, for build `build`, polling fast.
-pub fn bridge(home: &Path, lima: Arc<FakeLima>, build: &str) -> crate::lima::Bridge {
-    let mut b = crate::lima::Bridge::new(home, lima.clone(), PAYLOAD, build);
-    b.socket = lima.socket.clone();
-    b.timing = crate::lima::Timing {
-        poll: Duration::from_millis(5),
-        probe: Duration::from_secs(5),
-        ready: Duration::from_secs(5),
-        diagnose: Duration::from_millis(500),
-    };
-    b
-}
-
 /// A non-stub payload.
-pub const PAYLOAD: crate::lima::Payload = crate::lima::Payload {
-    bytes: b"\x7fELF fake linux-aarch64 propel",
+pub const PAYLOAD: crate::wsl::Payload = crate::wsl::Payload {
+    bytes: b"\x7fELF fake linux-x86_64 propel",
     sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
 };
-
-#[cfg(unix)]
-/// The bridge socket under a temp `home`: `home/lima/propel-vm/sock/propel.sock`.
-pub fn lima_socket(home: &Path) -> std::path::PathBuf {
-    home.join("lima")
-        .join(crate::lima::VM)
-        .join("sock")
-        .join("propel.sock")
-}
 
 /// A fixed loopback port that forwards each connection to whatever `target` names, or closes
 /// it at once when that is `None`: a WSL distro's `127.0.0.1:7171`, up and down with its
@@ -627,7 +384,7 @@ impl FakeWsl {
             s.exists = true;
             s.running = true;
             s.installed = true;
-            s.wsl_conf = crate::wsl::WSL_CONF.into();
+            s.wsl_conf = crate::wsl::guest::WSL_CONF.into();
         }
         w.serve();
         w
@@ -675,7 +432,7 @@ impl FakeWsl {
         self.halt();
     }
 
-    /// What [`crate::bridge::DIAGNOSE_SCRIPT`] prints in this distro (no socket unit runs:
+    /// What [`crate::wsl::guest::DIAGNOSE_SCRIPT`] prints in this distro (no socket unit runs:
     /// the daemon's TCP listener is the service's own).
     fn diagnosis(s: &WslState) -> String {
         let (svc, sock) = if s.crashed {
@@ -689,7 +446,7 @@ impl FakeWsl {
             svc.1,
             sock.0,
             sock.1,
-            crate::bridge::JOURNAL_MARK
+            crate::wsl::guest::JOURNAL_MARK
         );
         for l in &s.journal {
             out.push_str(l);
@@ -721,7 +478,7 @@ impl FakeWsl {
     }
 }
 
-impl crate::wsl::Wslctl for FakeWsl {
+impl crate::wsl::exe::Wslctl for FakeWsl {
     fn run(&self, args: &[&str], input: Option<&[u8]>) -> propel_core::Result<String> {
         use propel_core::PropelError;
         let line = args.join(" ");
@@ -729,7 +486,7 @@ impl crate::wsl::Wslctl for FakeWsl {
         s.calls.push(line.clone());
         s.input.push(input.unwrap_or_default().to_vec());
         if s.missing {
-            return Err(crate::wsl::not_installed());
+            return Err(crate::wsl::exe::not_installed());
         }
         if let Some((_, e)) = s.fail.iter().find(|(k, _)| line.contains(k)) {
             return Err(e.clone());
@@ -786,7 +543,7 @@ impl crate::wsl::Wslctl for FakeWsl {
             ] if s.exists => {
                 let script = *script;
                 let start = self.boot(&mut s);
-                let out = if script == crate::wsl::INSTALL_SCRIPT {
+                let out = if script == crate::wsl::guest::INSTALL_SCRIPT {
                     s.installed = true;
                     if let Some(b) = s.installs_build.clone() {
                         self.fake.state().build_id = Some(b);
@@ -798,19 +555,19 @@ impl crate::wsl::Wslctl for FakeWsl {
                     self.halt();
                     self.serve();
                     return Ok(String::new());
-                } else if script == crate::wsl::wsl_conf_script() {
-                    if s.wsl_conf == crate::wsl::WSL_CONF {
+                } else if script == crate::wsl::guest::wsl_conf_script() {
+                    if s.wsl_conf == crate::wsl::guest::WSL_CONF {
                         String::new()
                     } else {
-                        s.wsl_conf = crate::wsl::WSL_CONF.into();
+                        s.wsl_conf = crate::wsl::guest::WSL_CONF.into();
                         "changed\n".into()
                     }
-                } else if script == format!("cat {}", crate::bridge::GUEST_TOKEN) {
+                } else if script == format!("cat {}", crate::wsl::guest::TOKEN) {
                     match std::fs::read_to_string(&self.token) {
                         Ok(t) => t,
                         Err(_) => return fail("cat: /var/lib/propel/api-token: No such file or directory"),
                     }
-                } else if script == crate::bridge::DIAGNOSE_SCRIPT {
+                } else if script == crate::wsl::guest::DIAGNOSE_SCRIPT {
                     FakeWsl::diagnosis(&s)
                 } else {
                     String::new()
@@ -873,23 +630,95 @@ impl propel_core::assets::download::Transport for RootfsServer {
     }
 }
 
-/// A WSL bridge to `wsl`'s distro under `home`, for build `build`, polling fast.
-pub fn wsl_bridge(home: &Path, wsl: Arc<FakeWsl>, build: &str) -> crate::wsl::WslBridge {
-    let mut b = crate::wsl::WslBridge::new(
-        home,
-        wsl.clone(),
-        Arc::new(RootfsServer::default()),
-        PAYLOAD,
-        build,
-    );
-    b.api = wsl.relay.addr.to_string();
-    b.timing = crate::bridge::Timing {
-        poll: Duration::from_millis(5),
-        probe: Duration::from_secs(5),
-        ready: Duration::from_secs(5),
-        diagnose: Duration::from_millis(500),
-    };
-    b
+/// The small rootfs a test setup downloads.
+pub const ROOTFS: &[u8] = b"a fake ubuntu rootfs";
+
+/// A Windows PC (this client is build `b1`) with a fake `wsl.exe`.
+pub struct Pc {
+    pub dir: tempfile::TempDir,
+    pub wsl: Arc<FakeWsl>,
+    pub b: crate::wsl::WslBridge,
+    pub rootfs: Arc<RootfsServer>,
+    pub probe: Option<crate::ctx::HostSnapshot>,
+}
+
+impl Pc {
+    /// No `propel` distro yet.
+    pub fn absent() -> Pc {
+        Pc::with(FakeWsl::new())
+    }
+
+    /// A distro that runs a daemon of `build`, set up (its token mirrored).
+    pub fn running(build: &str) -> Pc {
+        let p = Pc::with(FakeWsl::running(build));
+        p.b.mirror_token().unwrap();
+        p.wsl.st().calls.clear();
+        p.wsl.st().input.clear();
+        p
+    }
+
+    fn with(wsl: Arc<FakeWsl>) -> Pc {
+        wsl.st().installs_build = Some("b1".into());
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = Arc::new(RootfsServer {
+            body: ROOTFS.to_vec(),
+            ..RootfsServer::default()
+        });
+        let mut b = crate::wsl::WslBridge::new(dir.path(), wsl.clone(), rootfs.clone(), PAYLOAD, "b1");
+        b.api = wsl.relay.addr.to_string();
+        b.rootfs = crate::wsl::RootfsPin {
+            url: "https://example.invalid/rootfs.tar.gz".into(),
+            sha256: propel_core::digest::Sha256Hex::of(ROOTFS).to_string(),
+            size: ROOTFS.len() as u64,
+        };
+        // Polling fast.
+        b.timing = crate::wsl::Timing {
+            poll: Duration::from_millis(5),
+            probe: Duration::from_secs(5),
+            ready: Duration::from_secs(5),
+            diagnose: Duration::from_millis(500),
+        };
+        Pc {
+            dir,
+            wsl,
+            b,
+            rootfs,
+            probe: None,
+        }
+    }
+
+    /// The distro stopped (WSL stopped it once its daemon idled out).
+    pub fn stopped(self) -> Pc {
+        self.wsl.halt();
+        self.wsl.st().running = false;
+        self
+    }
+
+    pub fn ctx(&self) -> Ctx {
+        Ctx {
+            propel_home: self.b.home.clone(),
+            platform: crate::ctx::Platform::Wsl(Arc::new(self.b.clone())),
+            fake_probe: self.probe.clone(),
+            ..Ctx::for_tests(self.dir.path())
+        }
+    }
+
+    pub fn run(&self, args: &[&str]) -> Run {
+        run_ctx(|| Ok(self.ctx()), args)
+    }
+
+    pub fn home(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// How many holders were started.
+    pub fn holders(&self) -> usize {
+        self.wsl
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("spawn "))
+            .count()
+    }
 }
 
 /// Writes an executable script from a child process: written here, its open write fd would be

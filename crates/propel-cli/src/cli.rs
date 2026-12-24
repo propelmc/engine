@@ -84,8 +84,8 @@ pub fn parse_host(s: &str) -> Result<Host, String> {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Install what Propel runs servers with: on Linux runtime assets and the daemon, on macOS and
-    /// Windows the VM that runs it, on macOS with `--backend hvf` the assets alone.
+    /// Install what Propel runs servers with: the runtime assets and, on Linux, the daemon's units;
+    /// on Windows the WSL2 distro that holds both.
     Setup(SetupArgs),
     /// Scaffold a starter propel.toml.
     Init(InitArgs),
@@ -130,15 +130,14 @@ pub enum Cmd {
     Network(NetworkCmd),
     /// Run the daemon.
     Serve(ServeArgs),
-    /// Manage propel-vm, the Lima VM the daemon runs in on macOS (on Windows, the `propel` WSL2
-    /// distro).
+    /// Manage the WSL2 distro the daemon runs in on Windows, `propel`.
     #[command(subcommand)]
     Vm(VmCmd),
     /// Where clients reach the daemon (endpoint, token file, features), starting it unless
     /// --no-start.
     Connect(ConnectArgs),
-    /// Remove what `setup` installed: the daemon's units and files (Linux), or the bridge's
-    /// files (macOS, Windows). The daemon's data, and the VM that holds it, go only with --purge.
+    /// Remove what `setup` installed. The daemon's data (on Windows, the WSL2 distro that holds it)
+    /// goes only with --purge.
     Uninstall(UninstallArgs),
     /// Print version, build id and embedded artefact digests.
     Version,
@@ -190,15 +189,15 @@ pub struct SetupArgs {
     /// Reinstall even if assets verify.
     #[arg(long)]
     pub force: bool,
-    /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor; on a Mac the Lima
-    /// VM, unless `hvf` is what it has.
+    /// Which runtime to install: `auto` is Firecracker where KVM works, else gVisor; on a Mac, `hvf`.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
 }
 
 #[derive(Debug, Args)]
 pub struct ConnectArgs {
-    /// Report a sleeping VM or a stopped daemon as not running instead of starting it.
+    /// Report a daemon that is stopped (on Windows, a sleeping distro) as not running instead of
+    /// starting it.
     #[arg(long)]
     pub no_start: bool,
 }
@@ -210,9 +209,8 @@ pub struct UninstallArgs {
     #[arg(long)]
     pub force: bool,
     /// Also delete the daemon's data (snapshots, images, volumes): on Linux /var/lib/propel and
-    /// /run/propel; on macOS and Windows the VM, which holds it (refused without --purge), and
-    /// the bridge's state (Lima's own state, the rootfs download); on a Mac that runs the daemon
-    /// itself, what is under ~/.propel, and the VM of an earlier setup.
+    /// /run/propel; on macOS what is under ~/.propel; on Windows the WSL2 distro, which holds it
+    /// (refused without --purge), and the rootfs download.
     #[arg(long)]
     pub purge: bool,
 }
@@ -220,7 +218,7 @@ pub struct UninstallArgs {
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Which backend to check: `auto` is Firecracker where KVM works, else gVisor (pass the
-    /// one `propel-engine setup --backend` installed); on a Mac, what it is set up for.
+    /// one `propel-engine setup --backend` installed); on a Mac, `hvf`.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
     pub backend: BackendArg,
 }
@@ -234,7 +232,7 @@ pub enum BackendArg {
     Firecracker,
     /// gVisor sandboxes (`runsc`, no KVM needed; no page sharing).
     Gvisor,
-    /// Propel's own microVMs on macOS (Hypervisor.framework; no Lima, no root).
+    /// Propel's own microVMs on macOS (Hypervisor.framework; no root).
     Hvf,
 }
 
@@ -496,7 +494,7 @@ pub enum VolumesCmd {
         #[arg(long)]
         name: Option<String>,
         /// Disk size in GiB (`8` or `8GiB`), at least the world's.
-        #[arg(long, value_name = "GiB", value_parser = parse_volume_gib)]
+        #[arg(long, value_name = "GiB", value_parser = parse_gib)]
         size: Option<u32>,
     },
     /// Show one volume (id, unique id prefix, or name).
@@ -538,8 +536,18 @@ fn parse_backend(s: &str) -> Result<(String, String), String> {
     }
 }
 
-fn parse_volume_gib(s: &str) -> Result<u32, String> {
-    parse_gib(s, 1, 1024)
+/// A volume's size in GiB: `11`, `11G`, `11GiB` (any case).
+fn parse_gib(s: &str) -> Result<u32, String> {
+    let lower = s.trim().to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("gib")
+        .or_else(|| lower.strip_suffix('g'))
+        .unwrap_or(&lower);
+    match digits.parse::<u32>() {
+        Ok(n) if (1..=1024).contains(&n) => Ok(n),
+        Ok(_) => Err(format!("{s:?}: must be 1–1024 GiB")),
+        Err(_) => Err(format!("{s:?}: expected GiB, e.g. 11 or 11GiB")),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -896,7 +904,7 @@ pub enum HttpListen {
     On(SocketAddr),
 }
 
-/// `serve --http`'s default: the address a bridge's VM forwards to this host as it is.
+/// `serve --http`'s default: the address WSL2 forwards to Windows as it is.
 pub const DEFAULT_HTTP: &str = "127.0.0.1:7171";
 
 pub fn parse_http(s: &str) -> Result<HttpListen, String> {
@@ -925,11 +933,6 @@ pub struct ServeArgs {
     /// Exit after this long without instances, builds, disk tiers being written or requests.
     #[arg(long, value_name = "DUR")]
     pub idle_exit: Option<HumanDuration>,
-    /// After an idle exit (never a signal or an error), power the machine off with
-    /// `systemctl poweroff --no-block`, once everything is shut down: for a VM that exists only
-    /// to run this daemon (the macOS Lima VM).
-    #[arg(long, requires = "idle_exit", conflicts_with = "session")]
-    pub idle_poweroff: bool,
     /// What runs instances, decided once at start: `auto` is Firecracker where KVM works,
     /// else gVisor when `propel-engine setup` installed it; on macOS it is Propel's own microVMs.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto, env = "PROPEL_BACKEND")]
@@ -1012,68 +1015,37 @@ impl ServeArgs {
     }
 }
 
-/// A size in GiB: `11`, `11G`, `11GiB` (any case), within `min..=max`.
-pub fn parse_gib(s: &str, min: u32, max: u32) -> Result<u32, String> {
-    let lower = s.trim().to_ascii_lowercase();
-    let digits = lower
-        .strip_suffix("gib")
-        .or_else(|| lower.strip_suffix('g'))
-        .unwrap_or(&lower);
-    match digits.parse::<u32>() {
-        Ok(n) if (min..=max).contains(&n) => Ok(n),
-        Ok(_) => Err(format!("{s:?}: must be {min}–{max} GiB")),
-        Err(_) => Err(format!("{s:?}: expected GiB, e.g. 11 or 11GiB")),
-    }
-}
-
-fn parse_memory_gib(s: &str) -> Result<u32, String> {
-    parse_gib(s, propel_core::macos::MIN_MEMORY_GIB, 1024)
-}
-
-fn parse_disk_gib(s: &str) -> Result<u32, String> {
-    parse_gib(s, propel_core::macos::MIN_DISK_GIB, 8192)
-}
-
 #[derive(Debug, Subcommand)]
 pub enum VmCmd {
-    /// Start the VM and wait for its daemon (every command does this on demand).
+    /// Start the distro and wait for its daemon (every command does this on demand).
     Start,
-    /// Stop the VM (its instances end with it).
+    /// Stop the distro (its instances end with it).
     Stop {
         /// Stop it even while instances or builds run.
         #[arg(long)]
         force: bool,
     },
-    /// Show the VM and its daemon.
+    /// Show the distro and its daemon.
     Status,
-    /// Open a shell in the VM (or run `-- COMMAND…` there).
+    /// Open a shell in the distro (or run `-- COMMAND…` there).
     Shell {
         #[arg(last = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// Delete the VM with everything in it (snapshots, images, the runtime).
+    /// Delete the distro with everything in it (snapshots, images, the runtime).
     Destroy {
         /// Required: there is no undo.
         #[arg(long)]
         force: bool,
     },
-    /// Show or change the VM's CPUs, memory, disk and idle timeout (an idle VM is stopped for a
-    /// new shape; it starts again with the next command). WSL2 sizes its VM from
-    /// `%UserProfile%\.wslconfig` instead: on Windows only the idle timeout is set here.
+    /// Set when the distro stops by itself. (Its CPUs and memory are WSL2's own setting:
+    /// `%UserProfile%\.wslconfig`.)
     Config {
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
-        cpus: Option<u32>,
-        /// Memory in GiB (`11` or `11GiB`).
-        #[arg(long, value_name = "GiB", value_parser = parse_memory_gib)]
-        memory: Option<u32>,
-        /// Disk in GiB (it can only grow).
-        #[arg(long, value_name = "GiB", value_parser = parse_disk_gib)]
-        disk: Option<u32>,
-        /// Stop the VM after this long unused (`15m`, `1h`; `off` never does).
+        /// Stop the distro after this long unused (`15m`, `1h`; `off` never does).
         #[arg(long, value_name = "DUR|off")]
-        idle_timeout: Option<crate::bridge::IdleTimeout>,
+        idle_timeout: Option<crate::wsl::guest::IdleTimeout>,
     },
-    /// Install this build's daemon in the VM (done automatically when it is idle).
+    /// Install this build's daemon in the distro (done automatically when it is idle).
     Upgrade {
         /// Upgrade even while instances or builds run (they end).
         #[arg(long)]

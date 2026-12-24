@@ -401,7 +401,7 @@ const CLEAR_LINE: &str = "\r\x1b[2K";
 const HIDE_CURSOR: &str = "\x1b[?25l";
 const SHOW_CURSOR: &str = "\x1b[?25h";
 
-/// Progress on stderr: a phase (`resolve`, `Starting propel-vm`), a detail, and the time spent.
+/// Progress on stderr: a phase (`resolve`, `Starting the propel distro`), a detail, and the time spent.
 ///
 /// - **Live** (stderr is a terminal): a thread redraws one line every [`TICK`] — a braille frame,
 ///   the phase, the detail and a running timer — and [`Spinner::finish_phase`] collapses it into

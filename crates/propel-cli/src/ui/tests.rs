@@ -195,7 +195,7 @@ fn finished_and_plain_lines() {
         "\x1b[1;32m✓\x1b[0m \x1b[1;97mboot\x1b[0m  ready  \x1b[1;32m0.8s\x1b[0m"
     );
     assert_eq!(plain_line("resolve", "resolving"), "[resolve] resolving");
-    assert_eq!(plain_line("Starting propel-vm", ""), "· Starting propel-vm…");
+    assert_eq!(plain_line("Starting propel", ""), "· Starting propel…");
     assert_eq!(
         plain_line("Installing assets", "Firecracker"),
         "· Installing assets (Firecracker)…"
@@ -217,7 +217,7 @@ fn a_plain_spinner_prints_one_line_per_change_and_nothing_animated() {
         assert_eq!(sp.phase(), Some("bake"));
         sp.finish_phase(Some("cached")); // plain: nothing more
         sp.finish_phase(None); // nothing running: nothing
-        sp.step("Starting propel-vm (Lima, ~10–20 s)…");
+        sp.step("Starting the propel distro (WSL2, a few seconds)…");
         sp.step("✓ The daemon runs build abc");
         sp.step("warning: the daemon is old");
         sp.println("a permanent line");
@@ -229,7 +229,7 @@ fn a_plain_spinner_prints_one_line_per_change_and_nothing_animated() {
         "[resolve] resolving the recipe\n\
          [resolve] Paper 26.3 #273\n\
          [bake] cached image ab12\n\
-         · Starting propel-vm (Lima, ~10–20 s)…\n\
+         · Starting the propel distro (WSL2, a few seconds)…\n\
          ✓ The daemon runs build abc\n\
          warning: the daemon is old\n\
          a permanent line\n"

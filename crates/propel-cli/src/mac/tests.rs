@@ -65,13 +65,61 @@ fn install_as(ctx: &Ctx, version: &str) -> InstalledAssets {
 }
 
 #[test]
-fn only_an_install_on_a_mac_makes_it_native() {
+fn only_an_install_on_a_mac_is_one() {
     let d = tempfile::tempdir().unwrap();
     assert!(!installed(d.path()));
     let lock = AssetStore::new(d.path()).installed_lock_for(BackendId::Hvf);
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
     std::fs::write(&lock, b"{}").unwrap();
     assert_eq!(installed(d.path()), cfg!(target_os = "macos"));
+}
+
+/// What removes the VM of earlier versions touches nothing else, whatever the home is called.
+#[test]
+fn the_vm_of_earlier_versions_is_told_by_its_directory() {
+    let d = tempfile::tempdir().unwrap();
+    for (name, quoted) in [("home", false), ("my home", true), ("it's", true)] {
+        let home = d.path().join(name);
+        assert_eq!(OldVm::find(&home), None);
+        let vm = home.join("lima/propel-vm");
+        std::fs::create_dir_all(&vm).unwrap();
+        let old = OldVm::find(&home).unwrap();
+        assert_eq!(old.path, vm);
+        assert_eq!(old.remove.contains('\''), quoted, "{}", old.remove);
+        for f in ["bin/propel-linux-aarch64", "bin/propel", "volumes/v"] {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        // `limactl` records what it was asked, and for which home.
+        let sh = format!(
+            "limactl() {{ printf '%s\\n' \"$LIMA_HOME\" \"$*\"; }}; {}",
+            old.remove
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{sh}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{}\ndelete --force propel-vm\n", home.join("lima").display())
+        );
+        assert!(!home.join("lima").exists() && !home.join("bin/propel-linux-aarch64").exists());
+        assert!(home.join("bin/propel").exists() && home.join("volumes/v").exists());
+        assert_eq!(OldVm::find(&home), None);
+    }
+}
+
+#[test]
+fn a_mac_has_one_backend() {
+    use crate::cli::BackendArg;
+    assert!(has_backend(BackendArg::Auto).is_ok() && has_backend(BackendArg::Hvf).is_ok());
+    for b in [BackendArg::Firecracker, BackendArg::Gvisor] {
+        let e = has_backend(b).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::EnvUnsupported);
+        assert!(e.to_string().contains("leave --backend out"), "{e}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -81,16 +129,18 @@ mod mac {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
+    use crate::ctx::Platform;
+
     fn ctx(dir: &Path) -> Ctx {
         let ctx = Ctx {
-            native: true,
+            platform: Platform::Mac,
             ..Ctx::for_tests(dir)
         };
         crate::testkit::set_up(&ctx.propel_home);
         ctx
     }
 
-    /// A process that holds the locks and listens as the daemon of the native `ctx` does, answers every
+    /// A process that holds the locks and listens as the daemon of `ctx` does, answers every
     /// request with `h` and, `deaf`, heeds no request to end; in use, only that which asks nothing.
     fn stand_in(ctx: &Ctx, h: &Health, heeds: &str) -> Child {
         ctx.store().make_dirs().unwrap();
@@ -337,7 +387,7 @@ while True:
     fn a_busy_daemon_of_another_build_only_serves_what_drains_it() {
         let d = Daemon::start();
         let ctx = Ctx {
-            native: true,
+            platform: Platform::Mac,
             ..d.ctx()
         };
         crate::testkit::set_up(&ctx.propel_home);
@@ -360,7 +410,7 @@ while True:
             crate::testkit::run_ctx(
                 || {
                     Ok(Ctx {
-                        native: true,
+                        platform: Platform::Mac,
                         ..d.ctx()
                     })
                 },
@@ -426,16 +476,14 @@ while True:
                 let ctx = || Ctx {
                     payload: crate::testkit::payload,
                     provider: Some(Box::new(provider.clone())),
-                    native: true,
+                    platform: Platform::Mac,
                     ..Ctx::for_tests(d.path())
                 };
                 waited.set(Some((
                     s.spawn(move || told(&ctx(), Policy::Strict).0.map(drop)),
                     s.spawn(|| {
-                        crate::client::start_lock(&Ctx::for_tests(d.path()).store(), || {
-                            set_up(&d.path().join("home"))
-                        })
-                        .map(drop)
+                        let store = Ctx::for_tests(d.path()).store();
+                        crate::client::start_lock(&store, || set_up(&store)).map(drop)
                     }),
                 )));
                 std::thread::sleep(Duration::from_millis(200));
@@ -445,7 +493,7 @@ while True:
             let (command, starts) = waited.take().unwrap();
             for r in [command.join().unwrap(), starts.join().unwrap()] {
                 let e = r.unwrap_err();
-                assert!(e.to_string().contains("isn't set up on this Mac any more"), "{e}");
+                assert!(e.to_string().contains("isn't set up on this Mac"), "{e}");
             }
         });
         assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);

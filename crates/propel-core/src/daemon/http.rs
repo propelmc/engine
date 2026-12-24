@@ -176,7 +176,7 @@ async fn blocking<T: Send + 'static>(
     let b = app.backend.clone();
     // A blocking call runs on after its client goes away (a `warm`; a build or a spawn only
     // until it sees its cancel flag), and counts as activity until it returns, so idle exit
-    // (and `--idle-poweroff`) never cuts it short.
+    // never cuts it short.
     let work = InFlight::new(&app.activity);
     tokio::task::spawn_blocking(move || {
         let _work = work;

@@ -398,7 +398,7 @@ fn a_server_that_wakes_as_an_unused_daemon_ends_keeps_it() {
 
 #[test]
 fn a_background_disk_tier_or_a_build_alone_keeps_an_idle_daemon_up() {
-    // Nothing but a disk tier being compressed: idle exit (and so --idle-poweroff) waits.
+    // Nothing but a disk tier being compressed: idle exit waits.
     let fake = FakeBackend::new();
     fake.state().disk_tiers_pending = 1;
     let d = start(fake.clone(), Some(Duration::from_millis(1)));

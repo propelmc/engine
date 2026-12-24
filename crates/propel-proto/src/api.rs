@@ -44,16 +44,12 @@ pub struct VersionInfo {
     /// sha256 of the embedded guest init, `null` for a dev build that embeds the zero-byte stub.
     pub guest_init_sha256: Option<String>,
     pub api: u32,
-    /// sha256 of the embedded `aarch64-unknown-linux-musl` `propel-engine` a macOS client installs
-    /// into its Lima VM; absent when none is embedded (every Linux build, a dev build on macOS).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linux_aarch64_sha256: Option<String>,
     /// sha256 of the embedded `x86_64-unknown-linux-musl` `propel-engine` a Windows client installs
     /// into its WSL2 distro; absent when none is embedded (every Linux and macOS build, a dev build
     /// on Windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_x86_64_sha256: Option<String>,
-    /// On a Mac that runs servers without a Linux VM, the directory of the e2fsprogs their disks are made
+    /// On a Mac, the directory of the e2fsprogs their disks are made
     /// with: Propel's own (`…/runtime/e2fsprogs/<version>`), or installed ones. Absent elsewhere, and
     /// where there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,7 +148,7 @@ pub enum EnvClass {
     KvmNested,
     /// Nested under another x86 hypervisor (VMware, Xen, …).
     OtherNested,
-    /// arm64 nested under Apple's Virtualization.framework (Lima on an M3+).
+    /// arm64 nested under Apple's Virtualization.framework (an M3 or later).
     AppleVzNested,
     /// arm64 nested under anything else.
     ArmNested,

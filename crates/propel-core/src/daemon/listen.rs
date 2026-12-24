@@ -51,8 +51,7 @@ const ASKED_CHECK: Duration = Duration::from_millis(5);
 pub enum ExitReason {
     /// SIGTERM/SIGINT (or the stop future a test passes), or [`END_IF_UNUSED`] while it was.
     Signal,
-    /// `--idle-exit` ran out with nothing running ([`Backend::busy`] false): the only exit
-    /// after which `--idle-poweroff` powers the machine off.
+    /// `--idle-exit` ran out with nothing running ([`Backend::busy`] false).
     Idle,
 }
 

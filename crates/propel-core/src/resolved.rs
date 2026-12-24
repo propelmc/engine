@@ -27,6 +27,9 @@ use std::path::Path;
 
 pub const RESOLVED_SCHEMA: u32 = 1;
 
+/// The most CPUs Firecracker gives a VM.
+const FIRECRACKER_VCPUS: u32 = 32;
+
 /// `server.properties` Propel sets unless the recipe overrides them (Paper 26.3 ships
 /// `white-list=true`).
 pub fn default_properties() -> BTreeMap<String, PropertyValue> {
@@ -295,23 +298,13 @@ pub struct ResolvedRecipe {
     pub snapshot: ResolvedSnapshot,
 }
 
-/// Propel's fixed JVM flags for a `server`, followed by the recipe's (spec §4.2).
-pub fn jvm_args(server: GuestServer, heap_mib: u32, extra: &[String]) -> Vec<String> {
-    jvm_args_on(
-        server,
-        BackendId::Firecracker,
-        crate::recipe::DEFAULT_VCPUS,
-        heap_mib,
-        extra,
-    )
-}
-
-/// [`jvm_args`] on `backend`, for a VM of `vcpus` CPUs. Everywhere the JVM stays in the pages it has: each
-/// one that it touches after its snapshot is the server's own from then on. On macOS, where a server only
-/// costs the memory it uses, in pages of 16 KiB, it also starts with a small heap and gives back what it no
-/// longer needs. (With 2 MiB pages, or behind gVisor, that saves nothing: a heap of one size is quicker
-/// there. A Firecracker snapshot runs on any backing, so it has that heap on `file-4k` too.)
-pub fn jvm_args_on(
+/// Propel's fixed JVM flags for a `server` on `backend`, in a VM of `vcpus` CPUs, followed by the recipe's
+/// (spec §4.2). Everywhere the JVM stays in the pages it has: each one that it touches after its snapshot is
+/// the server's own from then on. On macOS, where a server only costs the memory it uses, in pages of 16 KiB,
+/// it also starts with a small heap and gives back what it no longer needs. (With 2 MiB pages, or behind
+/// gVisor, that saves nothing: a heap of one size is quicker there. A Firecracker snapshot runs on any
+/// backing, so it has that heap on `file-4k` too.)
+pub fn jvm_args(
     server: GuestServer,
     backend: BackendId,
     vcpus: u32,
@@ -343,7 +336,15 @@ pub fn jvm_args_on(
     args.extend([
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
         format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
+        // Paper starts a chunk worker for every fourth CPU, which is one in most VMs. With 4 CPUs, 3 make new
+        // chunks 1.6 times as fast; with 6, 5 are another 12 % faster.
+        format!("-DPaper.WorkerThreadCount={}", vcpus.saturating_sub(1).max(3)),
     ]);
+    // From 4 CPUs on the JVM takes a third compiler thread. Snapshots built with it tick 0.8 ms slower with 320
+    // cows (measured on an M3 Pro, 10 to 14 snapshots each), and are built no sooner.
+    if vcpus == 4 {
+        args.push("-XX:CICompilerCount=2".to_owned());
+    }
     if lean {
         args.extend(
             [
@@ -355,12 +356,6 @@ pub fn jvm_args_on(
             ]
             .map(str::to_owned),
         );
-        // Paper starts a chunk worker for every fourth CPU, and its VM has few of them: at least as many
-        // as it starts on a Mac. With 6 CPUs, 5 instead of 3 make new chunks 12 % faster.
-        args.push(format!(
-            "-DPaper.WorkerThreadCount={}",
-            vcpus.saturating_sub(1).max(3)
-        ));
     }
     // A marking walks the whole heap, and what follows moves much of it. Only once it is nearly full, not
     // when G1 guesses that it might be.
@@ -426,10 +421,17 @@ impl ResolvedRecipe {
     pub fn new_on(backend: BackendId, recipe: &Recipe, res: &Resolution) -> Result<Self> {
         recipe.validate_for_build(None)?;
         let invalid = |msg: String| PropelError::recipe_invalid(None, msg);
-        if let Some(e) = (backend == BackendId::Hvf)
-            .then(|| crate::macos::too_large(recipe.vm.memory_mib))
-            .flatten()
-        {
+        let too_large = match backend {
+            BackendId::Hvf => crate::macos::too_large(recipe.vm.memory_mib),
+            BackendId::Firecracker => (recipe.vm.vcpus > FIRECRACKER_VCPUS).then(|| {
+                format!(
+                    "vm.vcpus: a server on Firecracker has up to {FIRECRACKER_VCPUS} CPUs, not {}",
+                    recipe.vm.vcpus
+                )
+            }),
+            BackendId::Gvisor => None,
+        };
+        if let Some(e) = too_large {
             return Err(invalid(e));
         }
         let rs = &res.server;
@@ -594,7 +596,7 @@ impl ResolvedRecipe {
             vm: recipe.vm.clone(),
             java: ResolvedJava {
                 heap_mib,
-                args: jvm_args_on(
+                args: jvm_args(
                     kind.guest(),
                     backend,
                     recipe.vm.vcpus,
@@ -720,8 +722,9 @@ impl ResolvedRecipe {
     /// The part of the resolved recipe that ends up inside the baked server image: every input
     /// file, the server properties, the [`Self::default_files`], and everything
     /// [`Self::launch_config`] writes. The VM shape
-    /// (`memory_mib`, `vcpus` — except through the heap they default), the extra ports and the
-    /// snapshot steps are not in it: changing them re-snapshots but never re-bakes.
+    /// (`memory_mib`, `vcpus` — except through the JVM arguments they set: the default heap, the
+    /// chunk workers), the extra ports and the snapshot steps are not in it: changing them
+    /// re-snapshots but never re-bakes.
     pub fn server_content(&self) -> Value {
         self.server_content_with(&self.launch_config(), ImageKind::Baked)
     }

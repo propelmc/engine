@@ -125,7 +125,7 @@ fn defaults_apply_to_a_minimal_recipe() {
         r.vm,
         Vm {
             memory_mib: 2048,
-            vcpus: 2,
+            vcpus: 4,
             run_mib: 768,
             tmp_mib: 256
         }

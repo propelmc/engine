@@ -25,7 +25,7 @@ cargo xtask agent|flush-plugin|renew-agent|load-agent [--check]   # the committe
 cargo xtask dist [--target TRIPLE]             # static guest init embedded into propel-engine
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|cleanup>       # KVM ITs on Linux as root (`build` first; names in kvm-it.yml)
 python3 tests/it/mac.py …/propel-engine        # macOS: the whole of Propel on this Mac's VMs
-tests/perf/mac.sh [--only speed|memory]        # this branch against `main`, in turn, on this Mac: speed (10 min), memory (20 min)
+tests/perf/mac.sh [--only speed|memory]        # this branch against `main`, in turn, on this Mac: speed (15 min), memory (20 min)
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests
 ```
 
@@ -38,8 +38,8 @@ sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r '
 - Re-run only the KVM ITs a change touches: `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
   The full run is for guest payload or boot path changes, and before a release.
 - **Nothing gets slower or bigger unnoticed.** `perf.yml` compares each pull request with `main` on one
-  Linux runner: build, start, reset, first join, sleep, wake, and an idle server's own memory and CPU after
-  1 and 20 minutes. Hosted Macs run no VMs, so one that touches what a Mac runs has `tests/perf/mac.sh`'s
+  Linux runner: build, start, reset, first join, new chunks, ticks, sleep, wake, and an idle server's own
+  memory and CPU after 1 and 20 minutes. Hosted Macs run no VMs, so one that touches what a Mac runs has `tests/perf/mac.sh`'s
   table in its description. A price worth paying is said there too, and gets the label `accept-slowdown`
   (then run the job `verdict` again).
 - `gh run watch <id>` once per literal id, never in a `for id in $ids` loop (zsh doesn't split it).
@@ -101,8 +101,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **A server that plugins failed to load into never becomes a snapshot:** once a load has changed it
   and come to nothing (`late_plugins::LoadError::changed`), only a reset or its end is left.
 - **The bake key is the image content** (server, artifacts, properties, the files the bake writes,
-  the whole `launch.json`, `assets_hash`, baked vs first-started). VM shape (but for the heap it
-  defaults), extra ports and snapshot steps stay out: changing them re-snapshots, never re-bakes.
+  the whole `launch.json`, `assets_hash`, baked vs first-started). VM shape (but for the JVM
+  arguments it sets: default heap, chunk workers), extra ports and snapshot steps stay out: changing them
+  re-snapshots, never re-bakes.
 - **Runtime inputs are pinned by sha256** in `assets/assets.lock.toml`; a mismatch is
   `download_failed` with the file discarded. Changing a pin, the guest payload or `rootfs_build`
   changes `assets_hash`, invalidating every snapshot built on the old one. (`[e2fsprogs]`, a Mac's

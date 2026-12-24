@@ -10,14 +10,14 @@ plain Paper server, and is measured in turns, each round in the other order, so 
 slower or busier meanwhile does so for both.
 
   speed    building the snapshot, starting a server from it, `reset`, a first player's join, 256 new
-           chunks, and putting a server with a world of its own to sleep and waking it
+           chunks, ticks with 320 cows, and putting a server with a world of its own to sleep and waking it
   memory   what an idle server has of its own, and what its CPU does, so many `--minutes` after its
            start: a server each from three snapshots, as two builds of one recipe differ too
 
 Each round gives one difference between the two, from the medians of what it measured. Something got
 worse when the median of those is over its limit (`LIMITS`) and two rounds in three agree. Exit 3 then;
-any other failure means that it couldn't be measured. `mac.sh` builds both and runs this on a Mac;
-`perf.yml` does so on a Linux runner.
+any other failure means that it couldn't be measured. Ticks are only judged after `TICK_ROUNDS` rounds.
+`mac.sh` builds both and runs this on a Mac; `perf.yml` does so on a Linux runner.
 
 On Linux it runs each daemon as root, one at a time, as only one can own a host. An installed Propel must
 not run meanwhile: this disables its units.
@@ -65,11 +65,17 @@ LIMITS = {
     "reset": ("Reset a server", "ms", 25, 0.15),
     "join": ("First join of a server", "ms", 40, 0.30),
     "chunks": ("Generate 256 chunks", "s", 0.5, 0.15),
+    "tick": ("A tick with 320 cows", "ms", 1.0, 0.15),
     "sleep": ("Put a server to sleep", "ms", 200, 0.20),
     "wake": ("Wake it", "ms", 60, 0.20),
     "memory": ("Own memory of an idle server after {} min", "MB", 40, 0.10),
     "cpu": ("CPU of an idle server after {} min, share of a core", "%", 2.0, 0.30),
 }
+
+
+# How fast a server ticks is mostly settled when its snapshot is built: of 12 built the same way, one had ticks of
+# 5.4 ms and another of 7.1. Each round builds a new one, and fewer rounds than this say nothing.
+TICK_ROUNDS = 3
 
 
 def give_up(why):
@@ -241,6 +247,23 @@ def chunks(engine, server):
     return time.monotonic() - started
 
 
+def ticks(engine, server):
+    """Milliseconds that a tick takes with 320 cows in one place, twice, over 1,200 ticks each."""
+
+    def say(line, *more):
+        return engine.call("exec", server["name"], line, *more)[0]
+
+    say("gamerule max_entity_cramming 0")  # else they hurt each other
+    say("forceload add 0 0 47 47")
+    for _ in range(10):
+        say("execute positioned 24 100 24 run summon minecraft:cow ~ ~ ~")
+    for _ in range(5):
+        say("execute as @e[type=cow] at @s run summon minecraft:cow ~ ~ ~")
+    time.sleep(5)
+    done = r"Sprint completed with .* or ([\d.]+) ms per tick"
+    return [float(re.search(done, json.dumps(say("tick sprint 1200", "--expect", done, "--timeout", "120s")))[1]) for _ in range(2)]
+
+
 def speed(engine, samples):
     """One round of one side."""
     found = {}
@@ -263,6 +286,12 @@ def speed(engine, samples):
     time.sleep(3)
     add("chunks", chunks(engine, server))
     engine.call("kill", "--all")
+    took = []
+    for _ in range(2):
+        server, _ = engine.spawn()
+        took += ticks(engine, server)
+        engine.call("kill", "--all")
+    add("tick", min(took))  # what else runs on the machine only ever makes them slower, for seconds at a time
     for _ in range(5):
         server, _ = engine.spawn()
         add("join", join(server, "Alice"))
@@ -279,7 +308,7 @@ def speed(engine, samples):
     engine.call("volumes", "rm", "perf", code=None)
     for metric, values in found.items():
         samples.setdefault(metric, {}).setdefault(engine.side, []).append(values)
-    return {m: round(statistics.median(v), 1) for m, v in found.items()}
+    return {m: round(statistics.median(v), 2) for m, v in found.items()}
 
 
 def memory(engines, minutes, snapshots, samples):
@@ -314,6 +343,8 @@ def verdicts(samples):
         change, limit = statistics.median(changes), max(least, share * statistics.median(base))
 
         def agree(sign):
+            if kind == "tick" and len(changes) < TICK_ROUNDS:
+                return False
             return sum(c * sign > 0 for c in changes) * 3 >= len(changes) * 2
 
         yield {"metric": metric, "what": what.format(minute), "unit": unit, "base": statistics.median(base),
@@ -322,17 +353,18 @@ def verdicts(samples):
 
 
 def markdown(rows, machine, names):
-    def number(value, unit):
-        return f"{value:,.1f} {unit}" if unit in ("s", "%") else f"{value:,.0f} {unit}"
+    def number(value, row):
+        digits = 2 if row["metric"] == "tick" else 1 if row["unit"] in ("s", "%") else 0
+        return f"{value:,.{digits}f} {row['unit']}"
 
     rounds = max(len(r["changes"]) for r in rows)
     lines = [f"{machine}. Medians of {rounds} rounds; the change is the median of each round's.", "", f"| | {names[0]} | {names[1]} | |", "|---|---|---|---|"]
     for r in rows:
         change = r["change"]
         sign = "+" if change > 0 else "−" if change < 0 else "±"
-        said = f"{sign}{number(abs(change), r['unit'])}"
+        said = f"{sign}{number(abs(change), r)}"
         said = f"❌ **{said}**" if r["worse"] else f"✅ {said}" if r["better"] else said
-        lines.append(f"| {r['what']} | {number(r['base'], r['unit'])} | {number(r['head'], r['unit'])} | {said} |")
+        lines.append(f"| {r['what']} | {number(r['base'], r)} | {number(r['head'], r)} | {said} |")
     worse = [r["what"] for r in rows if r["worse"]]
     lines += ["", f"**Worse:** {'; '.join(worse)}." if worse else "Nothing got worse by more than its limit."]
     return "\n".join(lines) + "\n"

@@ -247,8 +247,8 @@ pub fn summary(f: &HostFacts) -> HostSummary {
     }
 }
 
-/// The instance cap when `--max-instances` isn't given (spec §3.3: `min(slots, 8)`; ≤ 6 ×
-/// 2-vCPU Paper VMs were clean on both clouds).
+/// The instance cap when `--max-instances` isn't given (spec §3.3: `min(slots, 8)`; 4 × 4-vCPU Paper VMs
+/// that all generate chunks are clean on a runner with 4 CPUs, IT-5).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const DEFAULT_MAX_INSTANCES: u32 = 8;
 

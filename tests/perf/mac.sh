@@ -5,7 +5,7 @@
 #   tests/perf/mac.sh [--base REF] [ARG …]     # REF: origin/main; ARG: compare.py's, such as --only speed
 #
 # Builds the working tree and REF (in a worktree below target/perf, kept for the next time), then has
-# compare.py run both in turn: some 10 minutes for the speed and 20 for the memory. Leave the Mac alone
+# compare.py run both in turn: some 15 minutes for the speed and 20 for the memory. Leave the Mac alone
 # meanwhile: what else runs slows both, but not always both alike.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

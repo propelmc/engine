@@ -943,6 +943,7 @@ impl Inner {
         // 4. Pause, 5. snapshot: the VM dies either way from here.
         phase(HibernatePhase::Pause, None);
         let t = Instant::now();
+        let first = live.first();
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
         phase(
             HibernatePhase::Snapshot,
@@ -978,8 +979,9 @@ impl Inner {
         let env = self.hot_env();
         let hot = kept.as_ref().map(|k| (k, &env as &dyn HotEnv));
         let dump = staged.dump(&files);
-        let report = crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, dump, &op, hot)
-            .map_err(|e| (None, e))?;
+        let report =
+            crate::snapshots::commit_hibernate(store, &mut m, &files.vmstate, dump, first.as_ref(), &op, hot)
+                .map_err(|e| (None, e))?;
         drop(staged);
         timings.compress = Some(ms(t.elapsed()));
         phase(

@@ -2128,7 +2128,7 @@ counters, refreshed while the instance runs.
 | `eexist` | faults whose block was already (partly) present |
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |
-| `fault_us_p50`, `fault_us_p99` | optional: from event read to served, in microseconds |
+| `fault_us_p50`, `fault_us_p99` | optional: what a fault waited, from event read to served, in microseconds |
 | `disk` | optional: a restore from the local disk tier (`propel.chunks/v1` read in place): its chunk counters, below |
 | `remote` | optional: a lazy restore from a remote tier: the same counters |
 
@@ -2141,9 +2141,9 @@ The chunk counters (`ChunkStats`), so a local and a remote wake compare on one h
 | `requests` | chunk reads (Range GETs for `remote`), retries included |
 | `retries` | reads repeated after a failed one |
 | `chunk_failures` | failed reads: a transport error, a timeout, a frame that failed its sha256 |
-| `stalls_over_100ms` | chunk loads that kept a fault waiting over 100 ms |
-| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: a chunk load's wait, in milliseconds |
-| `prefetch` | `{chunks, useful, wasted}`: chunks loaded ahead of a fault (none yet) |
+| `stalls_over_100ms` | chunk loads that took over 100 ms |
+| `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: how long loading a chunk took, in milliseconds |
+| `prefetch` | `{chunks, useful, wasted}`: chunks loaded before the server asked for them (`disk` only): those it asked for on its last wake, or on a first one those after each it asks for. What became of them isn't known: `useful` and `wasted` are 0 |
 
 ### Snapshot
 

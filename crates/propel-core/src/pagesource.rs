@@ -8,12 +8,13 @@
 //!   `RemoteChunks` (object storage, Range GETs over the same format) plugs in next to it without
 //!   touching the handler.
 
-use crate::chunks::{ChunkIndex, ChunkReader};
+use crate::chunks::{ChunkIndex, FrameDecoder};
+use crate::fsx::ReadAt;
 use crate::{PropelError, Result};
 use propel_proto::api::ChunkStats;
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Which chunked tier a source pages from (`uffd.disk` or `uffd.remote`).
@@ -51,6 +52,11 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
         crate::uffd::BLOCK
     }
 
+    /// Whether the source holds anything for the block at `off`: `false` for one it knows to be all zero.
+    fn stored(&self, _off: u64) -> bool {
+        true
+    }
+
     /// A chunked source's paging counters, `bytes_before_login` cut at `login` (when the first
     /// player joined); `None` for a mapped file.
     fn chunk_stats(&self, _login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
@@ -58,7 +64,7 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// A chunk load that kept a fault waiting this long is a stall.
+/// A chunk load that takes this long is a stall: whoever asks for the chunk waits for it.
 pub const STALL: Duration = Duration::from_millis(100);
 /// Samples a [`Telemetry`] keeps (reads, waits): a 4 GiB guest has 2 Ki chunks.
 const MAX_TELEMETRY: usize = 1 << 16;
@@ -151,7 +157,7 @@ impl Telemetry {
 /// Decoded 2 MiB pages, least recently used evicted first: what [`ChunkSource`] and
 /// `RemoteChunks` serve reads from. The UFFD handler reads a whole page per fault, so a page is
 /// normally loaded once; the cache absorbs the odd later read of one (a fault queued before its
-/// block was copied, a retry after `EAGAIN`).
+/// block was copied). A [`ChunkSource`]'s whole pages go past it.
 #[derive(Debug)]
 pub struct PageCache {
     cap: usize,
@@ -339,61 +345,77 @@ impl PageSource for MappedFile {
     }
 }
 
-/// Decompressed pages a [`ChunkSource`] keeps (32 MiB of 2 MiB pages). Served in 64 KiB blocks,
-/// a restoring guest faulted into a few pages at a time, decompressing each again and again
-/// (one page cached: ~4800 decodes for ~130 pages; sixteen: still ~10 per page on a CI wake).
-/// Whole-page blocks ([`PageSource::block_size`]) load each page once; the cache stays for the
-/// reads that come back to one.
+/// Decompressed pages a [`ChunkSource`] keeps (32 MiB of 2 MiB pages) for reads of less than one. A
+/// restore reads whole pages ([`PageSource::block_size`]), which take no room here.
 pub const CHUNK_CACHE_PAGES: usize = 16;
 
-/// The disk tier read in place: each stored 2 MiB page is verified (sha256) and decompressed
-/// once, then served from an LRU of [`CHUNK_CACHE_PAGES`] pages; omitted pages read as zeros.
-pub struct ChunkSource<R> {
-    total: u64,
-    page_bytes: u64,
-    inner: Mutex<ChunkState<R>>,
+/// The disk tier read in place: each stored 2 MiB page is verified (sha256) and decompressed, omitted
+/// ones read as zeros. A whole page goes straight to where it is wanted, beside those of other
+/// threads; a part of one comes from an LRU of [`CHUNK_CACHE_PAGES`] pages.
+pub struct ChunkSource<S = std::fs::File> {
+    index: ChunkIndex,
+    src: S,
+    /// Decoders no thread uses just now.
+    decoders: Mutex<Vec<FrameDecoder>>,
+    cache: Mutex<PageCache>,
+    /// Pages verified and decompressed so far.
+    decoded: AtomicU64,
     telemetry: Telemetry,
 }
 
-struct ChunkState<R> {
-    reader: ChunkReader<R>,
-    cache: PageCache,
-    /// Pages verified and decompressed so far.
-    decoded: u64,
-}
-
-impl<R> std::fmt::Debug for ChunkSource<R> {
+impl<S> std::fmt::Debug for ChunkSource<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChunkSource")
-            .field("total", &self.total)
-            .field("page_bytes", &self.page_bytes)
+            .field("total", &self.index.total_bytes)
+            .field("page_bytes", &self.index.page_bytes)
             .finish_non_exhaustive()
     }
 }
 
-impl<R: Read + Seek> ChunkSource<R> {
-    pub fn new(index: ChunkIndex, src: R) -> Result<ChunkSource<R>> {
-        let (total, page_bytes) = (index.total_bytes, index.page_bytes);
-        let reader = ChunkReader::new(index, src).map_err(|e| e.into_propel())?;
+impl<S: ReadAt> ChunkSource<S> {
+    pub fn new(index: ChunkIndex, src: S) -> Result<ChunkSource<S>> {
+        index.validate().map_err(|e| e.into_propel())?;
         Ok(ChunkSource {
-            total,
-            page_bytes,
-            inner: Mutex::new(ChunkState {
-                reader,
-                cache: PageCache::new(CHUNK_CACHE_PAGES),
-                decoded: 0,
-            }),
+            index,
+            src,
+            decoders: Mutex::default(),
+            cache: Mutex::new(PageCache::new(CHUNK_CACHE_PAGES)),
+            decoded: AtomicU64::new(0),
             telemetry: Telemetry::default(),
         })
     }
 
-    /// Pages verified and decompressed so far (each cache miss).
+    /// Pages verified and decompressed so far.
     pub fn decoded(&self) -> u64 {
-        self.inner.lock().expect("chunk source lock").decoded
+        self.decoded.load(Ordering::Relaxed)
+    }
+
+    /// Fills `out` with page `idx`, all of it.
+    fn load(&self, idx: u64, out: &mut [u8]) -> Result<()> {
+        let tm = &self.telemetry;
+        if let Some(pos) = self.index.position(idx) {
+            let t = Instant::now();
+            tm.request();
+            let spare = self.decoders.lock().expect("decoders lock").pop();
+            let mut dec = spare
+                .map_or_else(FrameDecoder::new, Ok)
+                .map_err(|e| e.into_propel())?;
+            dec.decode(&self.index, pos, &self.src, out).map_err(|e| {
+                tm.failure();
+                e.into_propel()
+            })?;
+            self.decoders.lock().expect("decoders lock").push(dec);
+            tm.read(self.index.pages[pos].len);
+            tm.wait(t.elapsed());
+        } else {
+            out.fill(0);
+        }
+        self.decoded.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
-impl ChunkSource<std::io::BufReader<std::fs::File>> {
+impl ChunkSource {
     /// A snapshot's disk tier: `mem.index.json` + `mem.chunks` in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
         let idx_path = dir.join(crate::store::MEM_INDEX);
@@ -401,60 +423,42 @@ impl ChunkSource<std::io::BufReader<std::fs::File>> {
         let index = ChunkIndex::from_json(&raw).map_err(|e| e.into_propel())?;
         let path = dir.join(crate::store::MEM_CHUNKS);
         let f = std::fs::File::open(&path).map_err(|e| PropelError::io("open", &path, e))?;
-        ChunkSource::new(index, std::io::BufReader::new(f))
+        ChunkSource::new(index, f)
     }
 }
 
-impl<R: Read + Seek + Send> PageSource for ChunkSource<R> {
+impl<S: ReadAt> PageSource for ChunkSource<S> {
     fn len(&self) -> u64 {
-        self.total
+        self.index.total_bytes
     }
 
-    fn read_at(&self, mut off: u64, dst: &mut [u8]) -> Result<()> {
+    fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> Result<()> {
         check_range(self, off, dst.len())?;
-        let mut st = self.inner.lock().expect("chunk source lock");
-        let ChunkState {
-            reader,
-            cache,
-            decoded,
-        } = &mut *st;
-        let tm = &self.telemetry;
-        let mut done = 0;
-        while done < dst.len() {
-            let idx = off / self.page_bytes;
-            let at = (off % self.page_bytes) as usize;
-            let len = reader.index().page_len(idx) as usize;
-            let page = cache.get(idx, len, self.page_bytes as usize, |buf| {
-                let t = Instant::now();
-                let frame = reader.index().frame(idx).map(|e| e.len);
-                if frame.is_some() {
-                    tm.request();
-                }
-                match reader.read_page(idx, buf) {
-                    Ok(_) => {
-                        if let Some(n) = frame {
-                            tm.read(n);
-                            tm.wait(t.elapsed());
-                        }
-                        *decoded += 1;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        tm.failure();
-                        Err(e.into_propel())
-                    }
-                }
-            })?;
-            let n = (page.len() - at).min(dst.len() - done);
-            dst[done..done + n].copy_from_slice(&page[at..at + n]);
-            done += n;
+        while !dst.is_empty() {
+            let idx = off / self.index.page_bytes;
+            let at = (off % self.index.page_bytes) as usize;
+            let len = self.index.page_len(idx) as usize;
+            let n = (len - at).min(dst.len());
+            let (now, rest) = dst.split_at_mut(n);
+            if n == len {
+                self.load(idx, now)?;
+            } else {
+                let mut cache = self.cache.lock().expect("chunk cache lock");
+                let page = cache.get(idx, len, self.index.page_bytes as usize, |b| self.load(idx, b))?;
+                now.copy_from_slice(&page[at..at + n]);
+            }
             off += n as u64;
+            dst = rest;
         }
         Ok(())
     }
 
     fn block_size(&self) -> u64 {
-        self.page_bytes
+        self.index.page_bytes
+    }
+
+    fn stored(&self, off: u64) -> bool {
+        self.index.position(off / self.index.page_bytes).is_some()
     }
 
     fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {
@@ -477,10 +481,10 @@ mod tests {
         v
     }
 
-    fn chunked(v: &[u8], page: u64) -> ChunkSource<std::io::Cursor<Vec<u8>>> {
+    fn chunked(v: &[u8], page: u64) -> ChunkSource<Vec<u8>> {
         let mut out = Vec::new();
         let index = crate::chunks::write_chunks(v, page, &mut out).unwrap();
-        ChunkSource::new(index, std::io::Cursor::new(out)).unwrap()
+        ChunkSource::new(index, out).unwrap()
     }
 
     #[test]
@@ -585,7 +589,7 @@ mod tests {
         let index = crate::chunks::write_chunks(&v[..], 4096, &mut out).unwrap();
         let n = out.len();
         out[n / 2] ^= 0xFF;
-        let src = ChunkSource::new(index, std::io::Cursor::new(out)).unwrap();
+        let src = ChunkSource::new(index, out).unwrap();
         let mut buf = vec![0u8; v.len()];
         let e = src.read_at(0, &mut buf).unwrap_err();
         assert_eq!(e.code(), propel_proto::ErrorCode::RestoreFailed);
@@ -637,7 +641,7 @@ mod tests {
         let mut out = Vec::new();
         let index = crate::chunks::write_chunks(&v[..], 4096, &mut out).unwrap();
         out[0] ^= 0xFF;
-        let src = ChunkSource::new(index, std::io::Cursor::new(out)).unwrap();
+        let src = ChunkSource::new(index, out).unwrap();
         assert!(src.read_at(0, &mut [0u8; 8]).is_err());
         assert_eq!(src.chunk_stats(None).unwrap().1.chunk_failures, 1);
     }

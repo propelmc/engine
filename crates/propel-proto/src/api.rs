@@ -1414,7 +1414,8 @@ pub struct ChunkStats {
     pub prefetch: PrefetchStats,
 }
 
-/// Chunks loaded ahead of a fault (none yet: prefetch ships behind its own gate).
+/// Chunks loaded before the server asked for them (a local disk tier's only): those it asked for on its
+/// last wake, or on a first one those after each it asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PrefetchStats {
     pub chunks: u64,

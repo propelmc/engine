@@ -155,7 +155,8 @@ impl Drop for Held<'_> {
     }
 }
 
-/// How long the attempts that fail may keep a guest waiting for the blocks it is handed, all together.
+/// What the attempts that fail may take for the blocks a guest is handed, all together and on all the
+/// threads that hand them to it: it waits for each, or for the one after it.
 const MISSES_MAX: Duration = Duration::from_millis(250);
 
 /// Huge pages for a guest that is handed its memory block by block, and waits for each.
@@ -195,7 +196,7 @@ impl Handover {
         })
     }
 
-    /// Makes the block at `at` a huge page now, unless the guest waited too long for others already.
+    /// Makes the block at `at` a huge page now, unless too much time went into others already.
     pub fn collapse(&self, at: u64) -> bool {
         let max = MISSES_MAX.as_micros() as u64;
         if self.lost.load(Ordering::Relaxed) >= max || self.later.over.load(Ordering::Relaxed) {
@@ -204,8 +205,8 @@ impl Handover {
         let t = Instant::now();
         let done = self.huge.collapse(at);
         if !done {
-            let took = t.elapsed().as_micros() as u64;
-            self.lost.fetch_add(took.max(1), Ordering::Relaxed);
+            self.lost
+                .fetch_add(crate::uffd::micros(t.elapsed()).max(1), Ordering::Relaxed);
         }
         done
     }

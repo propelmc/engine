@@ -18,7 +18,7 @@
 //! wake decompressed each chunk ~10 times). Within a block, each run of all-zero [`BLOCK`]s is one
 //! `UFFDIO_ZEROPAGE` and each run of data one `UFFDIO_COPY`, unless the block becomes a huge page
 //! (below). A block once served is remembered: a later fault in it (queued before the copy woke its
-//! thread) is served as its one page, so a 2 MiB block never costs 512 `EEXIST`s. The kernel's
+//! thread) only wakes that thread, so a 2 MiB block never costs 512 `EEXIST`s. The kernel's
 //! answers: a full copy wakes the range; a partial one (a page already present) returns the bytes
 //! done, and the rest is resumed after skipping (and waking) the present page; `EAGAIN` with
 //! nothing done means the address space is changing (a pending `UFFD_EVENT_REMOVE`, which only a
@@ -38,11 +38,19 @@
 //! instance's reservation already holds. A chunk for which the kernel has no huge page at that
 //! moment is handed over on 4 KiB pages and tried again while the guest runs, until its memory is
 //! about to be written down (`crate::thp::Handover`), and so are all others once such attempts have
-//! kept the guest waiting for 250 ms. 64 KiB blocks are never collapsed.
+//! taken 250 ms, on all threads together. 64 KiB blocks are never collapsed.
 //!
-//! **Lifecycle.** One thread per instance; [`linux::UffdServer`] stops and joins it on drop (a
-//! pipe wakes its `poll`), closing the uffd and the socket. A fatal error is recorded for the
-//! instance's supervisor, which kills the VM rather than leaving a frozen guest.
+//! **Ahead of the guest.** A waking server asks for hundreds of chunks before it answers, and one
+//! thread that serves them in turn is busy with nothing else for all of that time (650 of 660 ms). So
+//! helping threads load what it is known to ask for ([`ahead`]) before it does. Each block is placed by
+//! the one thread that claimed it: a fault in a block another one is placing needs no answer, as that
+//! one wakes whoever waits for the block once it is there. Three helpers are as fast as seven: each
+//! collapse has Firecracker's address space to itself.
+//!
+//! **Lifecycle.** One thread per instance, its helpers for as long as there is something to load ahead;
+//! [`linux::UffdServer`] stops and joins them on drop (a pipe wakes the `poll`), closing the uffd and
+//! the socket. A fatal error, a helper's too, is recorded for the instance's supervisor, which kills the
+//! VM rather than leaving a frozen guest.
 
 use crate::{PropelError, Result};
 use serde::Deserialize;
@@ -249,6 +257,11 @@ pub fn with_chunks(
     s
 }
 
+/// `d` in whole microseconds.
+pub fn micros(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// p50 and p99 of latency samples (microseconds).
 pub fn percentiles(mut s: Vec<u32>) -> (Option<f64>, Option<f64>) {
     if s.is_empty() {
@@ -259,6 +272,7 @@ pub fn percentiles(mut s: Vec<u32>) -> (Option<f64>, Option<f64>) {
     (Some(at(0.50)), Some(at(0.99)))
 }
 
+pub mod ahead;
 #[cfg(target_os = "linux")]
 pub mod linux;
 

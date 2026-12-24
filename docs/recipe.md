@@ -798,8 +798,9 @@ image has a bake key of its own.
 
 When only a few plugins changed since the last build of a server, Propel doesn't start the whole server
 again. It restores a *base*, a snapshot of the server without these plugins, loads them into it while it
-runs, and makes the new snapshot of that: some 3 s instead of 13 to 30 on an M3 Pro. This needs nothing in
-the recipe, and works for Paper and Purpur on every backend but gVisor.
+runs, and makes the new snapshot of that: some 6 s instead of 45 for Paper 26.3 with a few plugins on a cloud
+machine with 4 CPUs. This needs nothing in the recipe, and works for Paper and Purpur on every backend but
+gVisor.
 
 - **The first build with a change makes no use of it.** Its server starts as always. Afterwards, once no
   build has run for two seconds, the daemon makes a base without the plugins that changed, in the

@@ -41,9 +41,11 @@ use jiff::Timestamp;
 use std::io::{Read, Write};
 use std::path::Path;
 
-/// Idle keep-alive connections an [`http::HttpStore`] keeps per host: demand faults are served
-/// one at a time per instance, so a few instances share them without a handshake each.
-pub const POOL: usize = 4;
+/// Idle keep-alive connections an [`http::HttpStore`] keeps per host. The threads that load a waking
+/// server's memory ([`chunks::HELPERS`]) hand theirs back all at once, and one that isn't kept costs the
+/// next request a handshake: with 4 of them, 480 chunks took 200 connections. This is for four servers
+/// that wake at the same time.
+pub const POOL: usize = 4 * chunks::HELPERS;
 
 /// Where an object store keeps what Propel pushes, and how to talk to it.
 #[derive(Clone, PartialEq, Eq)]

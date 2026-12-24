@@ -7,34 +7,54 @@
 //!
 //! **Bounded retries** ([`FetchPolicy`]): a chunk gets at most `attempts` requests; a frame
 //! that fails its sha256 is retried once from the origin, then fails for good; transport errors
-//! back off exponentially (`backoff_min` → `backoff_max`). The instance's cumulative stalls —
-//! each chunk load's wait beyond [`STALL`] (100 ms), retries and backoff included — are capped
-//! by `stall_budget`: a healthy store's loads (a few ms each) never spend it, however many a
-//! wake needs, while a degraded one ends the instance within it. Past any limit the read fails with `remote_fetch_failed` naming
-//! the chunk, and the UFFD handler stops: the supervisor kills the VM (`crashed`, or `stopped`
-//! for a volume, whose next wake cold-boots).
+//! back off exponentially (`backoff_min` → `backoff_max`). Past any limit the read fails with
+//! `remote_fetch_failed` naming the chunk. If the guest asked for it, the UFFD handler stops: the
+//! supervisor kills the VM (`crashed`, or `stopped` for a volume, whose next wake cold-boots). A chunk
+//! that was only loaded ahead is left for when the guest asks.
+//!
+//! **The stall budget** (`stall_budget`) is how long a degraded store may keep an instance waiting in
+//! all. A load stalls from [`STALL`] (100 ms) after its start on, its retries and backoffs included, and
+//! what counts is the time during which at least one load is stalling ([`Stalls`]): ten that hang
+//! together for a second are one second. A healthy store's loads (a few ms each) never spend any,
+//! however many a wake needs. Loads ahead count like the others, as the guest may be waiting for them;
+//! that they don't use the budget up is the next paragraph's.
+//!
+//! **Loading ahead** ([`PageSource::helpers`]): a load is a wait for the network, so [`HELPERS`] threads
+//! do it at once. Where that is more than the link carries (a slow one, or many servers waking at the
+//! same time) each load takes that much longer, stalls, and would end a server that is served well one
+//! chunk at a time. So for each [`HALVED_AFTER`] of stalls only half as many go on, down to none: the
+//! guest's own faults then have the link, and most of the budget, for themselves.
 //!
 //! **One fetch per chunk:** the UFFD handler serves a whole chunk per fault
-//! ([`PageSource::block_size`] is `page_bytes`), so each chunk is normally fetched, verified and
-//! decompressed once (served at 64 KiB, a CI runner's local disk wake loaded ~800 chunks 7899
-//! times). A chunk read again later (a fault queued before its block was copied, a retry after
-//! `EAGAIN`) comes from the LRU, or else from a [`Spill`]: each verified frame is kept in a
-//! sparse, already-unlinked file on the store's disk at its `mem.chunks` offset and re-read
-//! from there (re-verified, then decompressed): no second request, no RAM held, and nothing
+//! ([`PageSource::block_size`] is `page_bytes`) and places each once, so each chunk is normally fetched,
+//! verified and decompressed once (served at 64 KiB, a CI runner's local disk wake loaded ~800 chunks
+//! 7899 times). A part of a chunk read later (a fault queued before its block was copied) comes from
+//! the LRU, or else, as a whole chunk tried again after `EAGAIN` does, from a [`Spill`]: each verified
+//! frame is kept in a sparse, already-unlinked file on the store's disk at its `mem.chunks` offset and
+//! re-read from there (re-verified, then decompressed): no second request, no RAM held, and nothing
 //! left behind by a crash.
 //!
-//! **Concurrency:** the UFFD handler serves one instance's faults on one thread, so demand
-//! fetches are serial per instance and share the store's keep-alive pool; nothing prefetches
-//! (prefetch ships behind its own gate), so a demand fault never waits behind one.
+//! **Concurrency:** reads of different chunks share nothing but the store's keep-alive pool: no lock is
+//! held during a request, a file access or a decompression. A fault is served by a thread of its own and
+//! takes a kept connection or opens one, so it never waits behind chunks that are loaded ahead.
 
 use super::{ObjectStore, RangeGet, StoreError};
-use crate::chunks::ChunkIndex;
+use crate::chunks::{ChunkEntry, ChunkIndex};
 use crate::digest::Sha256Hex;
-use crate::pagesource::{CHUNK_CACHE_PAGES, ChunkTier, PageCache, PageSource, STALL, Telemetry};
+use crate::pagesource::{
+    CHUNK_CACHE_PAGES, ChunkTier, PageCache, PageSource, STALL, Telemetry, read_chunked,
+};
 use crate::{PropelError, Result};
 use propel_proto::api::ChunkStats;
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use zstd::bulk::Decompressor;
+
+/// Threads that load chunks ahead of the guest's faults.
+pub const HELPERS: usize = 16;
+/// Half of them stop each time the loads have stalled for this long.
+const HALVED_AFTER: Duration = Duration::from_millis(500);
 
 /// How hard a remote chunk is tried (spec §3.1 defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +68,7 @@ pub struct FetchPolicy {
     /// The first retry's backoff, doubled per retry up to `backoff_max`.
     pub backoff_min: Duration,
     pub backoff_max: Duration,
-    /// The instance's cumulative stalls: each chunk load's wait beyond [`STALL`], retries and
+    /// The instance's stalls in all: the time during which a chunk load was past [`STALL`], retries and
     /// backoffs included.
     pub stall_budget: Duration,
 }
@@ -75,32 +95,85 @@ impl FetchPolicy {
     }
 }
 
+/// How long the loads of an instance have stalled: the time during which at least one of them was.
+#[derive(Debug, Default)]
+struct Stalls(Mutex<Counted>);
+
+#[derive(Debug, Default)]
+struct Counted {
+    /// When each load under way began, the oldest first.
+    loads: Vec<Instant>,
+    spent: Duration,
+    /// `spent` is the count up to here.
+    until: Option<Instant>,
+}
+
+/// A load under way, until it is dropped.
+struct Load<'a> {
+    stalls: &'a Stalls,
+    since: Instant,
+}
+
+impl Stalls {
+    fn counted(&self) -> MutexGuard<'_, Counted> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn load(&self) -> Load<'_> {
+        let mut c = self.counted();
+        let since = Instant::now();
+        c.loads.push(since);
+        Load { stalls: self, since }
+    }
+
+    fn spent(&self) -> Duration {
+        self.counted().count(Instant::now())
+    }
+}
+
+impl Counted {
+    /// Counts up to `now`. As every load's end counts too, those under way are all that can have stalled
+    /// since the last time, and the oldest of them for the longest.
+    fn count(&mut self, now: Instant) -> Duration {
+        if let Some(&oldest) = self.loads.first() {
+            let from = self.until.map_or(oldest + STALL, |u| u.max(oldest + STALL));
+            self.spent += now.saturating_duration_since(from);
+        }
+        self.until = Some(now);
+        self.spent
+    }
+}
+
+impl Drop for Load<'_> {
+    fn drop(&mut self) {
+        let mut c = self.stalls.counted();
+        c.count(Instant::now());
+        if let Some(i) = c.loads.iter().position(|t| *t == self.since) {
+            c.loads.remove(i);
+        }
+    }
+}
+
 /// A remote `propel.chunks/v1` image as a [`PageSource`].
 pub struct RemoteChunks {
-    total: u64,
-    page_bytes: u64,
+    index: ChunkIndex,
     /// `mem.chunks`' key.
     key: String,
     get: Arc<dyn RangeGet>,
     policy: FetchPolicy,
     telemetry: Telemetry,
-    inner: Mutex<State>,
-}
-
-struct State {
-    index: ChunkIndex,
-    cache: PageCache,
+    stalls: Stalls,
     spill: Option<Spill>,
-    zstd: zstd::bulk::Decompressor<'static>,
-    /// Fault wait spent on the store so far (the stall budget's meter).
-    waited: Duration,
+    /// Decompressors no thread uses just now.
+    zstd: Mutex<Vec<Decompressor<'static>>>,
+    cache: Mutex<PageCache>,
 }
 
 impl std::fmt::Debug for RemoteChunks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteChunks")
             .field("key", &self.key)
-            .field("total", &self.total)
+            .field("total", &self.index.total_bytes)
             .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
@@ -121,21 +194,16 @@ impl RemoteChunks {
         index
             .validate()
             .map_err(|e| fetch_failed(format!("{key}: {e}"), None))?;
-        let zstd = zstd::bulk::Decompressor::new().map_err(PropelError::internal)?;
         Ok(RemoteChunks {
-            total: index.total_bytes,
-            page_bytes: index.page_bytes,
+            index,
             key,
             get,
             policy,
             telemetry: Telemetry::default(),
-            inner: Mutex::new(State {
-                index,
-                cache: PageCache::new(CHUNK_CACHE_PAGES),
-                spill: None,
-                zstd,
-                waited: Duration::ZERO,
-            }),
+            stalls: Stalls::default(),
+            spill: None,
+            zstd: Mutex::default(),
+            cache: Mutex::new(PageCache::new(CHUNK_CACHE_PAGES)),
         })
     }
 
@@ -144,9 +212,101 @@ impl RemoteChunks {
     }
 
     /// Keeps fetched frames in `spill`, so each chunk is fetched once.
-    pub fn with_spill(self, spill: Spill) -> RemoteChunks {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).spill = Some(spill);
+    pub fn with_spill(mut self, spill: Spill) -> RemoteChunks {
+        self.spill = Some(spill);
         self
+    }
+
+    /// Fills `out` with page `idx`, all of it.
+    fn load(&self, idx: u64, out: &mut [u8]) -> Result<()> {
+        let Some(e) = self.index.frame(idx) else {
+            out.fill(0);
+            return Ok(());
+        };
+        let frame = self.frame(e)?;
+        let decoders = || self.zstd.lock().unwrap_or_else(PoisonError::into_inner);
+        let spare = decoders().pop();
+        let mut zstd = spare
+            .map_or_else(Decompressor::new, Ok)
+            .map_err(PropelError::internal)?;
+        let why = match zstd.decompress_to_buffer(&frame, out) {
+            Ok(n) if n == out.len() => {
+                decoders().push(zstd);
+                return Ok(());
+            }
+            Ok(n) => format!("decompressed to {n} bytes, expected {}", out.len()),
+            Err(e) => format!("zstd: {e}"),
+        };
+        Err(self.failed(e, &why))
+    }
+
+    /// The frame of `e`, verified: the spill's, or else the store's, which is kept there.
+    fn frame(&self, e: &ChunkEntry) -> Result<Vec<u8>> {
+        if let Some(kept) = self.spill.as_ref().and_then(|s| s.get(e)) {
+            return Ok(kept);
+        }
+        let frame = self.fetch(e)?;
+        if let Some(s) = &self.spill {
+            s.put(e, &frame);
+        }
+        Ok(frame)
+    }
+
+    fn failed(&self, e: &ChunkEntry, why: &str) -> PropelError {
+        let at = format!("chunk {} ({} bytes {}+{})", e.idx, self.key, e.off, e.len);
+        fetch_failed(format!("{at}: {why}"), Some(e.idx))
+    }
+
+    /// The frame of `e` from the store, verified, within the policy and what is left of the stall
+    /// budget.
+    fn fetch(&self, e: &ChunkEntry) -> Result<Vec<u8>> {
+        let (p, tm) = (&self.policy, &self.telemetry);
+        let load = self.stalls.load();
+        let mut attempts = 0;
+        let mut corrupt = 0;
+        let result = loop {
+            if self.stalls.spent() >= p.stall_budget {
+                break Err(format!(
+                    "the instance's {} ms stall budget is spent",
+                    p.stall_budget.as_millis()
+                ));
+            }
+            attempts += 1;
+            tm.request();
+            let why = match self.get.get_range(&self.key, e.off, e.len) {
+                Ok(b) if b.len() as u64 == e.len && Sha256Hex::of(&b) == e.sha256 => {
+                    tm.read(e.len);
+                    break Ok(b);
+                }
+                Ok(b) => {
+                    tm.failure();
+                    corrupt += 1;
+                    let why = if b.len() as u64 == e.len {
+                        format!("sha256 {}, the index says {}", Sha256Hex::of(&b), e.sha256)
+                    } else {
+                        format!("{} bytes, the index says {}", b.len(), e.len)
+                    };
+                    if corrupt >= p.corrupt_attempts {
+                        break Err(why);
+                    }
+                    why
+                }
+                Err(e) => {
+                    tm.failure();
+                    if !e.retryable() {
+                        break Err(e.to_string());
+                    }
+                    e.to_string()
+                }
+            };
+            if attempts >= p.attempts {
+                break Err(why);
+            }
+            tm.retry();
+            std::thread::sleep(p.backoff(attempts));
+        };
+        tm.wait(load.since.elapsed());
+        result.map_err(|why| self.failed(e, &format!("{why} after {attempts} request(s)")))
     }
 }
 
@@ -157,7 +317,7 @@ impl RemoteChunks {
 #[derive(Debug)]
 pub struct Spill {
     file: std::fs::File,
-    have: std::collections::HashSet<u64>,
+    have: Mutex<HashSet<u64>>,
 }
 
 impl Spill {
@@ -174,28 +334,32 @@ impl Spill {
             .map_err(|e| PropelError::io("create", &path, e))?;
         Ok(Spill {
             file,
-            have: std::collections::HashSet::new(),
+            have: Mutex::default(),
         })
     }
 
-    /// Frame `f`, when kept and still what the index says.
-    fn get(&mut self, f: &Frame) -> Option<Vec<u8>> {
-        if !self.have.contains(&f.idx) {
+    fn have(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.have.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The frame of `e`, when kept and still what the index says.
+    fn get(&self, e: &ChunkEntry) -> Option<Vec<u8>> {
+        if !self.have().contains(&e.idx) {
             return None;
         }
-        let mut b = vec![0u8; f.len as usize];
-        match crate::fsx::read_exact_at(&self.file, &mut b, f.off) {
-            Ok(()) if Sha256Hex::of(&b) == f.sha256 => Some(b),
+        let mut b = vec![0u8; e.len as usize];
+        match crate::fsx::read_exact_at(&self.file, &mut b, e.off) {
+            Ok(()) if Sha256Hex::of(&b) == e.sha256 => Some(b),
             _ => {
-                self.have.remove(&f.idx);
+                self.have().remove(&e.idx);
                 None
             }
         }
     }
 
-    fn put(&mut self, f: &Frame, b: &[u8]) {
-        if crate::fsx::write_all_at(&self.file, b, f.off).is_ok() {
-            self.have.insert(f.idx);
+    fn put(&self, e: &ChunkEntry, b: &[u8]) {
+        if crate::fsx::write_all_at(&self.file, b, e.off).is_ok() {
+            self.have().insert(e.idx);
         }
     }
 }
@@ -269,152 +433,27 @@ fn with_retries<T>(
     }
 }
 
-/// One stored page's frame: where it is in `mem.chunks` and what it must hash to.
-#[derive(Debug, Clone, Copy)]
-struct Frame {
-    idx: u64,
-    off: u64,
-    len: u64,
-    sha256: Sha256Hex,
-}
-
-/// Fetches `f` verified, within `p` and what is left of the stall budget (`waited`: the
-/// instance's chunk loads' time beyond [`STALL`] so far).
-fn fetch(
-    f: Frame,
-    key: &str,
-    get: &dyn RangeGet,
-    p: &FetchPolicy,
-    tm: &Telemetry,
-    waited: &mut Duration,
-) -> Result<Vec<u8>> {
-    let t0 = Instant::now();
-    let mut attempts = 0;
-    let mut corrupt = 0;
-    let result = loop {
-        if *waited + t0.elapsed().saturating_sub(STALL) >= p.stall_budget {
-            break Err(format!(
-                "the instance's {} ms stall budget is spent",
-                p.stall_budget.as_millis()
-            ));
-        }
-        attempts += 1;
-        tm.request();
-        let why = match get.get_range(key, f.off, f.len) {
-            Ok(b) if b.len() as u64 == f.len && Sha256Hex::of(&b) == f.sha256 => {
-                tm.read(f.len);
-                break Ok(b);
-            }
-            Ok(b) => {
-                tm.failure();
-                corrupt += 1;
-                let why = if b.len() as u64 == f.len {
-                    format!("sha256 {}, the index says {}", Sha256Hex::of(&b), f.sha256)
-                } else {
-                    format!("{} bytes, the index says {}", b.len(), f.len)
-                };
-                if corrupt >= p.corrupt_attempts {
-                    break Err(why);
-                }
-                why
-            }
-            Err(e) => {
-                tm.failure();
-                if !e.retryable() {
-                    break Err(e.to_string());
-                }
-                e.to_string()
-            }
-        };
-        if attempts >= p.attempts {
-            break Err(why);
-        }
-        tm.retry();
-        std::thread::sleep(p.backoff(attempts));
-    };
-    let spent = t0.elapsed();
-    *waited += spent.saturating_sub(STALL);
-    tm.wait(spent);
-    result.map_err(|why| {
-        fetch_failed(
-            format!(
-                "chunk {} ({key} bytes {}+{}): {why} after {attempts} request(s)",
-                f.idx, f.off, f.len
-            ),
-            Some(f.idx),
-        )
-    })
-}
-
 impl PageSource for RemoteChunks {
     fn len(&self) -> u64 {
-        self.total
+        self.index.total_bytes
     }
 
-    fn read_at(&self, mut off: u64, dst: &mut [u8]) -> Result<()> {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
         crate::pagesource::check_range(self, off, dst.len())?;
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let State {
-            index,
-            cache,
-            spill,
-            zstd,
-            waited,
-        } = &mut *guard;
-        let mut done = 0;
-        while done < dst.len() {
-            let idx = off / self.page_bytes;
-            let at = (off % self.page_bytes) as usize;
-            let len = index.page_len(idx) as usize;
-            let frame = index.frame(idx).map(|e| Frame {
-                idx,
-                off: e.off,
-                len: e.len,
-                sha256: e.sha256,
-            });
-            let page = cache.get(idx, len, self.page_bytes as usize, |buf| {
-                let Some(f) = frame else {
-                    buf.fill(0);
-                    return Ok(());
-                };
-                let bytes = match spill.as_mut().and_then(|s| s.get(&f)) {
-                    Some(b) => b,
-                    None => {
-                        let b = fetch(f, &self.key, &*self.get, &self.policy, &self.telemetry, waited)?;
-                        if let Some(s) = spill.as_mut() {
-                            s.put(&f, &b);
-                        }
-                        b
-                    }
-                };
-                match zstd.decompress_to_buffer(&bytes, buf) {
-                    Ok(n) if n == buf.len() => Ok(()),
-                    Ok(n) => Err(fetch_failed(
-                        format!(
-                            "chunk {idx} ({} bytes {}+{}) decompressed to {n} bytes, expected {}",
-                            self.key,
-                            f.off,
-                            f.len,
-                            buf.len()
-                        ),
-                        Some(idx),
-                    )),
-                    Err(e) => Err(fetch_failed(
-                        format!("chunk {idx} ({} bytes {}+{}): zstd: {e}", self.key, f.off, f.len),
-                        Some(idx),
-                    )),
-                }
-            })?;
-            let n = (page.len() - at).min(dst.len() - done);
-            dst[done..done + n].copy_from_slice(&page[at..at + n]);
-            done += n;
-            off += n as u64;
-        }
-        Ok(())
+        read_chunked(&self.index, &self.cache, off, dst, |idx, out| self.load(idx, out))
     }
 
     fn block_size(&self) -> u64 {
-        self.page_bytes
+        self.index.page_bytes
+    }
+
+    fn stored(&self, off: u64) -> bool {
+        self.index.position(off / self.index.page_bytes).is_some()
+    }
+
+    fn helpers(&self) -> usize {
+        let halvings = self.stalls.spent().as_millis() / HALVED_AFTER.as_millis();
+        HELPERS >> halvings.min(31)
     }
 
     fn chunk_stats(&self, login: Option<Instant>) -> Option<(ChunkTier, ChunkStats)> {

@@ -13,8 +13,8 @@ use crate::fsx::ReadAt;
 use crate::{PropelError, Result};
 use propel_proto::api::ChunkStats;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Which chunked tier a source pages from (`uffd.disk` or `uffd.remote`).
@@ -164,10 +164,9 @@ impl Telemetry {
     }
 }
 
-/// Decoded 2 MiB pages, least recently used evicted first: what [`ChunkSource`] and
-/// `RemoteChunks` serve reads from. The UFFD handler reads a whole page per fault, so a page is
-/// normally loaded once; the cache absorbs the odd later read of one (a fault queued before its
-/// block was copied). A [`ChunkSource`]'s whole pages go past it.
+/// Decoded 2 MiB pages, least recently used evicted first, for the reads of a chunked source that want
+/// less than a page. The UFFD handler reads whole ones, which go past it: it absorbs the odd later read
+/// of one (a fault queued before its block was copied).
 #[derive(Debug)]
 pub struct PageCache {
     cap: usize,
@@ -183,30 +182,23 @@ impl PageCache {
         }
     }
 
-    /// Page `idx`'s first `len` bytes, `load`ed into a (recycled) buffer of `page_bytes` on a
-    /// miss. A failed load caches nothing.
-    pub fn get(
-        &mut self,
-        idx: u64,
-        len: usize,
-        page_bytes: usize,
-        load: impl FnOnce(&mut [u8]) -> Result<()>,
-    ) -> Result<&[u8]> {
-        if let Some(i) = self.pages.iter().position(|(p, _)| *p == idx) {
-            let hit = self.pages.remove(i);
-            self.pages.push(hit);
-        } else {
-            let mut buf = if self.pages.len() >= self.cap {
-                self.pages.remove(0).1
-            } else {
-                vec![0; page_bytes]
-            };
-            buf.resize(page_bytes.max(len), 0);
-            load(&mut buf[..len])?;
-            self.pages.push((idx, buf));
+    /// Fills `dst` with page `idx`'s bytes from `at` on; `false`: it isn't here.
+    fn read(&mut self, idx: u64, at: usize, dst: &mut [u8]) -> bool {
+        let Some(i) = self.pages.iter().position(|(p, _)| *p == idx) else {
+            return false;
+        };
+        let hit = self.pages.remove(i);
+        dst.copy_from_slice(&hit.1[at..at + dst.len()]);
+        self.pages.push(hit);
+        true
+    }
+
+    fn put(&mut self, idx: u64, page: Vec<u8>) {
+        self.pages.retain(|(p, _)| *p != idx);
+        if self.pages.len() >= self.cap {
+            self.pages.remove(0);
         }
-        let (_, buf) = self.pages.last().expect("just pushed");
-        Ok(&buf[..len])
+        self.pages.push((idx, page));
     }
 
     /// Pages cached now.
@@ -230,6 +222,37 @@ pub(crate) fn check_range(src: &dyn PageSource, off: u64, len: usize) -> Result<
         Some(end) if end <= src.len() => Ok(()),
         _ => Err(out_of_range(src, off, len, src.len())),
     }
+}
+
+/// Fills `dst` with the bytes at `off` of an image in the chunks of `index`. `load` fills a buffer with a
+/// page, all of it: straight where it is wanted, or for a part of one through `cache`, which isn't
+/// locked meanwhile.
+pub(crate) fn read_chunked(
+    index: &ChunkIndex,
+    cache: &Mutex<PageCache>,
+    mut off: u64,
+    mut dst: &mut [u8],
+    load: impl Fn(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let cached = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    while !dst.is_empty() {
+        let idx = off / index.page_bytes;
+        let at = (off % index.page_bytes) as usize;
+        let len = index.page_len(idx) as usize;
+        let n = (len - at).min(dst.len());
+        let (now, rest) = dst.split_at_mut(n);
+        if n == len {
+            load(idx, now)?;
+        } else if !cached().read(idx, at, now) {
+            let mut page = vec![0; len];
+            load(idx, &mut page)?;
+            now.copy_from_slice(&page[at..at + n]);
+            cached().put(idx, page);
+        }
+        off += n as u64;
+        dst = rest;
+    }
+    Ok(())
 }
 
 /// A whole file mapped read-only (`MAP_SHARED`: the hot file's own pages, never a copy).
@@ -442,25 +465,9 @@ impl<S: ReadAt> PageSource for ChunkSource<S> {
         self.index.total_bytes
     }
 
-    fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> Result<()> {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
         check_range(self, off, dst.len())?;
-        while !dst.is_empty() {
-            let idx = off / self.index.page_bytes;
-            let at = (off % self.index.page_bytes) as usize;
-            let len = self.index.page_len(idx) as usize;
-            let n = (len - at).min(dst.len());
-            let (now, rest) = dst.split_at_mut(n);
-            if n == len {
-                self.load(idx, now)?;
-            } else {
-                let mut cache = self.cache.lock().expect("chunk cache lock");
-                let page = cache.get(idx, len, self.index.page_bytes as usize, |b| self.load(idx, b))?;
-                now.copy_from_slice(&page[at..at + n]);
-            }
-            off += n as u64;
-            dst = rest;
-        }
-        Ok(())
+        read_chunked(&self.index, &self.cache, off, dst, |idx, out| self.load(idx, out))
     }
 
     fn block_size(&self) -> u64 {
@@ -694,40 +701,44 @@ mod tests {
     }
 
     #[test]
-    fn the_page_cache_keeps_the_most_recent_pages_and_caches_no_failure() {
+    fn the_page_cache_keeps_the_most_recent_pages() {
         let mut c = PageCache::new(2);
         assert!(c.is_empty());
-        let mut loads = 0;
-        let mut get = |c: &mut PageCache, idx: u64, ok: bool| {
-            c.get(idx, 4, 8, |b| {
-                loads += 1;
-                b.fill(idx as u8);
-                if ok {
-                    Ok(())
-                } else {
-                    Err(PropelError::Internal("load failed".into()))
-                }
-            })
-            .map(<[u8]>::to_vec)
+        let get = |c: &mut PageCache, idx: u64| {
+            let mut b = [0u8; 2];
+            c.read(idx, 1, &mut b).then_some(b)
         };
-        assert_eq!(get(&mut c, 1, true).unwrap(), [1; 4]);
-        assert_eq!(get(&mut c, 2, true).unwrap(), [2; 4]);
-        assert_eq!(get(&mut c, 1, true).unwrap(), [1; 4], "a hit");
-        assert_eq!(
-            get(&mut c, 3, true).unwrap(),
-            [3; 4],
-            "evicts 2, the least recent"
-        );
-        assert_eq!(c.len(), 2);
-        assert!(get(&mut c, 4, false).is_err());
-        assert_eq!(
-            c.len(),
-            1,
-            "the failed load's buffer was evicted, nothing cached for it"
-        );
-        assert_eq!(get(&mut c, 1, true).unwrap(), [1; 4]);
-        drop(get);
-        assert_eq!(loads, 5);
+        c.put(1, vec![0, 1, 2, 3]);
+        c.put(2, vec![4, 5, 6, 7]);
+        assert_eq!(get(&mut c, 1), Some([1, 2]));
+        c.put(3, vec![8; 4]);
+        assert_eq!(get(&mut c, 2), None, "the least recent");
+        assert_eq!((get(&mut c, 1), get(&mut c, 3)), (Some([1, 2]), Some([8; 2])));
+        c.put(3, vec![9; 4]);
+        assert_eq!((c.len(), get(&mut c, 3)), (2, Some([9; 2])), "once, the newer");
+        assert_eq!(get(&mut c, 1), Some([1, 2]));
         assert_eq!(PageCache::new(0).cap, 1, "never empty");
+    }
+
+    #[test]
+    fn a_failed_load_of_a_part_is_not_cached() {
+        let v = image();
+        let index = crate::chunks::write_chunks(&v[..], 4096, &mut Vec::new()).unwrap();
+        let cache = Mutex::new(PageCache::new(2));
+        let read = |ok: bool| {
+            let mut b = [0u8; 4];
+            read_chunked(&index, &cache, 8, &mut b, |idx, out| {
+                assert!(
+                    cache.try_lock().is_ok(),
+                    "nobody waits for a load to read another page"
+                );
+                out.copy_from_slice(&v[idx as usize * 4096..][..out.len()]);
+                ok.then_some(()).ok_or(PropelError::Internal("on purpose".into()))
+            })
+            .map(|()| b)
+        };
+        assert!(read(false).is_err() && cache.lock().unwrap().is_empty());
+        assert_eq!(read(true).unwrap(), v[8..12]);
+        assert_eq!(read(false).unwrap(), v[8..12], "it is there");
     }
 }

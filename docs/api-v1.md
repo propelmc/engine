@@ -371,7 +371,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `plugin_load_failed` | 422 | 9 | no | `{log_tail}` when there is one ([a plugin didn't load](#post-v1instancesidplugins) into a running server, or the server crashed or hung as it did; or a checkpoint of an instance that this happened to) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
-| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls — chunk loads' wait beyond 100 ms — in all) |
+| `remote_fetch_failed` | 503 | 10 | yes | `{chunk}` when one chunk failed (its index in `mem.index.json`): a remote tier couldn't be read within the fetch policy (3 attempts per chunk, a corrupt frame retried once, 2 s per request, 10 s of stalls in all, the time during which a chunk load was past 100 ms) |
 | `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
 | `server_busy` | 503 `*` | 4 `*` | yes | `{instance, what, after_ms, retry_after_s}`: before its memory was to be saved (a hibernate or a checkpoint), the instance's server didn't do `what` within `after_ms`: `finish its garbage collection` (a checkpoint asks for one only with `prep`) or `answer a status ping`. It is in the middle of something and would come back too busy to answer, so nothing was saved: it runs on as it was |
 

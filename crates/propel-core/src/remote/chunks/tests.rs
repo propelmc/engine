@@ -2,6 +2,7 @@ use super::*;
 use crate::remote::mem::MemStore;
 use crate::remote::testkit::{self, PAGE};
 use propel_proto::ErrorCode;
+use std::sync::Condvar;
 
 const KEY: &str = "pre/snapshots/sha256-ab/snp_x/mem.chunks";
 
@@ -185,6 +186,62 @@ fn loads_under_the_stall_threshold_never_spend_the_budget() {
     }
     let (_, st) = src.chunk_stats(None).unwrap();
     assert_eq!(st.stalls_over_100ms, 0);
+}
+
+#[test]
+fn loads_that_stall_together_count_once() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let mut c = Counted::default();
+    assert_eq!(c.count(t), ms(0), "no loads");
+    // Two that overlap: the first stalls from 100 ms on, the second from 150 ms on.
+    c.loads = vec![t, t + ms(50)];
+    assert_eq!(c.count(t + ms(90)), ms(0));
+    assert_eq!(c.count(t + ms(300)), ms(200));
+    assert_eq!(c.count(t + ms(300)), ms(200), "no time passed");
+    // The first ends: the second is stalling already.
+    c.loads.remove(0);
+    assert_eq!(c.count(t + ms(400)), ms(300));
+    // One that begins now has its own `STALL` first.
+    c.loads = vec![t + ms(400)];
+    assert_eq!(c.count(t + ms(450)), ms(300));
+    assert_eq!(c.count(t + ms(520)), ms(320));
+}
+
+#[test]
+fn a_store_that_is_slow_for_many_loads_at_once_spends_the_budget_once() {
+    let (m, src, _) = many_pages();
+    // 16 loads stall for 400 ms each: 6.4 s one by one. Together they leave most of 3 s even on a
+    // slow CI runner.
+    let src = RemoteChunks {
+        policy: FetchPolicy {
+            stall_budget: Duration::from_secs(3),
+            ..quick()
+        },
+        ..src
+    };
+    m.set_delay(STALL + Duration::from_millis(400));
+    std::thread::scope(|s| {
+        for p in 0..16 {
+            let src = &src;
+            s.spawn(move || src.read_at(p * PAGE, &mut [0; 4]).unwrap());
+        }
+    });
+    assert_eq!(src.chunk_stats(None).unwrap().1.stalls_over_100ms, 16);
+    assert!(src.stalls.spent() >= Duration::from_millis(400));
+    assert!(src.stalls.counted().loads.is_empty());
+    src.read_at(20 * PAGE, &mut [0; 4]).unwrap();
+}
+
+#[test]
+fn half_the_helpers_stop_for_each_half_second_of_stalls() {
+    let (_m, src) = remote(quick());
+    let after = |ms| {
+        src.stalls.counted().spent = Duration::from_millis(ms);
+        src.helpers()
+    };
+    assert_eq!([0, 499, 500, 1000, 1500, 2000].map(after), [16, 16, 8, 4, 2, 1]);
+    assert_eq!([2500, 10_000, 1 << 40].map(after), [0, 0, 0]);
 }
 
 #[test]
@@ -434,4 +491,75 @@ fn faults_are_served_a_whole_chunk_at_a_time_one_request_each() {
     }
     assert_eq!(gets(&m), pages as usize);
     assert_eq!(src.chunk_stats(None).unwrap().1.requests, pages);
+}
+
+/// A store that answers a range only once `n` of them are asked for at the same time.
+#[derive(Debug)]
+struct Together {
+    inner: Arc<MemStore>,
+    n: usize,
+    asked: Mutex<usize>,
+    all: Condvar,
+}
+
+impl RangeGet for Together {
+    fn get_range(&self, key: &str, off: u64, len: u64) -> std::result::Result<Vec<u8>, StoreError> {
+        let mut asked = self.asked.lock().unwrap();
+        *asked += 1;
+        self.all.notify_all();
+        let (asked, late) = self
+            .all
+            .wait_timeout_while(asked, Duration::from_secs(10), |a| *a < self.n)
+            .unwrap();
+        assert!(!late.timed_out(), "{} of {} at once", *asked, self.n);
+        drop(asked);
+        self.inner.get_range(key, off, len)
+    }
+}
+
+#[test]
+fn many_threads_load_different_chunks_at_once_and_a_corrupt_one_fails_alone() {
+    let (m, src, img) = many_pages();
+    let pages = src.index.pages.len();
+    let d = tempfile::tempdir().unwrap();
+    let get = Together {
+        inner: m.clone(),
+        n: pages,
+        asked: Mutex::new(0),
+        all: Condvar::new(),
+    };
+    let src = RemoteChunks::new(src.index, KEY.into(), Arc::new(get), quick())
+        .unwrap()
+        .with_spill(Spill::create(&d.path().join("op")).unwrap());
+    let bad = 7;
+    let off = src.index.pages[bad].off as usize;
+    m.tamper(KEY, |b| b[off] ^= 1);
+    // Whole chunks as the handler loads them, and parts of some.
+    let read = |p: usize| {
+        let len = if p.is_multiple_of(3) { 100 } else { PAGE as usize };
+        let mut b = vec![0u8; len];
+        let at = p * PAGE as usize;
+        src.read_at(at as u64, &mut b)
+            .map(|()| assert!(b == img[at..][..len], "chunk {p}"))
+    };
+    std::thread::scope(|s| {
+        for p in 0..pages {
+            let read = &read;
+            s.spawn(move || match read(p) {
+                Err(PropelError::RemoteFetchFailed { chunk: Some(c), .. }) if p == bad => {
+                    assert_eq!(c, bad as u64);
+                }
+                r => assert!(r.is_ok() && p != bad, "chunk {p}: {r:?}"),
+            });
+        }
+    });
+    assert_eq!(gets(&m), pages + 1, "the corrupt one twice");
+    // All but that one are kept: read again, at once too, they cost no request.
+    std::thread::scope(|s| {
+        for p in (0..pages).filter(|&p| p != bad) {
+            let read = &read;
+            s.spawn(move || read(p).unwrap());
+        }
+    });
+    assert_eq!(gets(&m), pages + 1);
 }

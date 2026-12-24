@@ -63,11 +63,13 @@ use crate::boot::{request_stop, with_cancel};
 use crate::build::Built;
 use crate::digest::Sha256Hex;
 use crate::eligibility::HostFacts;
+use crate::first::First;
 use crate::instance::host::{Ended, Placeholder, Prepared, admit_over, hold_lock, release_pool, restore};
 use crate::instance::{self, Listed, Record, Recorder, Reservation, SpawnSpec};
 use crate::manifest::Manifest;
 use crate::net::groups::Groups;
 use crate::net::slots::{SlotNet, lock_dir};
+use crate::pagesource::PageSource;
 use crate::snapshots::{self, HotReady, hot::SystemHot};
 use crate::store::{Store, StoreLock};
 use crate::vm::StagingDir;
@@ -1284,8 +1286,10 @@ impl Inner {
             _ => return Err(super::remote::no_store("a lazy remote restore")),
         };
         let source = crate::remote::chunks::open(&self.cfg.store, m, os, policy)?;
+        let first = First::read(&self.cfg.store.snapshot_dir(&m.id), source.block_size());
         Ok(instance::Pages {
             source: Arc::new(source),
+            first,
             pin,
         })
     }

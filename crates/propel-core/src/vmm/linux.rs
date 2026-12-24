@@ -226,7 +226,10 @@ impl Vm {
             // A lazy remote restore's source was opened before the fork (`spec.pages`).
             let mut first = None;
             let source: Arc<dyn PageSource> = match (&spec.pages, &spec.chunks) {
-                (Some(p), _) => p.source.clone(),
+                (Some(p), _) => {
+                    first = Some(p.first.clone());
+                    p.source.clone()
+                }
                 (None, Some(chunks)) => {
                     let source = ChunkSource::open(chunks)?;
                     first = Some(First::read(chunks, source.block_size()));

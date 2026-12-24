@@ -1219,12 +1219,20 @@ clocks may disagree by that much), so a host that dies pins a snapshot for at mo
 
 **Lazy restore.** A snapshot whose memory is only remote (`tiers.remote` ready, no hot or disk
 tier) restores with `memory_backing: "uffd-4k"`: the native userfaultfd handler pages each 2 MiB
-chunk in with a Range GET on a pool of 4 keep-alive connections, verifies its sha256 against the
-local `mem.index.json`, decompresses it and keeps 16 chunks in an LRU. Every fetched frame is
-also kept in an unlinked spill file on the store's disk, so a chunk is fetched once however often
-the guest comes back to it. Each request gets 2 s; a chunk gets 3 attempts (50 → 400 ms backoff,
-a corrupt frame retried once); and an instance's stalls — each chunk load's wait beyond 100 ms —
-get 10 s in all. Then:
+chunk in with a Range GET, verifies its sha256 against the local `mem.index.json` and decompresses
+it. Every fetched frame is also kept in an unlinked spill file on the daemon's disk, so a chunk is
+fetched once however often the guest comes back to it.
+
+A woken server asks for hundreds of chunks before it answers, so 16 threads load them ahead, each on
+a keep-alive connection of its own: those it asked for on its last wake (`mem.first.json`), or on a
+first wake the two after each it asks for. What it asks for itself always goes first. Without the
+list, or with a damaged one, the wake is only slower.
+
+Each request gets 2 s; a chunk gets 3 attempts (50 → 400 ms backoff, a corrupt frame retried once);
+and an instance's stalls get 10 s in all: the time during which at least one of its chunk loads was
+past 100 ms, so loads that hang together count once. For each 0.5 s of them half of the 16 threads
+stop, so on a slow or shared link the server's own requests have it to themselves. A chunk that
+fails while it is loaded ahead is tried again when the server asks for it. What a failure does:
 
 | failure | result |
 |---|---|
@@ -2143,7 +2151,7 @@ The chunk counters (`ChunkStats`), so a local and a remote wake compare on one h
 | `chunk_failures` | failed reads: a transport error, a timeout, a frame that failed its sha256 |
 | `stalls_over_100ms` | chunk loads that took over 100 ms |
 | `fault_wait_ms_p50`, `fault_wait_ms_p99` | optional: how long loading a chunk took, in milliseconds |
-| `prefetch` | `{chunks, useful, wasted}`: chunks loaded before the server asked for them (`disk` only): those it asked for on its last wake, or on a first one those after each it asks for. What became of them isn't known: `useful` and `wasted` are 0 |
+| `prefetch` | `{chunks, useful, wasted}`: chunks loaded before the server asked for them: those it asked for on its last wake, or on a first one those after each it asks for. What became of them isn't known: `useful` and `wasted` are 0 |
 
 ### Snapshot
 

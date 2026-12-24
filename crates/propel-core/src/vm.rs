@@ -45,8 +45,8 @@ pub fn prep(backend: propel_proto::api::BackendId) -> propel_proto::control::Op 
 ///
 /// `server_busy` when it takes longer: that server is in the middle of something, or its host so slow
 /// that a collection takes minutes. Saved like that it would come back just as busy, and be given up
-/// before it answers. Nothing happened to it: it runs on, and its caller tries again later. Any other
-/// failure only leaves more to save, and is logged.
+/// before it answers. It runs on, collection and all, and its caller tries again later. Any other failure
+/// only leaves more to save, and is logged.
 pub fn settle(
     id: &str,
     control: &mut Control,

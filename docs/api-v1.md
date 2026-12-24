@@ -1711,12 +1711,17 @@ which takes seconds longer and as much free space again for `compress`; the phas
 then `volume.json`, then the instance's record), and `push` (only with `push` or
 `--remote-push-hibernate`: the background upload is queued). The snapshot has `lifecycle: "durable"`,
 `fingerprint.disk_mode: "durable-volume"` and the volume's `disk_generation`; the previous one is
-removed once this one is committed. A server that doesn't answer a status ping for 10 s, before the
-first phase or after `prep`, is `server_busy` too: what is saved while a server is in the middle of something wakes up
-just as busy and can't answer in time, and the wake would have to boot the world instead. Try again
-later, or `kill` it: that saves its world alone. A failure before `pause` (the flush, a busy server, a [store](#the-store-lock) a `prune` holds
-for longer than 30 s or the budget, neither RAM nor disk for the memory) leaves the instance `ready`; one after it leaves the instance
-`stopped`: its volume is intact and the next `wake` cold-boots it.
+removed once this one is committed.
+
+A server that doesn't answer a status ping for 10 s, before the first phase or after `prep`, is
+`server_busy` too: what is saved while a server is in the middle of something wakes up just as busy and
+can't answer in time, and the wake would have to boot the world instead. Try again later, or `kill` it:
+that saves its world alone. The collection it was asked for goes on meanwhile; one of more than a minute
+is more than Paper's own watchdog allows, which saves the world and stops the server.
+
+A failure before `pause` (the flush, a busy server, a [store](#the-store-lock) a `prune` holds for
+longer than 30 s or the budget, neither RAM nor disk for the memory) leaves the instance `ready`; one
+after it leaves the instance `stopped`: its volume is intact and the next `wake` cold-boots it.
 
 **Response:** `200` and the Instance, `state: "asleep"`, `ports: []`, `snapshot` the new hibernate
 snapshot, `timings_ms` with `flush`, `prep`, `snapshot`, `compress`, `commit` and `hibernate` (the

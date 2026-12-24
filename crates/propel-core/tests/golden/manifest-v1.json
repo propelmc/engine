@@ -91,7 +91,10 @@
       "-javaagent:/opt/propel/propel-guard-agent.jar",
       "-javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock",
       "-Dsun.net.inetaddr.ttl=0",
-      "-Djava.security.properties=/opt/propel/java.security.override"
+      "-Djava.security.properties=/opt/propel/java.security.override",
+      "-XX:-G1UseAdaptiveIHOP",
+      "-XX:InitiatingHeapOccupancyPercent=85",
+      "-XX:MaxNewSize=128M"
     ],
     "egress": "none",
     "debug_exec": true

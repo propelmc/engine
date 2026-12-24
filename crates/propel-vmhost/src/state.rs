@@ -126,6 +126,8 @@ pub fn save_memory(mem: &GuestMem, f: &File, page: u64, blank: &[bool]) -> io::R
 /// stays unwritten goes back with [`keep_hole`]. (Of a file that has its length already, the room would
 /// come after its end.) `false` where the file system, or this system, takes none ahead.
 ///
+/// May take up to a second longer on a Mac that says it has the room but refuses it.
+///
 /// APFS gives one file five sixths of what is free, no more: see [`room_wanted`].
 pub fn take_room(f: &File, len: u64) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
@@ -281,6 +283,8 @@ mod tests {
         assert_eq!(asked(3, full, false), (1, Err(full)), "it is full");
         let other = io::ErrorKind::Unsupported;
         assert_eq!(asked(3, other, true), (1, Err(other)), "that isn't about room");
+        let (n, last) = asked(usize::MAX, full, true);
+        assert!(n > 1 && last == Err(full), "not for ever: {n} times, {last:?}");
     }
 
     fn state() -> State {

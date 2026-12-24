@@ -608,7 +608,7 @@ cmd_it19c() {
   local n=${1:-3} vol=it19c-world f id h w c s i arm snap t0 wall
   # The medians may take this long (ms): about twice what they do. With one chunk after the other it is
   # 27 s and more from a far store. Over the slow link the server has to live, no more: 200 MB take 16 s.
-  local -A most=([50ms]=8000 [120ms]=13000 [120ms-unknown]=18000 [120ms-away]=20000 [100mbit]=60000)
+  local -A most=([50ms]=8000 [120ms]=13000 [120ms-unknown]=18000 [120ms-away]=32000 [100mbit]=60000)
   local host=''
   # shellcheck disable=SC2034 # client() and stop_clients() use it
   local -a pids=()

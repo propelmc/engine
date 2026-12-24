@@ -503,7 +503,12 @@ impl Supervisor {
     pub fn start(mut cfg: DaemonConfig) -> Result<Supervisor> {
         crate::hugepool::set_static(cfg.static_hugepages);
         // Before anything there is touched: what runs in these directories is another's until then.
-        let mut daemon_lock = cfg.store.claim(CLAIM_WAIT)?;
+        let mut daemon_lock = if cfg!(target_os = "linux") {
+            cfg.store
+                .claim_host(Path::new(crate::store::HOST_RUN), CLAIM_WAIT)?
+        } else {
+            cfg.store.claim(CLAIM_WAIT)?
+        };
         daemon_lock.sign(&crate::store::Daemon::new(
             std::process::id(),
             &cfg.store.home,

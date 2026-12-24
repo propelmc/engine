@@ -58,6 +58,7 @@ The daemon serves the same router on two listeners.
 | | |
 |---|---|
 | Path | `/run/propel/propel.sock` (`propel-engine serve --listen unix:PATH` to change it) |
+| Daemons | one per Linux host, whatever `PROPEL_HOME` and `PROPEL_RUN_DIR` say: another `serve` ends with `in_use` before it touches anything |
 | Owner / mode | `root:propel`, `0660`. Access control is the file mode: root and members of the `propel` group can connect |
 | Auth | none beyond the file mode |
 | Logging | each connection's peer credentials are logged: `propel-engine serve: connection from pid P uid U gid G` |

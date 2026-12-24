@@ -1320,6 +1320,12 @@ cmd_it6() {
     || { health | jq -c '{slots, instances}'; die "IT-6d: the crashed instance's slot isn't released"; }
   spawn_it "IT-6d replacement" "$IT/it6d-new.json"
   alive "IT-6d after the replacement" "$f".{1,2,3} "$IT/it6d-new.json"
+  # Another daemon that is started by hand, with a run directory of its own, is refused before it takes
+  # these for what an earlier one left.
+  refused_code "IT-6d a second daemon" 2 in_use "$IT/it6d-second" \
+    sudo env PROPEL_RUN_DIR="$IT/second-run" "$P" --json serve --listen "unix:$IT/second-run/propel.sock" --http off
+  sudo rm -rf "$IT/second-run"
+  alive "IT-6d beside a second daemon" "$f".{1,2,3} "$IT/it6d-new.json"
   sp kill --all > /dev/null
   [ "$(sp --json ls --all | jq length)" = 0 ] || die "IT-6d: instances left after kill --all"
 

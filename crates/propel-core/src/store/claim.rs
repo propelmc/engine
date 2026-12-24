@@ -1,10 +1,12 @@
 //! The locks one running daemon (`propel-engine serve`) holds for its lifetime, so that its run directory,
 //! and on macOS its home, are its alone: a daemon ends what it finds running there as an earlier one's.
 //!
-//! On Linux that is the run directory's lock: there is one daemon to a host, systemd's. On a Mac a daemon is
-//! started for each home a command names, in a run directory that may be named too (`PROPEL_RUN_DIR`), so it
-//! takes both, and says in them who it is: another command can tell one that is ending, whose place it is to
-//! take, from one that goes on elsewhere.
+//! On Linux there is one daemon to a host, systemd's: its VMs' cgroups and networks are the host's, and a
+//! daemon ends and removes what it finds there too. So one that was given other directories also takes the lock
+//! of the usual run directory ([`HOST_RUN`], [`Store::claim_host`]). On a Mac a daemon is started for each home
+//! a command names, in a run directory that may be named too (`PROPEL_RUN_DIR`), so it takes both, and says in
+//! them who it is: another command can tell one that is ending, whose place it is to take, from one that goes
+//! on elsewhere.
 
 use super::Store;
 use crate::fsx::{FileLock, real_path};
@@ -14,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const LOCK: &str = "daemon.lock";
+/// The run directory of a Linux host's daemon, unless it was given another.
+pub const HOST_RUN: &str = "/run/propel";
 /// How often a lock that is held is tried again: a command waits for it.
 const POLL: Duration = Duration::from_millis(5);
 
@@ -165,9 +169,13 @@ impl Store {
 
     /// Takes this store's directories for a daemon, unless another has one of them: that one.
     pub fn try_claim(&self) -> Result<std::result::Result<DaemonLock, Holder>> {
+        self.try_locks(self.daemon_locks())
+    }
+
+    fn try_locks(&self, paths: Vec<PathBuf>) -> Result<std::result::Result<DaemonLock, Holder>> {
         self.make_dirs()?;
         let mut held = Vec::new();
-        for path in self.daemon_locks() {
+        for path in paths {
             loop {
                 match try_lock(&path)? {
                     Some(l) if l.is_at(&path) => {
@@ -186,9 +194,23 @@ impl Store {
     /// [`Store::try_claim`], tried until `within` has passed: whoever holds them may be about to end, or
     /// have only looked whether anybody does. `Err` as [`Holder::in_use`] says it.
     pub fn claim(&self, within: Duration) -> Result<DaemonLock> {
+        self.claim_locks(self.daemon_locks(), within)
+    }
+
+    /// [`Store::claim`] for the one daemon of a host, whose lock is in `host`.
+    pub fn claim_host(&self, host: &Path, within: Duration) -> Result<DaemonLock> {
+        let mut locks = self.daemon_locks();
+        if real_path(host) != real_path(&self.run) {
+            std::fs::create_dir_all(host).map_err(|e| PropelError::io("create", host, e))?;
+            locks.push(host.join(LOCK));
+        }
+        self.claim_locks(locks, within)
+    }
+
+    fn claim_locks(&self, paths: Vec<PathBuf>, within: Duration) -> Result<DaemonLock> {
         let t = Instant::now();
         loop {
-            match self.try_claim()? {
+            match self.try_locks(paths.clone())? {
                 Ok(lock) => return Ok(lock),
                 Err(h) if t.elapsed() >= within => return Err(h.in_use(None)),
                 Err(_) => std::thread::sleep(POLL),
@@ -283,6 +305,23 @@ mod tests {
         assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0);
         let _next = same_run.try_claim().unwrap().unwrap();
         assert_eq!(s.holder().unwrap().unwrap().daemon, None);
+    }
+
+    /// Two that share no directory, but the host.
+    #[cfg(unix)]
+    #[test]
+    fn one_daemon_has_a_host_wherever_its_directories_are() {
+        let d = tempfile::tempdir().unwrap();
+        let (usual, other) = (store(d.path(), "home", "run"), store(d.path(), "home2", "run2"));
+        let claim = |s: &Store| s.claim_host(&usual.run, Duration::ZERO);
+        // The usual one has a single lock for both.
+        let held = claim(&usual).unwrap();
+        let e = claim(&other).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::InUse);
+        drop(held);
+        let _held = claim(&other).unwrap();
+        assert!(claim(&usual).is_err() && claim(&store(d.path(), "home3", "run3")).is_err());
+        assert!(claim(&other).is_err());
     }
 
     /// It is told by where it listens, however that is written, and by a process that is still the same.

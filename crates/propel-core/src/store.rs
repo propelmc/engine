@@ -57,7 +57,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use claim::{Daemon, DaemonLock, Holder};
+pub use claim::{Daemon, DaemonLock, HOST_RUN, Holder};
 pub use data::{OLD_LOG, SESSION_LOG, START_LOCK};
 
 pub const RUN_DIR: &str = "/run/propel";

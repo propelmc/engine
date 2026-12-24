@@ -499,7 +499,11 @@ impl Fail {
 
 /// Hashes a file.
 pub fn sha256_file(path: &Path) -> std::io::Result<Sha256Hex> {
-    let mut f = std::fs::File::open(path)?;
+    sha256_rest(&mut std::fs::File::open(path)?)
+}
+
+/// The sha256 of what is left to read of `f`.
+pub fn sha256_rest(f: &mut impl Read) -> std::io::Result<Sha256Hex> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {

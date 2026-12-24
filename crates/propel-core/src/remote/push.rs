@@ -15,13 +15,14 @@
 //! while it pushes, which remote GC keeps.
 
 use super::{ObjectStore, RemoteConfig, StoreError, snapshot_prefix};
-use crate::assets::download::sha256_file;
+use crate::assets::download::{sha256_file, sha256_rest};
 use crate::digest::Sha256Hex;
 use crate::manifest::{Manifest, RemoteTier, RemoteTierState};
 use crate::snapshots;
 use crate::store::{self, Store};
 use crate::{PropelError, Result};
 use serde_json::Map;
+use std::io::Seek;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -245,12 +246,15 @@ fn upload(
     report: &mut PushReport,
 ) -> Result<Option<u64>> {
     let optional = super::OPTIONAL.iter().any(|(n, _)| *n == name);
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    // Opened once: `mem.first.json` may be replaced meanwhile (`snapshots::keep_first`), and what is sent
+    // has to be what the sha256 is of.
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && optional => return Ok(None),
-        Err(e) => return Err(PropelError::io("read", path, e)),
+        Err(e) => return Err(PropelError::io("open", path, e)),
     };
-    let len = meta.len();
+    let failed = |e| PropelError::io("read", path, e);
+    let len = f.metadata().map_err(failed)?.len();
     match os.head(key) {
         Ok(Some(n)) if n == len || optional => {
             report.skipped.push(name.to_owned());
@@ -267,8 +271,8 @@ fn upload(
         Ok(None) => {}
         Err(e) => return Err(store_err(e, &format!("checking {name}"))),
     }
-    let sha = sha256_file(path).map_err(|e| PropelError::io("read", path, e))?;
-    let f = std::fs::File::open(path).map_err(|e| PropelError::io("open", path, e))?;
+    let sha = sha256_rest(&mut f).map_err(failed)?;
+    f.rewind().map_err(failed)?;
     let mut r = Cancellable { inner: f, cancel };
     let put = os.put(key, &mut r, len, &sha);
     if cancel.load(Ordering::SeqCst) {

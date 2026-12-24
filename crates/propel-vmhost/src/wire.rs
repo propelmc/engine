@@ -7,6 +7,7 @@
 //! it, however that ended. Everything else it has to say goes to its standard error.
 
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 
 /// One VM. Relative paths start at the host's working directory, where it also puts the guest's
@@ -22,6 +23,19 @@ pub struct Spec {
     pub ports: Vec<u16>,
     /// Whether the guest reaches the internet.
     pub egress: bool,
+    /// The other guests it reaches, whatever `egress` says ([`Request::Backends`]).
+    pub backends: Vec<Backend>,
+}
+
+/// The game port of another VM's guest, for this one's to connect to. No port of this machine is ever
+/// named: a VM's own socket is nobody else's, however long somebody still has its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backend {
+    /// What the guest connects to.
+    pub at: SocketAddrV4,
+    /// That VM's vsock ([`propel_proto::guest::VSOCK_UDS`]), where its host answers for it.
+    pub vsock: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +67,8 @@ pub enum Request {
     /// Writes the paused guest to two files: a new one, and the memory's, which may have been made ahead
     /// (empty, its room taken).
     Snapshot { vmstate: PathBuf, mem: PathBuf },
+    /// The guest reaches these from now on, instead of those it did ([`Spec::backends`]).
+    Backends(Vec<Backend>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +83,8 @@ pub enum Reply {
     Saved {
         bytes: u64,
     },
+    /// The guest reaches those backends, and its connections to any others are over.
+    Linked,
     /// It didn't work. As an answer to the spec, the host ends too.
     Failed(String),
 }
@@ -88,14 +106,22 @@ mod tests {
             }],
             ports: vec![25565],
             egress: true,
+            backends: vec![Backend {
+                at: "172.16.1.1:25565".parse().unwrap(),
+                vsock: "../b/v.sock".into(),
+            }],
         };
         let line = serde_json::to_string(&s).unwrap();
         assert_eq!(
             line,
-            r#"{"start":{"restore":{"vmstate":"/s/vmstate","mem":"/s/mem"}},"disks":[{"path":"vol.ext4","read_only":false}],"ports":[25565],"egress":true}"#
+            r#"{"start":{"restore":{"vmstate":"/s/vmstate","mem":"/s/mem"}},"disks":[{"path":"vol.ext4","read_only":false}],"ports":[25565],"egress":true,"backends":[{"at":"172.16.1.1:25565","vsock":"../b/v.sock"}]}"#
         );
         assert_eq!(serde_json::from_str::<Spec>(&line).unwrap(), s);
         assert_eq!(serde_json::to_string(&Request::Pause).unwrap(), r#""pause""#);
+        assert_eq!(
+            serde_json::to_string(&Request::Backends(vec![])).unwrap(),
+            r#"{"backends":[]}"#
+        );
         let r = Reply::Ready { ports: vec![1] };
         assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"ready":{"ports":[1]}}"#);
         assert_eq!(

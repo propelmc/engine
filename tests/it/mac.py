@@ -39,6 +39,40 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLAIN, ONLINE = "mac-it", "mac-it-nat"
 RECIPE = '[server]\ntype = "paper@26.3#273"\neula = true\n\n[network]\n%s\n'
+# A group's two kinds of server. They know each other by a secret of their own.
+PROXY, BACKEND = "mac-it-proxy", "mac-it-backend"
+SECRET = "mac-it-forwarding"
+PROXY_RECIPE = """[server]
+type = "velocity@4.3.1"
+
+[server.velocity]
+forwarding_secret_file = "forwarding.secret"
+
+[server.velocity.servers]
+try = ["lobby", "games"]
+lobby = "172.16.1.1:25565"
+games = "172.16.1.2:25565"
+
+[vm]
+memory_mib = 1024
+"""
+BACKEND_RECIPE = """[server]
+type = "paper@26.3#273"
+eula = true
+
+[[files]]
+src = "paper-global.yml"
+dest = "config/paper-global.yml"
+
+[snapshot]
+warmup_join = false
+"""
+BACKEND_CONFIG = f"""proxies:
+  velocity:
+    enabled: true
+    online-mode: false
+    secret: {SECRET}
+"""
 measured = {}
 
 
@@ -407,6 +441,133 @@ def egress(e):
         e.run("kill", "--all")
 
 
+def connects(e, name, host, port=25565):
+    """Whether the guest gets a connection to there that isn't ended at once."""
+    script = (f"timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}; timeout 0.5 cat <&3 >/dev/null; "
+              "[ $? = 124 ]' 2>/dev/null && echo in || echo out")
+    return e.shell(name, script) == "in"
+
+
+def group(e):
+    """A proxy reaches its backends' game port and nothing else, and nobody reaches anything without a
+    group; players come through it, and their connections last as long as the link between the two."""
+    for name, recipe, files in (
+        (BACKEND, BACKEND_RECIPE, {"paper-global.yml": BACKEND_CONFIG}),
+        (PROXY, PROXY_RECIPE, {"forwarding.secret": SECRET}),
+    ):
+        d = os.path.join(e.home, "recipes-it", name)
+        os.makedirs(d, exist_ok=True)
+        for f, text in ({"propel.toml": recipe} | files).items():
+            with open(os.path.join(d, f), "w") as out:
+                out.write(text)
+        e.run("build", d, "--name", name)
+    lobby, games, proxy = (e.spawn(s, n) for s, n in ((BACKEND, "lobby"), (BACKEND, "games"), (PROXY, "proxy")))
+    e.spawn(PLAIN, "other")
+    one, two = "172.16.1.1", "172.16.1.2"
+    names = ("lobby", "games", "proxy", "other")
+    for n in names:
+        ok(connects(e, n, "127.0.0.1"), f"{n} can't reach its own game port")
+        ok(not connects(e, n, one), f"{n} reaches a service address without a group")
+    net = e.json("network", "create", "it", "--proxy", "proxy", "--backend", "lobby=lobby")
+    ok(net["members"][1]["address"] == f"{one}:25565", "the backend's service address", net)
+    ok(connects(e, "proxy", one), "the proxy doesn't reach its backend")
+    direct = int(game(games).split(":")[1])
+    for to in ((one, 25575), (one, 80), (two, 25565), ("172.16.0.1", 25565), ("172.16.0.1", direct), ("127.0.0.1", direct)):
+        ok(not connects(e, "proxy", *to), "the proxy reaches", to)
+    for n in ("lobby", "games", "other"):
+        for to in ((one, 25565), (two, 25565), ("172.16.0.1", int(game(proxy).split(":")[1]))):
+            ok(not connects(e, n, *to), f"{n} reaches", to)
+    r = e.run("network", "create", "it2", "--proxy", "other", "--backend", "x=lobby", code=None)
+    ok(r.returncode != 0 and "network it" in r.stderr, "a server in two groups", r.stderr)
+
+    # Players join the backend through the proxy.
+    def joins(name, through="proxy"):
+        p = Player(game(e.get(through)), name, "--no-transfer")
+        p.event("play", 1)
+        return p
+
+    def ends(p, secs=15):
+        try:
+            until(lambda: p.p.poll() is not None, f"{p.p.args[5]} is hung up on", secs)
+        finally:
+            p.p.kill()
+
+    ada = joins("Ada")
+    e.run("exec", "lobby", "list", "--expect", "Ada")
+    ok("Ada[/172.16.0.1:" in re.sub(r"\x1b\[[0-9;]*m", "", e.run("logs", "--raw", "lobby").stdout), "Ada's address")
+    ok(ada.p.poll() is None, "Ada left")
+
+    # The backend is reset while Ada plays: that ends, and the next one has its address.
+    now = e.json("reset", "lobby")
+    now = now[0] if isinstance(now, list) else now
+    ends(ada)
+    m = e.json("network", "inspect", "it")["members"][1]
+    ok((m["instance"], m["address"]) == (now["id"], f"{one}:25565"), "the backend's successor", m)
+    bob = joins("Bob")
+    e.run("exec", "lobby", "list", "--expect", "Bob")
+    # So is the proxy: its next program knows its backends.
+    e.run("reset", "proxy")
+    ends(bob)
+    cy = joins("Cy")
+    e.run("exec", "lobby", "list", "--expect", "Cy")
+
+    # The end of the group is the end of what went through it, for the backend too.
+    t = time.monotonic()
+    e.run("network", "rm", "it")
+    ends(cy)
+    measured["group_end_ms"] = round((time.monotonic() - t) * 1e3)
+    until(lambda: "0 of a max" in e.run("exec", "lobby", "list", "--expect", "of a max").stdout, "the backend hears of it")
+    ok(not connects(e, "proxy", one), "the proxy reaches a backend after its group's end")
+
+    # Two backends, one of which goes.
+    e.run("network", "create", "it", "--proxy", "proxy", "--backend", "lobby=lobby", "--backend", "games=games")
+    ok(connects(e, "proxy", one) and connects(e, "proxy", two), "the proxy doesn't reach both")
+    ok(not connects(e, "lobby", two) and not connects(e, "games", one), "backends reach each other")
+    dan = joins("Dan")
+    e.run("kill", "lobby")
+    ok(not connects(e, "proxy", one) and connects(e, "proxy", two), "the wrong one went")
+    dan.p.kill()
+    eve = joins("Eve")
+    e.run("exec", "games", "list", "--expect", "Eve")
+
+    # A proxy's snapshot that was taken in one group works in another, by the same addresses.
+    eve.leave()
+    e.run("snapshots", "rm", "mac-it-proxy-live", code=None)
+    e.run("snap", "proxy", "--name", "mac-it-proxy-live")
+    e.run("kill", "other")
+    e.spawn("mac-it-proxy-live", "proxy2")
+    ok(not connects(e, "proxy2", two), "a snapshot brought its group along")
+    e.run("network", "rm", "it")
+    e.run("network", "create", "again", "--proxy", "proxy2", "--backend", "lobby=games")
+    ok(connects(e, "proxy2", one) and not connects(e, "proxy2", two), "a snapshot in another group")
+    ok(not connects(e, "proxy", one), "a proxy that is in no group any more")
+    finn = joins("Finn", "proxy2")
+    e.run("exec", "games", "list", "--expect", "Finn")
+
+    # Nothing outlives the daemon, not even one that is killed.
+    e.end_daemon(signal.SIGKILL)
+    until(lambda: not e.vms(), "the VMs die with a daemon that is killed")
+    ends(finn)
+    ok(e.json("network", "ls") == [], "a group after a crash")
+    e.run("snapshots", "rm", "mac-it-proxy-live")
+
+    # Asleep, a member is reached by nobody; awake, it has its place again, whichever of the two it is.
+    # (Velocity has no world to sleep with, but any server may be a proxy.)
+    for n in ("front", "back"):
+        e.run("volumes", "rm", "--force", f"mac-it-{n}", code=None)
+        e.spawn(PLAIN, n, "--volume", f"mac-it-{n}", "--timeout", "120s")
+    e.run("network", "create", "it", "--proxy", "front", "--backend", "lobby=back")
+    for n in ("back", "front"):
+        ok(connects(e, "front", one), f"no connection before {n} sleeps")
+        e.run("hibernate", n, timeout=120)
+        ok(n == "front" or not connects(e, "front", one), "the proxy reaches a backend that sleeps")
+        e.run("wake", n, timeout=120)
+    ok(connects(e, "front", one), "no connection after both slept")
+    e.run("kill", "--all")
+    for n in ("front", "back"):
+        e.run("volumes", "rm", f"mac-it-{n}")
+
+
 def prune(e):
     """A prune takes what is no longer wanted and leaves what is."""
     e.spawn(PLAIN, "p")
@@ -569,7 +730,9 @@ def commands(e):
     ok(statistics.median(ms) < 100, "slow commands", ms)
 
 
-TESTS = [start, reset, checkpoint, volume, damaged, metadata, egress, prune, full_disk, daemon, ending, commands]
+TESTS = [
+    start, reset, checkpoint, volume, damaged, metadata, egress, group, prune, full_disk, daemon, ending, commands
+]
 
 
 def main():

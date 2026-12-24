@@ -92,7 +92,7 @@ brew install e2fsprogs
 propel-engine setup --backend hvf
 ```
 
-Propel then runs on the Mac itself, without Lima and without root: each server is a small VM of its own on Apple's Hypervisor.framework (any Apple silicon, macOS 15 or later), and servers from the same snapshot share its memory. On an M3 Pro a warm restore takes ~35 ms, an idle Paper server ~360 MB of its own, and a command that finds no daemon starts one in ~25 ms; the daemon ends after 10 minutes unused. Network groups and remote tiers aren't there yet. It keeps its snapshots and volumes apart from the Lima VM's, which stays as it is until you remove it.
+Propel then runs on the Mac itself, without Lima and without root: each server is a small VM of its own on Apple's Hypervisor.framework (any Apple silicon, macOS 15 or later), and servers from the same snapshot share its memory. On an M3 Pro a warm restore takes ~35 ms, an idle Paper server ~360 MB of its own, and a command that finds no daemon starts one in ~25 ms; the daemon ends after 10 minutes unused. Remote tiers aren't there yet. It keeps its snapshots and volumes apart from the Lima VM's, which stays as it is until you remove it.
 
 **Windows 11 (`x86_64`, WSL 2) — preview:**
 

@@ -6,11 +6,13 @@ use crate::device::{Device, Virtio};
 use crate::lock;
 use crate::mem::{Bad, GuestMem};
 use crate::queue::Queue;
+use crate::wire::Backend;
 use propel_proto::guest::GUEST_MAC_BYTES;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 /// `virtio_net_hdr_v1`.
@@ -19,11 +21,21 @@ pub(super) const HEADER: usize = 12;
 /// packet), the MTU, the MAC, and a frame over several buffers.
 pub(super) const FEATURES: u64 = 1 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 15;
 
+/// What the stack is asked for from outside, besides frames.
+#[derive(Debug)]
+pub(super) enum Order {
+    /// The guest reaches these backends and no others; to be told once that is so.
+    Reach(Vec<Backend>, Sender<()>),
+    /// A proxy of this guest, for its game port.
+    Join(UnixStream),
+}
+
 /// Between the card and the stack.
 #[derive(Debug)]
 pub struct Link {
     /// Frames the stack hasn't taken yet.
     pub(super) sent: Mutex<Vec<Vec<u8>>>,
+    pub(super) orders: Mutex<Vec<Order>>,
     /// Wakes the stack's `poll`: at most one byte is ever in it.
     pub(super) bell: UnixStream,
     pub(super) rung: AtomicBool,
@@ -42,6 +54,7 @@ impl Link {
         ear.set_nonblocking(true)?;
         let l = Link {
             sent: Mutex::default(),
+            orders: Mutex::default(),
             bell,
             rung: AtomicBool::new(false),
             full: AtomicBool::new(false),
@@ -54,6 +67,24 @@ impl Link {
         if !self.rung.swap(true, Ordering::SeqCst) {
             let _ = (&self.bell).write(&[1]);
         }
+    }
+
+    fn order(&self, o: Order) {
+        lock(&self.orders).push(o);
+        self.ring();
+    }
+
+    /// Lets the guest reach `backends` and no others. On return that is so, and its connections to those
+    /// that aren't there any more are over.
+    pub fn reach(&self, backends: Vec<Backend>) {
+        let (tell, done) = channel();
+        self.order(Order::Reach(backends, tell));
+        let _ = done.recv();
+    }
+
+    /// Joins `c`, which another VM's program opened, with the guest's game port.
+    pub fn join(&self, c: UnixStream) {
+        self.order(Order::Join(c));
     }
 }
 

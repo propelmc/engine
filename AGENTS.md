@@ -111,8 +111,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   relative `v.sock` in the instance dir.
 - **A guest never opens a connection to the host or another slot,** whatever its egress; `nat`
   reaches the public internet only (`propel_proto::egress::NAT_BLOCKED`). The one exception is a network
-  group's proxy → its backends' game port, one way, through the service address (`net::groups`);
-  its rules come down before a member's slot returns to the pool.
+  group's proxy → its backends' game port, one way, through the service address (`net::groups`: rules
+  on Linux, on `hvf` a list in the proxy's own VM process); its links come down before a member's slot
+  returns to the pool.
 - **Admission before fork:** a spawn admits its worst case under `hot.lock` (every hugepage pool
   writer holds it); a build, hibernate or checkpoint admits everything it will need before it acts,
   and a refusal leaves the instance `ready`. Growing the pool never takes RAM promised to 4 KiB

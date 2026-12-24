@@ -441,8 +441,8 @@ On `hvf`:
   back what it no longer needs; a recipe's `java.args` come after those options and win;
 - a snapshot's `fingerprint.vmm.name` is `"propel-vm-host"`: snapshots of the other backends are
   ineligible here, and the other way round;
-- not there yet, `env_unsupported` (exit 8): [network groups](#network-groups) and remote tiers. A
-  checkpoint always writes its own hot tier (no `instances.checkpoint_lean`).
+- not there yet, `env_unsupported` (exit 8): remote tiers. A checkpoint always writes its own hot tier
+  (no `instances.checkpoint_lean`).
 
 On gVisor:
 
@@ -495,7 +495,7 @@ as an empty list).
 | `instances.clock_offset` | `clock_offset_ms` on `POST /v1/instances` | yes | no | yes |
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes | yes |
-| `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | no |
+| `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
 | `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |
 | `snapshots.fail_on_log` | `fail_on_log` on `POST /v1/snapshots`: a build stops at a log line that says it can't work | yes | yes | yes |
@@ -1832,26 +1832,35 @@ network group is the one explicit exception: its **proxies** may open connection
 **backends'** game port (25565), and nothing else. Backends can't reach the proxy or each other,
 and an instance outside the group can't reach either.
 
-Each backend gets a stable **service address** in its proxies' netns, `172.16.1.<k>:25565`: `k`
+Each backend gets a stable **service address** in its proxies' network, `172.16.1.<k>:25565`: `k`
 is its place among the request's backends, from 1. It is the same address whatever slot the
 backend runs in, so a proxy's snapshot can name it (`[server.velocity.servers] lobby =
 "172.16.1.1:25565"`) and every clone of it reaches the backend. The proxy's connections arrive
-from its slot's address. With Velocity's MODERN forwarding (Propel's default) the backend sees the
-address Velocity saw: Propel's forwarder, the host end of the proxy's slot (`10.201.<n>.1`), not the
-player's own. A backend also needs Velocity forwarding turned on: Paper's
+from its slot's address; on `hvf` from the guest's gateway (`172.16.0.1`), as every client's do.
+With Velocity's MODERN forwarding (Propel's default) the backend sees the address Velocity saw:
+Propel's forwarder, the host end of the proxy's slot (`10.201.<n>.1`; on `hvf` the gateway again), not
+the player's own. A backend also needs Velocity forwarding turned on: Paper's
 `config/paper-global.yml` (`proxies.velocity.enabled: true`, `online-mode` as the proxy's, and
 `secret` the proxy's `forwarding.secret`), brought by a `[[files]]` entry.
 
-The rules follow the members' VMs: they go up when a member is ready, come down before its slot
-goes back to the pool (a kill, a crash, a hibernate), and are rewritten when a member wakes in
-another slot. A `reset` or `snap` successor takes its predecessor's place in the group. A
+The links between proxies and backends follow the members' VMs: they go up when a member is ready,
+come down before its slot goes back to the pool (a kill, a crash, a hibernate), and are made anew when
+a member wakes in another slot. A `reset` or `snap` successor takes its predecessor's place in the group. A
 backend's zero-kick `reset` has no players to transfer (they come through the proxy); Velocity's
 `try` list reconnects them. A proxy's own `reset` kicks its players.
 
 Taking a link down (`DELETE` of the network, or a member's kill, crash, hibernate or `reset`)
-also cuts the connections it carried: the host passes nothing between two slots but a live link's
-proxy → backend connections and their replies, so an open session does not outlive its rules. A
+also cuts the connections it carried: nothing passes between two slots but a live link's
+proxy → backend connections and their replies, so an open session does not outlive its link. A
 killed member leaves its network; the other backends keep their service addresses.
+
+On Linux a link is a few firewall rules and routes. On `hvf` it is an entry in the list that the
+proxy's own VM process has of whom its guest may reach: the process connects to the backend's, which
+hands the connection to its guest. No port of the Mac is opened for it or named in it, a backend's
+process isn't told of it, and a server outside any group costs nothing extra. There a proxy whose process
+doesn't take a change of its list within 10 s is stopped, as nobody could take a link from it any more;
+and a service address whose backend's server has stopped listening, its VM still up, accepts a connection
+and ends it, instead of refusing it.
 
 Networks live as long as the daemon: a restart forgets them (and its start removes any rules a
 previous daemon left), so create them again after one. While any network exists, an idle-exit
@@ -1872,13 +1881,13 @@ daemon (`--idle-exit`) stays up, even with all its members asleep.
 | `members[].role` | `"proxy"` \| `"backend"` | at least one of each |
 | `members[].service` | string | a backend's name in the group (required for a backend, refused for a proxy; unique) |
 
-An instance belongs to at most one network (`409 in_use`). `201` [Network](#network); the rules of
+An instance belongs to at most one network (`409 in_use`). `201` [Network](#network); the links of
 the members already ready are up when it returns.
 
 #### `GET /v1/networks`, `GET /v1/networks/{id}`, `DELETE /v1/networks/{id}`
 
 `200` `[Network]` oldest first, or one Network (id, unique id prefix or name). `DELETE` takes the
-group's rules down (its members keep running) and returns the Network as it was.
+group's links down (its members keep running) and returns the Network as it was.
 
 ### Reserved v0.2 routes
 
@@ -2194,7 +2203,7 @@ matched.
 |---|---|---|
 | `id` | string | `net_<ULID>` |
 | `name` | string | |
-| `members` | `[{instance, role, service?, address?, slot}]` | `address` is a backend's service address (`172.16.1.<k>:25565`); `slot` is the slot the member's VM runs in now, `null` while it has none (its rules are down) |
+| `members` | `[{instance, role, service?, address?, slot}]` | `address` is a backend's service address (`172.16.1.<k>:25565`); `slot` is the slot the member's VM runs in now, `null` while it has none (its links are down) |
 | `created_at` | string | RFC 3339 UTC |
 
 ### Health

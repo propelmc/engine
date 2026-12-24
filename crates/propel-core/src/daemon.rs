@@ -201,7 +201,7 @@ pub trait Backend: Send + Sync + 'static {
     /// `GET /v1/networks/{id}`.
     fn get_network(&self, arg: &str) -> Result<Network>;
 
-    /// `DELETE /v1/networks/{id}`: its rules come down; its members keep running.
+    /// `DELETE /v1/networks/{id}`: its links come down; its members keep running.
     fn delete_network(&self, arg: &str) -> Result<Network>;
 
     /// Whether anything runs (instances, builds, background disk tiers): an idle-exit daemon
@@ -246,10 +246,7 @@ mod tests {
         assert!(fc.is_sorted() && fc.iter().any(|f| f == "volumes"));
         fake.state().backend = BackendId::Gvisor;
         let gv = fake.health().features;
-        assert!(
-            gv.is_sorted() && gv.len() > propel_proto::api::features::ALL_BACKENDS.len(),
-            "{gv:?}"
-        );
+        assert_eq!(gv, propel_proto::api::features::ALL_BACKENDS);
         for f in [
             "instances.checkpoint",
             "instances.checkpoint_lean",

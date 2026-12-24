@@ -3,15 +3,17 @@
 //! A [`Host`] owns its process: dropped, it is killed and reaped, and the VM is gone with it.
 //!
 //! Answers have no names, only their order. So a host that owes one (whoever asked gave up) is asked
-//! nothing more: its next answer would be taken for another question's.
+//! nothing more: its next answer would be taken for another question's. Nobody waits longer than they
+//! want to, whether the host is busy with somebody else's question, takes nothing or doesn't answer.
 
-use crate::wire::{Reply, Request, Spec};
+use crate::wire::{Backend, Reply, Request, Spec};
 use crate::{lock, ready, wait_while};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -87,6 +89,8 @@ pub struct Host {
     pid: u32,
     talk: Mutex<Talk>,
     ended: Ended,
+    /// Its guest was stopped, for good.
+    paused: AtomicBool,
     /// Where this machine reaches each of the guest's ports ([`Spec::ports`]).
     pub ports: Vec<SocketAddr>,
 }
@@ -133,6 +137,11 @@ impl Host {
             }
             return Err(e.into());
         }
+        // SAFETY: an open pipe, whose other end isn't changed by this.
+        unsafe {
+            let flags = libc::fcntl(say.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(say.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
         let mut h = Host {
             pid,
             talk: Mutex::new(Talk {
@@ -141,6 +150,7 @@ impl Host {
                 owes: false,
             }),
             ended,
+            paused: AtomicBool::new(false),
             ports: Vec::new(),
         };
         match h.exchange(&serde_json::to_string(spec).map_err(io::Error::other)?, p)? {
@@ -171,17 +181,48 @@ impl Host {
         }
     }
 
+    /// Says all of `line`, as fast as the host takes it. The inner error is the pipe's: a host that ended
+    /// meanwhile takes nothing (EPIPE), but what it said last still counts.
+    fn say(
+        &self,
+        to: &mut ChildStdin,
+        line: &str,
+        since: Instant,
+        p: Patience<'_>,
+    ) -> Result<io::Result<()>, Error> {
+        let line = format!("{line}\n");
+        let mut left = line.as_bytes();
+        while !left.is_empty() {
+            match to.write(left) {
+                Ok(n) => left = &left[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.ended().is_some() {
+                        return Ok(Err(e));
+                    }
+                    if !p.lasts(since) {
+                        return Err(Error::GaveUp);
+                    }
+                    ready(to.as_raw_fd(), libc::POLLOUT, LOOK);
+                }
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(()))
+    }
+
     fn exchange(&self, line: &str, p: Patience<'_>) -> Result<Reply, Error> {
         let since = Instant::now();
-        let mut t = self.talk(since, p)?;
-        let Talk { say, hear, owes } = &mut *t;
+        self.exchange_in(&mut *self.talk(since, p)?, line, since, p)
+    }
+
+    /// Asks in conversation `t`, begun at `since`.
+    fn exchange_in(&self, t: &mut Talk, line: &str, since: Instant, p: Patience<'_>) -> Result<Reply, Error> {
+        let Talk { say, hear, owes } = t;
         if std::mem::replace(owes, true) {
             return Err(self.ended().map_or(Error::GaveUp, |s| Error::Ended(Some(s))));
         }
-        // A host that ended meanwhile takes nothing (EPIPE); what it said last still counts.
-        let said = say
-            .write_all(format!("{line}\n").as_bytes())
-            .and_then(|()| say.flush());
+        let said = self.say(say, line, since, p)?;
         while hear.buffer().is_empty() {
             // Not only the end of its output tells that it ended: another process may have got a copy.
             let ended = self.ended();
@@ -220,7 +261,32 @@ impl Host {
     /// Stops the guest for good.
     pub fn pause(&self, p: Patience<'_>) -> Result<(), Error> {
         match self.ask(&Request::Pause, p)? {
-            Reply::Paused => Ok(()),
+            Reply::Paused => {
+                self.paused.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            r => Err(unexpected(&r)),
+        }
+    }
+
+    /// Lets the guest reach `backends` and nobody else ([`Request::Backends`]). A paused one reaches
+    /// nobody any more, so its host isn't asked: a snapshot of it may take a while.
+    pub fn link(&self, backends: Vec<Backend>, p: Patience<'_>) -> Result<(), Error> {
+        let line = serde_json::to_string(&Request::Backends(backends)).map_err(io::Error::other)?;
+        let since = Instant::now();
+        let paused = || self.paused.load(Ordering::SeqCst);
+        let t = self.talk(
+            since,
+            Patience {
+                most: p.most,
+                wanted: &|| !paused() && (p.wanted)(),
+            },
+        );
+        if paused() {
+            return Ok(());
+        }
+        match self.exchange_in(&mut *t?, &line, since, p)? {
+            Reply::Linked => Ok(()),
             r => Err(unexpected(&r)),
         }
     }
@@ -294,6 +360,7 @@ mod tests {
             disks: vec![],
             ports: vec![1, 2],
             egress: false,
+            backends: vec![],
         }
     }
 
@@ -403,6 +470,61 @@ mod tests {
             h.kill();
             assert!(matches!(first.join().unwrap(), Err(Error::Ended(Some(_)))));
         });
+    }
+
+    fn backends(n: usize) -> Vec<Backend> {
+        let b = Backend {
+            at: "172.16.1.1:25565".parse().unwrap(),
+            vsock: "../b/v.sock".into(),
+        };
+        vec![b; n]
+    }
+
+    #[test]
+    fn a_host_is_told_whom_its_guest_reaches_until_it_is_paused() {
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'
+            read b; case $b in '{"backends":[{"at":"172.16.1.1:25565","vsock":"../b/v.sock"}]}') ;; *) exit 9;; esac
+            echo '"linked"'; read b; echo '"paused"'; read p; echo '"paused"'; read s; exec sleep 60"#,
+        )
+        .unwrap();
+        h.link(backends(1), YES).unwrap();
+        let e = h.link(backends(0), YES).unwrap_err().to_string();
+        assert!(e.contains("another question: Paused"), "{e}");
+        h.pause(YES).unwrap();
+        std::thread::scope(|s| {
+            // Busy with a snapshot, for as long as that takes: nobody waits to tell it.
+            let snap = s.spawn(|| h.snapshot("a".into(), "b".into(), YES));
+            std::thread::sleep(Duration::from_millis(100));
+            let t = Instant::now();
+            h.link(backends(1), YES).unwrap();
+            assert!(t.elapsed() < Duration::from_secs(1));
+            h.kill();
+            assert!(snap.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn a_host_that_takes_nothing_is_given_up() {
+        // It reads slowly at first, but all of it: more than a pipe holds.
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'; sleep 0.2; read b; echo '"linked"'; exec sleep 60"#,
+        )
+        .unwrap();
+        h.link(backends(5000), YES).unwrap();
+        // Now nothing at all.
+        let most = Duration::from_millis(100);
+        let t = Instant::now();
+        let e = h.link(backends(5000), Patience { most, ..YES });
+        assert!(matches!(e, Err(Error::GaveUp)), "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // One that ends instead is seen to.
+        let h = host(r#"read s; echo '{"ready":{"ports":[]}}'; sleep 0.2; exit 3"#).unwrap();
+        let e = h.link(backends(5000), YES);
+        assert!(
+            matches!(&e, Err(Error::Ended(Some(s))) if s.code() == Some(3)),
+            "{e:?}"
+        );
     }
 
     #[test]

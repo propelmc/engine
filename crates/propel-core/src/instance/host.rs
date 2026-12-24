@@ -19,6 +19,7 @@ use crate::boot::{boot_failure, ms, retire_sockets, stop_requested};
 use crate::fc::config;
 use crate::mc::slp;
 use crate::net::forward::Forwarder;
+use crate::net::groups::{Backend, Groups};
 use crate::net::slots::{Slot, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
 use crate::store::{hot_lock_path, instances_dir};
@@ -276,6 +277,8 @@ pub struct Prepared {
     forwarder: Option<Forwarder>,
     release: Option<SlotRelease>,
     pub admission: Option<Admission>,
+    /// The daemon's network groups, one of which the instance may be in.
+    groups: Arc<Groups>,
     /// How long the admission took (its queue included).
     pub admit_ms: f64,
     /// Of that, how long it queued: until the attempt that succeeded began.
@@ -292,15 +295,37 @@ impl std::fmt::Debug for Prepared {
 }
 
 impl Prepared {
-    pub fn new(slot: Slot, forwarder: Forwarder, release: SlotRelease, admission: Admission) -> Prepared {
+    pub fn new(
+        slot: Slot,
+        forwarder: Forwarder,
+        release: SlotRelease,
+        admission: Admission,
+        groups: Arc<Groups>,
+    ) -> Prepared {
         Prepared {
             slot,
             forwarder: Some(forwarder),
             release: Some(release),
             admission: Some(admission),
+            groups,
             admit_ms: 0.0,
             queued_ms: 0.0,
         }
+    }
+
+    /// Starts `spec`'s VM as `start` does, which is given the backends that its guest reaches from its first
+    /// moment; what changes from then on its program hears from the groups, until the slot is released.
+    fn start(
+        &self,
+        spec: &SpawnSpec,
+        start: impl FnOnce(&[Backend]) -> Result<(Vm, Started)>,
+    ) -> Result<(Vm, Started)> {
+        let backends = self.groups.starting(&spec.id);
+        let (vm, started) = start(&backends)?;
+        if let Some(program) = vm.network() {
+            self.groups.started(&spec.id, self.slot.n, program, backends);
+        }
+        Ok((vm, started))
     }
 
     /// Adds its times to `t` (its queue to what the spawn queued before).
@@ -441,7 +466,7 @@ fn take(p: &mut Prepared, dir: &Path, recorder: &Recorder, most: Duration) -> (H
     (held, record)
 }
 
-fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot) -> Place<'a> {
+fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot, backends: &'a [Backend]) -> Place<'a> {
     Place {
         id: &spec.id,
         dir,
@@ -450,6 +475,7 @@ fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot) -> Place<'a> {
         cgroup: spec.cgroup,
         egress: spec.egress,
         ports: &spec.ports,
+        backends,
     }
 }
 
@@ -479,11 +505,13 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     if let Some(disk) = &spec.volume_disk {
         link_volume(dir, disk)?;
     }
-    let (vm, started) = Vm::restore(
-        &place(spec, dir, &slot),
-        spec,
-        &mut tell(&mut held.admission, &mut record, recorder),
-    )?;
+    let (vm, started) = p.start(spec, |backends| {
+        Vm::restore(
+            &place(spec, dir, &slot, backends),
+            spec,
+            &mut tell(&mut held.admission, &mut record, recorder),
+        )
+    })?;
     let vm = held.vm.insert(vm);
     // A sandbox's clock is the host's.
     if spec.gvisor.is_none() {
@@ -586,12 +614,14 @@ pub fn cold_boot(
         mem_mib: spec.mem_mib,
         fast_boot: false,
     };
-    let (vm, started) = Vm::boot(
-        &place(spec, dir, &slot),
-        &cfg,
-        None,
-        &mut tell(&mut held.admission, &mut record, recorder),
-    )?;
+    let (vm, started) = p.start(spec, |backends| {
+        Vm::boot(
+            &place(spec, dir, &slot, backends),
+            &cfg,
+            None,
+            &mut tell(&mut held.admission, &mut record, recorder),
+        )
+    })?;
     held.vm = Some(vm);
     Ok(Live::new(spec, held, record, recorder, &started, timeout, None))
 }

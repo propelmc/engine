@@ -1,10 +1,11 @@
+use super::rules::*;
 use super::*;
 use crate::setup::RecordingRunner;
 use propel_proto::api::NetworkMemberSpec;
 
 /// Records every command; a line containing any of `fail` fails.
 #[derive(Debug, Default)]
-struct Fake {
+pub(super) struct Fake {
     log: Mutex<Vec<String>>,
     fail: Mutex<Vec<String>>,
 }
@@ -27,7 +28,7 @@ impl Runner for Fake {
 }
 
 impl Fake {
-    fn take(&self) -> Vec<String> {
+    pub(super) fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
     }
 
@@ -232,7 +233,7 @@ fn the_host_chain_moves_rule_by_rule() {
 
 // ---- the registry ------------------------------------------------------------------------------
 
-fn groups() -> (Groups, Arc<Fake>) {
+pub(super) fn groups() -> (Groups, Arc<Fake>) {
     let f = Arc::new(Fake::default());
     (Groups::new(NET, f.clone()), f)
 }
@@ -252,7 +253,7 @@ fn req(name: &str, members: Vec<NetworkMemberSpec>) -> CreateNetworkRequest {
     }
 }
 
-fn hub(name: &str, proxy: &str, backends: &[(&str, &str)]) -> CreateNetworkRequest {
+pub(super) fn hub(name: &str, proxy: &str, backends: &[(&str, &str)]) -> CreateNetworkRequest {
     let mut m = vec![member(proxy, NetworkRole::Proxy, None)];
     m.extend(
         backends
@@ -263,7 +264,7 @@ fn hub(name: &str, proxy: &str, backends: &[(&str, &str)]) -> CreateNetworkReque
 }
 
 /// Every instance argument is a running instance whose id is `ins_<arg>`, except `gone`.
-fn resolve(arg: &str) -> Result<String> {
+pub(super) fn resolve(arg: &str) -> Result<String> {
     if arg == "gone" {
         return Err(PropelError::NotFound {
             kind: "instance".into(),

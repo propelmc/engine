@@ -128,7 +128,7 @@ pub struct Machine {
     devices: Vec<Arc<dyn Mmio>>,
     pub vsock: crate::vsock::Shared,
     pub card: net::Shared,
-    link: Arc<net::Link>,
+    pub link: Arc<net::Link>,
     pages: Arc<Pages>,
     serial: Mutex<Serial>,
     cpus: Mutex<Cpus>,

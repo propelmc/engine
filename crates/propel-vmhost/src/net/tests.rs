@@ -1,5 +1,5 @@
 use super::card::{FEATURES, HEADER};
-use super::flow::{cut, socket};
+use super::flow::{Far, cut, socket};
 use super::frame::{
     ETHERNET, GATEWAY, GUEST, Key, LARGEST_DATAGRAM, MTU, Wants, datagram, introduction, wants,
 };
@@ -10,8 +10,9 @@ use crate::device::{Device, Mmio, Virtio};
 use crate::mem::GuestMem;
 use crate::queue::Queue;
 use crate::queue::testkit::{Driver, START, buf, mem};
+use crate::vsock::{self, Vsock};
 use crate::{lock, ready};
-use propel_proto::guest::{GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN};
+use propel_proto::guest::{GAME_PORT, GUEST_GATEWAY, GUEST_IP, GUEST_PREFIX_LEN};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::socket::tcp;
@@ -24,6 +25,8 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddrV4, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -124,7 +127,8 @@ impl Nic {
 enum Ask {
     /// Listens on a port; every connection echoes what it gets, then hangs up with its client.
     Echo(u16),
-    /// Connects to an address, sends this, and gives everything it gets until the other side ends.
+    /// Connects to an address, sends this and says that this was all; gives everything it gets until the
+    /// other side ends.
     Fetch(SocketAddrV4, Vec<u8>, Sender<Option<Vec<u8>>>),
     /// A raw frame, and every frame that comes back which isn't TCP.
     Raw(Vec<u8>),
@@ -193,6 +197,7 @@ fn rig(egress: bool) -> (Shared, Arc<GuestMem>, Setup) {
         ports: ports.into(),
         egress,
         off_limits: |ip| !ip.is_loopback(),
+        backends: vec![],
     };
     (dev, m, setup)
 }
@@ -311,6 +316,9 @@ fn run(mut nic: Nic, asked: &Receiver<Ask>, raw: &Sender<Vec<u8>>, late: bool) {
             if s.can_send() && !data.is_empty() {
                 let n = s.send_slice(data).unwrap();
                 data.drain(..n);
+            }
+            if *up && data.is_empty() {
+                s.close();
             }
             while s.can_recv() {
                 let _ = s.recv(|b| {
@@ -650,7 +658,7 @@ fn a_guest_that_does_not_answer_costs_its_own_clients_only() {
     for _ in 0..FLOWS + 3 {
         let _client = TcpStream::connect(port).unwrap();
         let c = until("a client", || s.setup.ports[0].0.accept().ok());
-        s.client(c.0, 80);
+        s.client(c.0.into(), 80);
     }
     assert_eq!(s.flows.len(), FLOWS, "the others were hung up on");
     // Its own connections still have all their room.
@@ -913,7 +921,10 @@ fn a_client_that_reads_slowly_still_gets_everything() {
     let mut c = connect(s.guest.ports[0]);
     s.until("a connection", |s| s.flows.iter().any(|f| !f.waits()));
     // The way to the client is full already; what the guest says comes after that, and then its goodbye.
-    let mut host = s.stack.flows[0].host.as_ref().unwrap().try_clone().unwrap();
+    let Some(Far::Tcp(host)) = &s.stack.flows[0].host else {
+        panic!("a client is one of this machine's")
+    };
+    let mut host = host.try_clone().unwrap();
     buffer(&host, libc::SO_SNDBUF);
     buffer(&c, libc::SO_RCVBUF);
     let (mut before, mut full) = (0, 0);
@@ -1009,4 +1020,182 @@ fn a_datagrams_socket_that_is_no_good_any_more_is_replaced() {
     s.send(key, b"again");
     let n = far.recv_from(&mut b).unwrap().0;
     assert_eq!(&b[..n], b"again");
+}
+
+// ---- network groups ----------------------------------------------------------------------------
+
+/// The `k`th backend of a group: its VM's vsock is at `vsock`.
+fn backend(k: u8, vsock: &Path) -> Backend {
+    Backend {
+        at: SocketAddrV4::new([172, 16, 1, k].into(), GAME_PORT),
+        vsock: vsock.into(),
+    }
+}
+
+/// What stands for the program of a backend's VM.
+struct Other {
+    l: UnixListener,
+    path: std::path::PathBuf,
+}
+
+impl Other {
+    fn new(dir: &Path, name: &str) -> Other {
+        let path = dir.join(name);
+        let l = UnixListener::bind(&path).unwrap();
+        l.set_nonblocking(true).unwrap();
+        Other { l, path }
+    }
+    /// The next proxy that comes for its guest's game port.
+    fn next(&self) -> Option<UnixStream> {
+        let mut c = self.l.accept().ok()?.0;
+        c.set_nonblocking(false).unwrap();
+        let _ = c.set_read_timeout(Some(LIMIT)); // it may be gone again: macOS won't have it then
+        let mut b = [0; GAME.len()];
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(b, GAME.as_bytes());
+        Some(c)
+    }
+}
+
+/// A guest whose VM is reached at `path`, as `program` has it.
+fn reachable(g: &Guest, path: &Path) {
+    let v = Virtio::new(Vsock::default(), Arc::new(mem()), Arc::new(Lines::default()), 1);
+    let (net, l) = (g.link.clone(), UnixListener::bind(path).unwrap());
+    std::thread::spawn(move || vsock::serve(&Arc::new(Mutex::new(v)), &net, &l));
+}
+
+#[test]
+fn a_proxy_reaches_the_game_port_of_its_backends_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = server();
+    let [a, b] = ["a", "b"].map(|n| dir.path().join(n));
+    let game = guest(false, false);
+    game.ask.send(Ask::Echo(GAME_PORT)).unwrap();
+    game.ask.send(Ask::Echo(80)).unwrap();
+    reachable(&game, &a);
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+    for egress in [false, true] {
+        let proxy = guest(egress, false);
+        let (one, two) = (backend(1, &a), backend(2, &b));
+        assert_eq!(proxy.fetch(one.at, b"early"), None, "it isn't one yet");
+        proxy.link.reach(vec![one.clone(), two.clone()]);
+        assert_eq!(proxy.fetch(one.at, b"hello").unwrap(), b"hello");
+        assert!(
+            proxy.fetch(one.at, &big).unwrap() == big,
+            "more than any buffer holds"
+        );
+        // Its other ports, another place in the group, a VM that is gone, the VM's own address, the gateway,
+        // and this machine, unless it has egress (and this isn't off limits here).
+        let other = SocketAddrV4::new(*one.at.ip(), 80);
+        let none = SocketAddrV4::new([172, 16, 1, 3].into(), GAME_PORT);
+        let gateway = SocketAddrV4::new(GUEST_GATEWAY, GAME_PORT);
+        for to in [other, none, two.at, gateway] {
+            assert_eq!(proxy.fetch(to, b"x"), None, "{to}");
+        }
+        assert_eq!(proxy.fetch(at, b"abc").is_some(), egress);
+        // The backend doesn't reach the proxy, whose port is one of the same kind.
+        proxy.ask.send(Ask::Echo(GAME_PORT)).unwrap();
+        assert_eq!(game.fetch(one.at, b"x"), None);
+        // Nor is it reached by anybody who isn't told of it any more.
+        proxy.link.reach(vec![]);
+        assert_eq!(proxy.fetch(one.at, b"late"), None);
+    }
+}
+
+#[test]
+fn a_connection_lives_as_long_as_its_backend_is_in_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|n| Other::new(dir.path(), n));
+    let list = |v: &[(u8, &Other)]| -> Vec<Backend> { v.iter().map(|(k, o)| backend(*k, &o.path)).collect() };
+    let at = |k| backend(k, Path::new("")).at;
+    let mut s = Bench::new(true);
+    s.stack.reach(list(&[(1, &a), (2, &b)]));
+    let far = TcpListener::bind("127.0.0.1:0").unwrap();
+    let out = SocketAddrV4::new(Ipv4Addr::LOCALHOST, far.local_addr().unwrap().port());
+    let mut told = [at(1), at(2), out].map(|to| {
+        let (tell, told) = channel();
+        s.guest.ask.send(Ask::Fetch(to, b"?".into(), tell)).unwrap();
+        told
+    });
+    s.until("three connections", |s| {
+        s.flows.iter().filter(|f| !f.waits()).count() == 3
+    });
+    let mut one = a.next().unwrap();
+    let mut two = b.next().unwrap();
+    let mut web = far.accept().unwrap().0;
+    one.write_all(b"half of").unwrap();
+    s.until("the guest's words", |_| {
+        [one.as_raw_fd(), two.as_raw_fd(), web.as_raw_fd()]
+            .iter()
+            .all(|fd| ready(*fd, libc::POLLIN, Duration::ZERO))
+    });
+    // The first one's place is another VM's now, say after a reset; one more joined; the second one stays.
+    s.stack.reach(list(&[(2, &b), (1, &c), (3, &a)]));
+    let mut got = None;
+    s.until("its guest hears of the end", |_| {
+        got = told[0].try_recv().ok();
+        got.is_some()
+    });
+    assert!(b"half of".starts_with(&got.unwrap().unwrap()));
+    let mut rest = Vec::new();
+    one.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"?", "so does the old backend");
+    s.until("two connections", |s| s.flows.len() == 2);
+    two.write_all(b"on").unwrap();
+    web.write_all(b"line").unwrap();
+    drop((two, web));
+    for (t, words) in told[1..].iter_mut().zip([&b"on"[..], b"line"]) {
+        let mut got = None;
+        s.until("an answer", |_| {
+            got = t.try_recv().ok();
+            got.is_some()
+        });
+        assert_eq!(got.unwrap().unwrap(), words);
+    }
+    s.until("no connection", |s| s.flows.is_empty());
+    // One that was just being made ends as well: the guest is refused.
+    s.stack.room();
+    s.stack.take(syn(at(1), 7000));
+    s.stack.take(syn(at(3), 7001));
+    assert_eq!(s.stack.dialing.len(), 2);
+    s.stack.reach(list(&[(3, &a)]));
+    assert_eq!(s.stack.dialing.len(), 1);
+    s.stack.poll();
+    let resets = s.stack.cable.tx.iter().filter(|f| f[23] == 6 && f[47] & 4 != 0);
+    assert_eq!(resets.map(|f| f[37]).collect::<Vec<_>>(), [(7000 % 256) as u8]);
+    assert_eq!(c.next().unwrap().read(&mut [0; 1]).unwrap(), 0);
+}
+
+#[test]
+fn a_proxy_that_leaves_ends_the_backends_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Bench::new(false);
+    s.guest.ask.send(Ask::Echo(GAME_PORT)).unwrap();
+    for _ in 0..6 {
+        let (mut c, other) = UnixStream::pair().unwrap();
+        s.stack.link.join(other);
+        c.set_nonblocking(true).unwrap();
+        let end = Instant::now() + LIMIT;
+        while s.stack.flows.iter().all(|f| !f.stuck) {
+            let _ = c.write(&[1; 60_000]);
+            step(&mut s.stack);
+            assert!(Instant::now() < end, "the echo never gets stuck");
+        }
+        drop(c);
+        s.until("the proxy's connection is over", |s| s.flows.is_empty());
+    }
+    // One whose guest doesn't listen any more hangs up.
+    s.guest.ask.send(Ask::Reset).unwrap();
+    let (mut c, other) = UnixStream::pair().unwrap();
+    s.stack.link.join(other);
+    s.until("the end", |_| ready(c.as_raw_fd(), libc::POLLIN, Duration::ZERO));
+    assert_eq!(c.read(&mut [0; 1]).unwrap(), 0);
+    // A file that nobody listens at, and none, are nobody's game port.
+    let old = dir.path().join("old");
+    drop(UnixListener::bind(&old).unwrap());
+    for p in [&old, &dir.path().join("none")] {
+        s.stack.reach(vec![backend(1, p)]);
+        s.stack.take(syn(backend(1, p).at, 7000));
+        assert!(s.stack.dialing.is_empty());
+    }
 }

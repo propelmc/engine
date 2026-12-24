@@ -846,9 +846,11 @@ pub fn sandbox_bytes(memory_stat: &str) -> u64 {
         .sum()
 }
 
-/// `Anonymous` bytes from `/proc/<pid>/smaps_rollup`.
-pub fn anon_bytes(smaps_rollup: &str) -> u64 {
-    crate::probe::meminfo_value(smaps_rollup, "Anonymous").map_or(0, |kb| kb << 10)
+/// The memory a process has of its own, in bytes, from its `/proc/<pid>/status`: a counter there, which
+/// costs nothing to read. (`smaps_rollup` walks all of the process's page tables for the same: 3 to 9 ms a
+/// server on 4 KiB copies, and every start reads each server's.)
+pub fn anon_bytes(status: &str) -> u64 {
+    crate::probe::meminfo_value(status, "RssAnon").map_or(0, |kb| kb << 10)
 }
 
 /// What live instances were promised and haven't consumed, per resource: `(hugepages, ram

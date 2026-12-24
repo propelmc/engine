@@ -401,8 +401,8 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
             .hot_env()
             .create_evicting(kind, path, bytes, over, &mut |e| self.0.evict_idle_hot(&[], e))
     }
-    fn settle(&self, kind: &HotKind, path: &Path, id: &str) {
-        self.0.hot_env().settle(kind, path, id);
+    fn settle(&self, kind: &HotKind, path: &Path, id: &str, waits: bool) {
+        self.0.hot_env().settle(kind, path, id, waits);
     }
     fn release(&self, kind: &HotKind, bytes: u64) {
         self.0.hot_env().release(kind, bytes);
@@ -411,6 +411,9 @@ impl snapshots::hot::HotEnv for EvictingHot<'_> {
         self.0
             .hot_env()
             .stage_evicting(to, bytes, &mut |e| self.0.evict_idle_hot(&[], e))
+    }
+    fn prepare(&self, to: &StagingDir) {
+        self.0.hot_env().prepare(to);
     }
     fn stage_ahead(
         &self,

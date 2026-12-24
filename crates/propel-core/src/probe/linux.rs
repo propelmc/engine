@@ -41,7 +41,7 @@ pub fn env() -> EnvClass {
     *KNOWN.get_or_init(|| {
         let class = match Arch::host() {
             Some(Arch::Aarch64) => classify_arm(detect_virt().as_deref(), &dmi()),
-            _ => classify_x86(cpuid().as_ref(), &dmi()),
+            _ => classify_x86(cpuid().as_ref(), detect_virt().as_deref(), &dmi()),
         };
         class.env
     })

@@ -172,9 +172,10 @@ dropped, their pages handed back, and the next restore re-warms each from its di
 tier yet goes when that is written; a memory-only one is moved when it is next restored.
 
 With `file-4k`, `/run/propel/shm` is mounted `huge=within_size`, as large as the host's RAM: the admission is
-what limits it. A 2 MiB page takes 2 MiB of free memory in one piece. What a snapshot didn't get of them when it was
-written, the kernel is asked for once more, for half a second at most (longer beyond 2 GiB); servers run on either. The log and
-`propel-engine doctor` (`Snapshots in RAM`) say how much of the memory is in them.
+what limits it. A 2 MiB page takes 2 MiB of free memory in one piece. What a snapshot didn't get of them when it
+was written, the kernel is asked for once more, for half a second at most (longer beyond 2 GiB), though never
+while a checkpoint's players wait. Servers run on either. The log says for each snapshot how much of its memory
+is in them, `propel-engine doctor` (`Snapshots in RAM`) for all of them together.
 
 On the [`hvf` backend](#backends) a hot tier is a file on disk. It takes no RAM that macOS can't have
 back, so it goes only when no server has run from it for 3 days, while the disk is nearly full (less

@@ -172,9 +172,8 @@ pub struct BackingInput {
     /// The kernel makes 2 MiB pages when asked (`MADV_COLLAPSE`, Linux 6.1): without that most of a file
     /// that was just written stays in small ones ([`crate::snapshots::hot::huge`]).
     pub collapses: bool,
-    /// The VM that `systemd-detect-virt` sees on a host whose CPU says nothing of a hypervisor.
-    pub hidden_vm: Option<String>,
-    /// The 2 MiB pool was set aside for Propel (`--hugepages static`).
+    /// The 2 MiB pool was set aside for Propel (`--hugepages static`): no fact of the host's, so whoever
+    /// knows says so ([`BackingInput::set_aside`]).
     pub static_pool: bool,
     /// hugetlbfs is registered and the 2 MiB pool exists.
     pub hugetlb_available: bool,
@@ -205,11 +204,6 @@ impl BackingInput {
             hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush == Some(true),
             tmpfs_huge: tmpfs_huge(f),
             collapses: f.thp_collapse == Some(true),
-            hidden_vm: (c.env == EnvClass::BareMetal)
-                .then(|| f.detect_virt.as_deref().map(str::trim))
-                .flatten()
-                .filter(|v| !v.is_empty() && *v != "none")
-                .map(str::to_owned),
             static_pool: false,
             hugetlb_available: h.fs_listed && h.sysfs_2m,
             pool,
@@ -220,6 +214,11 @@ impl BackingInput {
         }
     }
 
+    /// The same with the 2 MiB pool set aside for Propel, or not.
+    pub fn set_aside(self, static_pool: bool) -> Self {
+        BackingInput { static_pool, ..self }
+    }
+
     /// Whether `auto` takes `file-4k`: on bare metal, once the file that servers share can be in 2 MiB
     /// pages, all of it. Not beside a pool set aside for Propel: that memory would lie idle, and servers be
     /// refused for want of it. Asks for nothing the pool's trial finds out, so nobody has to run it first.
@@ -228,19 +227,22 @@ impl BackingInput {
     }
 
     /// Why `auto` doesn't take `file-4k` where it otherwise would: on bare metal.
-    fn why_not_file_4k(&self) -> Option<String> {
+    fn why_not_file_4k(&self) -> Option<&'static str> {
         if self.env != EnvClass::BareMetal {
             None
-        } else if let Some(vm) = &self.hidden_vm {
-            Some(format!(
-                "not file-4k: this is a VM (systemd-detect-virt says {vm}), though its CPU doesn't say so"
-            ))
         } else if self.static_pool {
-            Some("not file-4k: --hugepages static set this memory aside".into())
-        } else if !self.tmpfs_huge {
-            Some("not file-4k: this kernel puts no tmpfs file into 2 MiB pages".into())
+            Some("--hugepages static set this memory aside")
+        } else {
+            self.small_pages_only()
+        }
+    }
+
+    /// Why a file on tmpfs isn't in 2 MiB pages here, or not all of it.
+    fn small_pages_only(&self) -> Option<&'static str> {
+        if !self.tmpfs_huge {
+            Some("this kernel puts no tmpfs file into 2 MiB pages")
         } else if !self.collapses {
-            Some("not file-4k: this kernel makes no 2 MiB pages when asked (Linux does since 6.1)".into())
+            Some("this kernel makes no 2 MiB pages when asked (Linux does since 6.1)")
         } else {
             None
         }
@@ -269,15 +271,6 @@ pub fn hot_need(mode: MemoryBacking) -> Option<crate::manifest::HotKind> {
         // gVisor restores from the uncompressed checkpoint, a plain file on tmpfs.
         MemoryBacking::File4k | MemoryBacking::Memfd => Some(crate::manifest::HotKind::file()),
         MemoryBacking::Uffd4k => None,
-    }
-}
-
-/// The explicit request `auto` amounts to for a hot tier on `kind`: the backing that tier was
-/// built (or warmed) for under the host's measured decision.
-pub fn request_for_hot(kind: &crate::manifest::HotKind) -> BackingRequest {
-    match kind {
-        crate::manifest::HotKind::Hugetlbfs => BackingRequest::Hugetlb,
-        _ => BackingRequest::Uffd,
     }
 }
 
@@ -317,29 +310,20 @@ fn file_4k_refusal(i: &BackingInput) -> Option<String> {
 
 /// What whoever asks for file-4k should know of this host, where it is allowed but does badly.
 fn file_4k_warning(i: &BackingInput) -> Option<String> {
-    let nested = match &i.hidden_vm {
-        _ if i.env != EnvClass::BareMetal => Some(i.env.to_string()),
-        vm => vm.clone(),
-    };
-    if let Some(env) = nested {
-        Some(format!(
+    if i.env != EnvClass::BareMetal {
+        return Some(format!(
             "file-4k is slow where KVM is nested: each 4 KiB a server copies is work for both hypervisors, and a \
-             start takes seconds; prefer --memory-backing auto on {env}"
-        ))
-    } else if !i.tmpfs_huge {
-        Some(format!(
-            "this kernel puts no tmpfs file into 2 MiB pages ({THP_SHMEM_SYSFS} is missing or says deny): \
-             servers map the snapshot's memory 4 KiB at a time, which is slower"
-        ))
-    } else if !i.collapses {
-        Some(
-            "this kernel makes no 2 MiB pages when asked (Linux does since 6.1): servers map most of a snapshot's \
-             memory 4 KiB at a time, which is slower"
-                .into(),
-        )
-    } else {
-        None
+             start takes seconds; prefer --memory-backing auto on {}",
+            i.env
+        ));
     }
+    i.small_pages_only().map(|why| {
+        let setting = match i.tmpfs_huge {
+            true => String::new(),
+            false => format!(" ({THP_SHMEM_SYSFS} is missing or says deny)"),
+        };
+        format!("{why}{setting}: servers map a snapshot's memory 4 KiB at a time, which is slower")
+    })
 }
 
 /// Whether hugetlb-2m can serve, and if not, why.
@@ -423,7 +407,7 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
         ),
         BackingRequest::Auto => {
             let noting = |reason: String| match i.why_not_file_4k() {
-                Some(note) => format!("{reason}; {note}"),
+                Some(why) => format!("{reason}; not file-4k: {why}"),
                 None => reason,
             };
             let why = match verdict {

@@ -10,8 +10,8 @@
 //! mapping that is only read. Linux does it for tmpfs since 6.1; an older one says no to every block, and
 //! after the first few that is the end of it.
 //!
-//! **Before it is written, if there is time** ([`prepare`]): a checkpoint's file is allocated while players
-//! are still on, and asked for then, so that the pause has nothing left to wait for.
+//! **Never while somebody waits.** A checkpoint's file is allocated while its players are still on, and asked
+//! for then ([`prepare`]). In the pause it is only looked at ([`measure`]).
 //!
 //! **Looking costs next to nothing** ([`Window::is_huge`]): one read in each block that holds data. The
 //! kernel maps a huge page whole then, and of small ones only a few around the read, so whether the far
@@ -29,14 +29,14 @@ use std::{
 #[cfg(target_os = "linux")]
 use {super::data_extents, std::fs::File};
 
-/// The most that asking takes for a file of `len` bytes, since somebody waits for it: half a second up to
-/// 2 GiB, and as much more as it is longer.
+/// The most that asking takes for a file of `len` bytes, since a build or a start goes on after it: half a
+/// second up to 2 GiB, and as much more as it is longer.
 #[cfg(any(target_os = "linux", test))]
 fn ask_for(len: u64) -> Duration {
     Duration::from_millis((len >> 22).max(500))
 }
-/// Whether a block can't be a huge page says nothing of the others (one with a hole can't on a full tmpfs),
-/// but this many at the start do.
+/// So many blocks refused for good at the start, and none granted, mean that all of them will be. One alone
+/// may have a reason of its own.
 #[cfg(any(target_os = "linux", test))]
 const NEVER: usize = 4;
 /// It ends once no block became a huge page for this long. On a host whose free memory is in small
@@ -51,6 +51,7 @@ pub struct Share {
     pub blocks: u64,
 }
 
+#[cfg(test)]
 impl Share {
     pub fn is_whole(self) -> bool {
         self.huge == self.blocks
@@ -139,13 +140,13 @@ pub fn measure(f: &File) -> io::Result<Share> {
     })
 }
 
-/// [`measure`]s `f`, and asks the kernel for what isn't in 2 MiB pages: a few milliseconds when all of it
-/// is, [`ask_for`] its length at most.
+/// [`measure`]s `f`, and asks the kernel for what isn't in 2 MiB pages (`more`): a few milliseconds when all
+/// of it is, [`ask_for`] its length at most.
 ///
 /// A file that stays mostly small is used all the same. Whoever would rather fall back to another
 /// backing for it has to do so where this returns: nothing maps the file yet.
 #[cfg(target_os = "linux")]
-pub fn settle(f: &File) -> io::Result<Settled> {
+pub fn settle(f: &File, more: bool) -> io::Result<Settled> {
     let began = Instant::now();
     let len = f.metadata()?.len();
     let first = first_data(&data_extents(f, len), len);
@@ -153,7 +154,10 @@ pub fn settle(f: &File) -> io::Result<Settled> {
     let small = small(&window, &first)?;
     let blocks = first.len() as u64;
     let huge = blocks - small.len() as u64;
-    let gained = ask(small, &mut |at| window.collapse(at), STUCK, ask_for(len));
+    let gained = match more {
+        true => ask(small, &mut |at| window.collapse(at), STUCK, ask_for(len)),
+        false => 0,
+    };
     Ok(Settled {
         before: Share { huge, blocks },
         after: Share {
@@ -192,11 +196,9 @@ fn small(window: &Window, first: &[u64]) -> io::Result<Vec<u64>> {
 /// kernel maps no huge page as one.
 #[cfg(target_os = "linux")]
 struct Window {
-    /// All of the address space it took.
-    taken: *mut libc::c_void,
-    len: usize,
-    /// Where the file begins in it.
+    /// Where the file begins in `_space`.
     base: *mut u8,
+    _space: crate::thp::Mapping,
     pagemap: File,
 }
 
@@ -206,28 +208,19 @@ impl Window {
         use std::os::fd::AsRawFd;
         let pagemap = File::open("/proc/self/pagemap")?;
         // Up to a boundary, and all of the last block: beyond the file's end nothing is read.
-        let file = (len.next_multiple_of(PAGE).max(PAGE)) as usize;
-        let len = file + PAGE as usize;
-        let map = |at, len, prot, flags, fd| {
-            // SAFETY: a new mapping, or one over address space taken for it just before.
-            match unsafe { libc::mmap(at, len, prot, flags, fd, 0) } {
-                libc::MAP_FAILED => Err(io::Error::last_os_error()),
-                p => Ok(p),
-            }
-        };
-        let alone = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        let taken = map(std::ptr::null_mut(), len, libc::PROT_NONE, alone, -1)?;
-        let skip = (taken as usize).next_multiple_of(PAGE as usize) - taken as usize;
-        let base = taken.cast::<u8>().wrapping_add(skip);
-        let window = Window {
-            taken,
-            len,
-            base,
-            pagemap,
-        };
-        let over = libc::MAP_SHARED | libc::MAP_FIXED;
-        map(base.cast(), file, libc::PROT_READ, over, f.as_raw_fd())?;
-        Ok(window)
+        let len = (len.next_multiple_of(PAGE).max(PAGE)) as usize;
+        let space = crate::thp::Mapping::new(len + PAGE as usize, libc::PROT_NONE)?;
+        let base = space.boundary();
+        let flags = libc::MAP_SHARED | libc::MAP_FIXED;
+        // SAFETY: over address space taken for it just before, which ends no earlier.
+        match unsafe { libc::mmap(base.cast(), len, libc::PROT_READ, flags, f.as_raw_fd(), 0) } {
+            libc::MAP_FAILED => Err(io::Error::last_os_error()),
+            _ => Ok(Window {
+                base,
+                _space: space,
+                pagemap,
+            }),
+        }
     }
 
     /// Whether the block around `at`, an offset in the file that holds data, is one 2 MiB page (see the
@@ -248,27 +241,9 @@ impl Window {
         Ok(u64::from_ne_bytes(entry) & super::PM_PRESENT != 0)
     }
 
-    /// Asks for the block around `at` as one 2 MiB page. `false`: there is none free, or something uses a
-    /// page of the block just now. An error: it never will be one.
+    /// Asks for the block around `at` as one 2 MiB page ([`crate::thp::collapse_here`]).
     fn collapse(&self, at: u64) -> io::Result<bool> {
-        let block = self.base.wrapping_add((at / PAGE * PAGE) as usize);
-        // SAFETY: a block of our own mapping, whose contents stay as they are.
-        if unsafe { libc::madvise(block.cast(), PAGE as usize, crate::uffd::MADV_COLLAPSE) } == 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::EINVAL) => Err(e),
-            _ => Ok(false),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Window {
-    fn drop(&mut self) {
-        // SAFETY: the address space `open` took, and what it mapped in it.
-        unsafe { libc::munmap(self.taken, self.len) };
+        crate::thp::collapse_here(self.base.wrapping_add((at / PAGE * PAGE) as usize))
     }
 }
 
@@ -379,7 +354,7 @@ mod tests {
         let before = measure(&f).unwrap();
         assert_eq!(before.blocks, 3);
         assert_eq!(blocks(&f), held, "looking fills no hole");
-        let s = settle(&f).unwrap();
+        let s = settle(&f, true).unwrap();
         assert_eq!((s.before, s.after.blocks), (before, 3));
         assert!(s.after.huge >= before.huge);
         assert_eq!(whole(), data, "the same bytes, whatever pages they are in");
@@ -392,6 +367,6 @@ mod tests {
         }
         // Nothing there: nothing to ask for.
         f.set_len(0).unwrap();
-        assert_eq!(settle(&f).unwrap().after, Share::default());
+        assert_eq!(settle(&f, true).unwrap().after, Share::default());
     }
 }

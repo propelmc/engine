@@ -275,6 +275,38 @@ fn x86_classification_table() {
     assert_eq!(classify(&none).env, BareMetal);
 }
 
+/// A CPU that says nothing of a hypervisor is bare metal, unless systemd finds a VM.
+#[test]
+fn a_hidden_hypervisor_is_found() {
+    use EnvClass::*;
+    let at = |virt: Option<&str>, product: &str| {
+        let mut f = bare_metal();
+        f.detect_virt = virt.map(str::to_owned);
+        f.dmi.product_name = Some(product.into());
+        classify(&f)
+    };
+    for (virt, product, env) in [
+        // Without systemd nobody says so either way.
+        (None, "Super Server", BareMetal),
+        (Some(""), "Super Server", BareMetal),
+        (Some("none\n"), "Super Server", BareMetal),
+        (Some("qemu\n"), "Standard PC", KvmNested),
+        (Some("kvm"), "Standard PC", KvmNested),
+        (Some("microsoft"), "Virtual Machine", HypervNested),
+        (Some("vmware"), "VMware7,1", OtherNested),
+        (Some("amazon"), "m7i.large", KvmNested),
+        // EC2's own bare metal, which systemd before 252 takes for a VM.
+        (Some("amazon"), "c5.metal", BareMetal),
+        (Some("amazon"), "m7i.metal-24xl", BareMetal),
+    ] {
+        assert_eq!(at(virt, product).env, env, "{virt:?} {product}");
+    }
+    assert_eq!(
+        at(Some("qemu"), "Standard PC").evidence,
+        "CPUID hypervisor bit clear, DMI \"Supermicro\", but systemd-detect-virt says \"qemu\""
+    );
+}
+
 #[test]
 fn arm_classification_table() {
     use EnvClass::*;
@@ -307,6 +339,7 @@ fn arm_classification_table() {
             AppleVzNested,
         ),
         (None, Some("Amazon EC2"), Some("c7g.metal"), BareMetal),
+        (None, Some("Amazon EC2"), Some("m8g.metal-24xl"), BareMetal),
         (None, None, None, ArmNested),
     ];
     for (virt, vendor, product, env) in cases {

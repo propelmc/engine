@@ -59,10 +59,16 @@ snap24() {
   die "IT-24: snap $*"
 }
 
-# `says_pages ID SINCE`: the daemon's log since then says which pages the memory of snapshot ID is in.
+# `says_pages ID SINCE`: the daemon's log since then says that nearly all the memory of snapshot ID is in 2 MiB
+# pages, and that the zeros among its 2 GiB take none.
 says_pages() {
-  sudo journalctl -u propel.service --since "@$2" --no-pager -o cat | grep -F "$1: its memory has" >&2 \
+  local line huge all
+  line=$(sudo journalctl -u propel.service --since "@$2" --no-pager -o cat | grep -F "$1: its memory has" | tail -1) \
     || die "IT-24: the daemon doesn't say which pages the memory of $1 is in"
+  log "IT-24: $line"
+  read -r huge all < <(sed -E 's/.*its memory has ([0-9]+) of ([0-9]+) MiB.*/\1 \2/' <<< "$line")
+  [ "$((huge * 10))" -ge "$((all * 9))" ] || die "IT-24: only $huge of $all MiB of $1 are in 2 MiB pages"
+  [ "$all" -gt 0 ] && [ "$all" -lt 1900 ] || die "IT-24: the memory of $1 takes $all MiB"
 }
 
 cmd_it24() {
@@ -106,8 +112,7 @@ cmd_it24() {
   says_pages "$a" "$t"
   sudo env PROPEL_FAKE_PROBE="$probe" "$P" --json doctor > "$IT/it24-doctor.json" || die "IT-24: doctor"
   row=$(jq -c '.checks[] | select(.id == "hot_files")' "$IT/it24-doctor.json")
-  # How many a runner has free in one piece varies: some.
-  jq -e '.summary | test("^[1-9][0-9]* of [0-9]+ MiB in 2 MiB pages")' <<< "$row" > /dev/null \
+  jq -e '.status == "pass" and (.summary | test("^[1-9][0-9]* of [0-9]+ MiB in 2 MiB pages"))' <<< "$row" > /dev/null \
     || die "IT-24: doctor says of the hot files: ${row:-nothing}"
   jq -e '.checks[] | select(.id == "hugepages") | .status == "pass" and (.summary | startswith("not needed"))' \
     "$IT/it24-doctor.json" > /dev/null || die "IT-24: doctor asks for a pool nobody takes from"

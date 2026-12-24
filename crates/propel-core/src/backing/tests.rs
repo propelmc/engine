@@ -49,7 +49,6 @@ fn input_with(env: EnvClass, tlb: bool, pool: Pool, uffd: UffdUse) -> BackingInp
         hyperv_remote_tlb_flush: tlb,
         tmpfs_huge: false,
         collapses: true,
-        hidden_vm: None,
         static_pool: false,
         hugetlb_available: pool != Pool::Unavailable,
         pool: match pool {
@@ -156,12 +155,12 @@ fn exhaustive_decision_table() {
         BackingRequest::File4k,
     ];
     let mut rows = 0;
-    // The five yes-or-no facts of a host, as bits.
+    // The four yes-or-no facts of a host, as bits.
     let hosts = ENVS
         .iter()
-        .flat_map(|env| (0..32u8).map(move |bits| (*env, bits)));
+        .flat_map(|env| (0..16u8).map(move |bits| (*env, bits)));
     for (env, bits) in hosts {
-        let [tlb, tmpfs_huge, static_pool, collapses, hidden] = [1, 2, 4, 8, 16].map(|b| bits & b != 0);
+        let [tlb, tmpfs_huge, static_pool, collapses] = [1, 2, 4, 8].map(|b| bits & b != 0);
         for pool in POOLS {
             for uffd in [false, true] {
                 for req in reqs {
@@ -169,18 +168,17 @@ fn exhaustive_decision_table() {
                     let i = BackingInput {
                         tmpfs_huge,
                         collapses,
-                        hidden_vm: hidden.then(|| "qemu".into()),
                         static_pool,
                         ..input(env, tlb, pool, uffd)
                     };
                     let got = decide(req, &i);
                     let hugetlb_ok = matches!(pool, Pool::Unmeasured | Pool::Enough);
                     let ctx = format!(
-                        "{env} tlb={tlb} huge={tmpfs_huge},{collapses} static={static_pool} hidden={hidden} {pool:?} uffd={uffd} {req:?}: {got:?}"
+                        "{env} tlb={tlb} huge={tmpfs_huge},{collapses} static={static_pool} {pool:?} uffd={uffd} {req:?}: {got:?}"
                     );
                     match req {
                         BackingRequest::Auto => {
-                            let well = tmpfs_huge && collapses && !hidden;
+                            let well = tmpfs_huge && collapses;
                             if env == BareMetal && !tlb && well && !static_pool {
                                 let d = got.unwrap();
                                 assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
@@ -216,7 +214,7 @@ fn exhaustive_decision_table() {
                                 let d = got.unwrap();
                                 assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
                                 // Only where it does well is there nothing to say.
-                                let well = env == BareMetal && tmpfs_huge && collapses && !hidden;
+                                let well = env == BareMetal && tmpfs_huge && collapses;
                                 assert_eq!(d.warnings.is_empty(), well, "{ctx}");
                             }
                         }
@@ -225,7 +223,7 @@ fn exhaustive_decision_table() {
             }
         }
     }
-    assert_eq!(rows, 6 * 32 * 5 * 2 * 4);
+    assert_eq!(rows, 6 * 16 * 5 * 2 * 4);
 }
 
 /// A machine of its own takes file-4k, whatever its 2 MiB pool would hold: the pool isn't even tried.
@@ -260,10 +258,7 @@ fn bare_metal_without_file_4k_says_why() {
     let decided = |shmem: Option<&str>, size, static_pool| {
         let mut f = bare_metal();
         (f.thp_shmem, f.thp_size) = (shmem.map(str::to_owned), size);
-        let i = BackingInput {
-            static_pool,
-            ..BackingInput::from_facts(&f, &classify(&f))
-        };
+        let i = BackingInput::from_facts(&f, &classify(&f)).set_aside(static_pool);
         decide(BackingRequest::Auto, &i).unwrap()
     };
     const ON: &str = "always within_size advise [never] deny force";
@@ -295,49 +290,51 @@ fn bare_metal_without_file_4k_says_why() {
     }
 }
 
-/// Two that look like bare metal: a kernel too old to be asked for 2 MiB pages, and a VM that hides its
-/// hypervisor from the CPU.
+/// A kernel that makes no 2 MiB pages when asked, or that nobody could ask, keeps big copies.
 #[test]
-fn what_only_looks_like_bare_metal_keeps_big_copies() {
-    type Change = fn(&mut HostFacts);
-    let decided = |req, change: Change| {
+fn bare_metal_that_makes_no_huge_pages_keeps_big_copies() {
+    for collapse in [Some(false), None] {
         let mut f = bare_metal();
-        change(&mut f);
-        decide(req, &BackingInput::from_facts(&f, &classify(&f))).unwrap()
-    };
-    let cases: [(Change, &str, &str); 4] = [
-        (|f| f.thp_collapse = Some(false), "since 6.1", "since 6.1"),
-        (|f| f.thp_collapse = None, "since 6.1", "since 6.1"),
-        (
-            |f| f.detect_virt = Some("qemu\n".into()),
-            "systemd-detect-virt says qemu)",
-            "takes seconds; prefer --memory-backing auto on qemu",
-        ),
-        (
-            |f| {
-                f.detect_virt = Some("vmware".into());
-                f.thp_collapse = None;
-            },
-            "systemd-detect-virt says vmware)",
-            "on vmware",
-        ),
-    ];
-    for (change, why, warning) in cases {
-        let d = decided(BackingRequest::Auto, change);
+        f.thp_collapse = collapse;
+        let i = BackingInput::from_facts(&f, &classify(&f));
+        let d = decide(BackingRequest::Auto, &i).unwrap();
         assert_eq!(d.mode, MemoryBacking::Hugetlb2m);
-        assert!(d.reason.contains(why), "{}", d.reason);
-        let d = decided(BackingRequest::File4k, change);
-        assert_eq!(d.mode, MemoryBacking::File4k, "asked for, it is taken");
-        assert!(d.warnings[0].contains(warning), "{:?}", d.warnings);
-    }
-    // Without systemd nobody says so either way.
-    for none in [None, Some(""), Some("none")] {
-        let mut f = bare_metal();
-        f.detect_virt = none.map(str::to_owned);
         assert!(
-            BackingInput::from_facts(&f, &classify(&f)).auto_takes_file_4k(),
-            "{none:?}"
+            d.reason.contains("; not file-4k: this kernel makes no"),
+            "{}",
+            d.reason
         );
+        let d = decide(BackingRequest::File4k, &i).unwrap();
+        assert_eq!(d.mode, MemoryBacking::File4k, "asked for, it is taken");
+        assert!(
+            d.warnings[0].contains("since 6.1): servers map"),
+            "{:?}",
+            d.warnings
+        );
+    }
+}
+
+/// A VM whose CPU says nothing of its hypervisor is a VM all the same.
+#[test]
+fn a_vm_that_hides_its_hypervisor_keeps_big_copies() {
+    for (virt, asked) in [
+        ("qemu", Ok("prefer --memory-backing auto on kvm-nested")),
+        ("microsoft", Err("refused on hyperv-nested")),
+        ("vmware", Err("refused on other-nested")),
+    ] {
+        let mut f = bare_metal();
+        f.detect_virt = Some(virt.into());
+        let i = BackingInput::from_facts(&f, &classify(&f));
+        assert_eq!(
+            decide(BackingRequest::Auto, &i).unwrap().mode,
+            MemoryBacking::Hugetlb2m,
+            "{virt}"
+        );
+        match (decide(BackingRequest::File4k, &i), asked) {
+            (Ok(d), Ok(why)) => assert!(d.warnings[0].contains(why), "{:?}", d.warnings),
+            (Err(e), Err(why)) => assert!(e.to_string().contains(why), "{e}"),
+            (got, _) => panic!("{virt}: {got:?}"),
+        }
     }
 }
 
@@ -498,7 +495,6 @@ fn inputs_come_from_the_probe() {
             hyperv_remote_tlb_flush: true,
             tmpfs_huge: false,
             collapses: i.collapses,
-            hidden_vm: None,
             static_pool: false,
             hugetlb_available: true,
             pool: PoolMeasure::Free(2112),
@@ -601,9 +597,6 @@ fn each_backing_names_the_hot_tier_it_needs() {
     assert_eq!(hot_need(MemoryBacking::Hugetlb2m), Some(HotKind::Hugetlbfs));
     assert_eq!(hot_need(MemoryBacking::File4k), Some(HotKind::file()));
     assert_eq!(hot_need(MemoryBacking::Uffd4k), None, "the handler reads either");
-    // `auto` follows the tier the host's measured decision put the snapshot on.
-    assert_eq!(request_for_hot(&HotKind::Hugetlbfs), BackingRequest::Hugetlb);
-    assert_eq!(request_for_hot(&HotKind::Tmpfs), BackingRequest::Uffd);
     let d = |mode| BackingDecision {
         mode,
         reason: String::new(),

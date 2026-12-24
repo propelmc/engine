@@ -282,10 +282,10 @@ fn hugetlb_consumption_is_the_anon_2m_pages() {
 
 #[test]
 fn ram_consumption_and_availability_parse() {
-    let rollup = "55d0b6a00000-7ffd5b1fe000 ---p 00000000 00:00 0 [rollup]\nRss: 2101248 kB\nAnonymous:   1048576 kB\nLazyFree: 0 kB\n";
-    assert_eq!(anon_bytes(rollup), 1 << 30);
-    assert_eq!(anon_bytes("Rss: 1 kB\n"), 0);
-    assert_eq!(anon_bytes("Anonymous: x kB\n"), 0);
+    let status = "Name:\tfirecracker\nVmRSS:\t 2101248 kB\nRssAnon:\t 1048576 kB\nRssFile:\t    2048 kB\n";
+    assert_eq!(anon_bytes(status), 1 << 30);
+    assert_eq!(anon_bytes("VmRSS: 1 kB\n"), 0);
+    assert_eq!(anon_bytes("RssAnon: x kB\n"), 0);
     let meminfo = "MemTotal:       16303448 kB\nMemFree:          912344 kB\nMemAvailable:    8388608 kB\n";
     assert_eq!(mem_available(meminfo), Some(8 << 30));
     assert_eq!(mem_available("MemTotal: 1 kB\n"), None);

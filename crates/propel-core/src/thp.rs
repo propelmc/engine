@@ -524,37 +524,44 @@ fn blocks(memory: &[(u64, u64)]) -> Result<Vec<u64>, String> {
         .collect())
 }
 
-/// Memory of this process's own, to try the kernel with.
-struct Mapping {
+/// Address space of this process's own: to try the kernel with, or to map a file in.
+pub(crate) struct Mapping {
     at: *mut libc::c_void,
     len: usize,
 }
 
+/// Memory to read and to write.
+const RW: libc::c_int = libc::PROT_READ | libc::PROT_WRITE;
+
 impl Mapping {
-    fn new(len: usize) -> Option<Mapping> {
+    pub(crate) fn new(len: usize, prot: libc::c_int) -> io::Result<Mapping> {
         // SAFETY: a new anonymous mapping.
         let at = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 len,
-                libc::PROT_READ | libc::PROT_WRITE,
+                prot,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
             )
         };
-        (at != libc::MAP_FAILED).then_some(Mapping { at, len })
+        match at {
+            libc::MAP_FAILED => Err(io::Error::last_os_error()),
+            at => Ok(Mapping { at, len }),
+        }
     }
 
     /// Its first 2 MiB boundary.
-    fn boundary(&self) -> u64 {
-        (self.at as u64).next_multiple_of(HUGE)
+    pub(crate) fn boundary(&self) -> *mut u8 {
+        let at = self.at.cast::<u8>();
+        at.wrapping_add((at as usize).next_multiple_of(HUGE as usize) - at as usize)
     }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: unmapping our own mapping.
+        // SAFETY: unmapping our own mapping, and what was mapped over it.
         unsafe { libc::munmap(self.at, self.len) };
     }
 }
@@ -570,15 +577,25 @@ fn try_collapse() -> Option<bool> {
     if size() != Some(HUGE) {
         return Some(false);
     }
-    let m = Mapping::new(2 * HUGE as usize)?;
-    let at = m.boundary() as *mut u8;
-    // SAFETY: a write and an advice to our own mapping.
-    let rc = unsafe {
-        at.write_volatile(1);
-        libc::madvise(at.cast(), HUGE as usize, MADV_COLLAPSE)
-    };
-    // Any other error is about this one attempt: no memory free in one piece, a page in use.
-    Some(rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL))
+    let m = Mapping::new(2 * HUGE as usize, RW).ok()?;
+    let at = m.boundary();
+    // SAFETY: a write to our own mapping.
+    unsafe { at.write_volatile(1) };
+    Some(collapse_here(at).is_ok())
+}
+
+/// Asks for the 2 MiB block at `at`, in this process's own memory or in a file it maps there, as one huge
+/// page. `false`: there is none free, or something uses a page of the block just now. An error: it never
+/// will be one.
+pub(crate) fn collapse_here(at: *mut u8) -> io::Result<bool> {
+    // SAFETY: this advice leaves what the memory holds as it is, and for an address with none it is refused.
+    if unsafe { libc::madvise(at.cast(), HUGE as usize, MADV_COLLAPSE) } == 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::EINVAL) => Err(e),
+        _ => Ok(false),
+    }
 }
 
 /// Whether this kernel puts large mappings, as Firecracker's guest memory is one, on a 2 MiB boundary
@@ -589,7 +606,8 @@ pub fn aligns() -> Option<bool> {
         return None;
     }
     // Two with a page between them: chance puts one there, not both.
-    let (a, _page, b) = (Mapping::new(LEN)?, Mapping::new(4096)?, Mapping::new(LEN)?);
+    let new = |len| Mapping::new(len, RW).ok();
+    let (a, _page, b) = (new(LEN)?, new(4096)?, new(LEN)?);
     Some([a, b].iter().all(|m| (m.at as u64).is_multiple_of(HUGE)))
 }
 
@@ -769,8 +787,8 @@ mod tests {
             Ok(h) => h,
             Err(why) => return crate::logln!("skipped: {why}"),
         };
-        let m = Mapping::new(9 * HUGE as usize).unwrap();
-        let base = m.boundary();
+        let m = Mapping::new(9 * HUGE as usize, RW).unwrap();
+        let base = m.boundary() as u64;
         // SAFETY: 8 blocks from the first boundary on are within the mapping.
         let mem = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 8 * HUGE as usize) };
         // Block 0 has data in its first page, block 1 in another; the rest was never touched.
@@ -857,7 +875,7 @@ mod tests {
     #[test]
     fn a_guests_memory_is_found_once_it_is_mapped() {
         const LEN: usize = 4 << 30;
-        let m = Mapping::new(LEN).unwrap();
+        let m = Mapping::new(LEN, RW).unwrap();
         let (at, end) = (m.at as u64, m.at as u64 + LEN as u64);
         let (_more, blocks) = channel();
         let orders = Orders {

@@ -567,11 +567,9 @@ pub fn consumed(r: &Reservation) -> u64 {
                 .map(|s| hugetlb_anon_pages(&s))
                 .unwrap_or(0)
         }
-        Reservation::Ram { fc_pid: Some(p), .. } => {
-            std::fs::read_to_string(format!("/proc/{p}/smaps_rollup"))
-                .map(|s| anon_bytes(&s))
-                .unwrap_or(0)
-        }
+        Reservation::Ram { fc_pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/status"))
+            .map(|s| anon_bytes(&s))
+            .unwrap_or(0),
         Reservation::Sandbox { pid: Some(p), .. } => std::fs::read_to_string(format!("/proc/{p}/cgroup"))
             .ok()
             .and_then(|c| {

@@ -278,17 +278,40 @@ fn env_label(env: EnvClass) -> &'static str {
     }
 }
 
-/// Whether the servers of a snapshot share its memory on this host as `auto` has it: they then take
-/// nothing from the 2 MiB pool, and nobody has to try how far it grows.
-pub fn shares_snapshots(f: &HostFacts) -> bool {
-    BackingInput::from_facts(f, &probe::classify(f)).auto_takes_file_4k()
+/// What the daemon that runs here was told, or chose: no fact of the host's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonChoices {
+    /// The 2 MiB pool is set aside for it (`--hugepages static`).
+    pub static_pool: bool,
+    /// Its servers map the snapshots in RAM (`file-4k`).
+    pub maps_snapshots: bool,
 }
 
-/// How much of the snapshots in RAM is in 2 MiB pages, for the daemon whose run directory is `run`.
+impl DaemonChoices {
+    pub fn of(h: &propel_proto::api::Health) -> DaemonChoices {
+        DaemonChoices {
+            static_pool: h.hugepages.policy == propel_proto::api::HugepagePolicy::Static,
+            maps_snapshots: h.memory_backing.mode == backing::MemoryBacking::File4k,
+        }
+    }
+}
+
+/// Whether the servers of a snapshot share its memory on this host as `auto` has it: they then take
+/// nothing from the 2 MiB pool, and nobody has to try how far it grows.
+pub fn shares_snapshots(f: &HostFacts, daemon: DaemonChoices) -> bool {
+    BackingInput::from_facts(f, &probe::classify(f))
+        .set_aside(daemon.static_pool)
+        .auto_takes_file_4k()
+}
+
+/// How much of the snapshots in RAM is in 2 MiB pages, for the `daemon` whose run directory is `run`.
 /// `None` when none is, or when its servers don't map them.
-pub fn hot_files_check(run: &std::path::Path) -> Option<Check> {
+pub fn hot_files_check(run: &std::path::Path, daemon: DaemonChoices) -> Option<Check> {
     let store = crate::store::Store::new(std::path::Path::new(""), run);
-    hot_files_row(crate::snapshots::hot::mapped_share(&store).transpose()?)
+    daemon
+        .maps_snapshots
+        .then(|| hot_files_row(crate::snapshots::hot::mapped_share(&store)))
+        .flatten()
 }
 
 fn hot_files_row(share: std::io::Result<crate::snapshots::hot::Share>) -> Option<Check> {
@@ -307,11 +330,10 @@ fn hot_files_row(share: std::io::Result<crate::snapshots::hot::Share>) -> Option
     })
 }
 
-fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
+fn hugepages_check(f: &HostFacts, input: &BackingInput) -> Check {
     let h = &f.hugetlb;
-    let input = BackingInput::from_facts(f, c);
     // A shortfall fails the check only where nothing else can back guest memory.
-    let short = if backing::hugetlb_required(c.env) {
+    let short = if backing::hugetlb_required(input.env) {
         Status::Fail
     } else {
         Status::Warn
@@ -363,7 +385,7 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
         )
         .detail(format!("for --memory-backing hugetlb: {detail}"));
     }
-    match backing::hugetlb_verdict(&input) {
+    match backing::hugetlb_verdict(input) {
         HugetlbVerdict::Unavailable(why) if !input.hugetlb_available => ch(short, why)
             .fix("use a kernel with CONFIG_HUGETLBFS")
             .detail(format!(
@@ -448,7 +470,7 @@ fn thp_check(f: &HostFacts, env: EnvClass) -> Option<Check> {
     })
 }
 
-fn uffd_check(f: &HostFacts) -> Check {
+fn uffd_check(f: &HostFacts, shares_snapshots: bool) -> Check {
     const T: &str = "userfaultfd";
     match &f.uffd {
         UffdFacts::Ok { features } => check("userfaultfd", T, Status::Pass, "available").detail(format!(
@@ -466,7 +488,7 @@ fn uffd_check(f: &HostFacts) -> Check {
             "userfaultfd",
             T,
             Status::Warn,
-            if shares_snapshots(f) {
+            if shares_snapshots {
                 "unavailable (a server asleep boots when it wakes, instead of going on where it was)"
             } else {
                 "unavailable (only needed without hugepages)"
@@ -514,15 +536,17 @@ pub fn auto_backend(f: &HostFacts) -> propel_proto::api::BackendId {
 
 /// The Linux report for the backend `--backend auto` picks here.
 pub fn linux_report(f: &HostFacts, assets: AssetsStatus) -> DoctorReport {
-    linux_report_for(f, assets, auto_backend(f))
+    linux_report_for(f, assets, auto_backend(f), DaemonChoices::default())
 }
 
 /// The Linux report for `backend` (`propel-engine doctor --backend`): gVisor is checked as gVisor
-/// even where KVM works; Firecracker fails without KVM.
+/// even where KVM works; Firecracker fails without KVM. Beside a running `daemon` it says what that one
+/// would find.
 pub fn linux_report_for(
     f: &HostFacts,
     assets: AssetsStatus,
     backend: propel_proto::api::BackendId,
+    daemon: DaemonChoices,
 ) -> DoctorReport {
     let c = probe::classify(f);
     if backend == propel_proto::api::BackendId::Gvisor {
@@ -562,8 +586,9 @@ pub fn linux_report_for(
         checks.push(check("hyperv_tlb_flush", "Hyper-V TLB flush", Status::Pass, summary).detail(d));
     }
 
-    checks.push(hugepages_check(f, &c));
-    checks.push(uffd_check(f));
+    let input = BackingInput::from_facts(f, &c).set_aside(daemon.static_pool);
+    checks.push(hugepages_check(f, &input));
+    checks.push(uffd_check(f, input.auto_takes_file_4k()));
 
     if let Some(t) = thp_check(f, c.env) {
         checks.push(t);
@@ -572,7 +597,7 @@ pub fn linux_report_for(
         checks.push(msr_reports_check(f, c.env));
     }
 
-    let decision = backing::decide(BackingRequest::Auto, &BackingInput::from_facts(f, &c));
+    let decision = backing::decide(BackingRequest::Auto, &input);
     let memory_backing = match &decision {
         Ok(d) => {
             checks.push(

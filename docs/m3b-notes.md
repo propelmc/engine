@@ -41,7 +41,7 @@ The spec was updated to match each of these:
 - **Admission counts promises, not pages.** A hugetlb-2m instance is promised its whole memory in
   2 MiB pages (worst-case private copy-on-write), a uffd-4k one its memory in RAM. What an
   instance still may fault in is its promise minus what it has (anonymous hugepages from
-  `/proc/<fc>/numa_maps`, anonymous RAM from `smaps_rollup`). Under `hot.lock` a spawn needs the
+  `/proc/<fc>/numa_maps`, anonymous RAM from `/proc/<fc>/status`). Under `hot.lock` a spawn needs the
   pool (or `MemAvailable − 512 MiB`) to cover its promise plus every live instance's outstanding
   part. Firecracker maps the File backend `MAP_PRIVATE | MAP_NORESERVE`, so the kernel reserves
   nothing for it: without this accounting a burst of spawns could each see a full pool and all

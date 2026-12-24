@@ -330,9 +330,13 @@ impl Inner {
         mem: u64,
         room: Option<Placeholder>,
     ) -> Result<(Staged, Option<Placeholder>)> {
-        Staged::allocated_beside_hot(kind, self.cfg.store.mem_staging(kind, op), room, |to| {
-            Ok(self.cfg.gvisor.is_none() && EvictingHot(self).stage(to, mem)?)
-        })
+        let env = EvictingHot(self);
+        let dir = self.cfg.store.mem_staging(kind, op);
+        let staged = Staged::allocated_beside_hot(kind, dir, room, |to| {
+            Ok(self.cfg.gvisor.is_none() && env.stage(to, mem)?)
+        })?;
+        env.prepare(staged.0.dir());
+        Ok(staged)
     }
 
     /// The captured memory into the new snapshot's hot tier at `path`: copied into a fresh file
@@ -354,7 +358,13 @@ impl Inner {
         };
         let mem = &parent.artifacts.mem;
         match file {
-            Some(f) => snapshots::hot::fill(f, dump).map(fresh),
+            Some(f) => {
+                let filled = snapshots::hot::fill(f, dump)?;
+                guard
+                    .env
+                    .settle(guard.kind, path, &snapshots::hot::id_of(path), true);
+                Ok(fresh(filled))
+            }
             None if guard.parent.is_some() => snapshots::hot::refill(
                 HotFile::open_existing(guard.kind, path, mem.bytes)?,
                 dump,

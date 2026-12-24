@@ -538,8 +538,24 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     propel_core::snapshots::write_manifest(&store, &left).unwrap();
     assert!(crate::serve::decide(&short, &args()).is_err());
     assert!(small.exists());
+    // All there is of its memory: it stays, and counts as what the pool would hold of it.
+    let mut pending = left.clone();
+    pending.artifacts.mem.tiers.disk = None;
+    propel_core::snapshots::write_manifest(&store, &pending).unwrap();
+    let dec = crate::serve::decide(&ctx(900, 200, true), &backing("hugetlb")).unwrap();
+    assert!(
+        dec.backing.reason.contains("plus 1224 held by Propel's"),
+        "{}",
+        dec.backing.reason
+    );
+    drop(dec);
+    assert!(small.exists());
+    propel_core::snapshots::write_manifest(&store, &left).unwrap();
+    // So does what the daemon was dumping as it died, for either: nothing uses it.
+    let dump = store.shm_staging("op_dead");
+    std::fs::create_dir_all(&dump).unwrap();
     assert!(crate::serve::decide(&short, &backing("hugetlb")).is_err());
-    assert!(!small.exists());
+    assert!(!small.exists() && !dump.exists());
 }
 
 /// Where the daemon runs on the host itself, `propel-engine vm` explains itself. (On Windows:

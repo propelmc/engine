@@ -76,7 +76,8 @@ fn azure_runner_as_root_is_ready_on_hugetlb() {
 fn bare_metal_is_ready_without_huge_pages_in_the_pool() {
     let mut f = bare_metal();
     f.hugetlb.trial = None;
-    assert!(shares_snapshots(&f) && !shares_snapshots(&azure_amd()));
+    let shares = |f| shares_snapshots(f, DaemonChoices::default());
+    assert!(shares(&f) && !shares(&azure_amd()));
     let r = linux_report(&f, installed());
     assert!(r.ok, "{:#?}", r.checks);
     assert_eq!(
@@ -103,6 +104,24 @@ fn bare_metal_is_ready_without_huge_pages_in_the_pool() {
     );
 }
 
+/// A pool set aside is what the daemon's servers take, so what of it is there matters.
+#[test]
+fn a_daemon_with_a_static_pool_is_asked_about() {
+    let f = bare_metal();
+    let daemon = DaemonChoices {
+        static_pool: true,
+        maps_snapshots: false,
+    };
+    assert!(!shares_snapshots(&f, daemon));
+    let r = linux_report_for(&f, installed(), auto_backend(&f), daemon);
+    assert_eq!(
+        r.memory_backing.as_ref().unwrap().mode,
+        backing::MemoryBacking::Hugetlb2m
+    );
+    let h = get(&r, "hugepages");
+    assert!(!h.summary.starts_with("not needed"), "{}", h.summary);
+}
+
 #[test]
 fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
     use crate::snapshots::hot::Share;
@@ -119,7 +138,11 @@ fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
     assert_eq!(c.fix.as_deref(), Some("sudo propel-engine doctor"));
     // No daemon's directory: nothing to say.
     let d = tempfile::tempdir().unwrap();
-    assert!(hot_files_check(d.path()).is_none());
+    let maps = DaemonChoices {
+        maps_snapshots: true,
+        ..Default::default()
+    };
+    assert!(hot_files_check(d.path(), maps).is_none());
     assert_eq!(
         std::fs::read_dir(d.path()).unwrap().count(),
         0,
@@ -222,8 +245,7 @@ fn kvm_failure_modes() {
     }
     let bare = HostFacts {
         kvm: KvmFacts::missing(),
-        cpuid: None,
-        ..azure_amd()
+        ..bare_metal()
     };
     assert!(
         get(&linux_report(&bare, installed()), "kvm")
@@ -357,6 +379,7 @@ fn thp_is_warned_on_every_nested_host_but_never_fails_one_apple_aside() {
     // Never `never` on bare metal: nothing to warn about there.
     let mut bare = azure_amd();
     bare.cpuid.as_mut().unwrap().hypervisor_bit = false;
+    bare.detect_virt = Some("none".into());
     bare.thp = Some("always madvise [never]".into());
     let r = linux_report(&bare, installed());
     assert_eq!(r.host.env, Some(EnvClass::BareMetal));
@@ -576,6 +599,7 @@ fn kvm_msr_report_rows() {
 
     let mut f = aws_intel();
     f.cpuid.as_mut().unwrap().hypervisor_bit = false;
+    f.detect_virt = Some("none".into());
     let r = linux_report(&f, installed());
     assert_eq!(r.host.env, Some(EnvClass::BareMetal));
     let c = get(&r, "kvm_msr_reports");

@@ -811,7 +811,7 @@ fn serve_shares_snapshots_on_bare_metal_unless_a_pool_is_set_aside() {
         ..metal()
     };
     assert_ne!(mode(old, &[]).mode, MemoryBacking::File4k);
-    // Where KVM is nested nothing changed.
+    // In a VM big copies stay.
     assert_ne!(
         mode(linux("aws-kvm-nested.json"), &[]).mode,
         MemoryBacking::File4k

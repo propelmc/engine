@@ -148,10 +148,19 @@ pub fn assets_status(ctx: &Ctx, arch: Arch, backend: BackendId) -> AssetsStatus 
 
 pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     use crate::cli::BackendArg;
-    let host = match ctx.probe(ProbeDepth::Quick) {
-        // Trying how far the pool grows would push gigabytes around to size what servers don't take.
-        HostSnapshot::Linux(f) if !doctor::shares_snapshots(&f) => ctx.probe(ProbeDepth::Full),
-        host => host,
+    // One that doesn't answer is as good as none.
+    let limit = std::time::Duration::from_secs(3);
+    let daemon = || match crate::connect::awake_within(ctx, None, limit) {
+        Ok(Some((health, _))) => doctor::DaemonChoices::of(&health),
+        _ => doctor::DaemonChoices::default(),
+    };
+    let (host, daemon) = match ctx.probe(ProbeDepth::Quick) {
+        HostSnapshot::Linux(f) => match daemon() {
+            // Trying how far the pool grows would push gigabytes around to size what servers don't take.
+            d if doctor::shares_snapshots(&f, d) => (HostSnapshot::Linux(f), d),
+            d => (ctx.probe(ProbeDepth::Full), d),
+        },
+        host => (host, Default::default()),
     };
     let report = match host {
         HostSnapshot::Linux(f) => {
@@ -162,9 +171,9 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
                 BackendArg::Gvisor => (BackendId::Gvisor, Ok(())),
                 BackendArg::Hvf => (doctor::auto_backend(&f), Err(hvf_needs_a_mac())),
             };
-            let mut r = doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend);
+            let mut r = doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend, daemon);
             r.extend(no_such_backend(asked));
-            r.extend(doctor::hot_files_check(&ctx.pools_run()));
+            r.extend(doctor::hot_files_check(&ctx.pools_run(), daemon));
             r
         }
         HostSnapshot::Macos(m) => {

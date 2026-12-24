@@ -111,9 +111,9 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
             lock: lock()?,
         });
     }
-    let input = |f: &HostFacts| BackingInput {
-        static_pool: a.hugepages == crate::cli::HugepagesArg::Static,
-        ..BackingInput::from_facts(f, &probe::classify(f))
+    let input = |f: &HostFacts| {
+        BackingInput::from_facts(f, &probe::classify(f))
+            .set_aside(a.hugepages == crate::cli::HugepagesArg::Static)
     };
     // Only hugetlb-2m depends on the pool's size, so only it pays for the trial.
     let depth = match req {
@@ -122,10 +122,16 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
     let lock = lock()?;
-    if req == BackingRequest::Hugetlb
+    // What a daemon that died left in RAM isn't the pool's to have.
+    let mut kept = 0;
+    if depth == ProbeDepth::Backing
         && let Some(held) = &lock
     {
-        drop_unmapped(ctx, held);
+        propel_core::daemon::sweep::dumps(&ctx.store());
+        // Not for `auto`: short of the pool it takes a backing that goes on using them.
+        if req == BackingRequest::Hugetlb {
+            kept = drop_unmapped(ctx, held);
+        }
     }
     let HostSnapshot::Linux(mut f) = ctx.probe(depth) else {
         return Err(not_linux());
@@ -138,7 +144,9 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
     {
         f = again;
     }
-    let d = backing::decide(req, &input(&f))?;
+    let mut input = input(&f);
+    input.hot_pages += kept;
+    let d = backing::decide(req, &input)?;
     Ok(Decided {
         facts: f,
         backing: d,
@@ -164,13 +172,16 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
 
 /// Drops the hot tiers that servers on the 2 MiB pool can't map, before it is tried how far that grows: a
 /// daemon that died on another backing left them, and Propel's own cache never keeps one from starting.
-/// Best effort, as the daemon does it again.
-fn drop_unmapped(ctx: &Ctx, _: &DaemonLock) {
+/// Best effort, as the daemon does it again. How many of the pool's pages those take that have to stay, as
+/// they are all there is of a memory so far: they go to the pool, once it is written to disk or restored.
+fn drop_unmapped(ctx: &Ctx, _: &DaemonLock) -> u64 {
+    use propel_core::manifest::HotKind;
     let store = ctx.store();
     let env = evicting(&store);
     if let Ok(_store) = store.try_lock_shared() {
-        propel_core::snapshots::evict_other_kinds(&store, &propel_core::manifest::HotKind::Hugetlbfs, &env);
+        propel_core::snapshots::evict_other_kinds(&store, &HotKind::Hugetlbfs, &env);
     }
+    propel_core::hugepool::files_pages(&store.hot_dir(&HotKind::Tmpfs))
 }
 
 /// Removes hot files, and creates none.

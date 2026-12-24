@@ -821,7 +821,7 @@ pub fn warm(
         let mut file = env.create(kind, &tmp, bytes, &mut None)?;
         let n = file.fill_chunks(&index, &src, cancel)?;
         file.finish()?;
-        env.settle(kind, &tmp, &m.id);
+        env.settle(kind, &tmp, &m.id, false);
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
         guard.disarm();
         Ok(n)
@@ -1082,7 +1082,7 @@ fn convert_hot(
         let mut file = env.create(kind, &tmp, m.artifacts.mem.bytes, &mut None)?;
         file.fill_from(Path::new(&old.path))?;
         file.finish()?;
-        env.settle(kind, &tmp, &m.id);
+        env.settle(kind, &tmp, &m.id, false);
         std::fs::rename(&tmp, &dst).map_err(|e| PropelError::io("rename", &tmp, e))?;
         guard.disarm();
         Ok(())

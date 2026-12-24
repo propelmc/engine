@@ -163,7 +163,7 @@ fn direct(ctx: &Ctx, host: Option<&Host>, no_start: bool) -> Result<Connection> 
     let h = if no_start {
         awake_local(ctx, host)?.map(|(h, _)| h)
     } else {
-        Some(health(&client)?)
+        Some(health(&client, PROBE_TIMEOUT)?)
     };
     let default = default_target(ctx, host);
     let on_demand = systemd_socket(&client, default)
@@ -204,6 +204,11 @@ fn service_stopped(ctx: &Ctx) -> bool {
 /// neither is a socket nothing listens on. With nothing set up to answer (no unit, no socket,
 /// no session daemon to start) it is the client's own `daemon_unreachable`, which says so.
 pub fn awake_local(ctx: &Ctx, host: Option<&Host>) -> Result<Option<(Health, Client)>> {
+    awake_within(ctx, host, PROBE_TIMEOUT)
+}
+
+/// [`awake_local`], for a caller that won't wait [`PROBE_TIMEOUT`] for a daemon that hangs.
+pub fn awake_within(ctx: &Ctx, host: Option<&Host>, limit: Duration) -> Result<Option<(Health, Client)>> {
     let c = Client::new(ctx, host).without_autostart();
     let default = default_target(ctx, host);
     if systemd_socket(&c, default) && ctx.system.path(SERVICE_PATH).exists() && service_stopped(ctx) {
@@ -213,12 +218,12 @@ pub fn awake_local(ctx: &Ctx, host: Option<&Host>) -> Result<Option<(Health, Cli
     if set_up && !c.listening()? {
         return Ok(None);
     }
-    Ok(Some((health(&c)?, c)))
+    Ok(Some((health(&c, limit)?, c)))
 }
 
 /// `GET /v1/health` ([`same_api`]).
-fn health(c: &Client) -> Result<Health> {
-    same_api(c.clone().with_timeout(PROBE_TIMEOUT).get("/v1/health")?)
+fn health(c: &Client, limit: Duration) -> Result<Health> {
+    same_api(c.clone().with_timeout(limit).get("/v1/health")?)
 }
 
 /// `h`, refused as `version_mismatch` from a daemon of another API version: what `connect`

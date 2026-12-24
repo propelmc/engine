@@ -24,7 +24,8 @@
 #                      committed snapshots and removes expired and superseded ones.
 #   run.sh it19c [N]   a store that isn't near: N lazy wakes each with 50 and with 120 ms added to every
 #                      request, with 120 ms and no list of what the server asks for first, and over a
-#                      link of 100 Mbit, which 16 loads at once more than fill. None fails.
+#                      link of 100 Mbit, which 16 loads at once more than fill. None fails, and from
+#                      the far store no median is what one chunk after the other would take.
 
 S3_NS=pit-s3
 S3_HOST_IF=pits0
@@ -544,6 +545,9 @@ cmd_it19b() {
 
 cmd_it19c() {
   local n=${1:-3} vol=it19c-world f id h w c s i arm snap t0 wall
+  # The medians may take this long (ms): about twice what they do. With one chunk after the other it is
+  # 27 s and more from a far store. Over the slow link the server has to live, no more: 200 MB take 16 s.
+  local -A most=([50ms]=8000 [120ms]=13000 [120ms-unknown]=18000 [100mbit]=60000)
   local host=''
   # shellcheck disable=SC2034 # client() and stop_clients() use it
   local -a pids=()
@@ -553,9 +557,15 @@ cmd_it19c() {
   f=$IT/it19c-0.json
   spawn_into "$f" "$SNAP" --volume "$vol" --name it19c || die "IT-19c: spawn --volume failed"
   id=$(id_of "$f")
-  # A wake to learn from first, so that the others have a list.
+  # A wake to learn from first, so that the others have a list, and a player: the first one that ever joins
+  # a server waits for seconds.
   hibernate_into "$IT/it19c-h-0.json" "$id"
   wake_into "$IT/it19c-w-0.json" "$id"
+  # shellcheck disable=SC2034 # client() connects to it
+  host=$(game_host "$IT/it19c-w-0.json")
+  client Far0 "$IT/it19c-c-0.client" --no-transfer
+  await_play "$IT/it19c-c-0.client" 120
+  stop_clients "$IT/it19c-c-0.client"
   for arm in 50ms 120ms 120ms-unknown 100mbit; do
     : > "$IT/it19c-$arm.ms"
     for i in $(seq 1 "$n"); do
@@ -596,4 +606,8 @@ cmd_it19c() {
   sp volumes rm "$vol" > /dev/null
   trap - EXIT
   for arm in 50ms 120ms 120ms-unknown 100mbit; do log "IT-19c $arm wake → Play ms $(stats < "$IT/it19c-$arm.ms")"; done
+  for arm in "${!most[@]}"; do
+    wall=$(median "$IT/it19c-$arm.ms")
+    [ "${wall%.*}" -le "${most[$arm]}" ] || die "IT-19c $arm: a wake takes $wall ms (median), more than ${most[$arm]}"
+  done
 }

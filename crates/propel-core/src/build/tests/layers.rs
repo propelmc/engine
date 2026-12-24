@@ -908,6 +908,35 @@ fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
     assert!(try_base(&fx, &want).unwrap().is_some());
 }
 
+/// On a host without huge pages to spare it may take minutes, in which the server's own watchdog stops it. That
+/// is nothing that anyone's plugin or base could help.
+#[test]
+fn a_restored_server_that_needs_long_for_its_prep_is_no_snapshot() {
+    let fx = three(CloneFrom::Chunks);
+    let prep = THREE.replace("prep = false", "prep = true");
+    let build = || try_build(&fx, &prep, &BuildOptions::default()).0.unwrap();
+    let quick = "case $* in *GC.run*) echo Command executed successfully;; esac";
+    fx.hv.jcmd.set(Some(quick));
+    build();
+    put(&fx, "a", 2);
+    let base = try_base(&fx, &wanted(&build()).unwrap()).unwrap().unwrap();
+
+    // The first one only.
+    let was = fx.store.home.join("was");
+    let slow = format!("mkdir {} 2>/dev/null && sleep 20; {quick}", was.display());
+    fx.hv.jcmd.set(Some(slow.leak()));
+    put(&fx, "a", 3);
+    let began = Instant::now();
+    let how_it_went = how(&build());
+    assert!(was.exists() && began.elapsed() < Duration::from_secs(15));
+    assert_eq!(how_it_went.reason.as_deref(), Some("snapshot_failed"));
+    let detail = how_it_went.detail.unwrap();
+    assert!(detail.contains("garbage collection"), "{detail}");
+
+    put(&fx, "a", 4);
+    assert_eq!(how(&build()).base, Some(base.id));
+}
+
 #[test]
 fn a_base_that_has_to_end_is_never_committed() {
     for (clones, at) in [

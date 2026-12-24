@@ -161,6 +161,14 @@ const RUNS_FOR: Duration = Duration::from_millis(if cfg!(test) {
 /// How much of that is left for the time that the guest's garbage collection takes ([`Builder::prep`]).
 const FOR_PREP: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 
+/// How long the garbage collection of a server that was a base may take. It takes less than a second, but
+/// minutes where KVM is nested and the host had no 2 MiB pages free for the restore ([`crate::thp`]). A start is
+/// quicker then. And after a minute without a tick Paper's watchdog takes a server for dead and stops it, which
+/// would go on in every server that is started from the snapshot.
+const PREP_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
+/// How long that of a base may take, which has the least of the host's CPUs: half of what the watchdog allows.
+const BASE_PREP_WITHIN: Duration = Duration::from_secs(30);
+
 impl Loaded {
     /// What is left of [`RUNS_FOR`].
     fn has_to_run_for(&self) -> Duration {
@@ -853,7 +861,7 @@ impl Builder<'_> {
             Failure::snapshot
         };
         self.warm(r, subject, timings, progress).map_err(of_plugins)?;
-        self.prep(r, subject, timings, progress)
+        self.prep(r, subject, PREP_WITHIN, timings, progress)
             .map_err(Failure::snapshot)?;
         let rest = subject
             .loaded
@@ -1081,7 +1089,7 @@ impl Builder<'_> {
             boot::stop_checkpoint("before the snapshot boot")?;
             let subject = self.boot(r, &image, &eff, &mut timings, progress)?;
             self.warm(r, &subject, &mut timings, progress)?;
-            self.prep(r, &subject, &mut timings, progress)?;
+            self.prep(r, &subject, BASE_PREP_WITHIN, &mut timings, progress)?;
             let abort = || boot::stop_checkpoint("while its plugins were looked at");
             let running = late_plugins::running(&subject.vm.handle().vsock(), abort).inspect_err(|e| {
                 unable = takes_none(e.clone()).ok();

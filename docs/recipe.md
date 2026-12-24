@@ -838,7 +838,7 @@ or where the running server or its log show that it isn't:
 | `plugin_off` | A plugin was off after the last start, as one that turns itself off for want of a setting. Only a start shows whether it still is, beside what changed. So every build is whole until it runs, another version of it comes, or it goes; `detail` names it. |
 | `failed_before` | A plugin didn't do when it was loaded into a running server before. It is in the base from then on; `detail` says what was seen. |
 | `base_failed` | The base couldn't be restored, its server didn't answer, or its start had logged what `--fail-on-log` looks for. |
-| `snapshot_failed` | The plugins run, but the host couldn't make a snapshot of that server. |
+| `snapshot_failed` | The plugins run, but the host couldn't make a snapshot of that server. Or its garbage collection took longer than 10 s, as it does where KVM is nested and the host's free memory is in small pieces: a start is quicker then. |
 | `too_big` | The plugins that changed have more than 128 MiB or 500 files. |
 | `plugin_files` | A file in `plugins/` changed that is in no plugin's folder. |
 | `update_folder` | There is a `plugins/update/`, which only a starting server looks at. |

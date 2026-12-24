@@ -880,7 +880,7 @@ impl Builder<'_> {
         let marks = layers.marks();
         let subject = self.boot(r, &image, eff, timings, progress)?;
         self.warm(r, &subject, timings, progress)?;
-        self.prep(r, &subject, timings, progress)?;
+        self.prep(r, &subject, PREP_TIMEOUT, timings, progress)?;
         self.see_who_is_off(&mut layers, &subject, timings);
         let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
@@ -1573,11 +1573,12 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Has the subject's guest do what makes its memory small, or its restores quick.
+    /// Has the subject's guest do what makes its memory small, or its restores quick, `within` that time.
     fn prep(
         &self,
         r: &ResolvedRecipe,
         subject: &Subject,
+        within: Duration,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
@@ -1587,7 +1588,13 @@ impl Builder<'_> {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
-            let p: PrepResult = ctl.call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)?;
+            let done = ctl.call::<PrepResult>(crate::vm::prep(self.hv.backend()), within);
+            let p = done.map_err(|e| match e {
+                PropelError::Timeout { .. } => {
+                    PropelError::timeout("the server's garbage collection", t.elapsed())
+                }
+                e => e,
+            })?;
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);

@@ -75,6 +75,8 @@ struct Shared {
     peer_pid: AtomicU64,
     /// Why the handler stopped serving, unless it was asked to; the VM can't run without it.
     failed: Mutex<Option<Trouble>>,
+    /// Set once that is there, for those who wait for the VM.
+    lost: Arc<AtomicBool>,
     /// Rung when it is over: the event loop polls the other end.
     bell: OwnedFd,
 }
@@ -91,6 +93,7 @@ impl Shared {
             connected: AtomicBool::new(false),
             peer_pid: AtomicU64::new(0),
             failed: Mutex::new(None),
+            lost: Arc::default(),
             bell,
         };
         Ok((shared, rung))
@@ -106,6 +109,7 @@ impl Shared {
     fn end(&self, why: Option<Trouble>) {
         if let Some(why) = why {
             self.failed().get_or_insert(why);
+            self.lost.store(true, Ordering::SeqCst);
         }
         if let Some(a) = &self.ahead {
             a.stop();
@@ -237,6 +241,17 @@ impl UffdServer {
             Trouble::Source(e) => e.to_string(),
             Trouble::Kernel(why) => why.clone(),
         })
+    }
+
+    /// Set as soon as [`UffdServer::failed`] says why: whoever waits for the VM then waits in vain.
+    pub fn lost(&self) -> Arc<AtomicBool> {
+        self.shared.lost.clone()
+    }
+
+    /// Ends it as a page that can't be read does.
+    #[cfg(test)]
+    pub fn fail(&self, e: PropelError) {
+        self.shared.end(Some(Trouble::Source(e)));
     }
 
     /// The page source's error behind [`UffdServer::failed`], when a read caused it.
@@ -1846,6 +1861,7 @@ mod tests {
         };
         assert!(srv.failed().unwrap().contains("on purpose"));
         assert!(srv.cause().is_some());
+        assert!(srv.lost().load(Ordering::SeqCst));
         assert_eq!(*src.begun.lock().unwrap(), 2, "its one load, and this test's");
     }
 
@@ -1859,6 +1875,7 @@ mod tests {
         assert_eq!(read, (at % 251) as u8 + 1);
         assert_eq!(*src.inner.reads.lock().unwrap(), [(2 * CHUNK as u64, CHUNK)]);
         assert_eq!((srv.served(), srv.failed()), ((1, 1), None));
+        assert!(!srv.lost().load(Ordering::SeqCst));
     }
 
     /// A source with a chunk that can't be read, and whose others take as long as they are wanted.

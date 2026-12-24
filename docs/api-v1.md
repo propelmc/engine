@@ -706,13 +706,13 @@ world and snapshot in it**: show it with those words, and never run it unasked.
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
 | `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock)), `503 capacity_exhausted`, `500 restore_failed` |
-| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy`, `500 restore_failed` |
+| `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy` / `remote_fetch_failed`, `500 restore_failed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
 | `POST /v1/instances/{id}/exec` | [ExecRequest](#post-v1instancesidexec) | `200` console or shell result | `400`, `404`, `408 timeout`, `422 expect_not_matched`, `501 env_unsupported` |
 | `GET /v1/instances/{id}/logs` | `?from=N&follow=true` | `200` NDJSON of LogEvent | `404` |
 | `DELETE /v1/instances/{id}` | `?ignore_missing=true`, `?force=true` | `200` `{"id","state":"gone"}` | `404`, `500 flush_failed` (a world it could not save; still running) |
-| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players; the [store](#the-store-lock)) / `snapshot_stale`, `503 server_busy` / `capacity_exhausted`, `500 flush_failed` |
+| `POST /v1/instances/{id}/hibernate` | [HibernateRequest](#post-v1instancesidhibernate) | `200` Instance (`asleep`) or an NDJSON stream | `404`, `409 durable_ineligible` / `in_use` (players; the [store](#the-store-lock)) / `snapshot_stale`, `503 server_busy` / `capacity_exhausted` / `remote_fetch_failed`, `500 flush_failed` |
 | `POST /v1/instances/{id}/wake` | [WakeRequest](#post-v1instancesidwake) | `200` Instance (`ready`) | `400` (an instance without a volume, or a `failed`/`crashed` one), `404`, `408 timeout` (it never settled out of `hibernating`), `409 in_use`, `503 capacity_exhausted` / `remote_fetch_failed` / `remote_store_failed`, `500 boot_failed` |
 | `PUT /v1/instances/{id}/wake` | [WakePolicy](#wake-on-join) | `200` Instance | `400` (a bad policy), `404`, `409 durable_ineligible` (an instance without a volume) |
 | `POST /v1/volumes` | [CreateVolumeRequest](#post-v1volumes) | `201` [Volume](#volume) | `400`, `404`, `409 name_conflict` / `durable_ineligible` (a checkpoint, a Folia or Velocity server) / `in_use` ([store](#the-store-lock)) |
@@ -1246,6 +1246,7 @@ store that is only far away keeps all 16. What a failure does:
 | before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
 | after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
 | after the fork, an ephemeral instance | the VM is killed with `remote_fetch_failed` and `details.chunk`: a spawn still waiting for ready fails with it (the instance listed `failed`); a ready instance is `crashed` |
+| while a server is put to sleep or snapped, which asks for all of its memory | that ends at once with `503 remote_fetch_failed`, whatever step it was at: nothing is committed, and what was saved before stays. The VM is killed: a durable instance is `stopped` as above, with the world as it was last saved (all of it from `flush` on), an ephemeral one `failed` (`crashed` if it came before the pause) |
 | the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel-engine vm stop` / an upgrade on Windows); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
 
 #### `POST /v1/snapshots/{id}/push`
@@ -1552,12 +1553,12 @@ own.
 
 **Failures.** Refused before the pause (players still listed, the guest's control channel gone, a
 stop), the instance stays `ready`, its slot's held connections are let in and a hot tier it took
-over goes back to the parent snapshot. After the pause, the
-VM is gone: the slot's gate is idled (held clients are closed, never left hanging), the staging
-files and an uncommitted hot tier removed (one taken over still goes back if nothing was written to
-it yet; else the parent re-warms from its disk tier), and the instance is listed (`ls --all`) as `failed`
-with the error. A committed snapshot
-whose successor fails to restore stays (`500 restore_failed`; spawn it to retry).
+over goes back to the parent snapshot. After the pause, or once its memory can't be [fetched from the
+object store](#object-store) any more, the VM is gone: the slot's gate is idled (held clients are
+closed, never left hanging), the staging files and an uncommitted hot tier removed (one taken over
+still goes back if nothing was written to it yet; else the parent re-warms from its disk tier), and the
+instance is listed (`ls --all`) as `failed` with the error. A committed snapshot whose successor fails
+to restore stays (`500 restore_failed`; spawn it to retry).
 
 #### `PUT /v1/instances/{id}/metadata`
 
@@ -1802,7 +1803,8 @@ is more than Paper's own watchdog allows, which saves the world and stops the se
 [store](#the-store-lock) a `prune` holds for longer than 30 s or the budget, neither RAM nor disk for
 the memory): until then the instance is `ready`, its players play on and others can join, and nobody is
 kicked. From `flush` to `pause` it is a few seconds. A failure before `pause` leaves the instance
-`ready`; one after it leaves the instance `stopped`: its volume is intact and the next `wake`
+`ready`; one after it leaves the instance `stopped`, and so does memory that can't be [fetched from the
+object store](#object-store) any more at any step: its volume is intact and the next `wake`
 cold-boots it. A `kill` (or the daemon's stop) before `pause` calls the hibernate off, which then fails
 with `409 durable_ineligible`, and saves the world as always. So does a [wake](#post-v1instancesidwake),
 which keeps the instance up: the hibernate fails with `409 in_use`.

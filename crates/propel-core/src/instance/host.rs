@@ -896,6 +896,17 @@ impl Live {
         }
     }
 
+    /// Set once its memory can't be served any more: whatever waits for its guest then waits in vain
+    /// ([`crate::boot::with_cancel`]), and only [`Live::hold_until`] still looks after it.
+    pub fn lost(&self) -> Arc<AtomicBool> {
+        self.held.vm().lost()
+    }
+
+    /// Why ([`Vm::memory_failure`]).
+    pub fn memory_failure(&self) -> Option<PropelError> {
+        self.held.vm().memory_failure()
+    }
+
     /// Holds new connections (they wait, unrefused) until `until`.
     pub fn hold_clients(&self, until: Instant) {
         if let Some(f) = &self.held.forwarder {

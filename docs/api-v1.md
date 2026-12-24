@@ -2030,7 +2030,9 @@ counters, refreshed while the instance runs.
 |---|---|
 | `demand_faults` | page-fault events served |
 | `bytes_copied` | bytes served with `UFFDIO_COPY` |
-| `zero_blocks` | 64 KiB blocks served with `UFFDIO_ZEROPAGE` (all-zero in the snapshot) |
+| `zero_blocks` | 64 KiB blocks served with `UFFDIO_ZEROPAGE`: all-zero in the snapshot, and in no chunk that was to become a huge page (one is copied whole) |
+| `huge_chunks` | optional: 2 MiB chunks of a woken server's memory served as one huge page |
+| `small_chunks` | optional: those that were to be and stayed on 4 KiB pages, because no huge page was free. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
 | `eexist` | faults whose block was already (partly) present |
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |

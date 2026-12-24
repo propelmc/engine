@@ -1299,8 +1299,15 @@ pub struct UffdStats {
     pub demand_faults: u64,
     /// `UFFDIO_COPY` bytes.
     pub bytes_copied: u64,
-    /// Blocks served by `UFFDIO_ZEROPAGE` (all-zero in the snapshot).
+    /// 64 KiB blocks served by `UFFDIO_ZEROPAGE`: all-zero in the snapshot, and in no chunk that was
+    /// to become a huge page (one is copied whole).
     pub zero_blocks: u64,
+    /// 2 MiB chunks served as one huge page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub huge_chunks: u64,
+    /// Those that were to be and stayed on 4 KiB pages: no huge page was free.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub small_chunks: u64,
     /// Faults whose block was already (partly) present.
     pub eexist: u64,
     /// Faults deferred because the kernel answered `EAGAIN`.
@@ -1985,7 +1992,7 @@ mod tests {
     fn a_chunked_restore_carries_its_paging_counters() {
         let u: UffdStats = rt(
             json!({"demand_faults": 3, "bytes_copied": 196608, "zero_blocks": 0,
-            "eexist": 0, "eagain": 0, "removes": 0,
+            "huge_chunks": 2, "small_chunks": 1, "eexist": 0, "eagain": 0, "removes": 0,
             "remote": {"bytes_before_login": 1048576, "bytes_total": 2097152, "requests": 4,
                        "retries": 1, "chunk_failures": 1, "stalls_over_100ms": 0,
                        "fault_wait_ms_p50": 2.5, "fault_wait_ms_p99": 9.0,

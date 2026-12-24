@@ -13,7 +13,7 @@ use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
 use propel_proto::api::ClockFrom;
 use propel_proto::control::Op;
-use propel_proto::guest::{DEFAULT_NAT_DNS, LaunchConfig, LaunchEgress, LaunchNetwork};
+use propel_proto::guest::{DEFAULT_NAT_DNS, GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -229,7 +229,11 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
             ..LaunchNetwork::default()
         },
     };
-    let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(heap, &a.java_args));
+    let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(
+        GuestServer::Paper,
+        heap,
+        &a.java_args,
+    ));
     launch.debug_exec = true;
     launch.network = network;
     launch

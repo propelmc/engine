@@ -1,0 +1,93 @@
+package dev.propel.load;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Stream;
+import org.bukkit.Bukkit;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginDescriptionFile;
+
+/** A request's files, where guest init has put them: on the server's filesystem, but not in place yet. */
+final class Staged {
+    final List<PluginJar> jars = new ArrayList<>();
+    private final List<Path> files = new ArrayList<>();
+    private final Path from;
+    private final Path to = Bukkit.getPluginsFolder().toPath();
+
+    private Staged(Path from) {
+        this.from = from;
+    }
+
+    /** What is in {@code from}, which is to become part of the server's {@code plugins}. */
+    static Staged read(Path from) throws IOException, Refusal {
+        Staged staged = new Staged(from);
+        try (Stream<Path> all = Files.walk(from)) {
+            for (Path file : all.filter(Files::isRegularFile).sorted().toList()) {
+                boolean isJar = file.getParent().equals(from) && file.toString().endsWith(".jar");
+                if (isJar) staged.jars.add(PluginJar.read(file));
+                else staged.files.add(file);
+            }
+        }
+        return staged;
+    }
+
+    /**
+     * Refuses what the server would refuse, or log and go on without, as far as that can be told before
+     * it has the plugins.
+     */
+    void check(Internals server) throws Refusal {
+        if (jars.isEmpty()) throw new Refusal("no plugin is among the files");
+        Set<String> names = new HashSet<>();
+        for (PluginJar jar : jars) {
+            String name = jar.yml.getName();
+            Plugin loaded = plugin(server, name);
+            if (loaded != null) {
+                String who = loaded.getName().equalsIgnoreCase(name) ? "is loaded" : "is provided by " + loaded.getName();
+                throw new Refusal(name + " " + who + " already, and a running server can't replace it");
+            }
+            if (!names.add(key(name))) throw new Refusal("two of the jars are " + name);
+            if (Files.exists(to.resolve(jar.fileName()))) {
+                throw new Refusal("the server has a plugins/" + jar.fileName() + " already");
+            }
+        }
+        for (PluginJar jar : jars) jar.yml.getProvides().forEach(n -> names.add(key(n)));
+        for (PluginJar jar : jars) {
+            for (String needed : jar.yml.getDepend()) {
+                if (!names.contains(key(needed)) && plugin(server, needed) == null) {
+                    throw new Refusal(jar.yml.getName() + " needs " + needed + ", which isn't there");
+                }
+            }
+        }
+    }
+
+    private static Plugin plugin(Internals server, String name) {
+        return server.bukkit.getPluginManager().getPlugin(name);
+    }
+
+    /** As the server compares names. */
+    private static String key(String name) {
+        return name.replace(' ', '_').toLowerCase(Locale.ENGLISH);
+    }
+
+    /** Moves the files into {@code plugins}, then the jars, which so have them from the start. */
+    void putInPlace() throws IOException {
+        for (Path file : files) {
+            Path there = to.resolve(from.relativize(file));
+            Files.createDirectories(there.getParent());
+            Files.move(file, there, StandardCopyOption.REPLACE_EXISTING);
+        }
+        for (PluginJar jar : jars) jar.moveTo(to.resolve(jar.fileName()));
+    }
+
+    /** The plugins that Paper takes, in no particular order. */
+    List<PluginDescriptionFile> expected() {
+        return jars.stream().map(j -> j.yml).filter(yml -> !Internals.isBundled(yml)).toList();
+    }
+}

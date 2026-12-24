@@ -22,7 +22,7 @@ scripts/pre-push.sh [--fast|--strict]          # every push gate this host can r
 cargo test --workspace                         # all unit + CLI tests
 cargo test -p propel-core recipe::             # one module
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core   # regenerate golden files (review the diff!)
-cargo xtask agent|flush-plugin|renew-agent [--check]   # the committed guest jars, rebuilt reproducibly
+cargo xtask agent|flush-plugin|renew-agent|load-agent [--check]   # the committed guest jars, rebuilt reproducibly
 cargo xtask dist [--target TRIPLE]             # static guest init embedded into propel-engine
 cargo xtask lima-dev / cargo xtask it --lima -- build …   # macOS: daemon into propel-vm / ITs there
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|cleanup>       # KVM ITs on Linux as root (`build` first; names in kvm-it.yml)

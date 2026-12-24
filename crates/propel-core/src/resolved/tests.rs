@@ -44,7 +44,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:65905555a6ac6813d462a70c9fb260d26e4c2080e94636e3a9771626f179ca10";
+const GOLDEN_RECIPE_HASH: &str = "sha256:d26004e254830fd738da35c97eb70d00f281ffea9557b5731c448cae8203c497";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -228,6 +228,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
             "-XX:+UseG1GC",
             "-javaagent:/opt/propel/propel-guard-agent.jar",
             "-javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock",
+            "-javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock",
             "-Dsun.net.inetaddr.ttl=0",
             "-Djava.security.properties=/opt/propel/java.security.override"
         ]
@@ -256,15 +257,32 @@ fn derives_the_exact_jvm_args_and_defaults() {
             (ArtifactRole::World, "world"),
         ]
     );
-    let extra = jvm_args(1536, &["-Da=b".into()]);
+    let extra = jvm_args(GuestServer::Fabric, 1536, &["-Da=b".into()]);
     assert_eq!(&extra[..2], ["-Xms1536M", "-Xmx1536M"]);
     assert_eq!(extra.last().unwrap(), "-Da=b");
+    // Only who can load plugins late has the agent for it.
+    for (server, has) in [
+        (GuestServer::Paper, true),
+        (GuestServer::Purpur, true),
+        (GuestServer::Folia, false),
+        (GuestServer::Fabric, false),
+        (GuestServer::Vanilla, false),
+        (GuestServer::Velocity, false),
+    ] {
+        let args = jvm_args(server, 1024, &[]);
+        let agent = |name: &str| args.iter().any(|a| a.contains(name));
+        assert!(agent("propel-guard-agent") && agent("propel-renew-agent"));
+        assert_eq!(agent("propel-load-agent"), has, "{server:?}");
+    }
 }
 
 #[test]
 fn a_server_on_macos_starts_small_and_gives_back() {
-    let on = |backend, heap| jvm_args_on(backend, 2, heap, &["-Da=b".into()]);
-    assert_eq!(on(BackendId::Gvisor, 1024), jvm_args(1024, &["-Da=b".into()]));
+    let on = |backend, heap| jvm_args_on(GuestServer::Paper, backend, 2, heap, &["-Da=b".into()]);
+    assert_eq!(
+        on(BackendId::Gvisor, 1024),
+        jvm_args(GuestServer::Paper, 1024, &["-Da=b".into()])
+    );
     for (heap, start, new) in [
         (128, "-Xms128M", "-XX:MaxNewSize=128M"),
         (1024, "-Xms192M", "-XX:MaxNewSize=128M"),
@@ -279,7 +297,7 @@ fn a_server_on_macos_starts_small_and_gives_back() {
     }
     for (vcpus, workers) in [(1, 3), (4, 3), (6, 5)] {
         let want = format!("-DPaper.WorkerThreadCount={workers}");
-        assert!(jvm_args_on(BackendId::Hvf, vcpus, 1024, &[]).contains(&want));
+        assert!(jvm_args_on(GuestServer::Paper, BackendId::Hvf, vcpus, 1024, &[]).contains(&want));
     }
     let text = spec_example();
     let recipe = Recipe::from_toml(&text, None).unwrap();

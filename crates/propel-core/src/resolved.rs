@@ -18,7 +18,7 @@ use crate::recipe::{
 use crate::velocity;
 use crate::{PropelError, Result};
 use propel_proto::api::BackendId;
-use propel_proto::guest::{LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
+use propel_proto::guest::{GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork, LaunchVm};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -301,9 +301,10 @@ pub struct ResolvedRecipe {
     pub snapshot: ResolvedSnapshot,
 }
 
-/// Propel's fixed JVM flags followed by the recipe's (spec §4.2).
-pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
+/// Propel's fixed JVM flags for a `server`, followed by the recipe's (spec §4.2).
+pub fn jvm_args(server: GuestServer, heap_mib: u32, extra: &[String]) -> Vec<String> {
     jvm_args_on(
+        server,
         BackendId::Firecracker,
         crate::recipe::DEFAULT_VCPUS,
         heap_mib,
@@ -314,7 +315,13 @@ pub fn jvm_args(heap_mib: u32, extra: &[String]) -> Vec<String> {
 /// [`jvm_args`] on `backend`, for a VM of `vcpus` CPUs. On macOS a server only costs the memory it uses, in pages of 16 KiB: its
 /// JVM starts with a small heap and gives back what it no longer needs. (With 2 MiB pages, or behind
 /// gVisor, that saves nothing: a heap of one size is quicker there.)
-pub fn jvm_args_on(backend: BackendId, vcpus: u32, heap_mib: u32, extra: &[String]) -> Vec<String> {
+pub fn jvm_args_on(
+    server: GuestServer,
+    backend: BackendId,
+    vcpus: u32,
+    heap_mib: u32,
+    extra: &[String],
+) -> Vec<String> {
     let mib = |mib| crate::recipe::MemSize { mib };
     let heap = mib(heap_mib);
     let lean = backend == BackendId::Hvf;
@@ -329,9 +336,18 @@ pub fn jvm_args_on(backend: BackendId, vcpus: u32, heap_mib: u32, extra: &[Strin
             rootfs::RENEW_PATH,
             propel_proto::guest::RENEW_SOCKET
         ),
+    ];
+    if server.loads_plugins_late() {
+        args.push(format!(
+            "-javaagent:/{}={}",
+            rootfs::LOAD_PATH,
+            propel_proto::guest::LOAD_SOCKET
+        ));
+    }
+    args.extend([
         "-Dsun.net.inetaddr.ttl=0".to_owned(),
         format!("-Djava.security.properties=/{}", rootfs::JAVA_SECURITY_PATH),
-    ];
+    ]);
     if lean {
         args.extend(
             [
@@ -581,7 +597,13 @@ impl ResolvedRecipe {
             vm: recipe.vm.clone(),
             java: ResolvedJava {
                 heap_mib,
-                args: jvm_args_on(backend, recipe.vm.vcpus, heap_mib, &recipe.java.args),
+                args: jvm_args_on(
+                    kind.guest(),
+                    backend,
+                    recipe.vm.vcpus,
+                    heap_mib,
+                    &recipe.java.args,
+                ),
             },
             network: ResolvedNetwork {
                 ports: recipe.network.ports.clone(),

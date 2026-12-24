@@ -1,0 +1,27 @@
+e2fsprogs for Propel on macOS
+=============================
+
+These are five programs of e2fsprogs 1.47.4, the ext2/ext3/ext4 file system
+utilities by Theodore Ts'o and others:
+
+    mke2fs  debugfs  e2fsck  resize2fs  dumpe2fs
+
+They are programs of their own, not a part of Propel. `propel-engine setup`
+downloads them on a Mac, as it does its other third-party components, and
+propel-engine runs them as processes. Propel's licence does not cover them, and
+theirs does not cover Propel.
+
+Licence
+    e2fsprogs is free software under the GNU General Public License, version 2;
+    some of the libraries built into the programs are under the GNU Library
+    General Public License, version 2, or BSD- or MIT-style licences. It comes
+    with ABSOLUTELY NO WARRANTY. The full texts and the copyright holders follow
+    below, as e2fsprogs itself states them.
+
+Source
+    The programs are built from the unmodified e2fsprogs-1.47.4.tar.xz by
+    build.sh, which pin.env tells what to build. All three are beside the
+    programs, on the page they are downloaded from:
+    https://github.com/propelmc/engine/releases/tag/e2fsprogs-1.47.4-1
+    Whoever offers the programs elsewhere has to offer these there as well.
+    e2fsprogs' own home: https://e2fsprogs.sourceforge.net

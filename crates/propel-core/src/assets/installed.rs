@@ -46,6 +46,22 @@ impl InstalledFile {
     }
 }
 
+/// What became of the e2fsprogs a plan pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledE2fsprogs {
+    pub version: String,
+    /// The pinned archive's.
+    pub sha256: Sha256Hex,
+    /// The programs, by the paths they are run by ([`AssetStore::current_e2fsprogs`]); none if they
+    /// couldn't be had ([`missing`](Self::missing)).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<InstalledFile>,
+    /// Why others are used in their place, found when these were to be installed. `setup` tries again,
+    /// and so does another version of Propel; other commands don't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledAssets {
     pub schema: String,
@@ -64,6 +80,9 @@ pub struct InstalledAssets {
     pub kernel: Option<InstalledFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runsc: Option<InstalledFile>,
+    /// Absent from the record of a build that had none of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2fsprogs: Option<InstalledE2fsprogs>,
     pub rootfs: InstalledFile,
 }
 
@@ -80,6 +99,7 @@ impl InstalledAssets {
             firecracker: a.firecracker.clone(),
             kernel: a.kernel.clone(),
             runsc: a.runsc.clone(),
+            e2fsprogs: a.e2fsprogs.clone(),
             rootfs: a.rootfs.clone(),
         }
     }
@@ -90,6 +110,7 @@ impl InstalledAssets {
             firecracker: self.firecracker.clone(),
             kernel: self.kernel.clone(),
             runsc: self.runsc.clone(),
+            e2fsprogs: self.e2fsprogs.clone(),
             rootfs: self.rootfs.clone(),
         }
     }
@@ -129,13 +150,20 @@ impl InstalledAssets {
     }
 
     /// Whether this build is to install `plan` in its place by itself: it is another build's, whose guest
-    /// side speaks another language, or files of it are gone. One this build made to another lock (`setup
-    /// --assets-lock`) stays as it was asked for.
+    /// side speaks another language or which had to do without the e2fsprogs, or files of it are gone. One
+    /// this build made to another lock (`setup --assets-lock`) stays as it was asked for.
     pub fn outdated(&self, plan: &AssetPlan) -> bool {
         let guest = |v: &Value| v.get("guest").cloned();
+        let another_build = self.propel_version != crate::VERSION;
+        let (had, pin) = (self.e2fsprogs.as_ref(), plan.e2fsprogs.as_ref());
+        if another_build && pin.is_some() && had.is_some_and(|e| e.missing.is_some()) {
+            return true;
+        }
+        // A record without any is as one whose files are gone.
+        let same_e2fsprogs = had.zip(pin).is_none_or(|(e, pin)| e.sha256 == pin.sha256);
         self.mismatch(plan).is_some()
-            && (self.assets_hash == plan.assets_hash()
-                || self.propel_version != crate::VERSION
+            && (another_build
+                || (self.assets_hash == plan.assets_hash() && same_e2fsprogs)
                 || guest(&self.inputs) != guest(&plan.hash_inputs()))
     }
 
@@ -170,7 +198,18 @@ impl InstalledAssets {
                 return Some(format!("{role} {} is missing or changed size", f.path.display()));
             }
         }
-        None
+        let pin = plan.e2fsprogs.as_ref()?;
+        let Some(i) = &self.e2fsprogs else {
+            return Some("no e2fsprogs are recorded".into());
+        };
+        if i.sha256 != pin.sha256 {
+            return Some(format!(
+                "installed e2fsprogs {} differ from this build's {}",
+                i.version, pin.version
+            ));
+        }
+        let gone = i.programs.iter().find(|f| !f.looks_intact())?;
+        Some(format!("{} is missing or changed size", gone.path.display()))
     }
 }
 

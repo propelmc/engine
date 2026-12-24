@@ -88,11 +88,10 @@ On macOS, Propel manages an Ubuntu 24.04 Lima VM automatically: it starts on dem
 **macOS without that VM — preview:**
 
 ```bash
-brew install e2fsprogs
 propel-engine setup --backend hvf
 ```
 
-Propel then runs on the Mac itself, without Lima and without root: each server is a small VM of its own on Apple's Hypervisor.framework (any Apple silicon, macOS 15 or later), and servers from the same snapshot share its memory. On an M3 Pro a warm restore takes ~35 ms, an idle Paper server ~360 MB of its own, and a command that finds no daemon starts one in ~25 ms; the daemon ends after 10 minutes unused. Remote tiers aren't there yet. It keeps its snapshots and volumes apart from the Lima VM's, which stays as it is until you remove it.
+Nothing has to be installed first. Propel then runs on the Mac itself, without Lima and without root: each server is a small VM of its own on Apple's Hypervisor.framework (any Apple silicon, macOS 15 or later), and servers from the same snapshot share its memory. On an M3 Pro a warm restore takes ~35 ms, an idle Paper server ~360 MB of its own, and a command that finds no daemon starts one in ~25 ms; the daemon ends after 10 minutes unused. Remote tiers aren't there yet. It keeps its snapshots and volumes apart from the Lima VM's, which stays as it is until you remove it.
 
 **Windows 11 (`x86_64`, WSL 2) — preview:**
 
@@ -133,5 +132,7 @@ Dual-licensed open core:
 
 - **Engine, daemon, CLI, guest init, guard agent, build tooling:** [AGPL-3.0-only](LICENSE) (commercial licenses available)
 - **Wire protocol (`propel-proto`), docs, specs, examples, GitHub Action:** [Apache-2.0](LICENSE-APACHE)
+
+On macOS, `setup --backend hvf` downloads five programs of [e2fsprogs](https://e2fsprogs.sourceforge.net), which Propel runs to make its servers' disks. They are not a part of Propel and under the GPL, version 2: their source, their licences and what builds them are beside them in a release of their own ([`third_party/e2fsprogs`](third_party/e2fsprogs)).
 
 Communicating with Propel over its HTTP API or CLI does not make your code a derivative work.

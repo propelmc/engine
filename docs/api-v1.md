@@ -534,7 +534,7 @@ stderr, and a failure is the [error body](#error-body) on stderr with its exit c
 | `propel-engine uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
 | `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), the VM with this build's daemon (macOS, Windows), or with `--backend hvf` the runtime of [Propel's own VMs](#backends) (macOS; no `system` in the answer, as nothing of the system is touched; run again, plain `setup` keeps to it). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
 | `propel-engine doctor --json` | the host's readiness report |
-| `propel-engine version --json` | this binary's version, build id and embedded digests |
+| `propel-engine version --json` | this binary's version, build id and embedded digests; on a Mac set up with `--backend hvf` also `e2fsprogs`, the directory of the programs that servers' disks are made with (absent if there are none) |
 | `propel-engine vm config --json [--cpus N] [--memory GiB] [--disk GiB] [--idle-timeout DUR\|off]` | the VM's shape and idle timeout (macOS with Lima, Windows) |
 
 The binary is `propel-engine` (it was `propel` before the front door CLI took that name). It runs

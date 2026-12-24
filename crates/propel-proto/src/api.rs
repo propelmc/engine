@@ -53,6 +53,11 @@ pub struct VersionInfo {
     /// on Windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_x86_64_sha256: Option<String>,
+    /// On a Mac that runs servers without a Linux VM, the directory of the e2fsprogs their disks are made
+    /// with: Propel's own (`…/runtime/e2fsprogs/<version>`), or installed ones. Absent elsewhere, and
+    /// where there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2fsprogs: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

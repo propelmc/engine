@@ -11,8 +11,9 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `crates/propel-cli` | The `propel-engine` binary, including the macOS Lima and Windows WSL2 bridges and the daemon a Mac runs itself |
 | `crates/propel-vmhost` | The VM host for macOS on Apple silicon (`propel-engine vm-host`): one VM per process on Hypervisor.framework, snapshots shared copy-on-write. The daemon of `setup --backend hvf` runs its VMs with it |
 | `crates/propel-guest-init` | Guest PID 1 (static musl): mounts, networking, STEP and control servers, JVM lifecycle |
-| `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, DejaVu fonts, Debian base layer by SHA-256) |
+| `assets/assets.lock.toml` | Pinned runtime inputs (Firecracker, guest kernel, Temurin JDK, DejaVu fonts, Debian base layer, macOS' e2fsprogs by SHA-256) |
 | `guest/` | Guest rootfs files, the Gate B guard agent (verbatim sources + committed jar), the durable-mode flush plugin, and the [random renewal agent](../guest/renew/README.md) |
+| `third_party/e2fsprogs` | The disk programs `setup --backend hvf` brings to a Mac: which source, what builds it, and the notice that goes with it |
 | `lima/` | macOS Lima VM template and daemon install script |
 | `wsl/` | The Windows distro's daemon install script (`lima/install.sh` with WSL's idle drop-in) |
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
@@ -43,7 +44,22 @@ cargo xtask it --lima -- build tests/it          # run the KVM integration suite
 python3 tests/it/mac.py target/dist/aarch64-apple-darwin/propel-engine   # Propel's own VMs, on this Mac
 ```
 
-`dist` signs the binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` or `cargo test` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). `mac.py` needs e2fsprogs (`brew install e2fsprogs`) and keeps its own home in `/tmp/propel-it-mac` (one test copies it to a small disk image, to fill that); its last line is what it measured. Run it, and `vm_host.rs`, before a change to `propel-vmhost`, `vmm/mac.rs` or `native.rs` goes in: hosted CI Macs can't run VMs.
+`dist` signs the binary (ad hoc, with `crates/propel-vmhost/entitlements.plist`): without that entitlement macOS lets no process make a VM, so what `cargo build` or `cargo test` leaves can't run one by itself (`crates/propel-cli/tests/vm_host.rs` signs a copy). `mac.py` keeps its own home in `/tmp/propel-it-mac` (one test copies it to a small disk image, to fill that); its last line is what it measured. Run it, and `vm_host.rs`, before a change to `propel-vmhost`, `vmm/mac.rs` or `native.rs` goes in: hosted CI Macs can't run VMs.
+
+### The Mac's e2fsprogs
+
+Servers' disks are made and checked by `mke2fs`, `debugfs`, `e2fsck`, `resize2fs` and `dumpe2fs`. Linux has them; `setup --backend hvf` downloads them, as the `[e2fsprogs]` of `assets.lock.toml` says, from a release of this repository that has nothing else in it. Where that can't be had, installed ones (`brew install e2fsprogs`) are used instead, and `setup` says so; run again, it tries again, and so does the next version of Propel. `propel-engine doctor` and `version` say which are in use, and `doctor` warns while they aren't the pinned ones. The tests that need them are skipped where there are none: to run them on the pinned ones, unpack the archive and put its directory in front of `PATH`.
+
+They are built once per version, not with every engine release. To take a newer e2fsprogs:
+
+1. Change `third_party/e2fsprogs/pin.env` (the sha256 is in the signed `sha256sums.asc` on kernel.org; check the `.tar.sign` too) and the version in `NOTICE` beside it. To build the same version in another way, raise `REVISION` instead.
+2. In `[e2fsprogs]` of `assets.lock.toml` change version, URL and `strip` to match (a test compares them). Build an archive on your Mac (`third_party/e2fsprogs/build.sh DIR`, ~30 s, prints its path), pin its sha256, and run `mac.py --e2fsprogs ARCHIVE` with it. The guest reads what `mke2fs` makes: compare `dumpe2fs -h` of an image of the old one with the new one's.
+3. Open a pull request. `e2fsprogs.yml` builds the files and leaves them as an artifact; pin the archive's sha256 from there, as another Xcode makes other bytes.
+4. After the merge run `e2fsprogs.yml` with `draft`, which only `main` does: it makes a draft release if it built the very archive that is pinned. Publish it before an engine that pins it is released: `release.yml` starts by downloading the pinned URL as a user would, and makes no draft of an engine while it isn't there or has another sha256. It is a prerelease and stays one: the installers download the engine from `releases/latest`, which this must never become.
+
+An engine with another pin installs those programs with its other assets, before its first daemon starts. No `assets_hash` covers them, so snapshots stay valid.
+
+e2fsprogs is under the GPL, version 2, and Propel isn't: that is why the programs aren't in Propel's binary, and why their release has the unmodified source, `build.sh`, `pin.env` and the licences beside them. Whoever mirrors the programs has to mirror all of it.
 
 On Windows the client is built from the Linux daemon it embeds: build the `x86_64-unknown-linux-musl` dist on Linux (the guest init only builds there), then hand it over with the same build id:
 
@@ -66,7 +82,7 @@ Without systemd on Linux, running `propel-engine` as root automatically starts a
 
 The binary is `propel-engine`: the daemon, the VM bridges and an internal CLI. People reach it through the front door `propel` (`propelmc/propel`), which installs modules such as Propel Dev and dispatches `propel <module> …` to them; the engine has no module dispatch of its own, and an unknown subcommand is a usage error (exit 2). Its stable machine contract is the HTTP API and the few CLI invocations [`docs/api-v1.md`](api-v1.md#machine-cli) lists.
 
-A `v*` tag runs `release.yml`: the four `propel-engine-<target>` binaries, `engine.json` (the manifest the front door installs from: version, build id, API version, each target's file and sha256, written and checked by `cargo xtask engine-manifest`), `SHA256SUMS`, and minisign signatures of both (`engine.json.minisig`, `SHA256SUMS.minisig`, by the `MINISIGN_SECRET_KEY` secret, with `MINISIGN_PASSWORD` if the key has one, and checked against the committed `.github/minisign.pub`), in a draft release a maintainer publishes. A tag fails before anything is built while the secret or `.github/minisign.pub` is missing.
+A `v*` tag runs `release.yml`: the four `propel-engine-<target>` binaries, `engine.json` (the manifest the front door installs from: version, build id, API version, each target's file and sha256, written and checked by `cargo xtask engine-manifest`), `SHA256SUMS`, and minisign signatures of both (`engine.json.minisig`, `SHA256SUMS.minisig`, by the `MINISIGN_SECRET_KEY` secret, with `MINISIGN_PASSWORD` if the key has one, and checked against the committed `.github/minisign.pub`), in a draft release a maintainer publishes. A tag fails before anything is built while the secret or `.github/minisign.pub` is missing, or while the [Mac's e2fsprogs](#the-macs-e2fsprogs) that this engine pins aren't published.
 
 ## macOS VM tuning (`propel-engine vm`)
 
@@ -83,7 +99,7 @@ When you want to override defaults:
 
 ## macOS without a Linux VM (`propel-engine setup --backend hvf`, preview)
 
-The daemon runs on the Mac as you, and each server is a VM of its own on Hypervisor.framework. Everything is under `~/.propel`, beside the Lima VM's directory and apart from what that VM holds: `runtime` (the guest's kernel and root filesystem), `images`, `snapshots`, `volumes`, `hot` and `run` (the API socket, logs in `propel-serve.log`). `propel-engine uninstall` removes the runtime, `--purge` the rest. Run nothing with `sudo`: it is refused, as you couldn't use or remove what root made there.
+The daemon runs on the Mac as you, and each server is a VM of its own on Hypervisor.framework. Everything is under `~/.propel`, beside the Lima VM's directory and apart from what that VM holds: `runtime` (the guest's kernel and root filesystem, and the [programs that make disks](#the-macs-e2fsprogs)), `images`, `snapshots`, `volumes`, `hot` and `run` (the API socket, logs in `propel-serve.log`). `propel-engine uninstall` removes the runtime, `--purge` the rest. Run nothing with `sudo`: it is refused, as you couldn't use or remove what root made there.
 
 - **The daemon** isn't a service: the first command starts it (~25 ms), it ends after 10 minutes with no request and nothing running, and one of another build is replaced once it is idle. It listens on its socket only. A server asleep with wake-on-join keeps no daemon up, as in the Lima VM.
 - **Memory:** servers map their snapshot's memory file copy-on-write, so what they only read is there once, in the file cache; a server that runs on its own adds what it writes. Nothing is set aside or refused for lack of RAM: like any other program's, a server's memory is macOS' to compress and swap. `footprint` and Activity Monitor don't count a VM's guest memory; `proc_pid_rusage` (`ri_phys_footprint`) does.

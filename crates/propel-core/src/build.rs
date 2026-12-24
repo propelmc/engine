@@ -1563,6 +1563,48 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Has the guest `h` do what is left before its CPUs stop, for snapshot `id`, and asks what goes with that.
+    fn last_words(
+        &self,
+        r: &ResolvedRecipe,
+        h: &crate::vm::VmHandle,
+        id: &str,
+        mut loaded: Option<Loaded>,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<LastWords> {
+        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+        if r.snapshot.prep && !gvisor {
+            boot::stop_checkpoint("before prep")?;
+            progress(BuildPhase::Prep, "GC.run + drop_caches".into());
+            let t = Instant::now();
+            let p: PrepResult = ctl.call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)?;
+            timings.insert("prep".to_owned(), ms_since(t));
+            timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
+            timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);
+        } else if let Err(e) = ctl.call::<RenewRandomResult>(Op::RenewRandom, RENEW_TIMEOUT) {
+            // `prep` rehearses the renewal that each restore waits for; here nothing else has. A
+            // server without it only answers its first one slower.
+            crate::logln!("snapshot {id}: no rehearsal of renew_random: {e}");
+        }
+        let mut paper_log = Vec::new();
+        let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
+            let is_theirs = |loaded: &mut Loaded| loaded.log_offset.is_some_and(|at| l.offset >= at);
+            if let Some(l) = loaded.take_if(is_theirs) {
+                paper_log.push(l.boot_log_line());
+            }
+            paper_log.push(strip_ansi(&l.text));
+            Ok(())
+        })?;
+        let uptime: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
+        Ok(LastWords {
+            paper_log,
+            log_end,
+            uptime_ms: uptime.uptime_ms,
+        })
+    }
+
     /// §5.4 steps 7–11: makes the snapshot of the subject's server, which was warmed up, with `marks` in
     /// its manifest. What fails here is the host's doing, or the guest's own: no plugin has a part in it.
     #[allow(clippy::too_many_arguments)]
@@ -1587,43 +1629,15 @@ impl Builder<'_> {
             _instance,
             vm,
             allocating,
-            mut loaded,
+            loaded,
             _base,
         } = subject;
         let id = store::snapshot_id();
-        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
         let h = vm.handle().clone();
 
         // Any failure kills the VM (the box drops).
-        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
-        if r.snapshot.prep && !gvisor {
-            boot::stop_checkpoint("before prep")?;
-            progress(BuildPhase::Prep, "GC.run + drop_caches".into());
-            let t = Instant::now();
-            let p: PrepResult = ctl.call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)?;
-            timings.insert("prep".to_owned(), ms_since(t));
-            timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
-            timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);
-        } else if let Err(e) = ctl.call::<RenewRandomResult>(Op::RenewRandom, RENEW_TIMEOUT) {
-            // `prep` rehearses the renewal that each restore waits for; here nothing else has. A
-            // server without it only answers its first one slower.
-            crate::logln!("snapshot {id}: no rehearsal of renew_random: {e}");
-        }
-        // The Paper log so far, for boot.log (the guard agent's report is in it).
-        let mut paper_log = Vec::new();
-        // Its end is where a restored instance's log starts (`logs --from`).
-        let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
-            let is_theirs = |loaded: &mut Loaded| loaded.log_offset.is_some_and(|at| l.offset >= at);
-            if let Some(l) = loaded.take_if(is_theirs) {
-                paper_log.push(l.boot_log_line());
-            }
-            paper_log.push(strip_ansi(&l.text));
-            Ok(())
-        })?;
-        // The guest's CLOCK_MONOTONIC at the snapshot point (≈ the pause): a restore must not
-        // advance it by the downtime (spec §4.4).
-        let uptime: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
-        drop(ctl);
+        let last = self.last_words(r, &h, &id, loaded, timings, progress);
+        let last = last.map_err(|e| vm.memory_failure().unwrap_or(e))?;
         boot::stop_checkpoint("before the snapshot")?;
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
@@ -1675,7 +1689,7 @@ impl Builder<'_> {
         // 9. commit
         progress(BuildPhase::Commit, id.clone());
         let t = Instant::now();
-        write_boot_log(&commit.join(store::BOOT_LOG), &paper_log, &h.dir)?;
+        write_boot_log(&commit.join(store::BOOT_LOG), &last.paper_log, &h.dir)?;
         timings.insert("critical_path".to_owned(), ms_since(t_critical));
         let mut m = new_manifest(Taken {
             r,
@@ -1693,8 +1707,8 @@ impl Builder<'_> {
                 extra: Map::new(),
             }),
             vm: &h,
-            log_end,
-            guest_uptime_ms: uptime.uptime_ms,
+            log_end: last.log_end,
+            guest_uptime_ms: last.uptime_ms,
             timings,
         });
         m.stats.insert(crate::staging::STAT.to_owned(), json!(staged_on));
@@ -1704,7 +1718,7 @@ impl Builder<'_> {
         }
         // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page cache
         // is the host's).
-        if gvisor && r.snapshot.prep {
+        if self.hv.backend() == propel_proto::api::BackendId::Gvisor && r.snapshot.prep {
             m.stats.insert("prep_ms".to_owned(), Value::Null);
         }
         let mut disk = None;
@@ -1777,6 +1791,16 @@ impl Builder<'_> {
         guard.nonzero_bytes = hot.nonzero_bytes;
         Ok(guard)
     }
+}
+
+/// [`Builder::last_words`].
+struct LastWords {
+    /// The Paper log so far, for `boot.log` (the guard agent's report is in it).
+    paper_log: Vec<String>,
+    /// Its end, where a restored instance's log starts (`logs --from`).
+    log_end: u64,
+    /// The guest's CLOCK_MONOTONIC (≈ at the pause): a restore must not advance it by the downtime (spec §4.4).
+    uptime_ms: u64,
 }
 
 /// What a snapshot's manifest is made of.

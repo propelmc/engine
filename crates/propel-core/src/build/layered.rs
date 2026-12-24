@@ -17,7 +17,8 @@
 //!   server directory with every plugin makes the recipe's own ([`Builder::own_image`]).
 //! - What failed is remembered once the whole build has succeeded, so it isn't tried in every build. Whose
 //!   fault it was ([`Of`]) says what isn't tried again: nothing at all, if it was the host's
-//!   ([`is_the_hosts`]), nor what a whole build had wrong as well. `--force` forgets it.
+//!   ([`is_the_hosts`]), nor what a whole build had wrong as well; that base alone, if its memory can't be
+//!   read any more ([`crate::vm::RunningVm::lost`]). `--force` forgets it.
 
 use super::{
     BakedImage, Builder, Effective, ImageKind, ImageMeta, Keep, SNAPSHOT_VM, Subject, fingerprint, ms_since,
@@ -45,6 +46,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// How long the plugins may take to load.
@@ -642,6 +644,33 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> std::result::Result<(Manifest, Option<DiskReport>, BTreeSet<String>), Failure> {
         let mut subject = self.restore(r, eff, &layer.base.id, timings, progress)?;
+        // Once its memory can't be read any more, its guest answers nobody, and no plugin has a part in that.
+        let lost = subject.vm.lost();
+        let done = boot::with_cancel(lost.clone(), || {
+            self.bring_up_to_date(r, eff, server, layer, &mut subject, timings, progress)
+        });
+        let (marks, off) = done.map_err(|why| subject.vm.memory_failure().map_or(why, Failure::base))?;
+        let taken = self.take(r, fp.clone(), subject, eff, marks, timings, progress);
+        let (m, disk) = taken.map_err(|e| match e.code() {
+            ErrorCode::GuestCrashed if lost.load(Ordering::SeqCst) => Failure::base(e),
+            _ => Failure::snapshot(e),
+        })?;
+        Ok((m, disk, off))
+    }
+
+    /// Makes the server of a base, just restored, the one that `r` describes: what the snapshot's manifest says
+    /// of that, and the plugins that are off in it.
+    #[allow(clippy::too_many_arguments)]
+    fn bring_up_to_date(
+        &self,
+        r: &ResolvedRecipe,
+        eff: &Effective,
+        server: &Server,
+        layer: &Layer,
+        subject: &mut Subject,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> std::result::Result<(Map<String, Value>, BTreeSet<String>), Failure> {
         let vsock = subject.vm.handle().vsock();
         // A base is made without anybody's `--fail-on-log`.
         if let Some(line) = unwanted(&vsock, 0, eff).map_err(Failure::snapshot)? {
@@ -676,7 +705,7 @@ impl Builder<'_> {
         } else {
             Failure::snapshot
         };
-        self.warm(r, &subject, timings, progress).map_err(of_plugins)?;
+        self.warm(r, subject, timings, progress).map_err(of_plugins)?;
         let t = Instant::now();
         if let Some(from) = from {
             self.look_at_log(r, eff, &vsock, from, &server.plugins.names(&layer.late))?;
@@ -690,10 +719,7 @@ impl Builder<'_> {
             tell(&mut l.layering, more, progress);
             marks = mark(layers::LAYERING, json!(l.layering));
         }
-        let (m, disk) = self
-            .take(r, fp.clone(), subject, eff, marks, timings, progress)
-            .map_err(Failure::snapshot)?;
-        Ok((m, disk, off))
+        Ok((marks, off))
     }
 
     /// Whether the late plugins called `names` have logged from `from` on that a start would have been another.

@@ -17,6 +17,7 @@ use propel_proto::guest::LaunchEgress;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -319,6 +320,14 @@ pub trait RunningVm: Send + std::fmt::Debug {
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>>;
     /// SIGKILL and reap.
     fn kill(self: Box<Self>) -> Result<Exited>;
+    /// Set once its memory can't be read any more: its guest answers nobody then.
+    fn lost(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
+    /// Why that is so, while it hasn't ended. It explains whatever else fails from then on.
+    fn memory_failure(&self) -> Option<PropelError> {
+        None
+    }
 }
 
 /// A paused VM. It has no resume.

@@ -21,6 +21,7 @@ use propel_proto::api::MemoryBacking;
 use propel_proto::guest::{GAME_PORT, GuestMode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// How long a bake's guest gets to stop Paper and power off.
@@ -390,6 +391,15 @@ impl RunningVm for HeldVm {
 
     fn kill(self: Box<Self>) -> Result<Exited> {
         Ok(self.end())
+    }
+
+    fn lost(&self) -> Arc<AtomicBool> {
+        self.held.vm().lost()
+    }
+
+    fn memory_failure(&self) -> Option<PropelError> {
+        let vm = self.held.vm();
+        vm.memory_failure().filter(|_| vm.running())
     }
 }
 

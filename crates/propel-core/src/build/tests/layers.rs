@@ -652,6 +652,38 @@ fn a_base_is_there_with_the_memory_that_a_build_reads() {
     assert!(made.join(crate::store::MANIFEST).exists() && !made.join(crate::first::FILE).exists());
 }
 
+/// It is the base that is no good then, and no plugin. Nobody waits for a server that will never answer.
+#[test]
+fn a_base_whose_memory_is_lost_is_replaced() {
+    for fail in [Fail::MemoryAtLoad, Fail::MemoryAtPause] {
+        let (fx, base) = with_base(CloneFrom::Chunks);
+        fx.hv.fail.set(fail);
+        let began = Instant::now();
+        let (b, _) = build(&fx);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        let l = how(&b);
+        assert_eq!(
+            (l.used, l.reason.as_deref()),
+            (false, Some("base_failed")),
+            "{l:?}"
+        );
+        let says = format!(
+            "base {} can't be used: guest crashed: the UFFD handler failed: chunk 7",
+            base.id
+        );
+        assert_eq!(l.detail, Some(says));
+        fx.assert_clean();
+
+        fx.hv.fail.set(Fail::None);
+        let want = wanted(&b).unwrap();
+        assert_eq!(want.without, ["A"]);
+        let other = try_base(&fx, &want).unwrap().unwrap();
+        assert_ne!(other.id, base.id);
+        put(&fx, "a", 4);
+        assert_eq!(how(&build(&fx).0).base, Some(other.id));
+    }
+}
+
 /// B's `plugin.yml` doesn't name A, but B turns itself off where A isn't.
 #[test]
 fn a_plugin_that_does_not_run_in_the_base_is_loaded_with_the_one_it_needs() {

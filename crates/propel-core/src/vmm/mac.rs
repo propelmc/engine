@@ -260,7 +260,7 @@ impl Vm {
         None
     }
 
-    pub(super) fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         self.host.ended().is_none()
     }
 

@@ -15,6 +15,7 @@ use propel_guest_init::testkit::{FakeVm, fake_vm, load_agent, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
@@ -45,6 +46,10 @@ enum Fail {
     Restore,
     /// Nor a clone be made a snapshot of.
     PauseClone,
+    /// A clone's memory can't be read any more: from the load of the plugins on, which it never answers, or
+    /// just as it is made a snapshot of.
+    MemoryAtLoad,
+    MemoryAtPause,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +175,8 @@ struct FakeRunning {
     fail: Fail,
     calls: Arc<Mutex<Calls>>,
     gvisor: bool,
+    lost: Arc<AtomicBool>,
+    loses_at_pause: bool,
 }
 
 impl Drop for FakeRunning {
@@ -192,6 +199,10 @@ impl RunningVm for FakeRunning {
                 log_tail: vec![],
             });
         }
+        if self.loses_at_pause {
+            self.lost.store(true, Ordering::SeqCst);
+            return Err(self.memory_failure().unwrap());
+        }
         Ok(Box::new(FakePaused(*self)))
     }
     fn kill(self: Box<Self>) -> Result<Exited> {
@@ -199,6 +210,13 @@ impl RunningVm for FakeRunning {
             code: None,
             signal: Some(9),
         })
+    }
+    fn lost(&self) -> Arc<AtomicBool> {
+        self.lost.clone()
+    }
+    fn memory_failure(&self) -> Option<PropelError> {
+        let is_lost = self.lost.load(Ordering::SeqCst);
+        is_lost.then(|| crate::vmm::guest_crashed("the UFFD handler failed: chunk 7".into(), vec![]))
     }
 }
 
@@ -287,9 +305,12 @@ impl Hypervisor for FakeHv {
             return Err(PropelError::restore_failed("snapshot/load: 400 boom"));
         }
         let mut vm = self.start_as(&spec.id, &spec.started, true);
-        if self.fail.get() == Fail::PauseClone {
-            vm.fail = Fail::Pause;
+        match self.fail.get() {
+            Fail::PauseClone => vm.fail = Fail::Pause,
+            Fail::MemoryAtPause => vm.loses_at_pause = true,
+            _ => {}
         }
+        let lost = (self.fail.get() == Fail::MemoryAtLoad).then(|| vm.lost.clone());
         let (calls, says, logs) = (self.calls.clone(), self.load_says.get(), self.load_logs.get());
         let guest = vm._vm.guest.clone();
         // The rootfs is the first drive.
@@ -299,6 +320,11 @@ impl Hypervisor for FakeHv {
             let mut running = running.lock().unwrap();
             if !dir.join("plugins").exists() {
                 return loaded(&running) + "ok\n";
+            }
+            if let Some(lost) = &lost {
+                lost.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(20));
+                return String::new();
             }
             let files: Vec<String> = tree(dir).into_keys().collect();
             if let Some(line) = logs {
@@ -470,6 +496,8 @@ impl FakeHv {
             fail: self.fail.get(),
             calls: self.calls.clone(),
             gvisor: self.gvisor.get(),
+            lost: Arc::default(),
+            loses_at_pause: false,
         }
     }
 }

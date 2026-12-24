@@ -393,7 +393,7 @@ impl Vm {
         self.cgroup.as_ref().map(|c| c.path.clone())
     }
 
-    pub(super) fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         running(self.pid)
     }
 

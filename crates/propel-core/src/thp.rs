@@ -173,7 +173,16 @@ impl Handover {
         Ok(Handover {
             huge,
             lost: Duration::ZERO,
-            later: Pages::start(move |more| keep_at_it(&who, &again, Vec::new(), &more, &became)),
+            later: Pages::start(move |more| {
+                keep_at_it(
+                    &who,
+                    &|at| again.collapse(at),
+                    Vec::new(),
+                    &more,
+                    &became,
+                    RETRY_FOR,
+                );
+            }),
         })
     }
 
@@ -241,33 +250,12 @@ impl Pages {
         let id = id.to_owned();
         Pages::start(move |more| {
             let ready = Huge::of(pid).and_then(|huge| {
-                let mut left = blocks(&await_memory(pid, bytes, &more)?)?;
-                let held = huge.hold();
-                let t = Instant::now();
-                let (until, mut gained) = (t + hold_max(bytes), t);
-                left.iter().for_each(|&at| huge.touch(at));
-                while !left.is_empty() && Instant::now() < until && gained.elapsed() < HOLD_STUCK {
-                    let tried = left.len();
-                    left = round(&huge, left, &more, &|| (), Some(until)).ok_or("it was stopped")?;
-                    if left.len() < tried {
-                        gained = Instant::now();
-                    } else {
-                        std::thread::sleep(RETRY);
-                    }
-                }
-                drop(held);
-                if t.elapsed() >= HOLD_STUCK {
-                    crate::logln!(
-                        "{id}: the guest was held for {:.1} s: the host had to make room for its memory in 2 MiB \
-                         pages, {} blocks of which are still to come",
-                        t.elapsed().as_secs_f64(),
-                        left.len()
-                    );
-                }
+                let all = blocks(&await_memory(pid, bytes, &more)?)?;
+                let left = while_held(&id, &huge, all, &more, hold_max(bytes)).ok_or("it was stopped")?;
                 Ok((huge, left))
             });
             match ready {
-                Ok((huge, left)) => keep_at_it(&id, &huge, left, &more, &|| ()),
+                Ok((huge, left)) => keep_at_it(&id, &|at| huge.collapse(at), left, &more, &|| (), RETRY_FOR),
                 Err(_) if more.try_recv() == Err(TryRecvError::Disconnected) => {}
                 Err(why) => {
                     crate::logln!("{id}: the guest boots on whatever pages the kernel gives it: {why}")
@@ -292,10 +280,45 @@ impl Drop for Pages {
     }
 }
 
-/// Tries each of `blocks` once, until `until`, and calls `became` for those that are huge pages now.
-/// The ones left, with what came through `more`; `None`: that was closed.
-fn round(
+/// Has the process of `huge` stand still while its `blocks` become huge pages: until all are, or none
+/// did for [`HOLD_STUCK`], or for `max`. The ones left; `None`: `more` was closed. The log calls the
+/// guest `id`.
+fn while_held(
+    id: &str,
     huge: &Huge,
+    blocks: Vec<u64>,
+    more: &Receiver<u64>,
+    max: Duration,
+) -> Option<Vec<u64>> {
+    let held = huge.hold();
+    let t = Instant::now();
+    let (until, mut gained, mut left) = (t + max, t, blocks);
+    left.iter().for_each(|&at| huge.touch(at));
+    while !left.is_empty() && Instant::now() < until && gained.elapsed() < HOLD_STUCK {
+        let tried = left.len();
+        left = round(&|at| huge.collapse(at), left, more, &|| (), Some(until))?;
+        if left.len() < tried {
+            gained = Instant::now();
+        } else {
+            std::thread::sleep(RETRY);
+        }
+    }
+    drop(held);
+    if t.elapsed() >= HOLD_STUCK {
+        crate::logln!(
+            "{id}: the guest was held for {:.1} s: the host had to make room for its memory in 2 MiB pages, \
+             {} blocks of which are still to come",
+            t.elapsed().as_secs_f64(),
+            left.len()
+        );
+    }
+    Some(left)
+}
+
+/// Tries to `collapse` each of `blocks` once, until `until`, and calls `became` for those that are huge
+/// pages now. The ones left, with what came through `more`; `None`: that was closed.
+fn round(
+    collapse: &dyn Fn(u64) -> bool,
     blocks: Vec<u64>,
     more: &Receiver<u64>,
     became: &dyn Fn(),
@@ -308,7 +331,7 @@ fn round(
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return None,
         }
-        if until.is_none_or(|t| Instant::now() < t) && huge.collapse(at) {
+        if until.is_none_or(|t| Instant::now() < t) && collapse(at) {
             became();
         } else {
             left.push(at);
@@ -317,13 +340,21 @@ fn round(
     Some(left)
 }
 
-/// Makes the blocks in `left`, and those that come through `more`, huge pages, round after round, and
-/// calls `became` for each. Ends when `more` is closed. The log calls the guest `who`.
-fn keep_at_it(who: &str, huge: &Huge, mut left: Vec<u64>, more: &Receiver<u64>, became: &dyn Fn()) {
+/// Tries to `collapse` the blocks in `left`, and those that come through `more`, round after round, and
+/// calls `became` for each that is a huge page then. None is tried any more `within` after the last one
+/// came. Ends when `more` is closed. The log calls the guest `who`.
+fn keep_at_it(
+    who: &str,
+    collapse: &dyn Fn(u64) -> bool,
+    mut left: Vec<u64>,
+    more: &Receiver<u64>,
+    became: &dyn Fn(),
+    within: Duration,
+) {
     let (mut since, mut pause, mut said) = (Instant::now(), RETRY, false);
     loop {
         let tried = left.len();
-        match round(huge, left, more, became, None) {
+        match round(collapse, left, more, became, None) {
             Some(l) => left = l,
             None => return,
         }
@@ -332,7 +363,7 @@ fn keep_at_it(who: &str, huge: &Huge, mut left: Vec<u64>, more: &Receiver<u64>, 
                 crate::logln!("{who}: all of the guest's memory is in 2 MiB pages now");
             }
             more.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else if since.elapsed() >= RETRY_FOR {
+        } else if since.elapsed() >= within {
             crate::logln!(
                 "{who}: {} blocks of 2 MiB of the guest's memory stay on 4 KiB pages: the host has too little \
                  memory free in one piece",
@@ -513,47 +544,84 @@ mod tests {
         assert!(e.contains("0x1000") && e.contains("Linux 6.7"), "{e}");
     }
 
-    /// What makes no block a huge page: its pidfd is of no process.
-    fn hopeless() -> Huge {
-        let pidfd = std::fs::File::open("/dev/null").unwrap().into();
-        Huge { pid: 0, pidfd }
-    }
-
     #[test]
     fn a_guest_waits_only_so_long_for_misses() {
         assert!(
             Huge::of(0).unwrap_err().contains("pidfd_open") || pmd_is_2m().is_err(),
             "no such process"
         );
+        // Its pidfd is of no process, so nothing becomes a huge page.
+        let pidfd = std::fs::File::open("/dev/null").unwrap().into();
+        let (tell, later) = channel();
         let mut h = Handover {
-            huge: hopeless(),
+            huge: Huge { pid: 0, pidfd },
             lost: Duration::ZERO,
-            later: Pages::start(|_| ()),
+            later: Pages::start(move |more| more.iter().for_each(|at| tell.send(at).unwrap())),
         };
         assert!(!h.collapse(0) && h.lost > Duration::ZERO);
         h.lost = MISSES_MAX;
         assert!(!h.collapse(0) && h.lost == MISSES_MAX, "not tried any more");
+        h.later(HUGE);
+        assert_eq!(later.recv(), Ok(HUGE));
+    }
+
+    /// A thread that keeps at `blocks`, of which `collapse` makes huge pages, and what it says of each.
+    fn keeping(
+        blocks: Vec<u64>,
+        collapse: impl Fn(u64) -> bool + Send + 'static,
+        within: Duration,
+    ) -> (Pages, Receiver<()>) {
+        let (tell, became) = channel();
+        let pages = Pages::start(move |more| {
+            let tell = || tell.send(()).unwrap();
+            keep_at_it("test", &collapse, blocks, &more, &tell, within);
+        });
+        (pages, became)
     }
 
     #[test]
-    fn what_misses_is_tried_until_it_is_dropped() {
-        let (told, became) = channel();
-        let p = Pages::start(move |more| {
-            keep_at_it("test", &hopeless(), vec![HUGE, 2 * HUGE], &more, &|| {
-                told.send(()).unwrap()
-            });
-        });
+    fn what_misses_is_tried_until_it_is_a_huge_page() {
+        // The kernel says no a few times, and to one block for longer than to the others.
+        let tries = std::sync::atomic::AtomicU64::new(0);
+        let collapse = move |at| tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > at / HUGE;
+        let (p, became) = keeping(vec![HUGE, 9 * HUGE, 2 * HUGE], collapse, RETRY_FOR);
         p.add(3 * HUGE);
+        for n in 0..4 {
+            let r = became.recv_timeout(Duration::from_secs(60));
+            r.unwrap_or_else(|e| panic!("block {n}: {e}"));
+        }
+        // Nothing is left to do, until there is more.
+        p.add(4 * HUGE);
+        assert_eq!(became.recv_timeout(Duration::from_secs(60)), Ok(()));
+        drop(p);
+        assert_eq!(became.recv(), Err(std::sync::mpsc::RecvError));
+    }
+
+    #[test]
+    fn a_thread_in_the_middle_of_it_stops_when_dropped() {
+        let (p, became) = keeping((1..1000).map(|n| n * HUGE).collect(), |_| false, RETRY_FOR);
         std::thread::sleep(5 * RETRY);
-        assert_eq!(
-            became.try_recv(),
-            Err(TryRecvError::Empty),
-            "at it, with none done"
-        );
         let t = Instant::now();
         drop(p);
-        assert_eq!(became.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(became.recv(), Err(std::sync::mpsc::RecvError), "none was done");
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn what_misses_for_too_long_is_left_alone() {
+        let (tell, tried) = channel();
+        let collapse = move |at| tell.send(at).is_err();
+        let (p, _became) = keeping(vec![HUGE], collapse, Duration::from_millis(1500));
+        // The pauses double: 10 ms to 1.28 s, after which its time is over.
+        let quiet = Duration::from_millis(2500);
+        let n = std::iter::from_fn(|| tried.recv_timeout(quiet).ok()).count();
+        assert!((2..=10).contains(&n), "{n} tries");
+        p.add(2 * HUGE);
+        assert_eq!(
+            tried.recv_timeout(quiet),
+            Ok(2 * HUGE),
+            "one that comes later has its own"
+        );
     }
 
     /// Untouched memory and memory in use become huge pages from outside, with nothing changed in them.
@@ -577,10 +645,7 @@ mod tests {
 
         // The last one comes later.
         let last = all.pop().unwrap();
-        let (told, became) = channel();
-        let p = Pages::start(move |more| {
-            keep_at_it("test", &huge, all, &more, &|| told.send(()).unwrap());
-        });
+        let (p, became) = keeping(all, move |at| huge.collapse(at), RETRY_FOR);
         p.add(last);
         for n in 0..8 {
             became
@@ -594,24 +659,67 @@ mod tests {
     }
 
     #[test]
-    fn a_held_process_goes_on_once_let_go() {
+    fn a_process_is_held_until_there_is_no_more_to_gain() {
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-        let stat = format!("/proc/{}/stat", child.id());
-        let becomes = |stopped: bool| {
+        let pid = child.id();
+        let becomes = move |stopped: bool| {
             let t = Instant::now();
             // `pid (name) state …`
-            while std::fs::read_to_string(&stat).unwrap().contains(") T ") != stopped {
+            while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap()
+                .contains(") T ")
+                != stopped
+            {
                 assert!(t.elapsed() < Duration::from_secs(10), "stopped: {}", !stopped);
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        let huge = Huge::open(child.id()).unwrap();
-        let held = huge.hold();
+        // It has nothing mapped where these are, so neither becomes a huge page.
+        let missing = vec![HUGE, 2 * HUGE];
+        let hold = |more: Receiver<u64>, max: Duration| {
+            let blocks = missing.clone();
+            std::thread::spawn(move || {
+                let huge = Huge::open(pid).unwrap();
+                let t = Instant::now();
+                (while_held("test", &huge, blocks, &more, max), t.elapsed())
+            })
+        };
+
+        let (_more, blocks) = channel();
+        let held = hold(blocks, hold_max(1 << 40));
         becomes(true);
-        drop(held);
+        let (left, took) = held.join().unwrap();
+        assert_eq!(left, Some(missing.clone()));
+        assert!(took >= HOLD_STUCK && took < Duration::from_secs(30), "{took:?}");
+        becomes(false);
+
+        // Not for longer than it may be.
+        let (_more, blocks) = channel();
+        let (left, took) = hold(blocks, 3 * RETRY).join().unwrap();
+        assert!(left == Some(missing.clone()) && took >= 3 * RETRY, "{took:?}");
+        becomes(false);
+
+        // Its VM is on its way out.
+        let (more, blocks) = channel();
+        let held = hold(blocks, hold_max(1 << 40));
+        becomes(true);
+        drop(more);
+        assert_eq!(held.join().unwrap().0, None);
         becomes(false);
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_guests_memory_is_found_once_it_is_mapped() {
+        const LEN: usize = 4 << 30;
+        let m = Mapping::new(LEN).unwrap();
+        let (at, end) = (m.at as u64, m.at as u64 + LEN as u64);
+        let (_more, blocks) = channel();
+        let found = await_memory(std::process::id(), LEN as u64, &blocks).unwrap();
+        // The kernel may have made it one with a neighbour.
+        assert!(found.iter().any(|&(a, b)| a <= at && end <= b), "{found:x?}");
+        assert_eq!(hold_max(LEN as u64), Duration::from_millis(4 * 2048));
     }
 
     #[test]

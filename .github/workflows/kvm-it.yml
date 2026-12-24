@@ -52,10 +52,15 @@
 # (HTTPS, the IT CA in the JVM's truststore): an encrypting client reaches Play on a spawn, after
 # a zero-kick reset, through the gateway and on a +24h restore.
 #
-# It ends with IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3, 1.21.11 and
+# Then IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3, 1.21.11 and
 # 1.21.4 (`POST …/plugins`), four from Modrinth and those of tests/fixtures/late: their commands,
 # Brigadier ones too, completion, permission, aliases, help and events, a snapshot and a reset of such a
 # server, and what is refused, breaks, hangs or ends the server.
+#
+# It ends with IT-25 (tests/it/layers.py): one server built over and over while its plugins change, a jar,
+# a config, one that others need, one that only a start can load, one less. The builds load what changed
+# into a base, and the server has what its recipe has each time; a world made of one too. Then a server
+# with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which EssentialsX changes.
 #
 # The `remote` job is IT-19a, IT-19b and IT-19c (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
@@ -166,7 +171,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it25 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1184,7 +1189,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') || contains(format(' {0} ', inputs.only), ' it23 ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') || contains(format(' {0} ', inputs.only), ' it23 ') || contains(format(' {0} ', inputs.only), ' it25 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1248,6 +1253,10 @@ jobs:
       - name: IT-23 plugins loaded into running servers (Paper 26.3, 1.21.11 and 1.21.4)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it23 ') }}
         run: tests/it/run.sh it23 inputs/late
+
+      - name: IT-25 layered builds (a plugin changes, its config, who needs it, one less, one that needs a start, four real ones)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it25 ') }}
+        run: tests/it/run.sh it25 inputs/late
 
       - name: nothing left
         run: tests/it/run.sh leftovers

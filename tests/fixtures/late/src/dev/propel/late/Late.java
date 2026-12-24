@@ -14,7 +14,7 @@ import org.bukkit.event.world.WorldInitEvent;
 import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
-/** The plugins of this fixture. Each logs what happens to it, for tests/it/late.py to find. */
+/** The plugins of this fixture. Each logs what happens to it, for late.py and layers.py in tests/it to find. */
 public abstract class Late extends JavaPlugin implements Listener {
     void say(String what) {
         getLogger().info(what);
@@ -96,6 +96,26 @@ public abstract class Late extends JavaPlugin implements Listener {
         @Override
         public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
             return List.of("one", "two");
+        }
+    }
+
+    /** The one that somebody works on: says which version of it runs, and with which config. */
+    public static final class Mine extends Late {
+        @Override
+        public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+            say("version " + getPluginMeta().getVersion() + ", " + getConfig().getString("greeting", "no greeting"));
+            return true;
+        }
+    }
+
+    /** Wants to see the server start. */
+    public static final class Starts extends Late {
+        @Override
+        public void onEnable() {
+            if (getServer().getCurrentTick() > 0) {
+                throw new IllegalStateException("too late");
+            }
+            say("in time");
         }
     }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the plugins that tests/it/late.py loads into running servers: First.jar, Second.jar, Breaks.jar,
-# Halts.jar and Hangs.jar, each with a plugin.yml and the classes of src/.
+# Builds the plugins that late.py and layers.py in tests/it load into running servers: First.jar,
+# Second.jar, Mine.jar, Starts.jar, Breaks.jar, Halts.jar and Hangs.jar, each with a plugin.yml and the
+# classes of src/.
 #
 # usage: build.sh <patched-paper-dir> <out-dir>
 #   <patched-paper-dir> holds Paper's libraries/ and versions/ (`java -Dpaperclip.patchonly=true
@@ -36,7 +37,10 @@ commands:
   help: {description: instead of the server'"'"'s}
 permissions:
   second.use: {default: op}'
+plugin Mine 'commands:
+  mine: {description: says which one it is}'
+plugin Starts
 plugin Breaks
 plugin Halts
 plugin Hangs
-echo "built First, Second, Breaks, Halts and Hangs in $out"
+echo "built First, Second, Mine, Starts, Breaks, Halts and Hangs in $out"

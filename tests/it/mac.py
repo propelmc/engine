@@ -39,6 +39,7 @@ import time
 import traceback
 
 import late
+import layers as layered
 import macusage
 from engine import Engine, Failed, ok, until
 
@@ -748,9 +749,15 @@ def plugins(e):
         measured.setdefault("load_plugins_ms", {})[server] = late.late(e, server, os.path.join(e.home, "recipes-it"), e.late_plugins)
 
 
+def layers(e):
+    """Builds that load the plugins which changed into a base (layers.py)."""
+    ok(e.late_plugins, "needs --late-plugins")
+    measured["layers_build_s"] = layered.every(e, os.path.join(e.home, "recipes-it"), e.late_plugins)
+
+
 TESTS = [
-    start, reset, checkpoint, plugins, volume, damaged, metadata, egress, group, prune, full_disk, daemon, ending,
-    commands
+    start, reset, checkpoint, plugins, layers, volume, damaged, metadata, egress, group, prune, full_disk, daemon,
+    ending, commands
 ]
 
 
@@ -760,7 +767,8 @@ def main():
     ap.add_argument("--home", default="/tmp/propel-it-mac")
     ap.add_argument("--e2fsprogs", metavar="ARCHIVE", help="one of third_party/e2fsprogs/build.sh, as if it "
                     "had been downloaded: for a pin that isn't published yet")
-    ap.add_argument("--late-plugins", metavar="DIR", help="what tests/fixtures/late/build.sh made, for `plugins`")
+    ap.add_argument("--late-plugins", metavar="DIR", help="what tests/fixtures/late/build.sh made, for `plugins` "
+                    "and `layers`")
     ap.add_argument("tests", nargs="*", metavar="NAME", help=" ".join(t.__name__ for t in TESTS))
     a = ap.parse_args()
     unknown = set(a.tests) - {t.__name__ for t in TESTS}

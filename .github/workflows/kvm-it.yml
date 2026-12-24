@@ -765,7 +765,7 @@ jobs:
           set +e
           pgrep -a firecracker
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 200 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 200
           cat build*.err warm*.err
           sudo ls -laR /var/lib/propel/snapshots /var/lib/propel/images /run/propel 2>&1 | head -80
           for d in /run/propel/instances/*; do sudo tail -n 40 "$d/fc.log"; sudo tail -n 80 "$d/serial.log"; done
@@ -939,7 +939,7 @@ jobs:
         run: |
           set +e
           tests/it/run.sh strays
-          sudo journalctl -u propel.service -n 300 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 300
           cat /run/systemd/system/propel.service.d/it.conf
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
@@ -1044,7 +1044,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it6a-*.err
           for d in /run/propel/instances/*; do
@@ -1153,7 +1153,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it14-*.err "$IT"/it15-*.err "$IT"/it15w-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
@@ -1268,7 +1268,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it16-*.err "$IT"/it17-*.err "$IT"/it18-*.err "$IT"/*.client.err
           tail -n 40 "$IT"/it16-*.client "$IT"/it17-*.client "$IT"/it18-*.client
@@ -1373,7 +1373,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it22-*.err "$IT"/it14f-*.err "$IT"/*.client.err
           tail -n 40 "$IT"/*.client
@@ -1458,7 +1458,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it22*.err "$IT"/*.client.err
           tail -n 40 "$IT"/*.client
@@ -1575,7 +1575,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           # The drop-in holds the store's credentials: everything but them.
           sudo grep -v '^Environment=PROPEL_REMOTE_SECRET' /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it19*.err "$IT"/push-*.err "$IT"/*.client.err
@@ -1683,7 +1683,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/itu-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
@@ -1883,7 +1883,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/itt*.err
           cat "$IT/ramwatch.min"
@@ -1985,7 +1985,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /etc/systemd/system/propel.service /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it21-*.err "$IT"/*.client.err
           for d in /run/propel/instances/*; do
@@ -2091,7 +2091,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /etc/systemd/system/propel.service /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it21-*.err "$IT"/*.client.err
           for d in /run/propel/instances/*; do

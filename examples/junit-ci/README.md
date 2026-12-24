@@ -34,8 +34,9 @@ cd examples/junit-ci && mvn -B test               # Maven 3.9+, JDK 25
 
 The adapter talks to `http://127.0.0.1:7171` (`PROPEL_URL` overrides it) with the token from
 `PROPEL_API_TOKEN`, else `/var/lib/propel/api-token` (group `propel`), else `~/.propel/api-token`
-(the macOS bridge's copy). Without a reachable daemon the live tests are **skipped**; with
-`-Dpropel.required=true` or `PROPEL_REQUIRED=1` (CI) they fail instead.
+(macOS, where only a daemon you start yourself with `propel-engine serve` listens there). Without a
+reachable daemon the live tests are **skipped**; with `-Dpropel.required=true` or
+`PROPEL_REQUIRED=1` (CI) they fail instead.
 
 In GitHub Actions, the [`setup-engine`](../../.github/actions/setup-engine) action leaves the
 daemon running and `PROPEL_API_TOKEN` exported; `kvm-acceptance.yml` runs this example that way

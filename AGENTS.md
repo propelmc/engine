@@ -4,10 +4,9 @@
 
 The Propel engine (`propel-engine`) restores disposable Paper Minecraft servers from Firecracker
 microVM snapshots. One static Rust binary is both the root daemon (`propel-engine serve`: VMs,
-hugepages, UFFD, network slots) and the CLI/HTTP client; macOS and Windows clients run that
-daemon in a VM of their own (Lima, a WSL2 distro) through a bridge. With `setup --backend hvf` a Mac runs the daemon itself,
-on VMs of `propel-vmhost`. Hosts without `/dev/kvm` run the gVisor backend
-(`runsc` checkpoint/restore) instead.
+hugepages, UFFD, network slots) and the CLI/HTTP client. Linux hosts without `/dev/kvm` run the
+gVisor backend (`runsc` checkpoint/restore) instead. A Mac runs the daemon itself, as its user, with
+VMs of `propel-vmhost`; on Windows it runs in a WSL2 distro, behind a bridge.
 
 - `docs/v0.1-spec.md` is the authoritative spec and milestone plan (§8: what each milestone must prove).
 - `docs/api-v1.md` (HTTP API), `docs/recipe.md` (`propel.toml`), `docs/developing.md` (layout, builds).
@@ -24,14 +23,14 @@ cargo test -p propel-core recipe::             # one module
 PROPEL_UPDATE_GOLDEN=1 cargo test -p propel-core   # regenerate golden files (review the diff!)
 cargo xtask agent|flush-plugin|renew-agent [--check]   # the committed guest jars, rebuilt reproducibly
 cargo xtask dist [--target TRIPLE]             # static guest init embedded into propel-engine
-cargo xtask lima-dev / cargo xtask it --lima -- build …   # macOS: daemon into propel-vm / ITs there
 PROPEL=… IT=… tests/it/run.sh <build|it2|…|cleanup>       # KVM ITs on Linux as root (`build` first; names in kvm-it.yml)
+python3 tests/it/mac.py …/propel-engine        # macOS: the whole of Propel on this Mac's VMs
 tests/perf/mac.sh [--only speed|memory]        # this branch against `main`, in turn, on this Mac: speed (10 min), memory (20 min)
 sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r 'select(.profile.test) | .executable')" --ignored   # root-only tests
 ```
 
 - The pre-push hook runs `pre-push.sh`; don't iterate through GitHub Actions instead. KVM-touching
-  changes run on a real KVM host (Linux, or Lima with nested virtualization on Apple M3+). Wine is
+  changes run on a real KVM host (Linux; from a Mac, `kvm-it.yml` on GitHub's runners, below). Wine is
   no stand-in for `windows.yml` (it lets a directory with an open file be renamed).
 - **A change to runtime behaviour** (a guest command, an exit, a refusal, a default, a timing) **is
   grepped for in `tests/it/*.sh`**, and an IT step relying on the old behaviour is updated in the
@@ -61,15 +60,16 @@ Crates (`crates/`); module docs hold the detail.
   (`PROPEL_CHAOS_SEED=… PROPEL_CHAOS_STEPS=… cargo test -p propel-core hostmodel`).
 - **`propel-cli`** — clap tree in `cli.rs`; `lib.rs::run` is the whole program with injected
   stdout/stderr and `ctx.rs::Ctx` injects the machine, so CLI tests run in-process against
-  `testkit.rs`'s fake-backed daemon (`PROPEL_FAKE_PROBE=<file>` replaces the probe). `lima.rs` and
-  `wsl.rs` are the bridges over `bridge.rs::VmBridge`, `native.rs` is a Mac without one. `--json` prints the API's object unchanged.
+  `testkit.rs`'s fake-backed daemon (`PROPEL_FAKE_PROBE=<file>` replaces the probe). `mac.rs` is what
+  a Mac's own daemon needs, `wsl.rs` the bridge to the one in WSL 2 on Windows, `handshake.rs` what both do
+  with a daemon of another build. `--json` prints the API's object unchanged.
 - **`propel-vmhost`** — the VM host for macOS on Apple silicon: `propel-engine vm-host` is one VM on
   Hypervisor.framework that boots, pauses, snapshots and restores the guest Firecracker runs on
   Linux, a process per VM (`propel-core`'s `vmm::mac` starts them). All but `hv`, `cpu`, `machine`, `pages` and
   `program` is portable Unix code with unit tests; `crates/propel-cli/tests/vm_host.rs` runs real VMs, and
   `tests/it/mac.py` the whole of Propel on them (hosted CI Macs run none: run both on yours).
 - **`propel-guest-init`** — guest PID 1: std + libc + `propel-proto`, no async runtime.
-- **`xtask`** — reproducible jars, `dist`, `lima-dev`, `it --lima`, a release's `engine-manifest`.
+- **`xtask`** — reproducible jars, `dist`, a release's `engine-manifest`.
 
 Gotchas the code won't tell you up front:
 
@@ -114,7 +114,7 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.
 - **`--memory-backing file-4k` is never chosen by `auto`,** and allowed only on bare-metal and
   `kvm-nested` hosts without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the 2 MiB backing; there is no `uffd-2m`. On
-  macOS itself (`hvf`) it is the only one: a restore maps the snapshot's file.
+  macOS (`hvf`) it is the only one: a restore maps the snapshot's file.
 - **Every Firecracker (and foreground `runsc`) is forked on an `fc-spawner` thread:** PDEATHSIG
   fires when the forking *thread* exits. The pre-exec hook never allocates.
 - **Guest identity is fixed** (`172.16.0.2`, `06:00:AC:10:00:02`, CID 3, `tap0`); isolation is one
@@ -145,8 +145,7 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   a shutdown drops one whose last instance just ended: a reload would restore it next. On disk
   (`HotKind::Disk`, macOS) they take no such RAM: neither a share nor a shutdown drops them, and what
   they go short of is the disk.
-- **Idle exit never cuts work short** (`daemon::busy_with`), and `--idle-poweroff` powers off only
-  after `ExitReason::Idle` and a finished shutdown.
+- **Idle exit never cuts work short** (`daemon::busy_with`).
 - **What is in use is never removed:** a snapshot a live instance restores from, a committed
   hibernate snapshot a volume or `asleep` instance names (and every hibernate snapshot while volumes
   can't be fully listed), a leased remote snapshot. `rm` says `in_use`
@@ -195,8 +194,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   root-only-writable binary directly in a root-only system directory, else setup's root-owned
   copy in `/usr/local/lib/propel`, which is Propel's alone (`setup::trusted_exe`, `daemon_exe`).
 - **`uninstall --purge` removes only the daemon's own directories** (`setup::STATE_DIR`,
-  `RUNTIME_DIR`), never storage it didn't create (`setup::purgeable`); a bridge's VM, which holds
-  the data, is deleted only with `--purge`. On macOS itself, where they are the user's own
+  `RUNTIME_DIR`), never storage it didn't create (`setup::purgeable`); the WSL distro, which holds
+  the data, is deleted only with `--purge`. On macOS, where they are the user's own
   directories, only what has a name of Propel's goes (`store::data`).
 - **`connect` prints the token's file, never the token** (`connect.rs`).
 - **A bridge never trusts its VM's downloads or shells:** pinned rootfs, the piped daemon checked

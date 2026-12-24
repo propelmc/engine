@@ -563,6 +563,18 @@ def group(e):
         ok(n == "front" or not connects(e, "front", one), "the proxy reaches a backend that sleeps")
         e.run("wake", n, timeout=120)
     ok(connects(e, "front", one), "no connection after both slept")
+    # A proxy whose program doesn't hear that its group is over is ended, and nobody else waits for it.
+    pid = e.get("front")["pid"]
+    os.kill(pid, signal.SIGSTOP)
+    gone = threading.Thread(target=e.run, args=("network", "rm", "it"))
+    gone.start()
+    time.sleep(1)
+    t = time.monotonic()
+    e.spawn(PLAIN, "third")
+    ok(time.monotonic() - t < 3 and gone.is_alive(), "a new server waits for a program that hangs")
+    gone.join(30)
+    until(lambda: pid not in e.vms(), "the program that hangs is ended", 5)
+    e.run("exec", "back", "list", "--expect", "There are 0 of a max")
     e.run("kill", "--all")
     for n in ("front", "back"):
         e.run("volumes", "rm", f"mac-it-{n}")

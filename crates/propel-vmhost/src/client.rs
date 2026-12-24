@@ -116,12 +116,20 @@ impl Host {
         let tell = ended.clone();
         let reap = move || {
             // Seen first and reaped under the lock, so that nobody kills a pid that is reused.
-            // SAFETY: waitid on this process's own child, writing one siginfo_t.
-            unsafe {
-                let mut i: libc::siginfo_t = std::mem::zeroed();
-                while libc::waitid(libc::P_PID, pid, &raw mut i, libc::WEXITED | libc::WNOWAIT) != 0
-                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                {}
+            loop {
+                // SAFETY: waitid on this process's own child, writing one siginfo_t.
+                let (r, i) = unsafe {
+                    let mut i: libc::siginfo_t = std::mem::zeroed();
+                    let r = libc::waitid(libc::P_PID, pid, &raw mut i, libc::WEXITED | libc::WNOWAIT);
+                    (r, i)
+                };
+                if r == 0 && i.si_code == libc::CLD_STOPPED {
+                    // It is only stopped (`kill -STOP`, a debugger). Nobody asked, but macOS says so again
+                    // and again until it goes on.
+                    std::thread::sleep(LOOK);
+                } else if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
             }
             let mut g = lock(&tell.0);
             *g = Some(child.wait().unwrap_or_default());
@@ -525,6 +533,25 @@ mod tests {
             matches!(&e, Err(Error::Ended(Some(s))) if s.code() == Some(3)),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn a_host_that_is_stopped_hangs_nobody() {
+        let h = host(r#"read s; echo '{"ready":{"ports":[]}}'; exec sleep 60"#).unwrap();
+        let signal = |s| {
+            // SAFETY: the child above, which isn't reaped before `h` goes.
+            assert_eq!(unsafe { libc::kill(h.pid().cast_signed(), s) }, 0);
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        signal(libc::SIGSTOP);
+        assert!(h.ended().is_none());
+        signal(libc::SIGCONT);
+        assert!(h.ended().is_none());
+        signal(libc::SIGSTOP);
+        let most = Duration::from_millis(100);
+        let e = h.link(vec![], Patience { most, ..YES });
+        assert!(matches!(e, Err(Error::GaveUp)), "{e:?}");
+        assert_eq!(h.kill().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

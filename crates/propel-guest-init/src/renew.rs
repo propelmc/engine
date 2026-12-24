@@ -88,7 +88,7 @@ mod tests {
         let socket = d.path().join("agent");
         let asked = renew_agent(&socket, |request| match request {
             "renew" => "ok generators=118 threads=46 server=failed: java.lang.Exception: a b=c\n".into(),
-            "hold PropelWarmup 5" => "ok chunks=132 loaded=121\n".into(),
+            "hold PropelWarmup 3" => "ok chunks=81 loaded=77\n".into(),
             _ => format!("err no such request: {request}\n"),
         });
         assert_eq!(
@@ -100,15 +100,15 @@ mod tests {
             })
         );
         assert_eq!(
-            hold(&socket, "PropelWarmup", 5, TIMEOUT),
+            hold(&socket, "PropelWarmup", 3, TIMEOUT),
             Ok(HoldChunksResult {
-                chunks: 132,
-                loaded: 121
+                chunks: 81,
+                loaded: 77
             })
         );
         assert_eq!(
-            hold(&socket, "Alice", 5, TIMEOUT).unwrap_err(),
-            "the renew agent failed: no such request: hold Alice 5"
+            hold(&socket, "Alice", 3, TIMEOUT).unwrap_err(),
+            "the renew agent failed: no such request: hold Alice 3"
         );
         assert_eq!(asked.lock().unwrap().len(), 3);
     }
@@ -142,7 +142,7 @@ mod tests {
             let socket = at(&format!("bad-{i}"), &format!("{bad}\n"));
             for e in [
                 renew(&socket, TIMEOUT).unwrap_err(),
-                hold(&socket, "Alice", 5, TIMEOUT).unwrap_err(),
+                hold(&socket, "Alice", 3, TIMEOUT).unwrap_err(),
             ] {
                 assert!(e.contains("the renew agent answered"), "{bad}: {e}");
             }

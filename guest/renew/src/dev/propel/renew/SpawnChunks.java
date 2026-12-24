@@ -142,7 +142,7 @@ final class SpawnChunks {
             World here = new World(call(call(stands, "level"), "getChunkSource"));
             World spawn = new World(call(call(first, "getHandle"), "getChunkSource"));
             around(here, stands, radius);
-            // Anywhere within 10 blocks of it (`spawnRadius`): in its chunk or one next to that.
+            // Anywhere within 10 blocks of it, unless `spawnRadius` is set: in its chunk or one next to that.
             around(spawn.source == here.source ? here : spawn, call(first, "getSpawnLocation"), radius + 1);
             try {
                 for (Chunk chunk : chunks) chunk.hold();

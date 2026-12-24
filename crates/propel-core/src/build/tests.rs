@@ -97,7 +97,7 @@ impl FakeHv {
             calls: Arc::default(),
             game: RefCell::new(Script::default()),
             logs_leaving: Cell::new(true),
-            holds: Cell::new("ok chunks=132 loaded=132"),
+            holds: Cell::new("ok chunks=81 loaded=81"),
             saves_player: Cell::new(true),
             unremovable_player: Cell::new(false),
             ticks: Cell::new(None),
@@ -1189,7 +1189,7 @@ fn a_server_that_cannot_sprint_is_built_all_the_same() {
 #[test]
 fn a_server_whose_chunks_are_not_held_is_built_all_the_same() {
     for (says, why) in [
-        ("ok chunks=132 loaded=9", "only 9 of 132 are loaded so far"),
+        ("ok chunks=81 loaded=9", "only 9 of 81 are loaded so far"),
         (
             "err java.lang.NoSuchMethodException: addTicket",
             "the renew agent failed: java.lang.NoSuchMethodException: addTicket",

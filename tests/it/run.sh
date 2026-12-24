@@ -1426,7 +1426,8 @@ asleep_ok() {
   sp --json snapshots inspect "$snap" | jq -e '.lifecycle == "durable" and .fingerprint.disk_mode == "durable-volume"
     and .artifacts.mem.tiers.hot == null and .artifacts.mem.tiers.disk.state == "ready"' > /dev/null \
     || die "$tag: $snap isn't a durable, disk-tier-only snapshot"
-  rss=$(ps -o rss= -C firecracker 2> /dev/null | awk '{ n += $1 } END { print int(n / 1024) }')
+  # `ps` fails when there is none, as there should be.
+  rss=$({ ps -o rss= -C firecracker 2> /dev/null || true; } | awk '{ n += $1 } END { print int(n / 1024) }')
   echo "${rss:-0}"
 }
 

@@ -62,7 +62,8 @@
 # what its recipe has each time; a world made of one too. The same with plugins that a running server may
 # not do right by: one that only a start can load, a Paper one, one that is off without another or always,
 # one that does something later, one whose command another one has. Then two recipes of one server in turn,
-# and a server with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which EssentialsX changes.
+# with a warmup line, and a server with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which
+# EssentialsX changes.
 #
 # The `remote` job is IT-19a, IT-19b and IT-19c (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
@@ -1784,7 +1785,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it24-*.err "$IT/it24-layers.txt"
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null

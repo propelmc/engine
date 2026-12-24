@@ -539,7 +539,7 @@ def group(e):
     # A daemon without a server stays for a group, which nobody else knows.
     e.run("network", "create", "last", "--proxy", "third", "--backend", "lobby=back")
     e.run("kill", "--all")
-    until(lambda: not e.health()["disk_tiers_pending"], "the snapshots are on the disk", 60)
+    on_disk(e)
     ok(e.health()["busy"], "a daemon would end, and its group with it")
     e.run("network", "rm", "last")
     ok(not e.health()["busy"], "what is there to do?", e.health())
@@ -564,6 +564,11 @@ def prune(e):
     ok(len(hot) <= len(left) + 1, "memory files left behind", hot)
     e.spawn(PLAIN, "p")
     e.run("kill", "p")
+
+
+def on_disk(e):
+    """The snapshots don't depend on their memory files any more."""
+    until(lambda: not e.health()["disk_tiers_pending"], "the snapshots are on the disk", 60)
 
 
 @contextlib.contextmanager
@@ -601,13 +606,17 @@ def leave_free(disk, mib):
 def full_disk(e):
     """What a sleeping world or a snapshot needs of a full disk, the memory files that nothing uses
     make room for; what doesn't fit all the same is refused, and the server runs on."""
+    on_disk(e)
     e.end_daemon()
-    with small_disk(8) as disk:
+    parts = [f"{e.home}/{d}" for d in ("runtime", "images", "snapshots")]
+    # Room for two servers' memory files beside them, however many earlier runs left something there.
+    du = subprocess.run(["du", "-ck", *parts], check=True, capture_output=True, text=True).stdout
+    with small_disk(int(du.splitlines()[-1].split()[0]) // (1 << 20) + 6) as disk:
         home = f"{disk}/home"
         os.mkdir(home)
         # (Without its holes: with them a file takes `cp` many times as long.)
-        for d in ("runtime", "images", "snapshots"):
-            subprocess.run(["cp", "-RS", f"{e.home}/{d}", home], check=True)
+        for d in parts:
+            subprocess.run(["cp", "-RS", d, home], check=True)
         # Files are recorded with their full paths.
         for m in glob.glob(f"{home}/**/*.json", recursive=True):
             with open(m) as was:

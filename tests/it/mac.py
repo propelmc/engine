@@ -171,6 +171,19 @@ class Engine:
             until(gone, "the daemon ends", 60)
 
 
+@contextlib.contextmanager
+def by_a_link(e):
+    """The same home by another name, for the commands and the daemon they start."""
+    with tempfile.TemporaryDirectory(prefix="pmi", dir="/tmp") as d:
+        link = os.path.join(d, "home")
+        os.symlink(e.home, link)
+        e.env["PROPEL_HOME"] = link
+        try:
+            yield
+        finally:
+            e.env["PROPEL_HOME"] = e.home
+
+
 def mark(e, name):
     """Puts a block into the world of server `name`, for `kept` to find."""
     e.run("exec", name, "forceload add 0 0", "--expect", "Marked chunk")
@@ -356,6 +369,16 @@ def volume(e):
     ok(len(e.vms()) == 1, "one VM after four joins")
     for w in who:
         w.leave()
+    # A daemon of the same home by another name wakes it with its memory, and so does the next one here.
+    e.run("hibernate", "v", "--kick")
+    e.end_daemon()
+    with by_a_link(e):
+        i = e.one("wake", "v")
+        ok(i["timings_ms"].get("step") is not None, "booted through a link, not woken", i["timings_ms"])
+        kept(e, "v")
+        e.run("hibernate", "v")
+        e.end_daemon()
+    ok(e.one("wake", "v")["timings_ms"].get("step") is not None, "booted after a link, not woken")
     # The daemon ends and comes back: the world still sleeps, at the same address, and wakes there.
     e.run("hibernate", "v", "--kick")
     e.end_daemon()

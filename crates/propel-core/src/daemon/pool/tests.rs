@@ -64,49 +64,58 @@ struct Fx {
     released: Arc<AtomicUsize>,
     net: SlotNet,
     ports_ahead: bool,
+    _ports: crate::fsx::FileLock,
 }
 
-/// Fixtures per test binary: [`port_base_of`] fails past it rather than reuse a live range.
-const FIXTURES: u16 = 30;
+/// Ports a fixture may have, 200 (10 slots) each, all in 19200–25199 or 26700–32699: below Linux's ephemeral
+/// range (32768–60999), and around the ports of a Minecraft server or of Propel daemons on the same machine
+/// (25565 on). A fixture port in either could already be some other test's `bind(:0)` or outgoing connection,
+/// or a slot, and that slot couldn't be used.
+const PORT_BASES: u16 = 60;
 
-/// Fixture `k`'s port base in a process with id `pid`: 200 ports (10 slots) each, all in
-/// 19200–25199 or 26700–32699: below Linux's ephemeral range (32768–60999), and around the ports of a
-/// Minecraft server or of Propel daemons on the same machine (25565 on). A fixture port in either could
-/// already be some other test's `bind(:0)` or outgoing connection, or a slot, and the pool would open
-/// without that slot. Two halves of [`FIXTURES`], picked by pid, for binaries side by side.
-fn port_base_of(pid: u32, k: u16) -> u16 {
-    assert!(
-        k < FIXTURES,
-        "more than {FIXTURES} pool fixtures: give port_base_of more room"
-    );
-    19_200 + (pid % 2) as u16 * 7_500 + k * 200
+fn port_base_of(k: u16) -> u16 {
+    19_200 + k * 200 + if k < PORT_BASES / 2 { 0 } else { 1_500 }
 }
 
-/// The next fixture's port base: one whose ports nothing holds, such as a server or a daemon that
-/// runs on this machine meanwhile (the pool would open without those slots).
-fn port_base() -> u16 {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let free = |port| std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
+/// Ports that only this fixture has, for as long as it lives: not another one's in this process nor in a test
+/// run beside it, which the lock keeps off, nor those of a server or a daemon on this machine.
+fn ports() -> (u16, crate::fsx::FileLock) {
+    let free = |port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+    // (Another user's file in a shared directory can't be opened.)
+    #[cfg(unix)]
+    // SAFETY: no preconditions.
+    let user = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let user = 0;
+    let own = |k| {
+        let base = port_base_of(k);
+        let lock = std::env::temp_dir().join(format!("propel-test-ports-{user}-{base}"));
+        let lock = crate::fsx::try_lock_file(&lock).unwrap()?;
+        (base..base + 200).all(free).then_some((base, lock))
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let base = port_base_of(std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst) as u16);
-        if (base..base + 200).all(free) {
-            return base;
+        if let Some(got) = (0..PORT_BASES).find_map(own) {
+            return got;
         }
+        assert!(
+            std::time::Instant::now() < until,
+            "no ports are free for a fixture"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 #[test]
 fn fixture_ports_stay_below_the_ephemeral_range_and_apart() {
-    let mut bases: Vec<u16> = (0..2)
-        .flat_map(|pid| (0..FIXTURES).map(move |k| port_base_of(pid, k)))
-        .collect();
+    let bases: Vec<u16> = (0..PORT_BASES).map(port_base_of).collect();
     for b in &bases {
         assert!((19_200..=32_768 - 200).contains(b), "{b}");
         assert!(!(25_565 - 199..26_700).contains(b), "{b}");
     }
-    bases.sort_unstable();
     assert!(bases.windows(2).all(|w| w[1] - w[0] >= 200), "{bases:?}");
-    assert!(std::panic::catch_unwind(|| port_base_of(1, FIXTURES)).is_err());
+    let (a, b) = (ports(), ports());
+    assert_ne!(a.0, b.0);
 }
 
 impl Fx {
@@ -114,6 +123,7 @@ impl Fx {
         let dir = tempfile::tempdir().unwrap();
         let netns = dir.path().join("netns");
         std::fs::create_dir_all(&netns).unwrap();
+        let (port_base, ports) = ports();
         Fx {
             lock_dir: dir.path().join("slots"),
             runner: Arc::new(Fake {
@@ -122,10 +132,11 @@ impl Fx {
             }),
             released: Arc::new(AtomicUsize::new(0)),
             net: SlotNet {
-                port_base: port_base(),
+                port_base,
                 ..SlotNet::default()
             },
             ports_ahead: false,
+            _ports: ports,
             _dir: dir,
         }
     }

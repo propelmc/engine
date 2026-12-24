@@ -226,14 +226,17 @@ public final class ProbePlugin extends JavaPlugin {
             s.length, sum / s.length, s[s.length / 2], s[(int) (s.length * 0.95)], s[s.length - 1], Arrays.toString(Bukkit.getServer().getTPS()), Arrays.toString(ms));
     }
 
-    /** Fixed deterministic load: spawn N cows near spawn + async-generate M new chunks far away. */
+    /**
+     * Fixed deterministic load: spawn N cows in the middle of the area that IT-7 force-loads (chunks 0 to 2), where
+     * all of them stay and tick whatever else is loaded, + async-generate M new chunks far away.
+     */
     private String bench(Map<String, String> p) {
         int mobs = Integer.parseInt(p.getOrDefault("mobs", "300")), chunks = Integer.parseInt(p.getOrDefault("chunks", "100"));
         int base = Integer.parseInt(p.getOrDefault("base", "200"));
         benchTarget = chunks; benchChunks.set(0); benchEndNanos = 0; benchStartNanos = System.nanoTime();
         Bukkit.getScheduler().runTask(this, () -> {
-            World w = Bukkit.getWorlds().get(0); Location sp = w.getSpawnLocation();
-            for (int i = 0; i < mobs; i++) w.spawnEntity(sp.clone().add((i % 20) - 10, 1, (i / 20) - 10), EntityType.COW);
+            World w = Bukkit.getWorlds().get(0); Location at = w.getHighestBlockAt(24, 24).getLocation();
+            for (int i = 0; i < mobs; i++) w.spawnEntity(at.clone().add((i % 20) - 10, 1, (i / 20) - 10), EntityType.COW);
             int side = (int) Math.ceil(Math.sqrt(chunks)); int n = 0;
             for (int x = 0; x < side && n < chunks; x++) for (int z = 0; z < side && n < chunks; z++, n++) {
                 w.getChunkAtAsync(base + x, base + z, true).thenAccept(ch -> { if (benchChunks.incrementAndGet() == benchTarget) benchEndNanos = System.nanoTime(); });

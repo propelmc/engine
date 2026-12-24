@@ -737,8 +737,8 @@ cmd_it4snap() {
   log "IT-4 snapshot clock ok: $(jq .clock.offset_ms "$r") ms behind the host"
 }
 
-# The bench (spec §7.2 IT-7): `forceload add 0 0 47 47`, 300 cows, 100 async chunk-gens; worst
-# tick over all of it, steady MSPT after it. `send` runs a console line.
+# The bench (spec §7.2 IT-7): `forceload add 0 0 47 47`, 300 cows in there, 100 async chunk-gens;
+# worst tick over all of it, steady MSPT after it. `send` runs a console line.
 bench() {
   local url=$1 send=$2 out=$3 worst=0 m st i
   "$send" "forceload add 0 0 47 47"

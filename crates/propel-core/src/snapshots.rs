@@ -43,6 +43,7 @@ use jiff::Timestamp;
 use propel_proto::api::{CooledHot, IneligibleKind, PruneRequest, PruneResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -270,14 +271,23 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
             }
         }
     }
-    let has_name = |m: &Manifest| m.name.as_deref() == Some(arg) && m.state == SnapshotState::Ready;
-    let mut named = by_last_built(store, all.into_iter().filter(has_name));
-    named.reverse();
-    let pick = named
-        .iter()
-        .position(|m| eligibility(store, m, host, now).is_eligible())
-        .unwrap_or(0);
-    named.into_iter().nth(pick).ok_or_else(|| not_found(arg))
+    let named = all.iter().filter(|m| m.name.as_deref() == Some(arg));
+    meant(store, named, host, now)
+        .cloned()
+        .ok_or_else(|| not_found(arg))
+}
+
+/// Of the snapshots of one name, the one that the name means: the one that was built last of those that can be
+/// restored here, or if none can, of all.
+fn meant<'a>(
+    store: &Store,
+    named: impl Iterator<Item = &'a Manifest>,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+) -> Option<&'a Manifest> {
+    let ready = by_last_built(store, named.filter(|m| m.state == SnapshotState::Ready));
+    let usable = |m: &&&Manifest| eligibility(store, m, host, now).is_eligible();
+    ready.iter().rev().find(usable).or(ready.last()).copied()
 }
 
 /// [`find`] for a removal: a snapshot that can't be read, or whose files aren't this store's, is found too, by
@@ -1087,13 +1097,16 @@ fn by_last_used(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Ma
 }
 
 /// Orders `ms` by [`last_built`], least recent first (ties: the older first).
-pub fn by_last_built(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
+pub fn by_last_built<M: Borrow<Manifest>>(store: &Store, ms: impl IntoIterator<Item = M>) -> Vec<M> {
     by(|m| last_built(store, m), ms)
 }
 
-fn by(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
-    let mut v: Vec<(Timestamp, Manifest)> = ms.into_iter().map(|m| (when(&m), m)).collect();
-    v.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| newest_first(b, a)));
+fn by<M: Borrow<Manifest>>(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = M>) -> Vec<M> {
+    let mut v: Vec<(Timestamp, M)> = ms.into_iter().map(|m| (when(m.borrow()), m)).collect();
+    v.sort_by(|(ta, a), (tb, b)| {
+        let by_age = || newest_first(b.borrow(), a.borrow());
+        ta.cmp(tb).then_with(by_age)
+    });
     v.into_iter().map(|(_, m)| m).collect()
 }
 
@@ -2421,7 +2434,8 @@ fn prune_as(
         }
     }
 
-    // 3. --keep-last N per name (unnamed snapshots group by recipe).
+    // 3. --keep-last N per name (unnamed snapshots group by recipe), and the one that the name means: a build
+    // may have found it up to date before the checkpoints made of it since.
     if let Some(n) = req.keep_last {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         // Hibernate snapshots are retired by their volume's generation, never by count, and bases have
@@ -2438,6 +2452,8 @@ fn prune_as(
         let mut drop_idx = BTreeSet::new();
         let built = built_or_saved(store, &survivors);
         for (_, mut idx) in groups {
+            let named = idx.iter().map(|&i| &survivors[i]).filter(|m| m.name.is_some());
+            let meant = meant(store, named, host, now).map(|m| m.id.clone());
             idx.sort_by(|&a, &b| {
                 let by_age = || newest_first(&survivors[a], &survivors[b]);
                 built[b].cmp(&built[a]).then_with(by_age)
@@ -2445,6 +2461,7 @@ fn prune_as(
             drop_idx.extend(
                 idx.into_iter()
                     .skip(n as usize)
+                    .filter(|&i| meant.as_ref() != Some(&survivors[i].id))
                     .filter(|&i| in_use(&survivors[i].id).is_empty()),
             );
         }

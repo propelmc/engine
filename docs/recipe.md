@@ -420,24 +420,18 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
    pack (`resource-pack`) reported loaded without downloading it, keep-alives answered, Finish
    Configuration acknowledged) → Play, where it stays until the server has sent it 65 chunks (49 with
    a `view-distance` of 2, which has no more), at least 1 s and at most 3 s; on Fabric and vanilla
-   just 1 s. The whole join has 20 s;
+   just 1 s. The whole join has 20 s. Then, while the player is still there, Paper and Purpur are told to
+   keep the chunks around it and around the spawn loaded once it has left (see below), for which they
+   have 5 s;
 3. waits up to 10 s for Paper's `PropelWarmup left the game`, the line Paper logs once it has
    saved the player;
 4. runs 300 ticks as fast as the server can (`tick sprint 300`), then `save-all flush`. Paper unloads
    and saves a player's chunks 10 s after it left; this way that is done once, in the build, and not by
    every restored server, in CPU time and memory of its own. A server without these commands (Folia)
-   goes on without them and without step 5, and so does one that takes longer than 20 s for its ticks or
-   60 s for its save; the build says so. With a `delay-chunk-unloads-by` above 15 s (Paper's world
-   settings) the chunks stay loaded, and each restored server unloads them itself;
-5. on Paper and Purpur, logs in as `PropelWarmup` once more, for 52 chunks (or four fifths of what it
-   got the first time, if that is less; about 1 s, at most 2 s), and runs `save-all flush` again. Paper
-   lets a player in once the chunks around its spawn are loaded, and looks at them only once a tick.
-   This way they are when a restored server's first player comes, until Paper unloads them: 10 s after
-   this visit, of which the build has used `settle` and `prep`, so a `settle` of some seconds undoes it.
-   Vanilla and Fabric unload a player's chunks as soon as it leaves. A server that doesn't let the player
-   in again (its own `bukkit.yml` with a `connection-throttle`, a plugin) goes on without it, and the
-   build says so;
-6. asks the guest to delete what the player left: `<uuid>.dat` and `.dat_old` in
+   goes on without them, and so does one that takes longer than 20 s for its ticks or 60 s for its save;
+   the build says so. With a `delay-chunk-unloads-by` above 15 s (Paper's world settings) the chunks stay
+   loaded, and each restored server unloads them itself;
+5. asks the guest to delete what the player left: `<uuid>.dat` and `.dat_old` in
    `<level-name>/players/data/`, `<uuid>.json` in `players/stats/` and `players/advancements/`
    (Paper 26.3's layout; the older `playerdata/`, `stats/` and `advancements/` too), and the
    player's entry in `usercache.json`;
@@ -446,9 +440,18 @@ and then settles and preps as usual, so a freshly restored server has no `Propel
 file and no `usercache.json` entry. Paper's in-memory user cache still holds the name, though: a
 restored server that saves `usercache.json` again (on a graceful stop, or when it caches another
 player's profile) may write back a harmless `PropelWarmup` name → UUID line, never a player file.
-A kick (but in step 5), a timeout or a missing `left the game` line fails the build with `boot_failed`
-and the log since the join; `warmup_join = false` builds without it.
-A Paper or Purpur plugin sees `PropelWarmup` join and leave twice.
+A kick, a timeout or a missing `left the game` line fails the build with `boot_failed` and the log since
+the join; `warmup_join = false` builds without it.
+
+Paper lets a player in once the chunks around its spawn are loaded, and looks at them only once a tick, so
+the build leaves those loaded in the snapshot: the 9 × 9 chunks around the first world's spawn, and the
+7 × 7 around `PropelWarmup`, in case a plugin sent it elsewhere. On a restored server the first player joins
+as fast as the second. They are loaded, but not ticked, so nothing in them moves or grows, and a server that nobody
+joins doesn't write to their memory. Ten seconds after the first player has come, Paper has them back and
+unloads them like any others. Until then plugins find them among the world's loaded chunks. If they can't be
+kept (a Paper build whose chunk system Propel doesn't know, a server that is busy), the build says so and
+goes on: the first player then waits a few ticks for them.
+
 The world is 300 ticks (15 s) older for step 4. They run in a world that a `warmup` line froze
 (`tick freeze`) too, which stays frozen afterwards; they take the place of a `tick sprint` that a
 `warmup` line left running; and mobs, plugin timers and whatever else the `warmup` lines set going move
@@ -549,7 +552,7 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 | Value | Derived as |
 |---|---|
 | Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). The heap is written in the largest exact unit (`1G`, `1536M`). On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `java.args` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000 -DPaper.WorkerThreadCount=<vcpus − 1, at least 3> -XX:MaxNewSize=<an eighth of the heap, at least 128M>`. |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000 -DPaper.WorkerThreadCount=<vcpus − 1, at least 3>`. |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |

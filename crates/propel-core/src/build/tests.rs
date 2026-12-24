@@ -1,8 +1,7 @@
 use super::*;
 use crate::assets::download::tests::{Fake, http, ok};
 use crate::manifest::{Arch, DiskTierState, HostKernel, Vmm};
-use crate::mc::join::Stage;
-use crate::mc::join::tests::{Script, fake_server_for};
+use crate::mc::join::tests::{Script, fake_server};
 use crate::mc::slp::SlpResult;
 use crate::resolve::Endpoints;
 use crate::resolve::tests::{
@@ -12,7 +11,7 @@ use crate::resolve::tests::{
 use crate::snapshots::hot::PAGE;
 use crate::vm::StagingDir;
 use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
-use propel_guest_init::testkit::{FakeVm, fake_vm};
+use propel_guest_init::testkit::{FakeVm, fake_vm, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -55,6 +54,8 @@ struct Calls {
     boots: Vec<VmSpec>,
     kills: u32,
     snapshots: u32,
+    /// The chunks the agent in the JVM was asked to hold, and `left` when the warmup player left.
+    chunks_held: Vec<String>,
 }
 
 /// Boots a [`FakeVm`] (the real guest control server over a fake vsock) and "snapshots" a fixed
@@ -64,12 +65,12 @@ struct FakeHv {
     mem: Vec<u8>,
     fail: Cell<Fail>,
     calls: Arc<Mutex<Calls>>,
-    /// The game server each boot gets ([`fake_server_for`]): what it does on the warmup join.
+    /// The game server each boot gets ([`fake_server`]): what it does on the warmup join.
     game: RefCell<Script>,
-    /// What it does when the player comes again, if not the same.
-    again: RefCell<Option<Script>>,
-    /// How many times Paper logs "PropelWarmup left the game" once the warmup player is gone.
-    logs_leaving: Cell<usize>,
+    /// Paper logs "PropelWarmup left the game" once the warmup player is gone.
+    logs_leaving: Cell<bool>,
+    /// What the agent in its JVM says when it is asked to hold chunks.
+    holds: Cell<&'static str>,
     /// Whether Paper saved the warmup player's files (the fake guest's server dir has them).
     saves_player: Cell<bool>,
     /// A directory (with a file in it) where the player's data file goes: `forget_player` fails.
@@ -95,8 +96,8 @@ impl FakeHv {
             fail: Cell::new(Fail::None),
             calls: Arc::default(),
             game: RefCell::new(Script::default()),
-            again: RefCell::new(None),
-            logs_leaving: Cell::new(2),
+            logs_leaving: Cell::new(true),
+            holds: Cell::new("ok chunks=81 loaded=81"),
             saves_player: Cell::new(true),
             unremovable_player: Cell::new(false),
             ticks: Cell::new(None),
@@ -289,16 +290,24 @@ impl FakeHv {
         let guest = vm.guest.clone();
         let leaving = self.logs_leaving.get();
         let saves = self.saves_player.get();
-        let first = self.game.borrow().clone();
-        let again = self.again.borrow().clone().unwrap_or_else(|| first.clone());
-        let (game, _) = fake_server_for(vec![first, again], move |visit| {
+        let (holds, calls) = (self.holds.get(), self.calls.clone());
+        renew_agent(&vm.guest.paths.renew_socket, move |request| {
+            if request == "renew" {
+                return "ok generators=1 threads=1 server=none\n".into();
+            }
+            calls.lock().unwrap().chunks_held.push(request.to_owned());
+            format!("{holds}\n")
+        });
+        let calls = self.calls.clone();
+        let (game, _) = fake_server(self.game.borrow().clone(), move || {
+            calls.lock().unwrap().chunks_held.push("left".to_owned());
             for p in WARMUP_FILES.iter().filter(|_| saves).map(|f| server_dir.join(f)) {
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();
                 if !p.is_dir() {
                     std::fs::write(p, b"saved").unwrap();
                 }
             }
-            if visit < leaving {
+            if leaving {
                 let line = "PropelWarmup left the game".to_owned();
                 let req = propel_proto::control::Request {
                     id: 1,
@@ -769,6 +778,7 @@ fn fail_on_log_is_the_snapshot_boots_and_a_bad_regex_is_refused_before_it() {
 #[test]
 fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
     let fx = Fx::new();
+    *fx.hv.game.borrow_mut() = Script::with_chunks(65);
     let (r, events) = fx.build_with(
         online(),
         &fx.recipe(RECIPE),
@@ -870,7 +880,7 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         "warmup_join_ms",
         "warmup_join_play_ms",
         "warmup_join_unload_ms",
-        "warmup_join_again_ms",
+        "warmup_join_hold_ms",
         "settle_ms",
         "pause_ms",
         "snapshot_create_ms",
@@ -904,28 +914,29 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         "recorded in the committed manifest"
     );
 
-    // The warmup join: twice, and then the player's files are gone.
+    // The warmup join: the chunks around it are held while it is there, and at last its files are gone.
+    assert_eq!(
+        fx.hv.calls.lock().unwrap().chunks_held,
+        ["hold PropelWarmup 3", "left"]
+    );
     let msgs: Vec<&str> = events
         .iter()
         .filter(|(p, _)| *p == Warmup)
         .map(|(_, m)| m.as_str())
         .collect();
     let removed = format!("removed what PropelWarmup left: {}", WARMUP_FILES.join(", "));
-    let visit = ["warmup join as PropelWarmup (protocol 777)", "joined in "];
     let want = [
-        &visit[..],
-        &["running 300 ticks at once, so PropelWarmup's chunks unload"],
-        &["PropelWarmup comes again, so the chunks around the spawn are loaded"],
-        &visit,
-        &[&removed],
-    ]
-    .concat();
+        "warmup join as PropelWarmup (protocol 777)",
+        "joined in ",
+        "running 300 ticks at once, so PropelWarmup's chunks unload",
+        &removed,
+    ];
     assert_eq!(msgs.len(), 1 + want.len(), "{msgs:?}");
     for (msg, want) in msgs[1..].iter().zip(want) {
         assert!(msg.starts_with(want), "{want:?} in {msgs:?}");
     }
     assert!(
-        msgs[2].contains(" for 0 chunks; waiting for PropelWarmup to leave"),
+        msgs[2].contains(" for 65 chunks; waiting for PropelWarmup to leave"),
         "{msgs:?}"
     );
     // boot.log: the Paper log (warmup included) and the serial tail.
@@ -935,8 +946,6 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         "PropelWarmup left the game",
         "Sprint completed",
         "No tick sprint in progress",
-        "Saved the game",
-        "PropelWarmup left the game",
         "Saved the game",
     ] {
         let at = rest
@@ -1157,12 +1166,6 @@ fn a_server_that_cannot_sprint_is_built_all_the_same() {
         let (r, msgs) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
         let m = r.unwrap().manifest;
         assert!(m.stats.contains_key("warmup_join_unload_ms"), "{how}");
-        // Its chunks are still loaded: nothing to join again for.
-        assert!(!m.stats.contains_key("warmup_join_again_ms"), "{how}");
-        assert!(
-            !msgs.iter().any(|(_, m)| m.contains("comes again")),
-            "{how}: {msgs:?}"
-        );
         let removed = "removed what PropelWarmup left: ";
         assert!(
             msgs.iter().any(|(_, m)| m.starts_with(removed)),
@@ -1181,69 +1184,39 @@ fn a_server_that_cannot_sprint_is_built_all_the_same() {
     }
 }
 
-/// A server that lets the player in only once (`connection-throttle`, a plugin) gets its snapshot too, and
-/// whoever builds is told. Nothing of either visit is left in it.
+/// Without the chunks around the spawn a server's first player waits a little longer: no reason to have no
+/// snapshot, but whoever builds is told.
 #[test]
-fn a_server_that_refuses_the_second_visit_is_built_all_the_same() {
-    let closes = Script {
-        garbage: Some((Stage::Login, Vec::new())),
-        ..Script::default()
-    };
-    let throttled = Script {
-        kick_login: Some(r#""Connection throttled! Please wait before reconnecting.""#.into()),
-        ..Script::default()
-    };
-    let wants_accounts = Script {
-        online: true,
-        ..Script::default()
-    };
-    for (again, why) in [
+fn a_server_whose_chunks_are_not_held_is_built_all_the_same() {
+    for (says, why) in [
+        ("ok chunks=81 loaded=9", "only 9 of 81 are loaded so far"),
         (
-            throttled,
-            "disconnected during login: Connection throttled! Please wait before reconnecting.",
+            "err java.lang.NoSuchMethodException: addTicket",
+            "the renew agent failed: java.lang.NoSuchMethodException: addTicket",
         ),
-        (closes, "the server closed the connection during login"),
-        // Nothing it does with the second visit is a reason to have no snapshot.
-        (wants_accounts, "the server is in online mode"),
+        ("", "the renew agent answered \"\""),
     ] {
         let fx = Fx::new();
-        *fx.hv.again.borrow_mut() = Some(again);
-        fx.hv.logs_leaving.set(1);
+        fx.hv.holds.set(says);
         let (r, msgs) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
-        let m = r.unwrap().manifest;
-        assert!(!m.stats.contains_key("warmup_join_again_ms"), "{why}");
-        let told = format!("PropelWarmup couldn't come again: {why}");
-        for told in [told.as_str(), "removed what PropelWarmup left: "] {
-            assert!(msgs.iter().any(|(_, m)| m.starts_with(told)), "{told}: {msgs:?}");
-        }
+        let stats = r.unwrap().manifest.stats;
+        assert!(stats.contains_key("warmup_join_unload_ms"));
+        assert!(!stats.contains_key("warmup_join_hold_ms"), "{stats:?}");
+        let told = "the chunks around the spawn may not stay loaded: ";
+        let told: Vec<_> = msgs.iter().filter(|(_, m)| m.starts_with(told)).collect();
+        assert!(told.len() == 1 && told[0].1.contains(why), "{why}: {msgs:?}");
         fx.assert_clean();
-
-        // Its files go whether or not it got in again; that they can't be removed is no small matter.
-        fx.hv.logs_leaving.set(1);
-        fx.hv.unremovable_player.set(true);
-        let again = BuildOptions {
-            force: true,
-            ..Default::default()
-        };
-        let e = fx
-            .build_with(online(), &fx.recipe(RECIPE), None, &again)
-            .0
-            .unwrap_err();
-        assert!(
-            e.to_string().contains("removing PropelWarmup's files failed"),
-            "{e}"
-        );
     }
 }
 
-/// Vanilla unloads a player's chunks when it leaves: a second visit would leave none loaded.
+/// The agent holds chunks in Paper's own server alone.
 #[test]
-fn a_server_that_keeps_no_chunks_is_visited_once() {
+fn another_server_is_not_asked_to_hold_chunks() {
     let fx = Fx::new();
     std::fs::write(fx.dir.join("server.jar"), b"a server").unwrap();
     let text = "[server]\ntype = \"vanilla\"\njar = \"server.jar\"\neula = true\n\
                 [snapshot]\nsettle = \"10ms\"\nprep = false\n";
-    let (r, msgs) = fx.build_with(
+    let (r, _) = fx.build_with(
         Fake::with(vec![]),
         &fx.recipe(text),
         None,
@@ -1251,11 +1224,8 @@ fn a_server_that_keeps_no_chunks_is_visited_once() {
     );
     let m = r.unwrap().manifest;
     assert!(m.stats.contains_key("warmup_join_unload_ms"));
-    assert!(!m.stats.contains_key("warmup_join_again_ms"));
-    let visits = msgs.iter().filter(|(_, m)| m.starts_with("joined in ")).count();
-    assert_eq!(visits, 1, "{msgs:?}");
-    let last = &msgs.iter().rfind(|(p, _)| *p == BuildPhase::Warmup).unwrap().1;
-    assert!(last.starts_with("removed what PropelWarmup left: "), "{msgs:?}");
+    assert!(!m.stats.contains_key("warmup_join_hold_ms"));
+    assert_eq!(fx.hv.calls.lock().unwrap().chunks_held, ["left"]);
     fx.assert_clean();
 }
 
@@ -1302,16 +1272,14 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
     failed(RECIPE, "online mode");
     // Joined, but Paper never logs the player leaving.
     *fx.hv.game.borrow_mut() = Script::default();
-    for visits in [0, 1] {
-        fx.hv.logs_leaving.set(visits);
-        let t = Instant::now();
-        failed(
-            RECIPE,
-            "Paper didn't log \"PropelWarmup left the game\" within 1 s",
-        );
-        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-    }
-    fx.hv.logs_leaving.set(2);
+    fx.hv.logs_leaving.set(false);
+    let t = Instant::now();
+    failed(
+        RECIPE,
+        "Paper didn't log \"PropelWarmup left the game\" within 1 s",
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    fx.hv.logs_leaving.set(true);
     // The guest can't remove the player's files: the build fails, with the fix named.
     fx.hv.unremovable_player.set(true);
     failed(RECIPE, "removing PropelWarmup's files failed");
@@ -3235,7 +3203,7 @@ mod fast {
         drop(packed);
         let joins =
             |ev: &[(BuildPhase, String)]| ev.iter().filter(|(_, m)| m.starts_with("warmup join as")).count();
-        assert_eq!(joins(&events), 2, "only the snapshot boot's: {events:?}");
+        assert_eq!(joins(&events), 1, "only the snapshot boot's: {events:?}");
 
         // Without a, the world it ran with is never reused: generated and cached again.
         std::fs::remove_file(fx.dir.join("plugins/a.jar")).unwrap();
@@ -3301,7 +3269,7 @@ mod fast {
     fn a_failed_pre_join_fails_the_bake() {
         let fx = Fx::new();
         fx.hv.bake_serves.set(true);
-        fx.hv.logs_leaving.set(0);
+        fx.hv.logs_leaving.set(false);
         let clip = crate::paperclip::tests::fixture();
         let lock = paper_lock(&fx, &clip, None);
         plugin(&fx, "a.jar", "name: A\n");

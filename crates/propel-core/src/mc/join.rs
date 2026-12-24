@@ -16,7 +16,8 @@
 //!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
 //!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
 //! - Play: the first packet means the player is in; the client reads what the server sends (the
-//!   chunks around the spawn) for a [`Dwell`], and closes.
+//!   chunks around the spawn) for a [`Dwell`], gives its caller time to do something while the player is
+//!   there, and closes.
 //!
 //! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
 //! clientbound packets that moved between versions (`SelectKnownPacks`, Add Resource Pack, the
@@ -35,25 +36,13 @@ use std::time::{Duration, Instant};
 pub const WARMUP_PLAYER: &str = "PropelWarmup";
 /// The whole warmup join may take this long.
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// A visit that often has the chunks around the spawn generated first, which takes some machines seconds.
-pub const FIRST_DWELL: Dwell = Dwell {
+/// How long the build's player stays: it often has the chunks around the spawn generated, which takes some
+/// machines seconds.
+pub const DWELL: Dwell = Dwell {
     min: Duration::from_secs(1),
     chunks: 65,
     max: Duration::from_secs(3),
 };
-/// The stay of a visit to the same place, after one that got `seen` chunks: for the chunks it leaves loaded.
-/// A player who logs in waits for those up to 3 away from where it will stand, and that is anywhere within
-/// 10 blocks of the spawn (`spawnRadius`): mostly up to 4 away from where this one stood. Paper loads the
-/// nearest first and has about 100 when it has sent 52, 1.1 s into the visit (`player-max-chunk-load-rate`,
-/// `player-max-chunk-send-rate`). It wants a fifth fewer than the first got, and has no minimum, or it would
-/// have some loaded that the first visit never saw.
-pub fn again_dwell(seen: u32) -> Dwell {
-    Dwell {
-        min: Duration::ZERO,
-        chunks: seen.min(FIRST_DWELL.chunks) * 4 / 5,
-        max: Duration::from_secs(2),
-    }
-}
 
 /// The client's stay in Play: at least `min`, then until it has `chunks`, at most `max`.
 ///
@@ -194,6 +183,7 @@ pub struct JoinReport {
     pub login_ms: f64,
     pub configured_ms: f64,
     pub play_ms: f64,
+    /// Until the end of its stay.
     pub total_ms: f64,
     /// Packets read in Play (the first one included), and how many were chunks.
     pub play_packets: u32,
@@ -490,14 +480,16 @@ impl Conn {
     }
 }
 
-/// Joins `addr` as `name` (offline) speaking `protocol`, stays in Play for the `dwell`, and
-/// closes. `timeout` bounds everything but the dwell's own reads, which end it early instead.
+/// Joins `addr` as `name` (offline) speaking `protocol`, stays in Play for the `dwell`, does
+/// `before_leaving` while the player is still there, and closes. `timeout` bounds everything but the
+/// dwell's own reads, which end it early instead, and `before_leaving`.
 pub fn join(
     addr: SocketAddr,
     protocol: i32,
     name: &str,
     timeout: Duration,
     dwell: Dwell,
+    before_leaving: impl FnOnce(),
 ) -> Result<JoinReport, JoinError> {
     if protocol < MIN_PROTOCOL {
         return Err(JoinError::Unsupported(protocol));
@@ -612,6 +604,8 @@ pub fn join(
         }
     }
     let play_bytes = c.read_bytes - played_from;
+    let total_ms = ms();
+    before_leaving();
     drop(c);
     Ok(JoinReport {
         protocol,
@@ -620,7 +614,7 @@ pub fn join(
         login_ms,
         configured_ms,
         play_ms,
-        total_ms: ms(),
+        total_ms,
         play_packets,
         chunks,
         play_bytes,

@@ -44,7 +44,7 @@ fn resolved(text: &str) -> ResolvedRecipe {
 
 /// The spec example's hash, pinned. If this changes, every existing snapshot's `recipe_hash`
 /// changes with it: that is a schema change and must be deliberate.
-const GOLDEN_RECIPE_HASH: &str = "sha256:d26004e254830fd738da35c97eb70d00f281ffea9557b5731c448cae8203c497";
+const GOLDEN_RECIPE_HASH: &str = "sha256:d6823bc90e8c01cd4bc800c03dcf383b94a7bd2c7427b67e6e8d51e6e6ca9c30";
 
 #[test]
 fn recipe_hash_is_pinned_for_the_spec_example() {
@@ -230,7 +230,10 @@ fn derives_the_exact_jvm_args_and_defaults() {
             "-javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock",
             "-javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock",
             "-Dsun.net.inetaddr.ttl=0",
-            "-Djava.security.properties=/opt/propel/java.security.override"
+            "-Djava.security.properties=/opt/propel/java.security.override",
+            "-XX:-G1UseAdaptiveIHOP",
+            "-XX:InitiatingHeapOccupancyPercent=85",
+            "-XX:MaxNewSize=128M"
         ]
     );
     assert!(
@@ -291,7 +294,9 @@ fn a_server_on_macos_starts_small_and_gives_back() {
         let a = on(BackendId::Hvf, heap);
         assert_eq!(a[0], start);
         assert_eq!(a[1], format!("-Xmx{}", crate::recipe::MemSize { mib: heap }));
-        assert!(a.iter().any(|a| a == new), "{a:?}");
+        for a in [&a, &on(BackendId::Firecracker, heap)] {
+            assert!(a.iter().any(|a| a == new), "{a:?}");
+        }
         // The recipe's come last: they win.
         assert_eq!(a.last().unwrap(), "-Da=b");
     }

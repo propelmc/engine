@@ -18,11 +18,13 @@ public final class Renewer {
 
     private final JavaGenerators java;
     private final MinecraftGenerators minecraft;
+    private final SpawnChunks chunks;
 
     private Renewer(Instrumentation inst) throws ReflectiveOperationException {
         java = new JavaGenerators();
-        minecraft = new MinecraftGenerators(inst);
-        inst.addTransformer(minecraft);
+        PaperServer paper = new PaperServer(inst);
+        minecraft = new MinecraftGenerators(paper);
+        chunks = new SpawnChunks(paper);
     }
 
     public static void install(Instrumentation inst, String socket) throws Exception {
@@ -61,6 +63,11 @@ public final class Renewer {
             generators = Unseeded.renew(entropy);
         }
         return "ok generators=" + generators + " threads=" + threads + " server=" + resultOf(server, entities);
+    }
+
+    /** The server's chunks, which have nothing to do with random numbers, but the build's needs with this agent. */
+    String hold(String player, int radius) throws Exception {
+        return chunks.hold(player, radius);
     }
 
     private static String resultOf(CompletableFuture<String> server, boolean entities) throws Exception {

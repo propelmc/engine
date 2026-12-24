@@ -140,6 +140,14 @@ pub enum Op {
     /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`]. It doesn't wait for
     /// those that only the server's thread can renew ([`RenewRandomResult::server`]).
     RenewRandom,
+    /// Has a Paper or Purpur server keep the chunks up to `radius` away from `player`, and from wherever
+    /// players come in at the world's spawn, loaded when it leaves, until another player comes, and answers
+    /// once they are ([`HoldChunksResult`]). They are not ticked, so a clone that nobody joins never writes to
+    /// them. For the build's warmup join, while it is there.
+    HoldChunks {
+        player: String,
+        radius: u32,
+    },
     /// Loads plugins into the server that runs ([`crate::plugins`]): the guest answers
     /// [`Event::Send`], the host then sends the bytes of `files`, and the guest its reply.
     /// `timeout_ms` is the server's, from the last of these bytes on.
@@ -148,6 +156,9 @@ pub enum Op {
         timeout_ms: u64,
     },
 }
+
+/// How long the guest waits for the JVM's answer to `hold_chunks`: the agent in it gives the server 5 s.
+pub const HOLD_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// How long the guest waits for the JVM's answer to `renew_random`. Where the agent in it has to wait
 /// for the server's thread, it gives it 5 s before it answers without it.
@@ -172,6 +183,7 @@ impl Op {
             Op::Flush { .. } => "flush",
             Op::MdsSet { .. } => "mds_set",
             Op::RenewRandom => "renew_random",
+            Op::HoldChunks { .. } => "hold_chunks",
             Op::LoadPlugins { .. } => "load_plugins",
         }
     }
@@ -322,7 +334,7 @@ impl DecodeError {
     }
 }
 
-const KNOWN_OPS: [&str; 13] = [
+const KNOWN_OPS: [&str; 14] = [
     "hello",
     "health",
     "console",
@@ -335,6 +347,7 @@ const KNOWN_OPS: [&str; 13] = [
     "flush",
     "mds_set",
     "renew_random",
+    "hold_chunks",
     "load_plugins",
 ];
 
@@ -625,6 +638,13 @@ pub struct RenewRandomResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldChunksResult {
+    pub chunks: u32,
+    /// How many of them are loaded now. The server goes on with the rest.
+    pub loaded: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
     pub status: i32,
     pub stdout: String,
@@ -719,6 +739,13 @@ mod tests {
                        "metadata":{"match":7}}),
             ),
             (Op::RenewRandom, json!({"id":1,"op":"renew_random"})),
+            (
+                Op::HoldChunks {
+                    player: "PropelWarmup".into(),
+                    radius: 3,
+                },
+                json!({"id":1,"op":"hold_chunks","player":"PropelWarmup","radius":3}),
+            ),
             (
                 Op::LoadPlugins {
                     files: vec![crate::plugins::PluginFile {

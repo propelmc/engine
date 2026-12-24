@@ -15,7 +15,7 @@ slower or busier meanwhile does so for both.
            start: a server each from three snapshots, as two builds of one recipe differ too
 
 Each round gives one difference between the two, from the medians of what it measured. Something got
-worse when the median of those is over its limit (`LIMITS`) and three rounds in four agree. Exit 3 then;
+worse when the median of those is over its limit (`LIMITS`) and two rounds in three agree. Exit 3 then;
 any other failure means that it couldn't be measured. `mac.sh` builds both and runs this on a Mac;
 `perf.yml` does so on a Linux runner.
 
@@ -166,7 +166,9 @@ class Engine:
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "propel.toml"), "w") as f:
                 f.write(self.recipe)
-            _, took = self.call("build", os.path.join(d, "propel.toml"), "--name", name, "--force")
+            got, took = self.call("build", os.path.join(d, "propel.toml"), "--name", name, "--force")
+        phases = [(what[:-3], ms) for what, ms in got["stats"].items() if what.endswith("_ms") and ms >= 100]
+        log(self.side, f"build {took:.1f} s:", *(f"{what} {ms / 1000:.1f}" for what, ms in sorted(phases)))
         end = time.monotonic() + 120
         while self.call("snapshots", "inspect", name)[0]["artifacts"]["mem"]["tiers"]["disk"]["state"] != "ready":
             if time.monotonic() > end:
@@ -305,7 +307,7 @@ def verdicts(samples):
         change, limit = statistics.median(changes), max(least, share * statistics.median(base))
 
         def agree(sign):
-            return sum(c * sign > 0 for c in changes) >= len(changes) * 0.75
+            return sum(c * sign > 0 for c in changes) * 3 >= len(changes) * 2
 
         yield {"metric": metric, "what": what.format(minute), "unit": unit, "base": statistics.median(base),
                "head": statistics.median(head), "change": change, "changes": changes, "limit": limit,

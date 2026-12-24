@@ -606,10 +606,9 @@ jobs:
           sudo cp "/var/lib/propel/snapshots/$id/boot.log" boot-1.log
           grep -F 'rewrote sites=8 {java/util/Timer=6, java/util/TimerTask=1, java/util/TimerThread=1}' boot-1.log
           grep -F 'base was successfully created' boot-1.log
-          # The warmup join (on by default: online-mode is off): two offline logins into Play
-          # before the snapshot, then the player's files removed. A server that refuses the second one is
-          # built all the same, without `warmup_join_again_ms`.
-          jq -e '.stats.warmup_join_ms > 0 and .stats.warmup_join_play_ms > 0 and .stats.warmup_join_again_ms > 0 and .stats.settle_ms < 10000' build1.json
+          # The warmup join (on by default: online-mode is off): an offline login into Play
+          # before the snapshot, then the player's files removed.
+          jq -e '.stats.warmup_join_ms > 0 and .stats.warmup_join_play_ms > 0 and .stats.warmup_join_hold_ms > 0 and .stats.settle_ms < 10000' build1.json
           grep -F 'PropelWarmup left the game' boot-1.log
           # Its chunks are unloaded and saved once, here: a server that words these answers otherwise is
           # built all the same, but every restored one then needs a third more memory.
@@ -765,10 +764,10 @@ jobs:
           {
             echo "### propel-engine build (IT-1, IT-11) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             echo '```'
-            jq -r '"cold build: bake_ms=\(.stats.bake_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) warmup_ms=\(.stats.warmup_ms) warmup_join_ms=\(.stats.warmup_join_ms) (join→Play \(.stats.warmup_join_play_ms)) unload_ms=\(.stats.warmup_join_unload_ms) again_ms=\(.stats.warmup_join_again_ms) settle_ms=\(.stats.settle_ms) prep_ms=\(.stats.prep_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) (alloc \(.stats.hot_alloc_ms)) critical_path_ms=\(.stats.critical_path_ms) disk_tier_ms=\(.stats.disk_tier_ms) (background)"' inspect1.json 2>/dev/null || true
+            jq -r '"cold build: bake_ms=\(.stats.bake_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) warmup_ms=\(.stats.warmup_ms) warmup_join_ms=\(.stats.warmup_join_ms) (join→Play \(.stats.warmup_join_play_ms)) unload_ms=\(.stats.warmup_join_unload_ms) hold_ms=\(.stats.warmup_join_hold_ms) settle_ms=\(.stats.settle_ms) prep_ms=\(.stats.prep_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) (alloc \(.stats.hot_alloc_ms)) critical_path_ms=\(.stats.critical_path_ms) disk_tier_ms=\(.stats.disk_tier_ms) (background)"' inspect1.json 2>/dev/null || true
             jq -r '"daemon: health pid \(.pid), \(.slots.total) slots pre-built, reconcile \(.reconcile | tostring)"' health.json 2>/dev/null || true
             jq -r '"curl POST /v1/instances: api_to_ready \(.timings_ms.api_to_ready) ms, load→SLP \(.timings_ms.load_to_slp) ms"' inst.json 2>/dev/null || true
-            jq -r '"cached-bake build: critical_path_ms=\(.stats.critical_path_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) warmup_join_ms=\(.stats.warmup_join_ms) unload_ms=\(.stats.warmup_join_unload_ms) again_ms=\(.stats.warmup_join_again_ms) settle_ms=\(.stats.settle_ms) pause_ms=\(.stats.pause_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) (alloc \(.stats.hot_alloc_ms))"' build3.json 2>/dev/null || true
+            jq -r '"cached-bake build: critical_path_ms=\(.stats.critical_path_ms) boot_to_ready_ms=\(.stats.boot_to_ready_ms) warmup_join_ms=\(.stats.warmup_join_ms) unload_ms=\(.stats.warmup_join_unload_ms) hold_ms=\(.stats.warmup_join_hold_ms) settle_ms=\(.stats.settle_ms) pause_ms=\(.stats.pause_ms) snapshot_create_ms=\(.stats.snapshot_create_ms) hot_copy_ms=\(.stats.hot_copy_ms) (alloc \(.stats.hot_alloc_ms))"' build3.json 2>/dev/null || true
             jq -r '"memory: \(.artifacts.mem.bytes) bytes, nonzero \(.artifacts.mem.nonzero_bytes); hot \(.artifacts.mem.tiers.hot.kind); disk tier \(.artifacts.mem.tiers.disk.bytes) bytes (zstd-1)"' build3.json 2>/dev/null || true
             jq -r '"server image: \(.artifacts.images[] | select(.role == "server") | .bytes) bytes"' build1.json 2>/dev/null || true
             jq -r '"second build cached=\(.cached)"' build2.json 2>/dev/null || true

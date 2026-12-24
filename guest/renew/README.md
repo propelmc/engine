@@ -9,8 +9,8 @@ a plugin draws from `Random` come out the same.
 
 It ships on the runtime rootfs as `/opt/propel/propel-renew-agent.jar`, and every server starts with
 it (`-javaagent:…=/run/propel-renew.sock`). After a restore's clock step the host asks guest init
-(control `renew_random`), guest init connects to the agent's socket, and the agent answers one line
-once it is done. No client is let in before that, and the instance's metadata is pushed after it. What
+(control `renew_random`), guest init asks the agent through its socket (`renew`), and the agent answers one
+line once it is done. No client is let in before that, and the instance's metadata is pushed after it. What
 only the server's thread can renew follows when that thread comes around (below).
 `propel-engine spawn --no-inject-entropy` skips it.
 
@@ -60,6 +60,15 @@ needs nothing.
 
 If the agent can't install itself or doesn't answer, the server runs all the same, and its log or the
 daemon's says so.
+
+## The chunks around the spawn
+
+A server can keep chunks loaded without ticking them, but no command makes it, only code in its JVM. So this
+agent does one thing more, for the build of a Paper or Purpur snapshot (control `hold_chunks`,
+`SpawnChunks`). While the build's player is on the server, the chunks around it and around the spawn get a
+ticket that keeps them loaded, and the first player on a restored server doesn't wait for them. Ten seconds
+after one has come, the agent takes the tickets back. It finds the server's own methods by the names that
+Paper has kept since Minecraft 1.20.5. Where they are others, it says so, and the build goes on.
 
 ## Building
 

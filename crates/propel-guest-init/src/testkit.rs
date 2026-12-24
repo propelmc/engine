@@ -14,11 +14,11 @@ use propel_proto::guest::{LaunchConfig, VSOCK_UDS};
 use propel_proto::vsock::{
     CONTROL_PORT, STEP_PORT, decode_connect, encode_connect_reply, read_handshake_line,
 };
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn realtime_ns() -> i64 {
@@ -50,17 +50,23 @@ pub fn wait_for_line(logs: &LogStore, needle: &str) -> u64 {
 /// Where a test guest under `dir` keeps the metadata service's state file.
 pub const MDS_STATE_FILE: &str = "metadata.json";
 
-/// A renew agent on `socket` that answers each connection with `answer`; how many it got.
-pub fn renew_agent(socket: &Path, answer: impl Into<String>) -> Arc<AtomicU32> {
-    let answer = answer.into();
-    let asked = Arc::new(AtomicU32::new(0));
+/// A renew agent on `socket` that gives each request `answer`'s; the requests it got.
+pub fn renew_agent(
+    socket: &Path,
+    answer: impl Fn(&str) -> String + Send + 'static,
+) -> Arc<Mutex<Vec<String>>> {
+    let asked = Arc::<Mutex<Vec<String>>>::default();
     let l = UnixListener::bind(socket).unwrap();
-    let n = asked.clone();
+    let got = asked.clone();
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
-            n.fetch_add(1, Ordering::SeqCst);
-            let _ = s.write_all(answer.as_bytes());
+            let mut request = String::new();
+            let _ = BufReader::new(&s).read_line(&mut request);
+            let request = request.trim_end().to_owned();
+            let line = answer(&request);
+            got.lock().unwrap().push(request);
+            let _ = s.write_all(line.as_bytes());
         }
     });
     asked

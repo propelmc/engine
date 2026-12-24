@@ -306,9 +306,11 @@ pub fn jvm_args(server: GuestServer, heap_mib: u32, extra: &[String]) -> Vec<Str
     )
 }
 
-/// [`jvm_args`] on `backend`, for a VM of `vcpus` CPUs. On macOS a server only costs the memory it uses, in pages of 16 KiB: its
-/// JVM starts with a small heap and gives back what it no longer needs. (With 2 MiB pages, or behind
-/// gVisor, that saves nothing: a heap of one size is quicker there.)
+/// [`jvm_args`] on `backend`, for a VM of `vcpus` CPUs. Everywhere the JVM stays in the pages it has: each
+/// one that it touches after its snapshot is the server's own from then on. On macOS, where a server only
+/// costs the memory it uses, in pages of 16 KiB, it also starts with a small heap and gives back what it no
+/// longer needs. (With 2 MiB pages, or behind gVisor, that saves nothing: a heap of one size is quicker
+/// there.)
 pub fn jvm_args_on(
     server: GuestServer,
     backend: BackendId,
@@ -347,10 +349,6 @@ pub fn jvm_args_on(
             [
                 "-XX:MinHeapFreeRatio=20",
                 "-XX:MaxHeapFreeRatio=40",
-                // A marking walks the whole heap, and what follows moves much of it: every page of it
-                // becomes the server's own. Only once it is nearly full, not when G1 guesses it might be.
-                "-XX:-G1UseAdaptiveIHOP",
-                "-XX:InitiatingHeapOccupancyPercent=85",
                 // Memory that was freed goes back, the compiler's above all.
                 "-XX:+UnlockExperimentalVMOptions",
                 "-XX:TrimNativeHeapInterval=3000",
@@ -363,12 +361,17 @@ pub fn jvm_args_on(
             "-DPaper.WorkerThreadCount={}",
             vcpus.saturating_sub(1).max(3)
         ));
-        // New objects take turns in a small part of the heap, not in all that is free.
-        args.push(format!(
-            "-XX:MaxNewSize={}",
-            mib((heap_mib / 8).max(128).min(heap_mib))
-        ));
     }
+    // A marking walks the whole heap, and what follows moves much of it. Only once it is nearly full, not
+    // when G1 guesses that it might be.
+    args.push("-XX:-G1UseAdaptiveIHOP".to_owned());
+    args.push("-XX:InitiatingHeapOccupancyPercent=85".to_owned());
+    // New objects take turns in a small part of the heap, not in all that is free: an idle server would go
+    // through all of that within half an hour.
+    args.push(format!(
+        "-XX:MaxNewSize={}",
+        mib((heap_mib / 8).max(128).min(heap_mib))
+    ));
     args.extend(extra.iter().cloned());
     args
 }

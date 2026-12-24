@@ -542,7 +542,8 @@ fn finished_builds_never_wait_for_each_other() {
     until(|| g.lock().blocked == 3);
     a_units.give(&g);
     a.join().unwrap().0.unwrap();
-    assert_eq!(g.lock().blocked, 2);
+    // (They look again as room is given, and count as blocked once more when it isn't for them.)
+    until(|| g.lock().blocked == 2);
     b_units.give(&g);
     b.join().unwrap().0.unwrap();
     other.give(&g);

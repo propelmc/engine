@@ -940,8 +940,9 @@ fn local_checks_come_before_the_distro() {
     std::fs::write(d.path().join("propel.toml"), "schema = 1\nbogus = 1\n").unwrap();
     assert_eq!(p.run(&["build", d.path().to_str().unwrap()]).code, 2);
     assert_eq!(p.run(&["spawn", "x", "--name", "Bad Name"]).code, 2);
-    // An address ping needs no daemon.
-    assert_eq!(p.run(&["ping", "127.0.0.1:1", "--timeout", "100ms"]).code, 5);
+    // An address ping needs no daemon. (Nobody listens there. Windows takes two seconds to find out.)
+    let code = p.run(&["ping", "127.0.0.1:1", "--timeout", "100ms"]).code;
+    assert_eq!(code, if cfg!(windows) { 4 } else { 5 });
     assert!(p.wsl.calls().is_empty(), "{:?}", p.wsl.calls());
     // A daemon command does need it.
     assert_eq!(p.run(&["ls"]).code, 3);

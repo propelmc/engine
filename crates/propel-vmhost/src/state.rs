@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
 /// The format of `State` and what this program puts into it: another one doesn't restore. It
 /// is part of a snapshot's fingerprint, so change it with the machine too (its devices, their
@@ -138,16 +139,47 @@ pub fn take_room(f: &File, len: u64) -> io::Result<bool> {
             fst_bytesalloc: 0,
         };
         // SAFETY: an open file and a live argument.
-        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &raw mut room) } == 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        if !matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-            return Err(e);
+        let take = || match unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &raw mut room) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        };
+        match while_there_is_room(|| free(f).is_some_and(|n| n >= room_wanted(len)), take) {
+            Ok(()) => return Ok(true),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {}
+            Err(e) => return Err(e),
         }
     }
     let _ = (f, len);
     Ok(false)
+}
+
+/// What `take` says, asked again for up to a second while it says that the file system is full and
+/// `there_is_room` that it isn't: APFS may refuse the room of a file that was just removed for some
+/// milliseconds after it counts it as free. (Whoever makes room would remove the next file for nothing.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn while_there_is_room(
+    there_is_room: impl Fn() -> bool,
+    mut take: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        match take() {
+            Err(e) if e.kind() == io::ErrorKind::StorageFull && Instant::now() < until && there_is_room() => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// What is free on the file system of `f`, in bytes, if it says so.
+#[cfg(target_os = "macos")]
+fn free(f: &File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: an open file, and room for the answer, which is only read if it was given.
+    let s = unsafe { (libc::fstatvfs(f.as_raw_fd(), s.as_mut_ptr()) == 0).then(|| s.assume_init())? };
+    Some(u64::from(s.f_bavail).saturating_mul(s.f_frsize))
 }
 
 /// How much must be free for [`take_room`] to take `len` bytes.
@@ -225,6 +257,31 @@ mod tests {
 
     const START: u64 = 0x8000_0000;
     const PAGE: u64 = 16 << 10;
+
+    #[test]
+    fn room_that_is_there_is_asked_for_again_until_it_is_given() {
+        let asked = |refusals: usize, why: io::ErrorKind, there_is_room: bool| {
+            let mut n = 0;
+            let done = while_there_is_room(
+                || there_is_room,
+                || {
+                    n += 1;
+                    if n > refusals { Ok(()) } else { Err(why.into()) }
+                },
+            );
+            (n, done.map_err(|e| e.kind()))
+        };
+        let full = io::ErrorKind::StorageFull;
+        assert_eq!(asked(0, full, true), (1, Ok(())));
+        assert_eq!(
+            asked(3, full, true),
+            (4, Ok(())),
+            "a removed file's isn't back yet"
+        );
+        assert_eq!(asked(3, full, false), (1, Err(full)), "it is full");
+        let other = io::ErrorKind::Unsupported;
+        assert_eq!(asked(3, other, true), (1, Err(other)), "that isn't about room");
+    }
 
     fn state() -> State {
         State {

@@ -57,11 +57,10 @@ binary_sha256 = "86e03ece2b8cb066475e15402f05d0d7cdfb2d439760771d9ccaaf3d547a669
 # The programs that make and check servers' disks on a Mac with Apple silicon (`--backend hvf`; Linux
 # has its system's): built by third_party/e2fsprogs, published by e2fsprogs.yml as a release of its
 # own. Not in any `assets_hash`: the images they make are the same as any e2fsprogs'.
-# PROVISIONAL sha256: of an archive built on a developer's Mac. Before the release is published it is
-# replaced by that of the archive e2fsprogs.yml built, which another version of Xcode makes different.
+# The sha256 is that of the archive e2fsprogs.yml builds: another version of Xcode makes a different one.
 version = "1.47.4-1"
 url = "https://github.com/propelmc/engine/releases/download/e2fsprogs-1.47.4-1/e2fsprogs-1.47.4-1-aarch64-apple-darwin.tar.gz"
-sha256 = "861c6177debcf136e60efbda7a5a20c728639a7197e012c219bd27f0aa66ff78"
+sha256 = "3bc07ec808cda6fa93eecc5729ce776d0c256b8b682a6dfd3d0bf2e2e715cf8f"
 strip = "e2fsprogs-1.47.4-1"
 
 [jdk]

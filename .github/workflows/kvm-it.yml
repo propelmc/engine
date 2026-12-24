@@ -1256,7 +1256,7 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it23 ') }}
         run: tests/it/run.sh it23 inputs/late
 
-      - name: IT-25 layered builds (a plugin changes, its config, who needs it, one less, one that needs a start, four real ones)
+      - name: IT-25 layered builds (one server over and over, plugins that need a start, two recipes in turn, four real ones)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it25 ') }}
         run: tests/it/run.sh it25 inputs/late
 

@@ -7,7 +7,7 @@
 //! take, from one that goes on elsewhere.
 
 use super::Store;
-use crate::fsx::FileLock;
+use crate::fsx::{FileLock, real_path};
 use crate::{PropelError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -70,16 +70,6 @@ fn began(_: u32) -> Option<u64> {
     None
 }
 
-/// `p` without links and in full, as far as it exists.
-fn real(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
-/// The path of a socket, which may not be there, likewise.
-fn real_socket(p: &Path) -> PathBuf {
-    real(crate::fsx::parent_dir(p)).join(p.file_name().unwrap_or_default())
-}
-
 /// Tries the lock at `path`. Whoever gets it wipes what the last one said there: the next that has it may
 /// not have said anything yet.
 fn try_lock(path: &Path) -> Result<Option<FileLock>> {
@@ -130,7 +120,7 @@ impl Holder {
         let listens = |_: &Path| false;
         self.daemon
             .as_ref()
-            .is_some_and(|d| real_socket(&d.socket) != real_socket(sock) && listens(&d.socket))
+            .is_some_and(|d| real_path(&d.socket) != real_path(sock) && listens(&d.socket))
     }
 
     /// Its process, if it said which that is and it is still there. (Always `None` but on a Mac.)
@@ -218,7 +208,7 @@ impl Store {
         let others = |h: &Holder| {
             h.daemon
                 .as_ref()
-                .is_some_and(|d| real(&d.home) != real(&self.home))
+                .is_some_and(|d| real_path(&d.home) != real_path(&self.home))
         };
         Ok(self.holder()?.filter(others))
     }

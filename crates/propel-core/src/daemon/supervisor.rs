@@ -2302,19 +2302,19 @@ impl Backend for Supervisor {
     fn delete_snapshot(&self, arg: &str, force: bool) -> Result<PruneResponse> {
         let inner = &self.inner;
         let c = &inner.cfg;
-        let m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
+        let (id, _) = snapshots::find_any(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
         // An asleep instance wakes from it: `--force` leaves it `stopped` (its wake cold-boots).
         let asleep = || -> Vec<String> {
             guard(&inner.table)
                 .sleeping
                 .values()
-                .filter(|r| r.instance.snapshot == m.id && r.instance.state == InstanceState::Asleep)
+                .filter(|r| r.instance.snapshot == id && r.instance.state == InstanceState::Asleep)
                 .map(|r| r.instance.id.clone())
                 .collect()
         };
         let refuse = |dependents: Vec<String>| PropelError::InUse {
             kind: "snapshot".into(),
-            id: m.id.clone(),
+            id: id.clone(),
             dependents,
         };
         let first = asleep();
@@ -2323,13 +2323,13 @@ impl Backend for Supervisor {
         }
         if force {
             // Forced: a world that can't be saved is stopped with what its volume holds.
-            for id in instance::force_victims(&inner.listed(), &m.id) {
-                inner.end_instance(&id, true)?;
+            for victim in instance::force_victims(&inner.listed(), &id) {
+                inner.end_instance(&victim, true)?;
             }
         }
         inner.yield_prewarm(None);
-        inner.disk.cancel(&m.id);
-        let pushing = c.remote.as_ref().is_some_and(|r| r.cancel_push(&m.id));
+        inner.disk.cancel(&id);
+        let pushing = c.remote.as_ref().is_some_and(|r| r.cancel_push(&id));
         let r = inner.lock_alone().and_then(|_l| {
             // Demoted only once the store is held, so a busy store leaves them asleep; looked up
             // again, so a hibernate that committed meanwhile is refused or demoted too.
@@ -2337,33 +2337,33 @@ impl Backend for Supervisor {
             if !now.is_empty() && !force {
                 return Err(refuse(now));
             }
-            for id in &now {
+            for sleeper in &now {
                 let mut t = guard(&inner.table);
-                if let Some(r) = t.sleeping.get_mut(id) {
+                if let Some(r) = t.sleeping.get_mut(sleeper) {
                     r.instance.state = InstanceState::Stopped;
                     let r = r.clone();
                     drop(t);
                     let _ = instance::persist(&c.store, &r);
                 }
             }
-            snapshots::rm(&c.store, &m.id, Some(&c.host), &inner.hot_env())
+            snapshots::rm(&c.store, &id, Some(&c.host), &inner.hot_env())
         });
         match r {
-            Ok((id, freed)) => {
+            Ok((removed, freed)) => {
                 inner.gate.released();
                 Ok(PruneResponse {
-                    removed: vec![id],
+                    removed: vec![removed],
                     freed_bytes: freed,
                 })
             }
             Err(e) => {
                 // Refused: its disk tier and its push carry on.
-                if let Ok(m) = snapshots::load(&c.store, &m.id) {
+                if let Ok(m) = snapshots::load(&c.store, &id) {
                     if snapshots::disk_pending(&m) {
-                        inner.disk.start(&m.id);
+                        inner.disk.start(&id);
                     }
                     if let Some(r) = c.remote.as_ref().filter(|_| pushing) {
-                        r.push_later(&m.id);
+                        r.push_later(&id);
                     }
                 }
                 Err(e)

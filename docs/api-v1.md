@@ -1008,6 +1008,10 @@ restores from is never removed. Without `force`, that is `409 in_use` with
 exclusively without waiting, so a running build or a spawn still holding the store makes it
 `409 in_use` (`kind: "store"`) at once too. See the captured examples under [Errors](#errors).
 
+A snapshot that can't be read, that a newer version of Propel made, or whose files are recorded in another
+place (a home that was moved) is removed too, by its id or the start of it that `snapshots ls` shows. A prune
+keeps those, and collects nothing meanwhile that they may need.
+
 #### `POST /v1/snapshots/prune`
 
 **Request (`PruneRequest`, strict; every field optional, an empty body is fine):**

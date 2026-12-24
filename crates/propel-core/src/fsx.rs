@@ -200,6 +200,26 @@ pub fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<(
     Ok(())
 }
 
+/// `path` without links, as far as it exists; what doesn't is only added. On Windows it stays as it is:
+/// the resolved form there (`\\?\C:\…`) is one that many programs don't take.
+pub fn real_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return path.to_path_buf();
+    }
+    let real = |dir: &Path| {
+        let rest = path.strip_prefix(dir).ok()?;
+        let real = std::fs::canonicalize(dir).ok()?;
+        Some(if rest.as_os_str().is_empty() {
+            real
+        } else {
+            real.join(rest)
+        })
+    };
+    path.ancestors()
+        .find_map(real)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 /// `path`'s directory (`.` for a bare file name).
 pub fn parent_dir(path: &Path) -> &Path {
     path.parent()
@@ -485,15 +505,20 @@ pub fn open_lock_file(path: &Path) -> Result<File, std::io::Error> {
             .write(true)
             .open(path)
     };
-    // An uninstall, whose lock this one waits for, may remove the directory in the middle of it. What that
-    // looks like differs: not found, or there already, and on a Mac even an invalid argument.
+    past_an_uninstall(open)
+}
+
+/// `make`s a directory, or a file in one. An uninstall that the caller waits for may remove the directory in
+/// the middle of it. What that looks like differs: not found, or there already, and on a Mac even an invalid
+/// argument. So whatever fails is tried again, for 10 ms.
+pub fn past_an_uninstall<T, E>(make: impl Fn() -> Result<T, E>) -> Result<T, E> {
     for _ in 0..10 {
-        match open() {
+        match make() {
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            opened => return opened,
+            made => return made,
         }
     }
-    open()
+    make()
 }
 
 fn try_lock_path(path: &Path, kind: LockKind) -> Result<Option<FileLock>> {
@@ -560,6 +585,21 @@ fn write_beside(path: &Path, bytes: &[u8], mode: u32, put: impl FnOnce(&Path) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_path_has_no_links_as_far_as_it_exists() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().canonicalize().unwrap();
+        std::fs::create_dir(top.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", top.join("link")).unwrap();
+        assert_eq!(real_path(&top.join("link")), top.join("real"));
+        // What a first setup is about to make, through the link too.
+        assert_eq!(real_path(&top.join("link/a/b")), top.join("real/a/b"));
+        assert_eq!(real_path(&top.join("real")), top.join("real"));
+        assert_eq!(real_path(Path::new("/")), Path::new("/"));
+        assert_eq!(real_path(Path::new("not/there")), Path::new("not/there"));
+    }
 
     #[test]
     fn a_volatile_record_is_whole_for_who_reads_it() {

@@ -270,7 +270,7 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
         }
     }
     let has_name = |m: &Manifest| m.name.as_deref() == Some(arg) && m.state == SnapshotState::Ready;
-    let mut named = by(|m| last_built(store, m), all.into_iter().filter(has_name));
+    let mut named = by_last_built(store, all.into_iter().filter(has_name));
     named.reverse();
     let pick = named
         .iter()
@@ -1048,9 +1048,30 @@ pub fn last_used(store: &Store, m: &Manifest) -> Timestamp {
     last_restored(store, &m.id).map_or(m.created_at, |t| t.max(m.created_at))
 }
 
+/// When each of `ms` was built last ([`last_built`]), or was made of one that has been since: no build
+/// finds a checkpoint up to date, and what somebody saved outlives the build it came from.
+fn built_or_saved(store: &Store, ms: &[Manifest]) -> Vec<Timestamp> {
+    let at: HashMap<&str, usize> = ms.iter().enumerate().map(|(i, m)| (m.id.as_str(), i)).collect();
+    let parent = |m: &Manifest| {
+        let id = m.extra.get(crate::checkpoint::LINEAGE)?.get("parent_snapshot")?;
+        at.get(id.as_str()?).map(|&i| &ms[i])
+    };
+    let built = |m: &Manifest| {
+        // As many as there can be: a manifest that isn't Propel's may go in a circle.
+        let line = std::iter::successors(Some(m), |m| parent(m)).take(ms.len());
+        line.map(|m| last_built(store, m)).max().unwrap_or(m.created_at)
+    };
+    ms.iter().map(built).collect()
+}
+
 /// Orders `ms` by [`last_used`], least recent first (ties: the older first).
 fn by_last_used(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
     by(|m| last_used(store, m), ms)
+}
+
+/// Orders `ms` by [`last_built`], least recent first (ties: the older first).
+pub fn by_last_built(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
+    by(|m| last_built(store, m), ms)
 }
 
 fn by(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
@@ -2290,9 +2311,12 @@ fn prune_as(
             groups.entry(key).or_default().push(i);
         }
         let mut drop_idx = BTreeSet::new();
+        let built = built_or_saved(store, &survivors);
         for (_, mut idx) in groups {
-            let built = |i: usize| (last_built(store, &survivors[i]), &survivors[i].id);
-            idx.sort_by(|&a, &b| built(b).cmp(&built(a)));
+            idx.sort_by(|&a, &b| {
+                let by_age = || newest_first(&survivors[a], &survivors[b]);
+                built[b].cmp(&built[a]).then_with(by_age)
+            });
             drop_idx.extend(
                 idx.into_iter()
                     .skip(n as usize)

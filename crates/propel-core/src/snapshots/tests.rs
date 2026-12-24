@@ -1275,6 +1275,30 @@ fn a_name_means_the_snapshot_that_was_built_last() {
     let r = prune(&fx.store, &req, Some(&host), now(), &PlainDirs).unwrap();
     assert!(r.removed.iter().any(|p| p.what.contains(&other.id)), "{r:?}");
     assert!(load(&fx.store, &first.id).is_ok());
+
+    // What was saved of its server, and what was of that one, stays before it: a build found it up to date
+    // since, but can make it again.
+    let saved = |of: &Manifest, t: u8| {
+        let mut m = fx.snapshot(Some("lp"), 1, t);
+        let lineage = serde_json::json!({"kind": "checkpoint", "parent_snapshot": of.id});
+        m.extra.insert(crate::checkpoint::LINEAGE.into(), lineage);
+        write_manifest(&fx.store, &m).unwrap();
+        m
+    };
+    let once = saved(&first, 3);
+    let twice = saved(&once, 4);
+    mark_built(&fx.store, &first.id);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, first.id);
+    let keep = |n| {
+        let req = PruneRequest {
+            keep_last: Some(n),
+            ..PruneRequest::default()
+        };
+        prune(&fx.store, &req, Some(&host), now(), &PlainDirs).unwrap();
+        [&first, &once, &twice].map(|m| load(&fx.store, &m.id).is_ok())
+    };
+    assert_eq!(keep(2), [false, true, true]);
+    assert_eq!(keep(1), [false, false, true]);
     // One that is gone meanwhile stays gone.
     mark_built(&fx.store, "snp_gone");
     assert!(!fx.store.snapshot_dir("snp_gone").exists());

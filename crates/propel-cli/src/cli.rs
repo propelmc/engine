@@ -844,7 +844,8 @@ pub enum SnapshotsCmd {
         /// Stale snapshots are removed by default now; accepted so scripts keep working.
         #[arg(long, hide = true)]
         stale: bool,
-        /// Keep only the newest N snapshots of each name (unnamed ones group by recipe).
+        /// Keep only the N snapshots of each name that were built last (unnamed ones group by recipe). A
+        /// checkpoint counts as built when the snapshot it came from was, if that is later.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         keep_last: Option<u32>,
         /// Report what would be removed; change nothing.

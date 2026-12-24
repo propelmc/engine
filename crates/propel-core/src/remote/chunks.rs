@@ -15,27 +15,30 @@
 //! the chunk is still wanted ([`PageSource::read_while`]): one that is loaded ahead isn't once fewer
 //! helpers are, and none is once the VM ends. So that waits for the requests under way, 2 s at most.
 //!
-//! **What counts is the guest's wait** ([`Pace`]): it stalls from [`STALL`] (100 ms) after it began to wait
-//! for a chunk that is being loaded, until that is there, retries and backoffs included. Of loads that stall
-//! together only the time counts, once: ten that hang for a second are one second. Chunks loaded ahead that
-//! it doesn't wait for never count, however long they take. Its stalls are put down to one of two causes,
-//! never to both:
+//! **What counts is the guest's wait** ([`Pace`]): it stalls once it has waited for a chunk that is being
+//! loaded for longer than its distance explains, until that is there, retries and backoffs included. Of loads
+//! that stall together only the time counts, once: ten that hang for a second are one second. Chunks loaded
+//! ahead that it doesn't wait for never count, however long they take.
+//!
+//! What distance explains is [`FAR`] times the store's quickest answer, but at least [`STALL`] (100 ms), all
+//! there is for a store near by, and at most [`FAR_MAX`]. That answer is the least time any GET's took to
+//! begin, so it only ever falls: a full link or a store that gets slower delays answers, but doesn't raise
+//! it. (Not a HEAD's: some stores answer that from an index, far sooner than they begin to read an object.)
+//! Until the first GET is answered nothing is known of the store, and it is taken to be near.
+//!
+//! The stalls are put down to one of two causes, never to both:
 //!
 //! - **Too much at once.** A load is a wait for the network, so [`HELPERS`] threads load ahead
 //!   ([`PageSource::helpers`]), and as many faults and one more are answered at the same time. Where that is
 //!   more than the link carries (a slow one, or many servers waking at the same time) each load takes that
 //!   much longer, those the guest waits for too, and it would end a server that is served well one chunk at a
 //!   time. So for each [`HALVED_AFTER`] that it stalls while other chunks are being loaded too, whoever for,
-//!   only half as many go on, down to one fault at a time and nothing ahead. A store that is far away, or
-//!   takes its time to begin an answer, is no full link, and fewer helpers would only make it slower: there a
-//!   wait counts as too long for this from three times the store's quickest answer on. That is the time until
-//!   a GET's answer begins, which no link is too slow for. (Not a HEAD's: some stores answer that from an
-//!   index, far sooner than they begin to read an object.)
+//!   only half as many go on, down to one fault at a time and nothing ahead.
 //! - **A degraded store**, which is all other stalls. They are taken from the instance's stall budget
-//!   (`stall_budget`, 10 s in all). A healthy store's loads (a few ms each) never spend any, however many a
-//!   wake needs.
+//!   (`stall_budget`, 10 s in all). A healthy store's loads never spend any, near or far, however many a wake
+//!   needs.
 //!
-//! So a guest is kept waiting for 10 s by its store, and for up to 2.5 s more, and the end of the requests
+//! So a guest stalls for 10 s in all through its store, and for up to 2.5 s more, and the end of the requests
 //! under way, until it has the link to itself.
 //!
 //! **One fetch per chunk:** the UFFD handler serves a whole chunk per fault
@@ -69,6 +72,12 @@ use zstd::bulk::Decompressor;
 pub const HELPERS: usize = 16;
 /// Half of them stop each time the guest has stalled for this long while more than one chunk was loaded.
 const HALVED_AFTER: Duration = Duration::from_millis(500);
+/// How many times as long as its quickest answer took to begin a load may take on a new connection, which is
+/// what one gets after a while without any: about seven round trips for TCP, TLS, the request and the
+/// answer's slow start, nine for the largest chunks.
+const FAR: u32 = 8;
+/// No longer wait than this is put down to distance: less than a request may take, so one that hangs counts.
+const FAR_MAX: Duration = Duration::from_millis(1500);
 
 /// How hard a remote chunk is tried (spec §3.1 defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +92,7 @@ pub struct FetchPolicy {
     pub backoff_min: Duration,
     pub backoff_max: Duration,
     /// The instance's stalls in all: the time during which its guest had waited for a chunk for longer than
-    /// [`STALL`], retries and backoffs included.
+    /// the store's distance explains (see the module doc), retries and backoffs included.
     pub stall_budget: Duration,
 }
 
@@ -119,7 +128,7 @@ struct Paced {
     under_way: Vec<UnderWay>,
     /// How many have begun.
     begun: u64,
-    /// The least time an answer took to begin.
+    /// The least time any answer took to begin, so far: it only ever falls.
     quickest: Option<Duration>,
     /// The stalls beside other loads, which is what the helpers are halved by, and all others,
     /// which are what the budget is for.
@@ -201,18 +210,15 @@ impl Paced {
         let Some(since) = self.under_way.iter().filter_map(|l| l.awaited).min() else {
             return;
         };
-        let past = |limit: Duration| {
-            let from = until.map_or(since + limit, |u| u.max(since + limit));
-            now.saturating_duration_since(from)
-        };
-        // Without helpers there is one at a time, but for those still under way.
-        let crowd = self.under_way.len() > 1 && self.helpers() > 0;
-        let crowded = match self.quickest {
-            Some(q) if crowd => past(STALL.max(q * 3)),
-            _ => Duration::ZERO,
-        };
-        self.crowded += crowded;
-        self.spent += past(STALL) - crowded;
+        let limit = self
+            .quickest
+            .map_or(STALL, |q| q.saturating_mul(FAR).clamp(STALL, FAR_MAX));
+        let from = until.map_or(since + limit, |u| u.max(since + limit));
+        let stalled = now.saturating_duration_since(from);
+        // Without helpers there is one at a time, but for those still under way. A store that never answered
+        // isn't known to be crowded.
+        let crowd = self.quickest.is_some() && self.under_way.len() > 1 && self.helpers() > 0;
+        *(if crowd { &mut self.crowded } else { &mut self.spent }) += stalled;
     }
 }
 

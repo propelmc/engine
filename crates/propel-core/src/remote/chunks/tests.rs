@@ -148,27 +148,35 @@ fn a_missing_object_is_not_retried() {
     assert_eq!(m.log().len(), 1);
 }
 
-#[test]
-fn the_stall_budget_ends_an_instance_whose_store_is_too_slow() {
-    let (m, src) = remote(FetchPolicy {
-        stall_budget: Duration::from_millis(800),
+/// [`pages`] with a budget of its own.
+fn budgeted(n: u64, stall_budget: Duration) -> (Arc<MemStore>, RemoteChunks) {
+    let (m, src, _) = pages(n);
+    let policy = FetchPolicy {
+        stall_budget,
         ..quick()
-    });
+    };
+    (m, RemoteChunks { policy, ..src })
+}
+
+#[test]
+fn the_stall_budget_ends_an_instance_whose_store_became_too_slow() {
+    let (m, src) = budgeted(4, MS(800));
+    let read = |p| src.read_at(p * PAGE, &mut [0; 4]);
+    read(0).unwrap();
     // Each load stalls 450 ms past `STALL`. Wide margins: a slow CI runner may overshoot
     // the first delay by up to 350 ms and still let the second load start within budget.
-    m.set_delay(STALL + Duration::from_millis(450));
+    m.set_delay(STALL + MS(450));
     // Checked before each request: the second starts within budget (and finishes past it).
-    src.read_at(0, &mut [0; 4]).unwrap();
-    src.read_at(2 * PAGE, &mut [0; 4]).unwrap();
-    let e = src.read_at(4 * PAGE, &mut [0; 4]).unwrap_err();
+    read(1).unwrap();
+    read(2).unwrap();
+    let e = read(3).unwrap_err();
     assert!(e.to_string().contains("stall budget is spent"), "{e}");
     assert!(e.to_string().contains("after 0 request(s)"), "{e}");
-    assert!(matches!(e, PropelError::RemoteFetchFailed { chunk: Some(4), .. }));
+    assert!(matches!(e, PropelError::RemoteFetchFailed { chunk: Some(3), .. }));
     let (_, st) = src.chunk_stats(None).unwrap();
-    assert_eq!((st.requests, st.stalls_over_100ms), (2, 2));
-    // Spent for good: zero pages still read (no request), stored ones don't.
-    src.read_at(PAGE, &mut [0; 4]).unwrap();
-    assert!(src.read_at(4 * PAGE, &mut [0; 4]).is_err());
+    assert_eq!((st.requests, st.stalls_over_100ms), (3, 2));
+    // Spent for good.
+    assert!(read(3).is_err());
 }
 
 #[test]
@@ -246,16 +254,52 @@ fn a_stall_is_the_links_beside_other_loads_and_the_stores_otherwise() {
     // Until there is only one at a time, but for what is under way.
     assert_eq!(after(&mut p, 2600), (MS(2500), MS(0)));
     assert_eq!((p.helpers(), after(&mut p, 2700)), (0, (MS(2500), MS(100))));
-    // A far one, whose loads take that long anyway: up to three times.
-    let mut p = paced(Some(MS(120)), &[Some(t), None]);
-    assert_eq!(after(&mut p, 360), (MS(0), MS(260)));
-    assert_eq!(after(&mut p, 460), (MS(100), MS(260)));
     // One that never answered isn't known to be crowded.
     let mut p = paced(None, &[Some(t), None]);
     assert_eq!(after(&mut p, 1100), (MS(0), MS(1000)));
     // Loads that nobody waits for.
     let mut p = paced(Some(MS(5)), &[None, None]);
     assert_eq!(after(&mut p, 60_000), (MS(0), MS(0)));
+}
+
+#[test]
+fn a_wait_that_distance_explains_is_no_stall() {
+    let t = Instant::now();
+    let after = |p: &mut Paced, at| {
+        p.count(t + MS(at));
+        (p.crowded, p.spent)
+    };
+    // What a new connection takes there, beside other loads or not.
+    for (loads, counted) in [
+        (&[Some(t), None][..], (MS(100), MS(0))),
+        (&[Some(t)], (MS(0), MS(100))),
+    ] {
+        let mut p = paced(Some(MS(60)), loads);
+        assert_eq!(after(&mut p, 480), (MS(0), MS(0)));
+        assert_eq!(after(&mut p, 580), counted);
+        // However far it is.
+        let mut p = paced(Some(MS(400)), loads);
+        assert_eq!(after(&mut p, 1500), (MS(0), MS(0)));
+        assert_eq!(after(&mut p, 1600), counted);
+    }
+    // It was nearer than the first answers told: what went by until then isn't counted after all.
+    let mut p = paced(Some(MS(60)), &[Some(t)]);
+    assert_eq!(after(&mut p, 400), (MS(0), MS(0)));
+    p.quickest = Some(MS(5));
+    assert_eq!(after(&mut p, 450), (MS(0), MS(50)));
+}
+
+#[test]
+fn only_a_quicker_answer_changes_the_quickest() {
+    let pace = Pace::default();
+    let after = |ms| {
+        pace.answered(MS(ms));
+        pace.now().quickest
+    };
+    assert_eq!(
+        [90, 200, 60, 900].map(after),
+        [90, 90, 60, 60].map(|ms| Some(MS(ms)))
+    );
 }
 
 #[test]
@@ -292,17 +336,19 @@ fn wake(src: &RemoteChunks, own: u64) {
     });
 }
 
-/// 120 ms away, which is no full link: a guest that waits 20 ms longer than `STALL` for each of its own
-/// chunks keeps all helpers.
+/// 120 ms away, which is neither a full link nor a store that got slower: once it is known, a guest that
+/// waits for that long keeps all helpers, and its budget.
 #[test]
 fn a_far_store_keeps_its_helpers() {
     let (m, src, _) = pages(8 + 8 * HELPERS as u64);
     m.set_delay(MS(120));
+    src.read_at(0, &mut [0; 4]).unwrap();
+    let first = src.pace.spent();
+    assert!(first >= MS(20), "nothing was known of it yet");
     wake(&src, 8);
     assert_eq!(src.helpers(), HELPERS);
-    let crowded = src.pace.now().crowded;
-    assert!(crowded < MS(100), "{crowded:?}: 8 waits of 20 ms each and more");
-    assert!(src.pace.spent() >= MS(8 * 20));
+    let p = src.pace.now();
+    assert_eq!((p.crowded, p.spent), (MS(0), first));
 }
 
 #[test]
@@ -345,16 +391,9 @@ fn a_chunk_that_isnt_wanted_any_more_costs_no_further_request() {
 
 #[test]
 fn a_store_that_is_slow_for_many_loads_at_once_spends_the_budget_once() {
-    let (m, src, _) = many_pages();
     // 16 loads stall for 400 ms each: 6.4 s one by one. Together they leave most of 3 s even on a
     // slow CI runner.
-    let src = RemoteChunks {
-        policy: FetchPolicy {
-            stall_budget: Duration::from_secs(3),
-            ..quick()
-        },
-        ..src
-    };
+    let (m, src) = budgeted(24, Duration::from_secs(3));
     m.set_delay(STALL + Duration::from_millis(400));
     std::thread::scope(|s| {
         for p in 0..16 {

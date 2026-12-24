@@ -1230,16 +1230,18 @@ first wake the two after each it asks for. What it asks for itself always goes f
 thread loads nothing else. Without the list, or with a damaged one, the wake is only slower.
 
 Each request gets 2 s, and a chunk 3 requests (50 → 400 ms backoff, a corrupt frame retried once). A
-chunk that fails while it is loaded ahead is tried again when the server asks for it, but one it
-already waits for has failed for good. And the server may stall for 10 s in all: the time it has
-waited for a chunk for more than 100 ms, however many it waits for at once. What is loaded ahead and
-nobody waits for never counts.
+chunk that fails while it is loaded ahead is tried again when the server asks for it (a thread that
+fails twice in a row loads nothing ahead any more), but one it already waits for has failed for good.
 
-Too many loads at once make each of them slow, too, on a slow or shared link. So while more than one
-chunk is loaded, a wait of over 100 ms, and of over 3 times what the store's quickest answer took to
-begin, isn't taken from those 10 s. Instead half of the 16 threads stop for each 0.5 s of such waits,
-and fewer of the server's own requests are sent at once, until after 2.5 s it is one after the other. A
-store that is only far away keeps all 16. What a failure does:
+And the server may stall for 10 s in all. It stalls once it has waited for a chunk for longer than the
+store's distance explains: 8 times what the quickest answer so far took to begin (a load on a new
+connection takes about 7 round trips), but at least 100 ms and at most 1.5 s. However many chunks it
+waits for at once, only the time counts, and what is loaded ahead and nobody waits for never does.
+
+Too many loads at once make each of them slow, too, on a slow or shared link. So stalls while more than
+one chunk is loaded aren't taken from those 10 s. Instead half of the 16 threads stop for each 0.5 s of
+them, and fewer of the server's own requests are sent at once, until after 2.5 s it is one after the
+other. A store that is only far away keeps all 16. What a failure does:
 
 | failure | result |
 |---|---|

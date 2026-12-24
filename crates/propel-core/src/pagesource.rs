@@ -89,7 +89,9 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// A chunk load that takes this long is a stall: whoever asks for the chunk waits for it.
+/// A chunk load that takes longer than this is counted as a stall ([`ChunkStats::stalls_over_100ms`]). The
+/// guest of a store that is far away may wait longer before it counts against the store
+/// ([`crate::remote::chunks`]).
 pub const STALL: Duration = Duration::from_millis(100);
 /// Samples a [`Telemetry`] keeps (reads, waits): a 4 GiB guest has 2 Ki chunks.
 const MAX_TELEMETRY: usize = 1 << 16;

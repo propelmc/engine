@@ -154,11 +154,11 @@ public final class ProbePlugin extends JavaPlugin {
         try (PreparedStatement p = db.prepareStatement("SELECT v FROM kv WHERE k=?")) { p.setString(1, k); try (ResultSet r = p.executeQuery()) { return r.next() ? r.getLong(1) : -1; } }
     }
 
-    private static double minGapMs(long[] ts, int idx) {
-        // smallest gap between consecutive executions among the last 16 (catch-up storms show ~0 ms)
+    private static double minThreeMs(long[] ts, int idx) {
+        // the least time that three executions in a row took among the last 16 (catch-up storms show ~0 ms)
         double min = Double.MAX_VALUE; int n = Math.min(idx, 16);
-        for (int i = 1; i < n; i++) { long a = ts[(idx - i - 1) & 63], b = ts[(idx - i) & 63]; min = Math.min(min, (b - a) / 1e6); }
-        return n < 2 ? -1 : min;
+        for (int i = 2; i < n; i++) { long a = ts[(idx - i - 1) & 63], b = ts[(idx - i + 1) & 63]; min = Math.min(min, (b - a) / 1e6); }
+        return n < 3 ? -1 : min;
     }
 
     private String state() {
@@ -168,10 +168,10 @@ public final class ProbePlugin extends JavaPlugin {
         }
         return String.format(Locale.ROOT,
             "{\"mem\":%d,\"dbBump\":%d,\"dbTimer\":%d,\"dbTimerWrites\":%d,\"dbErrors\":%d,\"lastDbError\":%s,\"sched\":%d,\"timer\":%d," +
-            "\"schedMinGapMs\":%.1f,\"timerMinGapMs\":%.1f,\"accepts\":%d,\"binds\":%d,\"listenerId\":%d,\"listenerClosed\":%b," +
+            "\"schedMinThreeMs\":%.1f,\"timerMinThreeMs\":%.1f,\"accepts\":%d,\"binds\":%d,\"listenerId\":%d,\"listenerClosed\":%b," +
             "\"watchEvents\":%d,\"lastWatch\":%s,\"nanosSinceEnableMs\":%d,\"wallSinceEnableMs\":%d,\"jvmUptimeMs\":%d}",
             mem.get(), dbBump, dbTimer, dbTimerWrites.get(), dbErrors.get(), js(lastDbError), sched.get(), timer.get(),
-            minGapMs(schedTs, schedIdx.get()), minGapMs(timerTs, timerIdx.get()), accepts.get(), binds.get(), serverIdentity, server.isClosed(),
+            minThreeMs(schedTs, schedIdx.get()), minThreeMs(timerTs, timerIdx.get()), accepts.get(), binds.get(), serverIdentity, server.isClosed(),
             watchEvents.get(), js(lastWatch), (System.nanoTime() - enableNanos) / 1_000_000, System.currentTimeMillis() - enableWall,
             ManagementFactory.getRuntimeMXBean().getUptime());
     }

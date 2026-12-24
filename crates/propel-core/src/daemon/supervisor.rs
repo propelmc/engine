@@ -1813,7 +1813,8 @@ impl Inner {
                             });
                         }
                         Err((Some(l), e)) => {
-                            crate::logln!("propel-engine serve: checkpoint refused, still ready: {e}");
+                            let now = l.memory_failure().map_or("still ready", |_| "its memory is lost");
+                            crate::logln!("propel-engine serve: checkpoint refused, {now}: {e}");
                             job.finish(Err(e));
                             live = *l;
                         }

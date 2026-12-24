@@ -432,7 +432,13 @@ cmd_it19b() {
   id=$(id_of "$f")
   remote_quiet "$id"
   without_store "IT-19b (7) snap" "$IT/it19b-snap" sudo "$P" --json snap "$id"
-  inst_json "$id" | jq -e '.state == "failed" and .error.code == "remote_fetch_failed"' > /dev/null \
+  # `failed` if the dump missed a chunk. Before the pause it is a ready server that lost its memory: `crashed`,
+  # listed a moment after the answer.
+  for _ in $(seq 1 50); do
+    inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null && break
+    sleep 0.1
+  done
+  inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null \
     || { inst_json "$id" >&2; die "IT-19b (7): the snapped instance isn't listed with its error"; }
 
   # (1) Every chunk corrupt after ready: the first fault's frame is fetched twice (the retry from

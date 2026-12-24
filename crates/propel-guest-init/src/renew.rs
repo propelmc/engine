@@ -17,13 +17,11 @@ pub fn renew(socket: &Path, timeout: Duration) -> Result<RenewRandomResult, Stri
     renewed(&answer).ok_or_else(|| format!("the renew agent answered {answer:?}"))
 }
 
-/// The chunks up to `radius` away from `player` (a name without a space) stay loaded when it leaves.
+/// The chunks up to `radius` away from `player` (a name without a space) and the spawn stay loaded when it
+/// leaves.
 pub fn hold(socket: &Path, player: &str, radius: u32, timeout: Duration) -> Result<HoldChunksResult, String> {
     let answer = ask(socket, &format!("hold {player} {radius}"), timeout)?;
-    let chunks = answer.strip_prefix("chunks=").and_then(|n| n.parse().ok());
-    chunks
-        .map(|chunks| HoldChunksResult { chunks })
-        .ok_or_else(|| format!("the renew agent answered {answer:?}"))
+    held(&answer).ok_or_else(|| format!("the renew agent answered {answer:?}"))
 }
 
 /// What follows the `ok ` of its answer to `request`; an error is `err <why>`.
@@ -55,6 +53,15 @@ fn ask(socket: &Path, request: &str, timeout: Duration) -> Result<String, String
     }
 }
 
+/// `chunks=<n> loaded=<n>`.
+fn held(answer: &str) -> Option<HoldChunksResult> {
+    let (chunks, loaded) = answer.strip_prefix("chunks=")?.split_once(" loaded=")?;
+    Some(HoldChunksResult {
+        chunks: chunks.parse().ok()?,
+        loaded: loaded.parse().ok()?,
+    })
+}
+
 /// `generators=<n> threads=<n> server=<rest of the line>`.
 fn renewed(answer: &str) -> Option<RenewRandomResult> {
     let rest = answer.strip_prefix("generators=")?;
@@ -81,7 +88,7 @@ mod tests {
         let socket = d.path().join("agent");
         let asked = renew_agent(&socket, |request| match request {
             "renew" => "ok generators=118 threads=46 server=failed: java.lang.Exception: a b=c\n".into(),
-            "hold PropelWarmup 5" => "ok chunks=121\n".into(),
+            "hold PropelWarmup 5" => "ok chunks=132 loaded=121\n".into(),
             _ => format!("err no such request: {request}\n"),
         });
         assert_eq!(
@@ -94,7 +101,10 @@ mod tests {
         );
         assert_eq!(
             hold(&socket, "PropelWarmup", 5, TIMEOUT),
-            Ok(HoldChunksResult { chunks: 121 })
+            Ok(HoldChunksResult {
+                chunks: 132,
+                loaded: 121
+            })
         );
         assert_eq!(
             hold(&socket, "Alice", 5, TIMEOUT).unwrap_err(),
@@ -123,7 +133,8 @@ mod tests {
             "ok generators=x threads=1 server=none",
             "ok generators=1 threads=-1 server=none",
             "ok generators=1 threads=1",
-            "ok chunks=",
+            "ok chunks=1",
+            "ok chunks=1 loaded=",
         ]
         .into_iter()
         .enumerate()

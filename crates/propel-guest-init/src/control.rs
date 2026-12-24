@@ -1358,7 +1358,7 @@ mod tests {
 
         let asked = crate::testkit::renew_agent(&f.guest.paths.renew_socket, |request| match request {
             "renew" => "ok generators=7 threads=3 server=busy\n".into(),
-            _ => "ok chunks=121\n".into(),
+            _ => "ok chunks=132 loaded=121\n".into(),
         });
         let r: RenewRandomResult = h.ok(Op::RenewRandom);
         assert_eq!((r.generators, r.threads, r.server.as_str()), (7, 3, "busy"));
@@ -1371,7 +1371,7 @@ mod tests {
             radius: 5,
         };
         let r: HoldChunksResult = h.ok(hold("PropelWarmup"));
-        assert_eq!(r.chunks, 121);
+        assert_eq!((r.chunks, r.loaded), (132, 121));
         assert_eq!(asked.lock().unwrap()[2..], ["hold PropelWarmup 5"]);
         assert_eq!(h.fail(hold("a b")).code, Code::BadRequest);
 

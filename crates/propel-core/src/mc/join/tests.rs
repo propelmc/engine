@@ -653,10 +653,13 @@ fn what_is_done_before_leaving_happens_while_the_player_is_there() {
     let (addr, _) = fake_server(Script::with_chunks(3), move || gone.send(()).unwrap());
     let mut there = false;
     let stay = exactly(50);
+    let t = Instant::now();
     let r = join(addr, 777, WARMUP_PLAYER, Duration::from_secs(30), stay, || {
+        assert!(t.elapsed() >= stay.min, "at the end of its stay");
         there = left.recv_timeout(Duration::from_millis(200)).is_err();
     });
-    assert!(r.unwrap().total_ms >= 250.0 && there);
+    r.unwrap();
+    assert!(there);
     left.recv_timeout(Duration::from_secs(20)).expect("it left then");
 }
 

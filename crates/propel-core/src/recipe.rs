@@ -886,7 +886,8 @@ impl Recipe {
 
     /// `snapshot.settle` with its default applied: what the server still does after its start and the warmup
     /// is to happen before the snapshot, not in every restore. 500 ms where the build has the server unload
-    /// and save what the warmup player loaded: the rest was done meanwhile. 3 s elsewhere.
+    /// and save what the warmup player loaded: the rest was done meanwhile. 3 s elsewhere: vanilla and Fabric
+    /// save it later, and Folia, which holds no chunks, has no command for it either.
     pub fn settle(&self) -> HumanDuration {
         let tidied = self.warmup_join() && self.server.kind.holds_chunks();
         let default = if tidied { 500 } else { 3_000 };

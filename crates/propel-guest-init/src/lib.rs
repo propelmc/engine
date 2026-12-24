@@ -6,8 +6,9 @@
 //! start the STEP helper (vsock 53), the control channel (vsock 52) and the metadata service
 //! ([`mds`]: HTTP/1.1 on `127.0.0.1:7172`, read-only, holding what the host pushes with control
 //! `mds_set`); launch the JVM; then reap children forever (PID 1 must never exit). Control
-//! `renew_random` has the agent in the JVM renew its random generators ([`renew`]). std, libc and
-//! the `propel-proto` wire types only: no async runtime.
+//! `renew_random` has the agent in the JVM renew its random generators, and `hold_chunks` keep the
+//! chunks around the spawn loaded ([`renew`]). std, libc and the `propel-proto` wire types only: no
+//! async runtime.
 //!
 //! Run as anything but PID 1 it prints its banner and exits, which is how the host checks a
 //! build. The modules are portable so their tests run on every platform; only [`pid1`] and the

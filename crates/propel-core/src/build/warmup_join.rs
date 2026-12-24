@@ -2,9 +2,10 @@
 //! that no restored one meets its first ([`before_snapshot`]):
 //!
 //! 1. The server loads and compiles the code of a join.
-//! 2. While the player is there, Paper and Purpur are told to keep the chunks around it loaded when it leaves
-//!    ([`Op::HoldChunks`]): whoever logs in waits for those around its spawn, whose loading Paper looks at
-//!    once a tick. They don't tick, so a restored server that nobody joins never writes to them.
+//! 2. While the player is there, Paper and Purpur are told to keep the chunks around it and the spawn loaded
+//!    when it leaves ([`Op::HoldChunks`]): whoever logs in waits for those where it comes in, whose loading
+//!    Paper looks at once a tick. They don't tick, so a restored server that nobody joins never writes to
+//!    them.
 //! 3. The other chunks it leaves behind, often just generated, Paper unloads and saves 10 s later. Each
 //!    restored server would do that again, in CPU time, and in memory of its own for each page it writes, so
 //!    the server does it now ([`unload`]).
@@ -33,9 +34,9 @@ const LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10
 /// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
 /// unloads and saves them.
 const UNLOAD_TICKS: u32 = 300;
-/// How far from the player chunks stay loaded. Whoever logs in waits for those up to 3 away from where it will
-/// stand, which is anywhere within 10 blocks of the spawn (`spawnRadius`), as this player's place was: up to
-/// 2 chunks further.
+/// How far from the player and from the spawn chunks stay loaded. Whoever logs in waits for those up to 3 away
+/// from where it will stand, which is anywhere within 10 blocks of the spawn (`spawnRadius`), as this player's
+/// place was: up to 2 chunks further.
 const HOLD_RADIUS: u32 = 5;
 /// The most each `tick` command of [`unload`] takes.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
@@ -59,11 +60,10 @@ pub(super) fn before_snapshot(mut host: Host<'_>, timings: &mut BTreeMap<String,
     let Some(protocol) = host.protocol()? else {
         return Ok(());
     };
-    let mut hold = host.recipe.server.kind.holds_chunks().then_some(0.0);
-    let joined = host.visit(protocol, hold.as_mut())?;
+    let (joined, held_ms) = host.visit(protocol, host.recipe.server.kind.holds_chunks())?;
     timings.insert("warmup_join_play".to_owned(), joined.play_ms);
     timings.insert("warmup_join".to_owned(), ms_since(t));
-    timings.extend(hold.map(|ms| ("warmup_join_hold".to_owned(), ms)));
+    timings.extend(held_ms.map(|ms| ("warmup_join_hold".to_owned(), ms)));
 
     let t = Instant::now();
     host.say(format!(
@@ -85,7 +85,7 @@ pub(super) fn before_bake_ends(mut host: Host<'_>) -> Result<bool> {
     let Some(protocol) = host.protocol()? else {
         return Ok(false);
     };
-    let joined = host.visit(protocol, None)?;
+    let (joined, _) = host.visit(protocol, false)?;
     host.forget(&joined)?;
     Ok(true)
 }
@@ -123,20 +123,14 @@ impl Host<'_> {
     }
 
     /// One offline join of [`WARMUP_PLAYER`] into Play ([`join::join`]), until Paper logged that it left. With
-    /// `hold`, the chunks around it stay loaded, and this is how many milliseconds that took.
-    fn visit(&mut self, protocol: i32, hold: Option<&mut f64>) -> Result<JoinReport> {
+    /// `hold`, the chunks where players come in stay loaded; how many milliseconds that took, if it worked.
+    fn visit(&mut self, protocol: i32, hold: bool) -> Result<(JoinReport, Option<f64>)> {
         boot::stop_checkpoint("before a warmup join")?;
         self.say(format!("warmup join as {WARMUP_PLAYER} (protocol {protocol})"));
         let from = self.ctl.drain_logs(0, CONTROL_TIMEOUT, |_| Ok(()))?;
         let dwell = dwell(&self.recipe.server.kind, &self.recipe.properties);
-        let mut held = Ok(());
-        let before_it_leaves = || {
-            if let Some(ms) = hold {
-                let t = Instant::now();
-                held = hold_chunks(self.ctl);
-                *ms = ms_since(t);
-            }
-        };
+        let mut held = None;
+        let before_it_leaves = || held = hold.then(|| hold_chunks(self.ctl));
         let joined = join::join(
             self.vm.direct,
             protocol,
@@ -146,12 +140,17 @@ impl Host<'_> {
             before_it_leaves,
         );
         let joined = joined.map_err(|why| failure(&why.to_string(), self.log_since(from)))?;
-        if let Err(why) = held {
-            self.lose(format!(
-                "the chunks around the spawn may not stay loaded: {why}. The first player on each server \
-                 started from this snapshot waits a little longer"
-            ));
-        }
+        let held_ms = match held {
+            Some(Err(why)) => {
+                self.lose(format!(
+                    "the chunks around the spawn may not stay loaded: {why}. The first player on each server \
+                     started from this snapshot waits a little longer"
+                ));
+                None
+            }
+            Some(Ok(ms)) => Some(ms),
+            None => None,
+        };
         self.say(format!(
             "joined in {:.0} ms, stayed {:.1} s for {} chunks; waiting for {WARMUP_PLAYER} to leave",
             joined.play_ms,
@@ -170,7 +169,7 @@ impl Host<'_> {
                 Ok(())
             })?;
             if gone {
-                return Ok(joined);
+                return Ok((joined, held_ms));
             }
             if Instant::now() >= deadline {
                 let what = format!("Paper didn't log \"{left}\" within {} s", LEFT_TIMEOUT.as_secs());
@@ -215,8 +214,9 @@ impl Host<'_> {
     }
 }
 
-/// Has the server keep the chunks around the player loaded.
-fn hold_chunks(ctl: &mut Control) -> std::result::Result<(), String> {
+/// Has the server keep the chunks loaded where players come in; how many milliseconds that took.
+fn hold_chunks(ctl: &mut Control) -> std::result::Result<f64, String> {
+    let t = Instant::now();
     let op = Op::HoldChunks {
         player: WARMUP_PLAYER.to_owned(),
         radius: HOLD_RADIUS,
@@ -224,11 +224,13 @@ fn hold_chunks(ctl: &mut Control) -> std::result::Result<(), String> {
     let held: HoldChunksResult = ctl
         .call(op, HOLD_TIMEOUT + CONTROL_TIMEOUT)
         .map_err(|e| e.to_string())?;
-    let all = (2 * HOLD_RADIUS + 1).pow(2);
-    if held.chunks < all {
-        return Err(format!("only {} of {all} are loaded so far", held.chunks));
+    if held.loaded < held.chunks {
+        return Err(format!(
+            "only {} of {} are loaded so far",
+            held.loaded, held.chunks
+        ));
     }
-    Ok(())
+    Ok(ms_since(t))
 }
 
 /// The visit's stay: for the chunks around the spawn ([`join::DWELL`]), or all there are with a

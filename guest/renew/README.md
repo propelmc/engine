@@ -63,12 +63,12 @@ daemon's says so.
 
 ## The chunks around the spawn
 
-The jar is also the one piece of Propel in the server's JVM that a console command can't stand in for, so it
-does one more thing, once, for the build of a Paper or Purpur snapshot (control `hold_chunks`,
-`SpawnChunks`). While the build's player is on the server, the chunks around it get a ticket that keeps
-them loaded without ticking them, so the first player on a restored server doesn't wait for them. Ten seconds
-after one has come, the agent takes the tickets back. It finds the server's own methods by the names
-that Paper has kept since Minecraft 1.20.5. Where they are others, it says so, and the build goes on.
+A server can keep chunks loaded without ticking them, but no command makes it, only code in its JVM. So this
+agent does one thing more, for the build of a Paper or Purpur snapshot (control `hold_chunks`,
+`SpawnChunks`). While the build's player is on the server, the chunks around it and around the spawn get a
+ticket that keeps them loaded, and the first player on a restored server doesn't wait for them. Ten seconds
+after one has come, the agent takes the tickets back. It finds the server's own methods by the names that
+Paper has kept since Minecraft 1.20.5. Where they are others, it says so, and the build goes on.
 
 ## Building
 

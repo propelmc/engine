@@ -140,18 +140,18 @@ pub enum Op {
     /// same in each. Answers once they have them, or after [`RENEW_TIMEOUT`]. It doesn't wait for
     /// those that only the server's thread can renew ([`RenewRandomResult::server`]).
     RenewRandom,
-    /// Has a Paper or Purpur server keep the chunks up to `radius` away from `player` loaded when it leaves,
-    /// until another player comes, and answers once they are ([`HoldChunksResult`]). They are not ticked, so
-    /// a clone that nobody joins never writes to them. For the build's warmup join, while it is there.
+    /// Has a Paper or Purpur server keep the chunks up to `radius` away from `player` and from the world's
+    /// spawn loaded when it leaves, until another player comes, and answers once they are
+    /// ([`HoldChunksResult`]). They are not ticked, so a clone that nobody joins never writes to them. For
+    /// the build's warmup join, while it is there.
     HoldChunks {
         player: String,
         radius: u32,
     },
 }
 
-/// How long the guest waits for the JVM's answer to `hold_chunks`: the agent in it gives the server 10 s to
-/// load those that aren't.
-pub const HOLD_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long the guest waits for the JVM's answer to `hold_chunks`: the agent in it gives the server 5 s.
+pub const HOLD_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// How long the guest waits for the JVM's answer to `renew_random`. Where the agent in it has to wait
 /// for the server's thread, it gives it 5 s before it answers without it.
@@ -624,8 +624,9 @@ pub struct RenewRandomResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldChunksResult {
-    /// How many are loaded now. The server goes on with the rest.
     pub chunks: u32,
+    /// How many of them are loaded now. The server goes on with the rest.
+    pub loaded: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

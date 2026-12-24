@@ -16,7 +16,8 @@
 //!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
 //!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
 //! - Play: the first packet means the player is in; the client reads what the server sends (the
-//!   chunks around the spawn) for a [`Dwell`], and closes.
+//!   chunks around the spawn) for a [`Dwell`], gives its caller time to do something while the player is
+//!   there, and closes.
 //!
 //! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
 //! clientbound packets that moved between versions (`SelectKnownPacks`, Add Resource Pack, the
@@ -182,6 +183,7 @@ pub struct JoinReport {
     pub login_ms: f64,
     pub configured_ms: f64,
     pub play_ms: f64,
+    /// Until the end of its stay.
     pub total_ms: f64,
     /// Packets read in Play (the first one included), and how many were chunks.
     pub play_packets: u32,
@@ -602,6 +604,7 @@ pub fn join(
         }
     }
     let play_bytes = c.read_bytes - played_from;
+    let total_ms = ms();
     before_leaving();
     drop(c);
     Ok(JoinReport {
@@ -611,7 +614,7 @@ pub fn join(
         login_ms,
         configured_ms,
         play_ms,
-        total_ms: ms(),
+        total_ms,
         play_packets,
         chunks,
         play_bytes,

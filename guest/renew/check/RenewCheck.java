@@ -12,10 +12,11 @@ import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.random.RandomGenerator;
 import java.util.stream.Stream;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ChunkCache;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
@@ -256,31 +257,53 @@ final class RenewCheck {
     }
 
     private static void spawnChunks(String socket, MinecraftServer server) throws Exception {
-        ServerChunkCache chunks = server.world.getHandle().getChunkSource();
+        ChunkCache spawn = server.world.getHandle().getChunkSource();
+        ChunkCache lobby = server.lobby.getChunkSource();
         List<MinecraftServer.Player> online = server.getPlayerList().getPlayers();
-        check(ask(socket, "hold Warm 1").startsWith("err ") && chunks.held.isEmpty(), "not around nobody");
+        check(ask(socket, "hold Warm 1").startsWith("err ") && spawn.held.isEmpty(), "not around nobody");
 
-        // It stands in the chunk (-2, 5); its neighbour (-1, 5) is still to be loaded.
-        MinecraftServer.Player warm = new MinecraftServer.Player("Warm", -17, 95);
+        // It stands in the chunk (-2, 5); its neighbour (-1, 5) is still to be loaded. The spawn is in (10, -1).
+        MinecraftServer.Player warm = new MinecraftServer.Player("Warm", server.lobby, -17, 95);
+        online.add(new MinecraftServer.Player("Npc", server.world.getHandle(), 144, 0));
         online.add(warm);
-        chunks.slow = new ChunkPos(-1, 5);
+        lobby.slow = new ChunkPos(-1, 5);
+        spawn.refused = new ChunkPos(11, 0);
         String reply = ask(socket, "hold Warm 1");
-        check(reply.equals("ok chunks=9"), reply);
-        check(chunks.held.size() == 9, "each once: " + chunks.held);
-        for (int x = -3; x <= -1; x++) {
-            for (int z = 4; z <= 6; z++) check(chunks.held.contains(new ChunkPos(x, z)), x + " " + z + " is held");
+        check(reply.startsWith("err java.lang.IllegalArgumentException"), reply);
+        check(spawn.held.isEmpty() && lobby.held.isEmpty(), "all or none: " + spawn.held + lobby.held);
+        spawn.refused = null;
+
+        CountDownLatch over = new CountDownLatch(1);
+        server.thread.submit(() -> over.await(20, TimeUnit.SECONDS));
+        reply = ask(socket, "hold Warm 1");
+        check(reply.equals("err java.util.concurrent.TimeoutException: the server's thread is busy"), reply);
+        over.countDown();
+        server.thread.submit(() -> {}).get();
+        check(lobby.held.isEmpty(), "nor later, when nobody waits any more: " + lobby.held);
+
+        // The other one stands next to the spawn, in (9, 0): 4 x 4 chunks are near both.
+        reply = ask(socket, "hold Npc 2");
+        check(reply.equals("ok chunks=34 loaded=34") && spawn.held.size() == 34, "each of them once: " + reply);
+        reply = ask(socket, "hold Warm 1");
+        check(reply.equals("ok chunks=18 loaded=18"), reply);
+        check(lobby.held.size() == 9 && spawn.held.size() == 9, "the last one stands, alone: " + lobby.held);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                check(lobby.held.contains(new ChunkPos(-2 + dx, 5 + dz)), "around it: " + lobby.held);
+                check(spawn.held.contains(new ChunkPos(10 + dx, -1 + dz)), "around the spawn: " + spawn.held);
+            }
         }
 
         Thread.sleep(1_500);
         online.remove(warm);
         Thread.sleep(1_500);
-        check(chunks.held.size() == 9, "they stay when it has left");
-        online.add(new MinecraftServer.Player("Alice", 0, 0));
+        check(lobby.held.size() == 9 && spawn.held.size() == 9, "they stay when it has left");
+        online.add(new MinecraftServer.Player("Alice", server.lobby, 0, 0));
         Thread.sleep(2_500);
-        check(chunks.held.size() == 9, "and while the next one gets its own");
-        for (int i = 0; i < 400 && !chunks.held.isEmpty(); i++) Thread.sleep(50);
-        check(chunks.held.isEmpty(), "and are let go then: " + chunks.held);
-        check(chunks.elsewhere == 0, "all of it on the server's thread");
+        check(lobby.held.size() == 9 && spawn.held.size() == 9, "and while the next one gets its own");
+        for (int i = 0; i < 400 && !(lobby.held.isEmpty() && spawn.held.isEmpty()); i++) Thread.sleep(50);
+        check(lobby.held.isEmpty() && spawn.held.isEmpty(), "and are let go then: " + lobby.held + spawn.held);
+        check(lobby.elsewhere + spawn.elsewhere == 0, "all of it on the server's thread");
         check(ask(socket, "what").startsWith("err "), "nothing else is answered");
     }
 

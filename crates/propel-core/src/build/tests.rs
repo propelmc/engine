@@ -96,7 +96,7 @@ impl FakeHv {
             calls: Arc::default(),
             game: RefCell::new(Script::default()),
             logs_leaving: Cell::new(true),
-            holds: Cell::new("ok chunks=121"),
+            holds: Cell::new("ok chunks=132 loaded=132"),
             saves_player: Cell::new(true),
             unremovable_player: Cell::new(false),
             ticks: Cell::new(None),
@@ -1188,7 +1188,7 @@ fn a_server_that_cannot_sprint_is_built_all_the_same() {
 #[test]
 fn a_server_whose_chunks_are_not_held_is_built_all_the_same() {
     for (says, why) in [
-        ("ok chunks=9", "only 9 of 121 are loaded so far"),
+        ("ok chunks=132 loaded=9", "only 9 of 132 are loaded so far"),
         (
             "err java.lang.NoSuchMethodException: addTicket",
             "the renew agent failed: java.lang.NoSuchMethodException: addTicket",
@@ -1198,7 +1198,9 @@ fn a_server_whose_chunks_are_not_held_is_built_all_the_same() {
         let fx = Fx::new();
         fx.hv.holds.set(says);
         let (r, msgs) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
-        assert!(r.unwrap().manifest.stats.contains_key("warmup_join_unload_ms"));
+        let stats = r.unwrap().manifest.stats;
+        assert!(stats.contains_key("warmup_join_unload_ms"));
+        assert!(!stats.contains_key("warmup_join_hold_ms"), "{stats:?}");
         let told = "the chunks around the spawn may not stay loaded: ";
         let told: Vec<_> = msgs.iter().filter(|(_, m)| m.starts_with(told)).collect();
         assert!(told.len() == 1 && told[0].1.contains(why), "{why}: {msgs:?}");

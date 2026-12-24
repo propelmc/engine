@@ -9,8 +9,6 @@ import java.util.Optional;
 /**
  * The server in this JVM, if it is Paper or Purpur: their way to it is a static method. On Fabric nothing
  * leads there. Folia is left out, as it has no thread that could be asked to do something between two ticks.
- *
- * <p>For the listener's thread only.
  */
 final class PaperServer implements ClassFileTransformer {
     private static final String SERVER = "net.minecraft.server.MinecraftServer";
@@ -40,7 +38,7 @@ final class PaperServer implements ClassFileTransformer {
         return null;
     }
 
-    /** Null if there is none, or it hasn't got that far. */
+    /** Null if there is none, or it hasn't got that far. For the listener's thread only. */
     Object get() throws ReflectiveOperationException {
         if (loader == null) return null;
         if (getServer == null) getServer = find();

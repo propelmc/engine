@@ -420,8 +420,9 @@ restore inherits a JVM that has served a login. After the `warmup` commands, the
    pack (`resource-pack`) reported loaded without downloading it, keep-alives answered, Finish
    Configuration acknowledged) → Play, where it stays until the server has sent it 65 chunks (49 with
    a `view-distance` of 2, which has no more), at least 1 s and at most 3 s; on Fabric and vanilla
-   just 1 s. The whole join has 20 s. While the player is there, Paper and Purpur are told to keep the
-   11 × 11 chunks around it loaded once it has left (see below);
+   just 1 s. The whole join has 20 s. Then, while the player is still there, Paper and Purpur are told to
+   keep the chunks around it and around the spawn loaded once it has left (see below), for which they
+   have 5 s;
 3. waits up to 10 s for Paper's `PropelWarmup left the game`, the line Paper logs once it has
    saved the player;
 4. runs 300 ticks as fast as the server can (`tick sprint 300`), then `save-all flush`. Paper unloads
@@ -443,12 +444,13 @@ A kick, a timeout or a missing `left the game` line fails the build with `boot_f
 the join; `warmup_join = false` builds without it.
 
 Paper lets a player in once the chunks around its spawn are loaded, and looks at them only once a tick, so
-the build leaves those around `PropelWarmup` loaded in the snapshot: on a restored server the first player
-joins as fast as the second. They are loaded, but not ticked, so nothing in them moves or grows, and a
-server that nobody joins doesn't write to their memory. Ten seconds after the first player has come, Paper
-has them back and unloads them like any others. Until then plugins find them among the world's loaded
-chunks. If they can't be kept (a Paper build whose chunk system Propel doesn't know), the build says so and goes on: the first
-player then waits a few ticks for them.
+the build leaves the 11 × 11 chunks around `PropelWarmup` loaded in the snapshot, and as many around the
+first world's spawn, in case a plugin sent it elsewhere: on a restored server the first player joins as fast
+as the second. They are loaded, but not ticked, so nothing in them moves or grows, and a server that nobody
+joins doesn't write to their memory. Ten seconds after the first player has come, Paper has them back and
+unloads them like any others. Until then plugins find them among the world's loaded chunks. If they can't be
+kept (a Paper build whose chunk system Propel doesn't know, a server that is busy), the build says so and
+goes on: the first player then waits a few ticks for them.
 
 The world is 300 ticks (15 s) older for step 4. They run in a world that a `warmup` line froze
 (`tick freeze`) too, which stays frozen afterwards; they take the place of a `tick sprint` that a

@@ -19,6 +19,7 @@ Licensed under the Apache License, Version 2.0 (see ../LICENSE-APACHE).
 | `examples/` | [`junit-ci`](../examples/junit-ci) (JUnit 5 adapter) and [`api-demo`](../examples/api-demo) (curl + CLI) |
 | `.github/actions/setup-engine` | GitHub Action for KVM runners (engine CI, HTTP API integrators) |
 | `tests/it/` | KVM integration suite (`kvm-it.yml` and `kvm-acceptance.yml`); `mac.py`, the same for macOS without a VM, is run by hand on a Mac |
+| `tests/perf/` | Two builds of the engine in turn on one machine, and what got slower or bigger: `compare.py`, by `perf.yml` on a Linux runner for each pull request and by `mac.sh` on a Mac |
 | `xtask/` | `cargo xtask agent`, `flush-plugin`, `renew-agent`, `dist`, `lima-dev`, `it --lima`, `engine-manifest` |
 
 ## Building & testing from source

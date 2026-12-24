@@ -17,6 +17,9 @@ const CONNECT: Duration = Duration::from_secs(5);
 const IO: Duration = Duration::from_secs(30);
 /// Error bodies kept for a message.
 const ERROR_BODY: u64 = 4 << 10;
+/// Each connection's two buffers. ureq's own are 128 KiB each, and as it drops an idle connection only while
+/// it answers a later request, the ones a wake leaves behind held 18 MiB of the daemon's memory.
+const BUFFER: usize = 16 << 10;
 
 /// An [`ObjectStore`] over HTTP.
 #[derive(Clone)]
@@ -63,6 +66,8 @@ impl HttpStore {
             .max_redirects(0)
             .max_idle_connections_per_host(super::POOL)
             .max_idle_connections(super::POOL * 4)
+            .input_buffer_size(BUFFER)
+            .output_buffer_size(BUFFER)
             .timeout_connect(Some(CONNECT))
             .timeout_per_read(Some(IO))
             .timeout_per_write(Some(IO))

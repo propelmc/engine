@@ -302,6 +302,7 @@ struct Inner {
     /// `snapshots push` and `snapshots pull` running inside their request ([`Transfer`]):
     /// `busy`, like a background push.
     transfers_in_flight: AtomicUsize,
+    public_stores: super::remote::PublicStores,
     /// Instances whose metadata push is on the wire. Only held briefly: never across a guest
     /// call, so one slow guest can't stall another instance's metadata, reset or snap.
     mds: super::inflight::InFlight,
@@ -615,6 +616,7 @@ impl Supervisor {
             shut: AtomicBool::new(false),
             wakes_in_flight: AtomicUsize::new(0),
             transfers_in_flight: AtomicUsize::new(0),
+            public_stores: super::remote::PublicStores::default(),
             mds: super::inflight::InFlight::new(),
             groups,
             prewarm: Mutex::new(None),
@@ -1278,10 +1280,8 @@ impl Inner {
             }
             // A public snapshot needs no credentials (and can't be leased).
             _ if tier.public => {
-                let cfg = crate::remote::RemoteConfig::public(&tier.store)?;
                 let policy = crate::remote::chunks::FetchPolicy::default();
-                let os = Arc::new(crate::remote::http::HttpStore::new(cfg, policy.timeout));
-                (os, policy, None)
+                (self.public_stores.at(&tier.store)?, policy, None)
             }
             _ => return Err(super::remote::no_store("a lazy remote restore")),
         };

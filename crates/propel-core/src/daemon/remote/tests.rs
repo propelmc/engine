@@ -27,6 +27,23 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
 }
 
 #[test]
+fn public_snapshots_of_one_endpoint_share_their_connections_while_any_is_read() {
+    let stores = PublicStores::default();
+    let a = stores.at("https://cdn.example.com").unwrap();
+    let b = stores.at("https://cdn.example.com").unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    let other = stores.at("https://other.example.com").unwrap();
+    assert_eq!(other.config().endpoint, "https://other.example.com");
+    let of = Arc::downgrade(&a);
+    drop((a, b));
+    assert!(of.upgrade().is_none(), "gone with the last that used it");
+    stores.at("https://third.example.com").unwrap();
+    let left: Vec<String> = stores.0.lock().unwrap().keys().cloned().collect();
+    assert_eq!(left, ["https://other.example.com", "https://third.example.com"]);
+    assert!(stores.at("ftp://cdn.example.com").is_err());
+}
+
+#[test]
 fn info_names_the_store_never_its_credentials() {
     let (_d, s) = testkit::store();
     let r = remote(&s, &Arc::new(MemStore::new()), RETRY_MIN);

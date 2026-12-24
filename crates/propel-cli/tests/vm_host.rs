@@ -794,7 +794,7 @@ fn a_vm_in_the_background_is_brought_forward() {
     };
     let before = slow();
     assert!(before >= 2, "its CPUs are among {before}");
-    vm.host.hurry(WAIT).unwrap();
+    vm.host.hurry(WAIT.most, WAIT).unwrap();
     // On a busy Mac a thread that has run a lot ranks lower for a while, whatever its class.
     let until = Instant::now() + Duration::from_secs(10);
     while slow() + 2 != before {

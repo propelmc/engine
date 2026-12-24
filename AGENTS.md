@@ -114,10 +114,10 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **The backend never changes a Firecracker host:** `auto` picks Firecracker wherever KVM works and
   its `assets_hash` is unaffected by gVisor. A snapshot restores only on its own backend
   (`fingerprint.vmm.name`); `runsc checkpoint` never runs with `--leave-running`.
-- **`auto` takes `file-4k` on bare metal alone,** where the kernel puts tmpfs files into 2 MiB pages, and never
-  inside a VM, where each small page costs a nested host dearly. Asked for, it is allowed on `kvm-nested`
-  without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the
-  backing in VMs; there is no `uffd-2m`. On macOS (`hvf`) `file-4k` is the only one: a restore maps the
+- **`auto` takes `file-4k` on bare metal alone,** where the kernel puts tmpfs files into 2 MiB pages, also
+  when asked (Linux 6.1), and never inside a VM, not even one that hides from the CPU: each small page costs a
+  nested host dearly. Asked for, it is allowed on `kvm-nested` without Hyper-V remote TLB flush (else 10–44 s
+  TLB-flush stalls [CF]). hugetlb-2m stays the backing in VMs; there is no `uffd-2m`. On macOS (`hvf`) `file-4k` is the only one: a restore maps the
   snapshot's file.
 - **A hot file that servers map (`file-4k`) counts whole from the moment it is made,** its holes as RAM still
   promised (`hot::unfilled`): a server that touches one fills it, and on a full tmpfs that kills its VM.

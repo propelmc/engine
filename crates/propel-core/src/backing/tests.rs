@@ -48,6 +48,8 @@ fn input_with(env: EnvClass, tlb: bool, pool: Pool, uffd: UffdUse) -> BackingInp
         env,
         hyperv_remote_tlb_flush: tlb,
         tmpfs_huge: false,
+        collapses: true,
+        hidden_vm: None,
         static_pool: false,
         hugetlb_available: pool != Pool::Unavailable,
         pool: match pool {
@@ -154,27 +156,32 @@ fn exhaustive_decision_table() {
         BackingRequest::File4k,
     ];
     let mut rows = 0;
-    // The three yes-or-no facts of a host, as bits.
-    let hosts = ENVS.iter().flat_map(|env| (0..8u8).map(move |bits| (*env, bits)));
+    // The five yes-or-no facts of a host, as bits.
+    let hosts = ENVS
+        .iter()
+        .flat_map(|env| (0..32u8).map(move |bits| (*env, bits)));
     for (env, bits) in hosts {
-        let (tlb, tmpfs_huge, static_pool) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        let [tlb, tmpfs_huge, static_pool, collapses, hidden] = [1, 2, 4, 8, 16].map(|b| bits & b != 0);
         for pool in POOLS {
             for uffd in [false, true] {
                 for req in reqs {
                     rows += 1;
                     let i = BackingInput {
                         tmpfs_huge,
+                        collapses,
+                        hidden_vm: hidden.then(|| "qemu".into()),
                         static_pool,
                         ..input(env, tlb, pool, uffd)
                     };
                     let got = decide(req, &i);
                     let hugetlb_ok = matches!(pool, Pool::Unmeasured | Pool::Enough);
                     let ctx = format!(
-                        "{env} tlb={tlb} huge={tmpfs_huge} static={static_pool} {pool:?} uffd={uffd} {req:?}: {got:?}"
+                        "{env} tlb={tlb} huge={tmpfs_huge},{collapses} static={static_pool} hidden={hidden} {pool:?} uffd={uffd} {req:?}: {got:?}"
                     );
                     match req {
                         BackingRequest::Auto => {
-                            if env == BareMetal && !tlb && tmpfs_huge && !static_pool {
+                            let well = tmpfs_huge && collapses && !hidden;
+                            if env == BareMetal && !tlb && well && !static_pool {
                                 let d = got.unwrap();
                                 assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
                                 assert!(d.warnings.is_empty(), "{ctx}");
@@ -209,7 +216,7 @@ fn exhaustive_decision_table() {
                                 let d = got.unwrap();
                                 assert_eq!(d.mode, MemoryBacking::File4k, "{ctx}");
                                 // Only where it does well is there nothing to say.
-                                let well = env == BareMetal && tmpfs_huge;
+                                let well = env == BareMetal && tmpfs_huge && collapses && !hidden;
                                 assert_eq!(d.warnings.is_empty(), well, "{ctx}");
                             }
                         }
@@ -218,7 +225,7 @@ fn exhaustive_decision_table() {
             }
         }
     }
-    assert_eq!(rows, 6 * 8 * 5 * 2 * 4);
+    assert_eq!(rows, 6 * 32 * 5 * 2 * 4);
 }
 
 /// A machine of its own takes file-4k, whatever its 2 MiB pool would hold: the pool isn't even tried.
@@ -285,6 +292,52 @@ fn bare_metal_without_file_4k_says_why() {
     for choice in ["always", "within_size", "advise", "never", "force"] {
         let d = decided(Some(&format!("[{choice}] deny")), None, false);
         assert_eq!(d.mode, MemoryBacking::File4k, "{choice}");
+    }
+}
+
+/// Two that look like bare metal: a kernel too old to be asked for 2 MiB pages, and a VM that hides its
+/// hypervisor from the CPU.
+#[test]
+fn what_only_looks_like_bare_metal_keeps_big_copies() {
+    type Change = fn(&mut HostFacts);
+    let decided = |req, change: Change| {
+        let mut f = bare_metal();
+        change(&mut f);
+        decide(req, &BackingInput::from_facts(&f, &classify(&f))).unwrap()
+    };
+    let cases: [(Change, &str, &str); 4] = [
+        (|f| f.thp_collapse = Some(false), "since 6.1", "since 6.1"),
+        (|f| f.thp_collapse = None, "since 6.1", "since 6.1"),
+        (
+            |f| f.detect_virt = Some("qemu\n".into()),
+            "systemd-detect-virt says qemu)",
+            "takes seconds; prefer --memory-backing auto on qemu",
+        ),
+        (
+            |f| {
+                f.detect_virt = Some("vmware".into());
+                f.thp_collapse = None;
+            },
+            "systemd-detect-virt says vmware)",
+            "on vmware",
+        ),
+    ];
+    for (change, why, warning) in cases {
+        let d = decided(BackingRequest::Auto, change);
+        assert_eq!(d.mode, MemoryBacking::Hugetlb2m);
+        assert!(d.reason.contains(why), "{}", d.reason);
+        let d = decided(BackingRequest::File4k, change);
+        assert_eq!(d.mode, MemoryBacking::File4k, "asked for, it is taken");
+        assert!(d.warnings[0].contains(warning), "{:?}", d.warnings);
+    }
+    // Without systemd nobody says so either way.
+    for none in [None, Some(""), Some("none")] {
+        let mut f = bare_metal();
+        f.detect_virt = none.map(str::to_owned);
+        assert!(
+            BackingInput::from_facts(&f, &classify(&f)).auto_takes_file_4k(),
+            "{none:?}"
+        );
     }
 }
 
@@ -444,6 +497,8 @@ fn inputs_come_from_the_probe() {
             env: HypervNested,
             hyperv_remote_tlb_flush: true,
             tmpfs_huge: false,
+            collapses: i.collapses,
+            hidden_vm: None,
             static_pool: false,
             hugetlb_available: true,
             pool: PoolMeasure::Free(2112),

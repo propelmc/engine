@@ -7,8 +7,11 @@
 //! **Why ask again.** The mount asks for huge pages ([`super::SHM_MAPPED`]), but a write takes one only
 //! if the kernel has 2 MiB free in one piece at that moment. `MADV_COLLAPSE` has it make room: it moves
 //! other pages out of the way, then copies the block over. It works on a file that others map, and on a
-//! mapping that is only read. Linux does it for tmpfs since 6.1; an older one says no to the first block,
-//! and that is the end of it.
+//! mapping that is only read. Linux does it for tmpfs since 6.1; an older one says no to every block, and
+//! after the first few that is the end of it.
+//!
+//! **Before it is written, if there is time** ([`prepare`]): a checkpoint's file is allocated while players
+//! are still on, and asked for then, so that the pause has nothing left to wait for.
 //!
 //! **Looking costs next to nothing** ([`Window::is_huge`]): one read in each block that holds data. The
 //! kernel maps a huge page whole then, and of small ones only a few around the read, so whether the far
@@ -26,9 +29,16 @@ use std::{
 #[cfg(target_os = "linux")]
 use {super::data_extents, std::fs::File};
 
-/// The most that asking again takes: somebody waits for the file.
-#[cfg(target_os = "linux")]
-const ASK_FOR: Duration = Duration::from_millis(500);
+/// The most that asking takes for a file of `len` bytes, since somebody waits for it: half a second up to
+/// 2 GiB, and as much more as it is longer.
+#[cfg(any(target_os = "linux", test))]
+fn ask_for(len: u64) -> Duration {
+    Duration::from_millis((len >> 22).max(500))
+}
+/// Whether a block can't be a huge page says nothing of the others (one with a hole can't on a full tmpfs),
+/// but this many at the start do.
+#[cfg(any(target_os = "linux", test))]
+const NEVER: usize = 4;
 /// It ends once no block became a huge page for this long. On a host whose free memory is in small
 /// pieces the first attempts all miss, and still move enough for later ones to hit.
 #[cfg(target_os = "linux")]
@@ -94,11 +104,12 @@ fn first_data(extents: &[(u64, u64)], len: u64) -> Vec<u64> {
 
 /// Has each block of `left` tried by `one` until it is a huge page (`Ok(true)`), the misses again and
 /// again: until none are left, none hit for `stuck`, or `max` is over. An error means that it never
-/// will be, for any of them. How many became one.
+/// will be, and once the first [`NEVER`] say so, that none will. How many became one.
 #[cfg(any(target_os = "linux", test))]
 fn ask(left: Vec<u64>, one: &mut dyn FnMut(u64) -> io::Result<bool>, stuck: Duration, max: Duration) -> u64 {
     let began = Instant::now();
     let (mut left, mut hits, mut hit) = (VecDeque::from(left), 0, began);
+    let (mut asked, mut never) = (0, 0);
     while let Some(block) = left.pop_front()
         && began.elapsed() < max
         && hit.elapsed() < stuck
@@ -106,7 +117,11 @@ fn ask(left: Vec<u64>, one: &mut dyn FnMut(u64) -> io::Result<bool>, stuck: Dura
         match one(block) {
             Ok(true) => (hits, hit) = (hits + 1, Instant::now()),
             Ok(false) => left.push_back(block),
-            Err(_) => break,
+            Err(_) => never += 1,
+        }
+        asked += 1;
+        if asked == NEVER && never == NEVER {
+            break;
         }
     }
     hits
@@ -125,7 +140,7 @@ pub fn measure(f: &File) -> io::Result<Share> {
 }
 
 /// [`measure`]s `f`, and asks the kernel for what isn't in 2 MiB pages: a few milliseconds when all of it
-/// is, [`ASK_FOR`] at most.
+/// is, [`ask_for`] its length at most.
 ///
 /// A file that stays mostly small is used all the same. Whoever would rather fall back to another
 /// backing for it has to do so where this returns: nothing maps the file yet.
@@ -138,7 +153,7 @@ pub fn settle(f: &File) -> io::Result<Settled> {
     let small = small(&window, &first)?;
     let blocks = first.len() as u64;
     let huge = blocks - small.len() as u64;
-    let gained = ask(small, &mut |at| window.collapse(at), STUCK, ASK_FOR);
+    let gained = ask(small, &mut |at| window.collapse(at), STUCK, ask_for(len));
     Ok(Settled {
         before: Share { huge, blocks },
         after: Share {
@@ -147,6 +162,18 @@ pub fn settle(f: &File) -> io::Result<Settled> {
         },
         took: began.elapsed(),
     })
+}
+
+/// Asks the kernel to put all of `f` into 2 MiB pages, a file on tmpfs that is allocated but not written
+/// yet: what is written then finds them. Looks at nothing: there is no data to look at, and a block that is
+/// one already takes no time. [`ask_for`] its length at most.
+#[cfg(target_os = "linux")]
+pub fn prepare(f: &File) -> io::Result<()> {
+    let len = f.metadata()?.len();
+    let window = Window::open(f, len)?;
+    let blocks = (0..len / PAGE).map(|b| b * PAGE).collect();
+    ask(blocks, &mut |at| window.collapse(at), STUCK, ask_for(len));
+    Ok(())
 }
 
 /// Of the blocks whose data starts at `first`, those in small pages.
@@ -222,7 +249,7 @@ impl Window {
     }
 
     /// Asks for the block around `at` as one 2 MiB page. `false`: there is none free, or something uses a
-    /// page of the block just now. An error: this kernel makes none.
+    /// page of the block just now. An error: it never will be one.
     fn collapse(&self, at: u64) -> io::Result<bool> {
         let block = self.base.wrapping_add((at / PAGE * PAGE) as usize);
         // SAFETY: a block of our own mapping, whose contents stay as they are.
@@ -295,14 +322,26 @@ mod tests {
         assert_eq!(ask(vec![0, 1], no, Duration::from_millis(5), SOON), 0);
         assert_eq!(ask(vec![0, 1], no, SOON, Duration::from_millis(5)), 0);
         assert!(t.elapsed() < SOON);
-        // A kernel that makes none is asked once.
+        // A block that can't be one is left out.
+        let but_the_first = &mut |b| match b {
+            0 => Err(io::ErrorKind::InvalidInput.into()),
+            _ => Ok(true),
+        };
+        assert_eq!(ask((0..9).collect(), but_the_first, SOON, SOON), 8);
+        // A kernel that makes none is asked a few times.
         let mut n = 0;
         let never = &mut |_| {
             n += 1;
             Err(io::ErrorKind::InvalidInput.into())
         };
-        assert_eq!(ask(vec![0, 1, 2], never, SOON, SOON), 0);
-        assert_eq!(n, 1);
+        assert_eq!(ask((0..100).collect(), never, SOON, SOON), 0);
+        assert_eq!(n, NEVER);
+    }
+
+    #[test]
+    fn a_longer_file_is_asked_for_longer() {
+        let ms = |gib: u64| ask_for(gib << 30).as_millis();
+        assert_eq!([ms(0), ms(1), ms(2), ms(8)], [500, 500, 512, 2048]);
     }
 
     /// The real kernel, without any rights: a memfd is a file on the kernel's own tmpfs, which gives

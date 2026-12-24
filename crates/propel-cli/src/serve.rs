@@ -122,6 +122,11 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
         BackingRequest::Uffd | BackingRequest::File4k => ProbeDepth::Quick,
     };
     let lock = lock()?;
+    if req == BackingRequest::Hugetlb
+        && let Some(held) = &lock
+    {
+        drop_unmapped(ctx, held);
+    }
     let HostSnapshot::Linux(mut f) = ctx.probe(depth) else {
         return Err(not_linux());
     };
@@ -157,6 +162,33 @@ pub fn headroom_short(f: &HostFacts) -> Option<(u64, u64)> {
     (hot > 0 && enough && t.free_after < want).then_some((t.free_after, want))
 }
 
+/// Drops the hot tiers that servers on the 2 MiB pool can't map, before it is tried how far that grows: a
+/// daemon that died on another backing left them, and Propel's own cache never keeps one from starting.
+/// Best effort, as the daemon does it again.
+fn drop_unmapped(ctx: &Ctx, _: &DaemonLock) {
+    let store = ctx.store();
+    let env = evicting(&store);
+    if let Ok(_store) = store.try_lock_shared() {
+        propel_core::snapshots::evict_other_kinds(&store, &propel_core::manifest::HotKind::Hugetlbfs, &env);
+    }
+}
+
+/// Removes hot files, and creates none.
+#[cfg(target_os = "linux")]
+fn evicting(store: &propel_core::store::Store) -> propel_core::snapshots::hot::SystemHot {
+    propel_core::snapshots::hot::SystemHot {
+        store: store.clone(),
+        admit_ram: false,
+        evict: true,
+        lingering: false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evicting(_: &propel_core::store::Store) -> propel_core::snapshots::hot::PlainDirs {
+    propel_core::snapshots::hot::PlainDirs
+}
+
 /// Evicts the oldest hot tiers that have a ready disk tier until `want` pages are free
 /// ([`propel_core::snapshots::make_hot_headroom`]), so Propel's own hot cache never keeps the
 /// daemon (or an instance) from starting; each is re-warmed from its disk tier on demand.
@@ -168,16 +200,7 @@ pub fn make_headroom(
     want: u64,
 ) -> Vec<propel_core::snapshots::Evictable> {
     let store = ctx.store();
-    #[cfg(target_os = "linux")]
-    // Eviction only removes: no hot file is created through it.
-    let env = propel_core::snapshots::hot::SystemHot {
-        store: store.clone(),
-        admit_ram: false,
-        evict: true,
-        lingering: false,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let env = propel_core::snapshots::hot::PlainDirs;
+    let env = evicting(&store);
     match propel_core::snapshots::make_hot_headroom(&store, free, want, &env) {
         Ok(evicted) => {
             for e in &evicted {

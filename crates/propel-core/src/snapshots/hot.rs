@@ -689,6 +689,23 @@ pub fn preallocate(path: &Path, len: u64) -> Result<bool> {
     Ok(taken)
 }
 
+/// [`preallocate`] for a dump in RAM. Where servers map such files it becomes the hot file, or is written
+/// faster at least, so it is asked into 2 MiB pages now, while nobody waits for it ([`huge::prepare`]).
+fn stage_in_ram(path: &Path, len: u64) -> Result<bool> {
+    let taken = preallocate(path, len)?;
+    #[cfg(target_os = "linux")]
+    if taken
+        && mapped()
+        && let Err(e) = std::fs::File::open(path).and_then(|f| huge::prepare(&f))
+    {
+        crate::logln!(
+            "propel-engine serve: {}: not asked into 2 MiB pages: {e}",
+            path.display()
+        );
+    }
+    Ok(taken)
+}
+
 /// What a dump is short of on a disk. Clients tell the disk from RAM by it (docs/api-v1.md).
 pub const DUMP_SPACE: &str = "space for a memory dump in ";
 /// The same on a tmpfs.
@@ -1648,11 +1665,11 @@ fn room_left(allocated: Result<bool>, room: Option<Hold>) -> Result<Option<Hold>
 }
 
 impl Staging {
-    /// [`preallocate`] on a thread of its own, `room` held for the file until it is allocated.
+    /// [`stage_in_ram`] on a thread of its own, `room` held for the file until it is allocated.
     pub fn start(path: &Path, bytes: u64, room: Option<Hold>) -> Staging {
         let path = path.to_path_buf();
         Staging(Some(StagingWork::Running(std::thread::spawn(move || {
-            room_left(preallocate(&path, bytes), room)
+            room_left(stage_in_ram(&path, bytes), room)
         }))))
     }
 
@@ -1845,7 +1862,7 @@ impl SystemHot {
     ) -> Result<bool> {
         let file = to.mem();
         if !to.is_on_disk() {
-            return preallocate(&file, bytes);
+            return stage_in_ram(&file, bytes);
         }
         let take = || {
             DiskDump::space(to.path(), bytes)?;
@@ -2885,6 +2902,33 @@ garbage
         let share = mapped_share(&store).unwrap().unwrap();
         assert_eq!(share.blocks, 4);
         assert!(share.is_whole(), "{share}");
+        // A dump's file is in 2 MiB pages before it is written, so what is written is.
+        let to = StagingDir::beside(&HotKind::Tmpfs, store.mem_staging(&HotKind::Tmpfs, "op_T"));
+        std::fs::create_dir_all(to.path()).unwrap();
+        assert!(env.stage(&to, 4 * PAGE).unwrap());
+        assert_eq!(taken(&to.mem()), 4 * PAGE);
+        let dump = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(to.mem())
+            .unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&dump, &vec![5; 4 * PAGE as usize], 0).unwrap();
+        let share = huge::measure(&dump).unwrap();
+        assert!(share.blocks == 4 && share.is_whole(), "{share}");
+        std::fs::remove_dir_all(to.path()).unwrap();
+        // All of the RAM, not the half that a tmpfs has unasked: a server that fills a hole of its file dies
+        // on a full one.
+        let mib_of = |text: &str, key: &str| {
+            let at = text.find(key).unwrap() + key.len();
+            let kib = text[at..]
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next();
+            kib.unwrap().parse::<u64>().unwrap() >> 10
+        };
+        let ram = mib_of(&std::fs::read_to_string("/proc/meminfo").unwrap(), "MemTotal:");
+        let size = mib_of(&options(), "size=");
+        assert!(size * 10 >= ram * 9, "{size} of {ram} MiB: {}", options());
         // What a build stages beside them takes no more than it did.
         let small = store.shm().join("small");
         std::fs::write(&small, b"x").unwrap();

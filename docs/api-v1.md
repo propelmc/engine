@@ -153,17 +153,18 @@ well:
 
 | `memory_backing` | the snapshot's memory | a server's own memory | where |
 |---|---|---|---|
-| `file-4k` | a file on a tmpfs in 2 MiB pages, which all its servers map | what it changes, in pages of 4 KiB | bare metal, where the kernel puts tmpfs files into 2 MiB pages (`/sys/kernel/mm/transparent_hugepage/shmem_enabled` is there and isn't `deny`) |
-| `hugetlb-2m` | a file in the pool of 2 MiB pages | what it changes, in pages of 2 MiB: in time nearly all of it | where KVM is nested, on older kernels, and with `--hugepages static` |
+| `file-4k` | a file on a tmpfs in 2 MiB pages, which all its servers map | what it changes, in pages of 4 KiB | bare metal with Linux 6.1 or newer, where the kernel puts tmpfs files into 2 MiB pages (`/sys/kernel/mm/transparent_hugepage/shmem_enabled` is there and isn't `deny`) |
+| `hugetlb-2m` | a file in the pool of 2 MiB pages | what it changes, in pages of 2 MiB: after 20 idle minutes nearly half of a 2 GiB server | in VMs, on older kernels, and with `--hugepages static` |
 | `uffd-4k` | a file on a tmpfs, copied to a server as it touches it | what it touched | where the pool of 2 MiB pages can't hold a server and its snapshot |
 
-`file-4k` is refused where Hyper-V or Apple's Virtualization is under KVM: servers stall there for seconds.
-Under other hypervisors it works when asked for, but a start takes seconds.
+In a VM `file-4k` is refused, as servers stall there for seconds. The exception is one on KVM without Hyper-V's
+features: there it works when asked for, but a start takes seconds.
 
 On bare metal the default is right for many servers, or for ones that are idle most of the time: each takes far
-less memory, and checkpoints and several starts at once are faster. Small pages cost some speed though: a busy
-server's ticks, a reset and a first join take somewhat longer. For a few servers that are busy all the time, on
-a machine with memory to spare, `propel-engine serve --memory-backing hugetlb` is the better choice.
+less memory (260 MB instead of 880 after 20 idle minutes), and checkpoints and several starts at once are faster.
+Small pages cost some speed though: measured on a Ryzen 5 7600, about 3 % per tick of a busy server, 16 ms per
+reset and 30 ms per first join. For a few servers that are busy all the time, on a machine with memory to spare,
+`propel-engine serve --memory-backing hugetlb` is the better choice.
 
 An instance is admitted for its whole memory in each of them. The daemon can start with another backing than
 the last one had, or an upgrade can choose another: the snapshots in RAM that its servers can't map are
@@ -172,7 +173,7 @@ tier yet goes when that is written; a memory-only one is moved when it is next r
 
 With `file-4k`, `/run/propel/shm` is mounted `huge=within_size`, as large as the host's RAM: the admission is
 what limits it. A 2 MiB page takes 2 MiB of free memory in one piece. What a snapshot didn't get of them when it was
-written, the kernel is asked for once more, for half a second at most; servers run on either. The log and
+written, the kernel is asked for once more, for half a second at most (longer beyond 2 GiB); servers run on either. The log and
 `propel-engine doctor` (`Snapshots in RAM`) say how much of the memory is in them.
 
 On the [`hvf` backend](#backends) a hot tier is a file on disk. It takes no RAM that macOS can't have

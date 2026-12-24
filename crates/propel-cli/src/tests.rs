@@ -506,17 +506,40 @@ fn serve_counts_and_evicts_its_own_hot_snapshots_at_start() {
     assert!(crate::serve::make_headroom(&tight, &lock, 500, 1088).is_empty());
     drop((held, lock));
     // `--memory-backing uffd` doesn't measure the pool: no eviction either.
-    use clap::Parser;
-    let Cmd::Serve(u) = Cli::try_parse_from(["propel-engine", "serve", "--memory-backing", "uffd"])
-        .unwrap()
-        .cmd
-    else {
-        panic!()
+    let backing = |b: &str| {
+        use clap::Parser;
+        let Cmd::Serve(a) = Cli::try_parse_from(["propel-engine", "serve", "--memory-backing", b])
+            .unwrap()
+            .cmd
+        else {
+            panic!()
+        };
+        a
     };
     assert!(
-        crate::serve::decide(&tight, &u).is_err(),
+        crate::serve::decide(&tight, &backing("uffd")).is_err(),
         "uffd is refused on apple-vz-nested"
     );
+
+    // A daemon that died left one on tmpfs, which servers on the pool can't map: with the pool asked for
+    // it goes before the pool is tried, whatever that finds. `auto` hasn't decided yet and leaves it.
+    use propel_core::manifest::HotKind;
+    let small = store.hot_path(&HotKind::Tmpfs, &m.id);
+    let mut left = after;
+    left.artifacts.mem.tiers.hot = m.artifacts.mem.tiers.hot.clone().map(|mut h| {
+        h.kind = HotKind::Tmpfs;
+        h.path = small.to_string_lossy().into_owned();
+        h
+    });
+    std::fs::create_dir_all(small.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&small).unwrap();
+    file.set_len(m.artifacts.mem.bytes).unwrap();
+    drop(file);
+    propel_core::snapshots::write_manifest(&store, &left).unwrap();
+    assert!(crate::serve::decide(&short, &args()).is_err());
+    assert!(small.exists());
+    assert!(crate::serve::decide(&short, &backing("hugetlb")).is_err());
+    assert!(!small.exists());
 }
 
 /// Where the daemon runs on the host itself, `propel-engine vm` explains itself. (On Windows:

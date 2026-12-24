@@ -169,6 +169,11 @@ pub struct BackingInput {
     pub hyperv_remote_tlb_flush: bool,
     /// [`tmpfs_huge`].
     pub tmpfs_huge: bool,
+    /// The kernel makes 2 MiB pages when asked (`MADV_COLLAPSE`, Linux 6.1): without that most of a file
+    /// that was just written stays in small ones ([`crate::snapshots::hot::huge`]).
+    pub collapses: bool,
+    /// The VM that `systemd-detect-virt` sees on a host whose CPU says nothing of a hypervisor.
+    pub hidden_vm: Option<String>,
     /// The 2 MiB pool was set aside for Propel (`--hugepages static`).
     pub static_pool: bool,
     /// hugetlbfs is registered and the 2 MiB pool exists.
@@ -199,6 +204,12 @@ impl BackingInput {
             env: c.env,
             hyperv_remote_tlb_flush: c.hyperv_remote_tlb_flush == Some(true),
             tmpfs_huge: tmpfs_huge(f),
+            collapses: f.thp_collapse == Some(true),
+            hidden_vm: (c.env == EnvClass::BareMetal)
+                .then(|| f.detect_virt.as_deref().map(str::trim))
+                .flatten()
+                .filter(|v| !v.is_empty() && *v != "none")
+                .map(str::to_owned),
             static_pool: false,
             hugetlb_available: h.fs_listed && h.sysfs_2m,
             pool,
@@ -210,23 +221,28 @@ impl BackingInput {
     }
 
     /// Whether `auto` takes `file-4k`: on bare metal, once the file that servers share can be in 2 MiB
-    /// pages. Not beside a pool set aside for Propel: that memory would lie idle, and servers be refused
-    /// for want of it. Asks for nothing the pool's trial finds out, so nobody has to run it first.
+    /// pages, all of it. Not beside a pool set aside for Propel: that memory would lie idle, and servers be
+    /// refused for want of it. Asks for nothing the pool's trial finds out, so nobody has to run it first.
     pub fn auto_takes_file_4k(&self) -> bool {
-        self.env == EnvClass::BareMetal
-            && self.tmpfs_huge
-            && !self.static_pool
-            && file_4k_refusal(self).is_none()
+        self.env == EnvClass::BareMetal && self.why_not_file_4k().is_none() && file_4k_refusal(self).is_none()
     }
 
     /// Why `auto` doesn't take `file-4k` where it otherwise would: on bare metal.
-    fn why_not_file_4k(&self) -> Option<&'static str> {
-        if self.env != EnvClass::BareMetal || self.auto_takes_file_4k() {
+    fn why_not_file_4k(&self) -> Option<String> {
+        if self.env != EnvClass::BareMetal {
             None
+        } else if let Some(vm) = &self.hidden_vm {
+            Some(format!(
+                "not file-4k: this is a VM (systemd-detect-virt says {vm}), though its CPU doesn't say so"
+            ))
         } else if self.static_pool {
-            Some("not file-4k: --hugepages static set this memory aside")
+            Some("not file-4k: --hugepages static set this memory aside".into())
+        } else if !self.tmpfs_huge {
+            Some("not file-4k: this kernel puts no tmpfs file into 2 MiB pages".into())
+        } else if !self.collapses {
+            Some("not file-4k: this kernel makes no 2 MiB pages when asked (Linux does since 6.1)".into())
         } else {
-            Some("not file-4k: this kernel puts no tmpfs file into 2 MiB pages")
+            None
         }
     }
 
@@ -301,17 +317,26 @@ fn file_4k_refusal(i: &BackingInput) -> Option<String> {
 
 /// What whoever asks for file-4k should know of this host, where it is allowed but does badly.
 fn file_4k_warning(i: &BackingInput) -> Option<String> {
-    if i.env != EnvClass::BareMetal {
+    let nested = match &i.hidden_vm {
+        _ if i.env != EnvClass::BareMetal => Some(i.env.to_string()),
+        vm => vm.clone(),
+    };
+    if let Some(env) = nested {
         Some(format!(
             "file-4k is slow where KVM is nested: each 4 KiB a server copies is work for both hypervisors, and a \
-             start takes seconds; prefer --memory-backing auto on {}",
-            i.env
+             start takes seconds; prefer --memory-backing auto on {env}"
         ))
     } else if !i.tmpfs_huge {
         Some(format!(
             "this kernel puts no tmpfs file into 2 MiB pages ({THP_SHMEM_SYSFS} is missing or says deny): \
              servers map the snapshot's memory 4 KiB at a time, which is slower"
         ))
+    } else if !i.collapses {
+        Some(
+            "this kernel makes no 2 MiB pages when asked (Linux does since 6.1): servers map most of a snapshot's \
+             memory 4 KiB at a time, which is slower"
+                .into(),
+        )
     } else {
         None
     }

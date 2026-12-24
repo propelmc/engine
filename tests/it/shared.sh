@@ -59,6 +59,12 @@ snap24() {
   die "IT-24: snap $*"
 }
 
+# `says_pages ID SINCE`: the daemon's log since then says which pages the memory of snapshot ID is in.
+says_pages() {
+  sudo journalctl -u propel.service --since "@$2" --no-pager -o cat | grep -F "$1: its memory has" >&2 \
+    || die "IT-24: the daemon doesn't say which pages the memory of $1 is in"
+}
+
 cmd_it24() {
   local a b c hot_a hot_b f g id vol=it24-world snap t probe=$IT/it24-probe.json row
   daemon_flags
@@ -97,8 +103,7 @@ cmd_it24() {
   [ "$(hp Total)" = 0 ] || die "IT-24: servers that share memory took $(hp Total) pages of the pool"
   # Their own is a part of the 2 GiB each has.
   [ "$(anon_mib "$f")" -lt 1536 ] || die "IT-24: a server copied $(anon_mib "$f") MiB"
-  sudo journalctl -u propel.service --since "@$t" --no-pager -o cat | grep -F "$a: its memory has" >&2 \
-    || die "IT-24: the daemon doesn't say which pages the memory is in"
+  says_pages "$a" "$t"
   sudo env PROPEL_FAKE_PROBE="$probe" "$P" --json doctor > "$IT/it24-doctor.json" || die "IT-24: doctor"
   row=$(jq -c '.checks[] | select(.id == "hot_files")' "$IT/it24-doctor.json")
   # How many a runner has free in one piece varies: some.
@@ -122,6 +127,7 @@ cmd_it24() {
   up24 fork "$IT/it24-5.json" 2 file-4k
   c=$(jq -r .snapshot.id "$IT/it24-snap.json")
   [[ "$(hot_of "$c")" == /run/propel/shm/hot/* ]] || die "IT-24: the checkpoint's hot file is $(hot_of "$c")"
+  says_pages "$c" "$t"
   disk_ready "$c"
   kill_inst "$IT/it24-4.json"
   kill_inst "$IT/it24-5.json"
@@ -147,6 +153,7 @@ cmd_it24() {
   b=$(jq -r .id "$IT/it24-build.json")
   hot_b=$(hot_of "$b")
   [[ $hot_b == /run/propel/shm/hot/* ]] || die "IT-24: the build's hot file is $hot_b"
+  says_pages "$b" "$t"
   daemon_crash
   sudo test -f "$hot_b" || die "IT-24: the crash took the build's hot file along"
   daemon_flags

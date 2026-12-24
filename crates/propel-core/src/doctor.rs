@@ -358,9 +358,10 @@ fn hugepages_check(f: &HostFacts, c: &probe::Classification) -> Check {
     if input.auto_takes_file_4k() {
         return ch(
             Status::Pass,
-            "not needed: the servers of a snapshot share its memory (file-4k)".into(),
+            "not needed with --memory-backing auto: the servers of a snapshot share its memory (file-4k)"
+                .into(),
         )
-        .detail(format!("for --memory-backing hugetlb alone: {detail}"));
+        .detail(format!("for --memory-backing hugetlb: {detail}"));
     }
     match backing::hugetlb_verdict(&input) {
         HugetlbVerdict::Unavailable(why) if !input.hugetlb_available => ch(short, why)

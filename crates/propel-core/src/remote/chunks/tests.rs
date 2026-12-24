@@ -287,6 +287,17 @@ fn a_stall_is_the_stores_if_only_one_load_is_late_and_later_ones_came_in_time() 
         link,
         "a small chunk came, but another load is late as well"
     );
+
+    // From far away one may take as long as a request may, and nothing hangs.
+    let far = |quickest| {
+        let mut p = paced(Some(MS(quickest)), &[Some(t), None]);
+        p.under_way[1].began = t + MS(1600);
+        p.in_time = Some(7);
+        p.count(t + MS(1600));
+        (p.crowded, p.spent)
+    };
+    assert_eq!(far(187), (MS(0), MS(104)));
+    assert_eq!(far(188), (MS(100), MS(0)));
 }
 
 #[test]

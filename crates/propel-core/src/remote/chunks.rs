@@ -34,14 +34,17 @@
 //!   much longer, those the guest waits for too, and it would end a server that is served well one chunk at a
 //!   time. So for each [`HALVED_AFTER`] that it stalls while other chunks are being loaded too, whoever for,
 //!   only half as many go on, down to one fault at a time and nothing ahead.
-//! - **A degraded store**, which is all other stalls, and those for a chunk that is late by itself: a request
-//!   that hangs, while the others come as they should. The link isn't too slow then: a load that began later
-//!   was there in time, and no other is late. (Both, as on a full link a small chunk is in time, too.) They
-//!   are taken from the instance's stall budget (`stall_budget`, 10 s in all). A healthy store's loads spend
-//!   none of it, near or far, however many a wake needs, if the link carries them. On a full one it may look
-//!   as if a single one hung: that took a wake 0.1 to 0.8 s of it in a simulation, 1.7 s at most. Below about
-//!   50 Mbit/s it is more, as a chunk that has the link to itself takes longer than a near store's distance
-//!   explains.
+//! - **A degraded store**, which is all other stalls. They are taken from the instance's stall budget
+//!   (`stall_budget`, 10 s in all). A healthy store's loads spend none of it, near or far, however many a
+//!   wake needs, if the link carries them. Below about 50 Mbit/s it doesn't: a chunk that has the link to
+//!   itself takes longer than a near store's distance explains.
+//!
+//! Beside other loads it is the store, too, if the chunk is late by itself: one that began later was there in
+//! time, and no other is late. Then a request hangs, and the helpers go on. It takes both signs, as on a full
+//! link a small chunk is in time, too. Even so a full link looks like that at times, which took a wake 0.1 to
+//! 0.8 s of the budget in a simulation, 1.7 s at most. A store so far away that its limit is [`FAR_MAX`] is
+//! the exception: from there a large chunk on a new connection takes about as long as a request may, and its
+//! next request finds a kept one only if there are fewer helpers.
 //!
 //! So a guest stalls for 10 s in all through its store, and for up to 2.5 s more, and the end of the requests
 //! under way, until it has the link to itself.
@@ -243,7 +246,9 @@ impl Paced {
         let limit = self.limit();
         let from = until.map_or(since + limit, |u| u.max(since + limit));
         let stalled = now.saturating_duration_since(from);
-        let alone = self.in_time > Some(id) && !self.under_way.iter().any(|l| l.id != id && self.late(l));
+        let alone = limit < FAR_MAX
+            && self.in_time > Some(id)
+            && !self.under_way.iter().any(|l| l.id != id && self.late(l));
         // Without helpers there is one at a time, but for those still under way. A store that never answered
         // isn't known to be crowded.
         let crowd = self.quickest.is_some() && self.under_way.len() > 1 && self.helpers() > 0 && !alone;

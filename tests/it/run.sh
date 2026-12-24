@@ -1657,6 +1657,10 @@ java_signal() {
   gsh "$1" "kill -$2 $pid" > /dev/null || die "$(id_of "$1"): kill -$2 java ($pid)"
 }
 
+# `gc_seen FILE CMD`: runs CMD in the guest of the instance in FILE as soon as a `prep` asks its server
+# for a garbage collection.
+gc_seen() { gsh "$1" "until grep -qs 'GC[.]run' /proc/[0-9]*/cmdline; do sleep 0.01; done; $2" > /dev/null; }
+
 # `nobody_online FILE`: waits ≤ 10 s until the game port of the instance in FILE lists 0
 # players (the server sees a client's disconnect a tick after it goes).
 nobody_online() {
@@ -1670,7 +1674,7 @@ nobody_online() {
 }
 
 cmd_it15w() {
-  local vol=it15w-world f id i v host c=$IT/it15w-c fw=$IT/it15w-fw
+  local vol=it15w-world f id i v gc host c=$IT/it15w-c fw=$IT/it15w-fw
   local -a pids=()
   daemon_flags
   trap 'touch "$c.stop" "$fw.stop"; sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it15w-world > /dev/null 2>&1; true' EXIT
@@ -1794,8 +1798,50 @@ cmd_it15w() {
   grep -qw f <<< "$(markers "$id")" || die "IT-15w: the restart lost the marker: $(markers "$id")"
   sp exec "$id" "execute if block 16 300 0 minecraft:diamond_block" --expect "Test passed" --timeout 20s > /dev/null \
     || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"
-  sp kill "$id" > /dev/null
   log "IT-15w: (f) a daemon restart saved the world before stopping it"
+  # (g) A server that hangs isn't put to sleep, and loses nothing by the attempt: `server_busy` (exit 4)
+  # when it gives no status, and when it hangs in the middle of its `prep`. It is ready, lets a player
+  # in, takes metadata, and sleeps once it can.
+  java_signal "$f" STOP
+  refused_code "IT-15w (g) no status" 4 server_busy "$IT/it15w-hib3" sp --json hibernate "$id"
+  java_signal "$f" CONT
+  gc_seen "$f" "kill -STOP $(idebug "$f" control '{"op":"health"}' | jq -r .java.pid)" &
+  gc=$!
+  refused_code "IT-15w (g) prep" 4 server_busy "$IT/it15w-hib4" sp --json hibernate "$id"
+  wait "$gc" || die "IT-15w: (g) stopping the JVM in its prep"
+  inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-15w: (g) not ready after the refusals"
+  java_signal "$f" CONT
+  host=$(game_host "$f")
+  client Late "$fw" --no-transfer
+  client_event "$fw" '.event == "play"' 30
+  sp --json metadata set "$id" '{"v": 4}' > /dev/null || die "IT-15w: (g) metadata set after the refusals"
+  stop_clients "$fw"
+  nobody_online "$f"
+  hibernate_into "$IT/it15w-h3.json" "$id"
+  f=$IT/it15w-8.json
+  wake_into "$f" "$id"
+  restored "$f" || { jq . "$f" >&2; die "IT-15w: (g) the wake didn't restore the memory"; }
+  log "IT-15w: (g) a hung server refused two hibernates, ran on, and slept once it answered"
+  # (h) A kill in the middle of a hibernate calls it off and saves the world itself.
+  sp exec "$id" "setblock 16 301 0 minecraft:emerald_block" --expect "Changed the block" --timeout 10s > /dev/null \
+    || die "IT-15w: setblock (h)"
+  sudo "$P" --json hibernate "$id" > "$IT/it15w-hib5.out" 2> "$IT/it15w-hib5.err" &
+  gc=$!
+  gc_seen "$f" true || die "IT-15w: (h) no prep"
+  sp kill "$id" > /dev/null || die "IT-15w: (h) the kill during a hibernate"
+  if wait "$gc"; then
+    log "IT-15w: (h) the hibernate was done before the kill"
+  else
+    jq -e '.error.code == "durable_ineligible"' "$IT/it15w-hib5.err" > /dev/null \
+      || { cat "$IT/it15w-hib5.err" >&2; die "IT-15w: (h) what the called off hibernate says"; }
+  fi
+  f=$IT/it15w-9.json
+  spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach for (h)"
+  id=$(id_of "$f")
+  sp exec "$id" "execute if block 16 301 0 minecraft:emerald_block" --expect "Test passed" --timeout 20s > /dev/null \
+    || die "IT-15w: (h) the kill during a hibernate lost the unsaved block"
+  sp kill "$id" > /dev/null
+  log "IT-15w: (h) a kill during a hibernate saved the world"
   sp volumes rm "$vol" > /dev/null
   [ "$(fc_n)" = 0 ] || die "IT-15w: firecracker left"
   trap - EXIT

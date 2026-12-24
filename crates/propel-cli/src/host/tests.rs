@@ -201,8 +201,7 @@ propel-engine VERSION · Linux x86_64 · AMD EPYC 7763 64-Core Processor · hype
 ✓ Hyper-V TLB flush      Hyper-V flushes guest TLBs by hypercall: 4 KiB copy-on-write memory (file-4k) is refused here
 ✓ Hugepages              2112 pages (4.1 GiB) free at peak; restored to 0
 ✓ userfaultfd            available
-! Transparent hugepages  madvise: nested guests boot and fault in memory slowly without `always`
-                         hint: echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled; to keep it, boot with transparent_hugepage=always
+✓ Transparent hugepages  madvise
 ✓ KVM MSR reports        off
 ✓ Memory backing         hugetlb-2m
 "

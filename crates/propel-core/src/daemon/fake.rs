@@ -81,6 +81,8 @@ pub struct FakeState {
     pub next_volume: u32,
     /// Restores (and cold boots) `wake` performed.
     pub wakes: u32,
+    /// Set: a wake can't restore, for this reason, and boots the volume.
+    pub cold_boot: Option<String>,
     /// What each instance's guest serves as metadata (by id), and its version.
     pub metadata: BTreeMap<String, (Value, u64)>,
     /// The last checkpoint request, as received.
@@ -1305,6 +1307,10 @@ impl Backend for FakeBackend {
         });
         let restore = i.state == InstanceState::Asleep && v.committed_snapshot.is_some();
         v.committed_snapshot = None;
+        let cold_boot = match restore {
+            true => s.cold_boot.clone(),
+            false => Some("the instance stopped without a hibernate snapshot".into()),
+        };
         let slot = i.slot.unwrap_or(0);
         let mut w = instance(slot + 1, i.name.clone(), &i.snapshot);
         w.id.clone_from(&i.id);
@@ -1316,8 +1322,8 @@ impl Backend for FakeBackend {
             x.gateway = None;
             x
         });
-        if !restore {
-            w.cold_boot_reason = Some("the instance stopped without a hibernate snapshot".into());
+        if cold_boot.is_some() {
+            w.cold_boot_reason = cold_boot;
             w.timings_ms = Timings {
                 api_to_ready: Some(20_000.0),
                 ..Timings::default()

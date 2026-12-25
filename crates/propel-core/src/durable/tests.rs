@@ -102,6 +102,7 @@ fn hibernate_as(e: &Env, kept: Option<&HotKind>) -> Manifest {
         mem,
         pages_meta: None,
         create_ms: 1.0,
+        never_loaded: 0,
     };
     let report = crate::snapshots::commit_hibernate(
         &e.store,
@@ -447,4 +448,18 @@ fn an_asleep_wake_needs_the_store_its_snapshot_s_memory_is_only_in() {
     let mut other = h.clone();
     other.host_kernel.release = "other".into();
     assert_eq!(store_needed(&e.store, &v, InstanceState::Asleep, &other), None);
+}
+
+/// Awake a server has a memory of its own: what isn't zero of it is loaded, or all where nobody knows.
+#[test]
+fn a_wake_is_counted_with_what_it_loads() {
+    let e = env();
+    let mut m = hibernate(&e);
+    m.artifacts.mem.nonzero_bytes = 830 << 20;
+    let loads = |m: &Manifest, backing| WakePath::Restore(Box::new(m.clone()), backing).loads();
+    assert_eq!(loads(&m, MemoryBacking::Uffd4k), Loads::Bytes(830 << 20));
+    assert_eq!(loads(&m, MemoryBacking::File4k), Loads::Nothing);
+    m.artifacts.mem.nonzero_bytes = 0;
+    assert_eq!(loads(&m, MemoryBacking::Uffd4k), Loads::Whole);
+    assert_eq!(WakePath::ColdBoot("x".into()).loads(), Loads::Whole);
 }

@@ -10,8 +10,8 @@
 //! failure — or the instance's end — releases them in order.
 
 use super::{
-    HOLDER_LOCK, RESERVED, Record, Recorder, Reservation, SpawnSpec, is_instance_id, lock_held, mono_ns,
-    outstanding,
+    Claim, HOLDER_LOCK, RESERVED, Record, Recorder, Reservation, SpawnSpec, is_instance_id, lock_held,
+    mono_ns, outstanding,
 };
 use crate::boot::SlotRelease;
 use crate::boot::host::Held;
@@ -22,7 +22,7 @@ use crate::net::forward::Forwarder;
 use crate::net::groups::Groups;
 use crate::net::slots::{Slot, SlotManager, SlotNet, lock_dir};
 use crate::setup::RealRunner;
-use crate::store::{Store, hot_lock_path, instances_dir};
+use crate::store::{hot_lock_path, instances_dir};
 use crate::vmm::{
     API_TIMEOUT, LOAD_TIMEOUT, Place, Started, Vm, consumed, guest_crashed, relabel, restore_failure,
 };
@@ -54,8 +54,8 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 
 // ---- capacity ---------------------------------------------------------------------------------
 
-/// The reservations of every live instance under `root` but those in `except`.
-pub fn live_reservations(root: &Path, except: &[&str]) -> Vec<Reservation> {
+/// What every live instance under `root` holds, but those in `except`.
+fn live(root: &Path, except: &[&str]) -> Vec<Claim> {
     let Ok(rd) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -67,22 +67,26 @@ pub fn live_reservations(root: &Path, except: &[&str]) -> Vec<Reservation> {
         })
         .map(|e| e.path())
         .filter(|d| lock_held(d))
-        .filter_map(|d| serde_json::from_slice(&std::fs::read(d.join(RESERVED)).ok()?).ok())
+        .filter_map(|d| claim_in(&d))
         .collect()
 }
 
-/// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) were promised and
-/// haven't consumed. With them what the hot files that servers map may still take, once for all of the
-/// servers on one ([`crate::snapshots::hot::unfilled`]).
+/// What the instance in `dir` holds.
+fn claim_in(dir: &Path) -> Option<Claim> {
+    serde_json::from_slice(&std::fs::read(dir.join(RESERVED)).ok()?).ok()
+}
+
+/// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) are promised and
+/// haven't taken, with what they may fill of the hot files they map ([`super::promised_to_holes`]).
 pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
-    let (pages, ram) = outstanding(&live_reservations(root, except), &consumed);
-    let files = match root.parent() {
-        Some(run) if crate::snapshots::hot::mapped() => {
-            crate::snapshots::hot::unfilled(&Store::new(Path::new(""), run).shm_hot_dir())
-        }
-        _ => 0,
-    };
-    (pages, ram + files)
+    let live = live(root, except);
+    let (pages, ram) = outstanding(live.iter().map(|h| &h.res), &consumed);
+    (pages, ram + super::promised_to_holes(&live, &hot_file(root)))
+}
+
+/// Reads the hot files beside the instances under `root`.
+fn hot_file(root: &Path) -> impl Fn(&str) -> Option<(u64, u64)> {
+    move |name| crate::snapshots::hot::len_and_holes(root.parent()?, name)
 }
 
 /// An admitted instance's reservation (`reserved.json`). Dropping it removes the record: the
@@ -92,18 +96,30 @@ pub fn outstanding_here(root: &Path, except: &[&str]) -> (u64, u64) {
 #[derive(Debug)]
 pub struct Admission {
     dir: PathBuf,
-    res: Reservation,
+    claim: Claim,
 }
 
 impl Admission {
     /// Records Firecracker's pid, so others read what it has consumed.
     pub fn set_pid(&mut self, pid: u32) {
-        self.res = self.res.with_pid(pid);
-        let _ = crate::fsx::write_json_volatile(&self.dir.join(RESERVED), &self.res, 0o644);
+        self.now(self.claim.res.with_pid(pid));
+    }
+
+    /// Its server answers, with all of its memory that it asked for there ([`Reservation::started`]). Unless the
+    /// rest still comes `over_network`: that is all fetched, whether it is asked for or not.
+    pub fn answers(&mut self, over_network: bool) {
+        if !over_network {
+            self.now(self.claim.res.started());
+        }
+    }
+
+    fn now(&mut self, res: Reservation) {
+        self.claim.res = res;
+        let _ = crate::fsx::write_json_volatile(&self.dir.join(RESERVED), &self.claim, 0o644);
     }
 
     pub fn reservation(&self) -> Reservation {
-        self.res
+        self.claim.res
     }
 }
 
@@ -150,18 +166,21 @@ pub fn spare_pages(run_dir: &Path) -> u64 {
 /// top of every live instance's unconsumed promise must fit — the 2 MiB pool is grown for it
 /// (never past what 4 KiB guests were promised in RAM), RAM is checked against `MemAvailable`,
 /// where it is short once the pool handed back what nothing holds — else `capacity_exhausted`.
-pub fn admit(run_dir: &Path, dir: &Path, id: &str, res: Reservation) -> Result<Admission> {
-    admit_over(run_dir, dir, id, res, &mut None)
+pub fn admit(run_dir: &Path, dir: &Path, id: &str, what: Claim) -> Result<Admission> {
+    admit_over(run_dir, dir, id, what, &mut None)
 }
 
 /// [`admit`], taking over the room `over` held for it ([`hold_room`]): the placeholder goes
 /// under the same lock the admission takes, so nothing admitted meanwhile (a build's hot tier,
 /// a warm) gets what it held. Taken even when the admission is refused.
+///
+/// RAM it held isn't checked again ([`Reservation::has_ram_for`]): on a host short of memory a check would
+/// end a server that only starts over.
 pub fn admit_over(
     run_dir: &Path,
     dir: &Path,
     id: &str,
-    res: Reservation,
+    what: Claim,
     over: &mut Option<Placeholder>,
 ) -> Result<Admission> {
     let _l = hot_lock(run_dir)?;
@@ -172,12 +191,15 @@ pub fn admit_over(
     // build, a warm or a spawn take it meanwhile.
     let held = over.as_ref().map(Placeholder::name);
     let except: Vec<&str> = std::iter::once(id).chain(held.as_deref()).collect();
-    super::admit_on(&pool, &|| outstanding_here(&root, &except), res)?;
-    crate::fsx::write_json_volatile(&dir.join(RESERVED), &res, 0o644)?;
+    if !over.as_ref().is_some_and(|p| p.claim.res.has_ram_for(&what.res)) {
+        let share = super::share_of_holes(&live(&root, &except), &what, &hot_file(&root));
+        super::admit_on(&pool, &|| outstanding_here(&root, &except), what.res, share)?;
+    }
+    crate::fsx::write_json_volatile(&dir.join(RESERVED), &what, 0o644)?;
     drop(over.take());
     Ok(Admission {
         dir: dir.to_path_buf(),
-        res,
+        claim: what,
     })
 }
 
@@ -187,7 +209,7 @@ pub fn admit_over(
 #[derive(Debug)]
 pub struct Placeholder {
     dir: PathBuf,
-    res: Reservation,
+    claim: Claim,
     _lock: crate::fsx::FileLock,
 }
 
@@ -207,13 +229,17 @@ impl Placeholder {
     /// admit against room that is still held.
     pub fn filler(&self, run_dir: &Path) -> impl Fn(Option<Reservation>) + Send + Sync + 'static {
         let (run, path) = (run_dir.to_path_buf(), self.dir.join(RESERVED));
-        let whole = self.res;
+        let whole = self.claim.clone();
         move |vm| {
             let _l = match vm {
                 Some(_) => None,
                 None => hot_lock(&run).ok(),
             };
-            let _ = crate::fsx::write_json_volatile(&path, &vm.unwrap_or(whole), 0o644);
+            let now = Claim {
+                res: vm.unwrap_or(whole.res),
+                ..whole.clone()
+            };
+            let _ = crate::fsx::write_json_volatile(&path, &now, 0o644);
         }
     }
 }
@@ -235,30 +261,54 @@ pub fn check_room(
     pages: u64,
     ram: u64,
     what: super::RamUse,
-    hold: &[Reservation],
+    hold: &[Claim],
 ) -> Result<Vec<Placeholder>> {
     let _l = hot_lock(run_dir)?;
     let root = instances_dir(run_dir);
     let pool = crate::hugepool::Pool::host(run_dir);
     super::room_on(&pool, &|| outstanding_here(&root, &[]), pages, ram, what)?;
-    hold.iter().map(|res| placeholder(&root, *res)).collect()
+    hold.iter().map(|h| placeholder(&root, h.clone())).collect()
 }
 
-/// Records `res` for the instance that replaces a live one (a reset's or a checkpoint's
+/// Holds room for all of its memory that the live server `id` doesn't have yet, so that it may touch any of
+/// it until the answer is dropped, or says that there isn't as much ([`super::all_of_on`]).
+///
+/// It is dropped once the server's garbage collection is done, or was waited for in vain. In that case the
+/// guest goes on with it, and may still load what somebody else is promised by then. That takes a collection
+/// of more than half a minute, and the server stays up: it is only counted with less than it takes.
+pub fn hold_all_of(run_dir: &Path, id: &str) -> Result<Placeholder> {
+    let _l = hot_lock(run_dir)?;
+    let root = instances_dir(run_dir);
+    let claim = claim_in(&root.join(id)).ok_or_else(|| PropelError::NotFound {
+        kind: "instance".into(),
+        id: id.to_owned(),
+    })?;
+    let holes = super::holes_of(&live(&root, &[]), &claim, &hot_file(&root));
+    let pool = crate::hugepool::Pool::host(run_dir);
+    let promised = || outstanding_here(&root, &[]);
+    let rest = super::all_of_on(&pool, &promised, &claim.res, consumed(&claim.res), holes)?;
+    let rest = Reservation::Ram {
+        bytes: rest,
+        fc_pid: None,
+    };
+    placeholder(&root, rest.into())
+}
+
+/// Records `what` for the instance that replaces a live one (a reset's or a checkpoint's
 /// successor), before the old one goes: what it held stays promised — counted by every other
 /// admission, a build's or a warm's included — until the successor takes it over
 /// ([`admit_over`]). No check: it is the old instance's own room.
-pub fn hold_room(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
+pub fn hold_room(run_dir: &Path, what: Claim) -> Result<Placeholder> {
     let _l = hot_lock(run_dir)?;
-    hold_room_locked(run_dir, res)
+    hold_room_locked(run_dir, what)
 }
 
-/// [`hold_room`] for a caller that already holds `hot.lock` (and admitted `res` under it).
-pub fn hold_room_locked(run_dir: &Path, res: Reservation) -> Result<Placeholder> {
-    placeholder(&instances_dir(run_dir), res)
+/// [`hold_room`] for a caller that already holds `hot.lock` (and admitted `what` under it).
+pub fn hold_room_locked(run_dir: &Path, what: Claim) -> Result<Placeholder> {
+    placeholder(&instances_dir(run_dir), what)
 }
 
-fn placeholder(root: &Path, res: Reservation) -> Result<Placeholder> {
+fn placeholder(root: &Path, claim: Claim) -> Result<Placeholder> {
     let dir = root.join(super::instance_id());
     std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
     let lock = match hold_lock(&dir) {
@@ -270,10 +320,10 @@ fn placeholder(root: &Path, res: Reservation) -> Result<Placeholder> {
     };
     let p = Placeholder {
         dir,
-        res,
+        claim,
         _lock: lock,
     };
-    crate::fsx::write_json_volatile(&p.dir.join(RESERVED), &res, 0o644)?;
+    crate::fsx::write_json_volatile(&p.dir.join(RESERVED), &p.claim, 0o644)?;
     Ok(p)
 }
 
@@ -712,6 +762,11 @@ impl Live {
         self.arrive(spec)?;
         let now = Instant::now();
         self.held.vm().settle();
+        // Over a network the rest comes in for minutes: promised until it is there.
+        let over_network = self.held.vm().loads_over_network();
+        if let Some(a) = &mut self.held.admission {
+            a.answers(over_network);
+        }
         if let Some(f) = &self.held.forwarder {
             f.live(self.targets.clone());
         }
@@ -1000,6 +1055,8 @@ pub fn cleanup(dir: &Path, net: SlotNet) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::HotUse;
+    use propel_proto::api::MemoryBacking;
 
     #[test]
     fn a_dropped_arrival_is_cancelled() {
@@ -1024,7 +1081,7 @@ mod tests {
             bytes: 1 << 20,
             fc_pid: None,
         };
-        let held = hold_room(run.path(), res).unwrap();
+        let held = hold_room(run.path(), res.into()).unwrap();
         // Counted by everyone else, as the instance it replaces was.
         assert_eq!(outstanding_here(&root, &[]), (0, 1 << 20));
         let id = super::super::instance_id();
@@ -1032,7 +1089,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let _holder = hold_lock(&dir).unwrap();
         let mut over = Some(held);
-        let a = admit_over(run.path(), &dir, &id, res, &mut over).unwrap();
+        let a = admit_over(run.path(), &dir, &id, res.into(), &mut over).unwrap();
         // Handed over: the placeholder is gone, the successor's own reservation counts once.
         assert!(over.is_none());
         assert_eq!(outstanding_here(&root, &[]), (0, 1 << 20));
@@ -1040,8 +1097,121 @@ mod tests {
         drop(a);
         assert_eq!(outstanding_here(&root, &[]), (0, 0));
         // A plain admission takes nothing over.
-        let a = admit(run.path(), &dir, &id, res).unwrap();
+        let a = admit(run.path(), &dir, &id, res.into()).unwrap();
         assert_eq!(a.reservation(), res);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// A hot file of `len` bytes for the daemon at `run`, all of it holes.
+    fn put_hot(run: &Path, name: &str, len: u64) {
+        let dir = crate::store::Store::new(Path::new(""), run).shm_hot_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create(dir.join(name))
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    /// The admission of a server of 16 MiB that maps hot file `name`, with what its spawn says of it.
+    fn admit_on_file(run: &Path, name: &str) -> Result<(String, crate::fsx::FileLock, Admission)> {
+        let spec = SpawnSpec {
+            id: super::super::instance_id(),
+            hot: Path::new("/x").join(name),
+            memory_backing: MemoryBacking::File4k,
+            mem_mib: 16,
+            loads: Default::default(),
+            ..crate::instance::tests::spec()
+        };
+        let dir = instances_dir(run).join(&spec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = hold_lock(&dir).unwrap();
+        let claim = spec.claim(propel_proto::api::RoomPolicy::Expected);
+        Ok((spec.id.clone(), lock, admit(run, &dir, &spec.id, claim)?))
+    }
+
+    /// A server is let in with its share of the holes of the hot file that it maps, and is promised them from
+    /// then on.
+    #[test]
+    fn a_server_is_admitted_with_the_holes_of_its_hot_file() {
+        let run = tempfile::tempdir().unwrap();
+        let (run, root) = (run.path(), instances_dir(run.path()));
+        put_hot(run, "a.mem", 300 * MIB);
+        let one = admit_on_file(run, "a.mem").unwrap();
+        assert_eq!(outstanding_here(&root, &[]), (0, (16 + 256) * MIB));
+        let two = admit_on_file(run, "a.mem").unwrap();
+        assert_eq!(
+            outstanding_here(&root, &[]),
+            (0, (32 + 300) * MIB),
+            "no more than there are"
+        );
+        drop((one, two));
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
+        // A quarter of these is more than any host has. (On a Mac nothing is refused.)
+        put_hot(run, "vast.mem", 1 << 42);
+        let e = admit_on_file(run, "vast.mem").err().map(|e| e.code());
+        let refused = cfg!(target_os = "linux").then_some(propel_proto::ErrorCode::CapacityExhausted);
+        assert_eq!(e, refused);
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
+        // One whose file isn't there yet has none.
+        admit_on_file(run, "gone.mem").unwrap();
+    }
+
+    /// What is held for a server to touch all of its memory has the holes of its own hot file with it that
+    /// nobody is promised, whatever is promised of others.
+    #[test]
+    fn all_of_a_servers_memory_has_the_holes_of_its_own_hot_file_with_it() {
+        let run = tempfile::tempdir().unwrap();
+        let (run, root) = (run.path(), instances_dir(run.path()));
+        for name in ["a.mem", "b.mem"] {
+            put_hot(run, name, 300 * MIB);
+        }
+        let a = admit_on_file(run, "a.mem").unwrap();
+        let held = |id: &str| {
+            let before = outstanding_here(&root, &[]).1;
+            let held = hold_all_of(run, id).unwrap();
+            let more = outstanding_here(&root, &[]).1 - before;
+            drop(held);
+            assert_eq!(outstanding_here(&root, &[]).1, before);
+            more / MIB
+        };
+        assert_eq!(held(&a.0), 300 - 256);
+        let _b = admit_on_file(run, "b.mem").unwrap();
+        assert_eq!(held(&a.0), 300 - 256);
+        let _a = admit_on_file(run, "a.mem").unwrap();
+        assert_eq!(held(&a.0), 0);
+        assert!(matches!(
+            hold_all_of(run, "ins_01JAAAAAAAAAAAAAAAAAAAAAAA"),
+            Err(PropelError::NotFound { .. })
+        ));
+    }
+
+    /// RAM that was held isn't checked again, so what starts over on a host short of memory starts; more
+    /// than that is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_held_is_never_refused_and_more_is() {
+        let run = tempfile::tempdir().unwrap();
+        let id = super::super::instance_id();
+        let dir = instances_dir(run.path()).join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        // More than any host has.
+        let of = |bytes| {
+            Claim::from(Reservation::Server {
+                bytes,
+                loads: 0,
+                fc_pid: None,
+            })
+        };
+        let huge = 1 << 50;
+        let admit = |over: &mut Option<Placeholder>, res| admit_over(run.path(), &dir, &id, res, over);
+        let refused = |r: Result<Admission>| r.err().map(|e| e.code());
+        let full = Some(propel_proto::ErrorCode::CapacityExhausted);
+
+        assert_eq!(refused(admit(&mut None, of(huge))), full);
+        let held = || Some(hold_room(run.path(), of(huge)).unwrap());
+        assert_eq!(refused(admit(&mut held(), of(huge))), None);
+        assert_eq!(refused(admit(&mut held(), of(2 * huge))), full);
     }
 
     /// What a build's VM has taken of its room isn't promised any more, and all of it is again
@@ -1052,7 +1222,7 @@ mod tests {
         let run = tempfile::tempdir().unwrap();
         let root = instances_dir(run.path());
         let bytes = 1 << 40;
-        let held = hold_room(run.path(), Reservation::Ram { bytes, fc_pid: None }).unwrap();
+        let held = hold_room(run.path(), Reservation::Ram { bytes, fc_pid: None }.into()).unwrap();
         let filler = held.filler(run.path());
         // Our own process stands in for Firecracker.
         let vm = Reservation::Ram {
@@ -1173,7 +1343,7 @@ mod tests {
         crate::fsx::write_json(&d.path().join(RESERVED), &res, 0o644).unwrap();
         let mut a = Admission {
             dir: d.path().to_path_buf(),
-            res,
+            claim: Claim::restoring(res, MemoryBacking::File4k, Path::new("/x/a.mem")),
         };
         a.set_pid(7);
         assert_eq!(
@@ -1183,9 +1353,32 @@ mod tests {
                 fc_pid: Some(7)
             }
         );
-        let on_disk: Reservation =
-            serde_json::from_slice(&std::fs::read(d.path().join(RESERVED)).unwrap()).unwrap();
-        assert_eq!(on_disk, a.reservation());
+        let on_disk = || {
+            let c: Claim = serde_json::from_slice(&std::fs::read(d.path().join(RESERVED)).unwrap()).unwrap();
+            assert_eq!(
+                c.hot,
+                Some(HotUse::Maps("a.mem".into())),
+                "it maps the same file all along"
+            );
+            c.res
+        };
+        assert_eq!(on_disk(), a.reservation());
+        // A server that answers is told of the same way.
+        let of = |loads| Reservation::Server {
+            bytes: 2 << 30,
+            loads,
+            fc_pid: Some(7),
+        };
+        a.claim.res = of(1 << 30);
+        crate::fsx::write_json_volatile(&d.path().join(RESERVED), &a.claim, 0o644).unwrap();
+        a.answers(true);
+        assert_eq!(
+            (on_disk(), a.reservation()),
+            (of(1 << 30), of(1 << 30)),
+            "the rest is on its way"
+        );
+        a.answers(false);
+        assert_eq!((on_disk(), a.reservation()), (of(0), of(0)));
         drop(a);
         assert!(!d.path().join(RESERVED).exists());
     }

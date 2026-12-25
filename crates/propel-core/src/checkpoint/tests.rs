@@ -291,7 +291,7 @@ impl PlanHost for Small<'_> {
     fn store(&self) -> &Store {
         self.store
     }
-    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<u64>> {
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<u64>> {
         self.asked.push(format!("hold {pages} pages, {} MiB", ram >> 20));
         if pages > self.pages || ram > self.ram {
             return Err(short("RAM"));
@@ -362,10 +362,10 @@ fn admit_2_gib(h: &mut Small<'_>, p: &Manifest, kind: &HotKind, forks: u32) -> R
         kind,
         hot_path: &to,
         mem: 2 * GIB,
-        fork: Reservation::Hugepages {
+        fork: &Claim::from(Reservation::Hugepages {
             pages: 1024,
             fc_pid: None,
-        },
+        }),
         forks,
     };
     admit(h, &c)

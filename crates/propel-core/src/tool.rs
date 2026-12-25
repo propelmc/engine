@@ -7,6 +7,7 @@
 //! ([`mke2fs`]): in the guest it is the same as one root packed.
 
 use crate::PropelError;
+use crate::oom::Who;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -232,10 +233,17 @@ pub fn run(bin: &Path, args: &[String], ok: &[i32]) -> crate::Result<Output> {
 }
 
 fn output(cmd: &mut Command, bin: &Path, args: &[String], ok: &[i32]) -> crate::Result<Output> {
-    let out = cmd
-        .args(args)
-        .output()
-        .map_err(|e| PropelError::io("run", bin, e))?;
+    let mut run = || {
+        let c = cmd
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        crate::oom::mark(c.id(), Who::Helper);
+        c.wait_with_output()
+    };
+    let out = run().map_err(|e| PropelError::io("run", bin, e))?;
     checked(bin, args, ok, out)
 }
 
@@ -249,6 +257,7 @@ pub fn run_within(bin: &Path, args: &[String], ok: &[i32], timeout: Duration) ->
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| PropelError::io("run", bin, e))?;
+    crate::oom::mark(child.id(), Who::Helper);
     // Drained beside the wait, so a chatty process never blocks on a full pipe.
     let drain = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {

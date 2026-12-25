@@ -87,6 +87,11 @@
 #                                #   on bare metal: 2 at once, a reset, a checkpoint and its fork, a
 #                                #   world's sleep and wake, a build; the hot files of the backing
 #                                #   before go at the daemon's start, there and back
+#   run.sh it26                  # servers counted with what they are expected to use (tests/it/room.sh), on
+#                                #   a machine of 7 GiB (a cgroup): how many start, whole and expected; all
+#                                #   use their room at once; next to nothing left (said once; no start, no
+#                                #   checkpoint, no wake; a hibernate and a reset go through); the kernel
+#                                #   ends a build, then the biggest server, never the daemon
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -127,6 +132,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/tight.sh"
 # shellcheck source=tests/it/shared.sh
 . "$here/shared.sh"
+# shellcheck source=tests/it/room.sh
+. "$here/room.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -1471,6 +1478,14 @@ mounted_rw() {
 marker() { sp exec "$1" --shell -- sh -c "echo $2 >> /srv/server/propel-it-marker.txt" > /dev/null || die "$1: marker $2"; }
 markers() { sp exec "$1" --shell -- cat /srv/server/propel-it-marker.txt | paste -sd' '; }
 
+# `noise ID MIB`: puts MIB of random bytes into the server's memory and prints their sum, which `noise_sum ID`
+# works out anew: what the server doesn't ask for in between shows whether its snapshots have all of it.
+noise() {
+  sp exec "$1" --shell --timeout 60s -- sh -c "head -c $2M /dev/urandom > /run/noise" > /dev/null || die "$1: $2 MiB of noise"
+  noise_sum "$1"
+}
+noise_sum() { sp exec "$1" --shell --timeout 60s -- sha256sum /run/noise | grep -oE '^[0-9a-f]{64}' || die "$1: the sum of its noise"; }
+
 # No watchdog or Timer storm on the instance in FILE since its wake: the timers over WINDOW s
 # and the log since the wake. Every caller's wake restores from the disk tier, so the timers may
 # show one catch-up pair (`timers_ok … catchup`).
@@ -2800,9 +2815,10 @@ cmd_strays() {
 # outlived `kill`, native Paper, the mock network; the daemon goes back to its unit's flags.
 # Snapshots, results and the mock CA stay.
 cmd_cleanup() {
-  # IT-upgrade's hugepage hog, IT-tight's balloon, sampler, swap and shrunken tmpfs, if one died
-  # holding them; a daemon it left crash-looped.
+  # IT-upgrade's hugepage hog, IT-tight's balloon, sampler, swap and shrunken tmpfs, IT-26's machine, if
+  # one died holding them; a daemon it left crash-looped.
   hog_down
+  machine_down
   ramwatch_down
   balloon_down
   swaps_on
@@ -2930,6 +2946,8 @@ cmd_summary() {
     echo "  snap total ms            $(jq -r 'select(.it == "it17p") | .snap_total_ms' "$r" | pstats)"
     echo "  post-snap spawn api→ready ms $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$r" | pstats)"
   fi
+  jq -r 'select(.it == "it26" and .hibernate_ms) | "a woken server saved with \(.hibernate_with_mib_left) MiB left: \(.hibernate_ms) ms (it had \(.own_mib) MiB)"' "$r"
+  jq -r 'select(.it == "it26" and .servers) | "room by expected use: \(.servers) servers of 2 GiB on a machine of 7 GiB (\(.servers_whole) counted whole); \(.least_left_mib) MiB left once all had used their room"' "$r"
   jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds, \(.concurrent_build_waits // 0) wait(s) for room by 2 builds at once; hibernate \(.hibernate_ms) ms, staged on disk \(.disk_staged_hibernate_ms) ms; a build staged on disk \(.disk_staged_build_ms) ms; snap over its parent hot tier, staged on disk: blink \(.snap_blink_ms) ms, then \(.snap2_blink_ms) ms; snap --fork 1 \(.fork)"' "$r"
   if grep -q '"it":"itt' "$r"; then
     echo "tight re-warms ms: $(jq -r 'select(.it == "itt") | .timings_ms.warm' "$r" | pstats)"
@@ -3029,7 +3047,7 @@ deadline() {
     it19c) echo $((600 + ${n:-3} * 5 * 150)) ;;
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
-    it24) echo 1800 ;;
+    it24 | it26) echo 1800 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -3056,7 +3074,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it26 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

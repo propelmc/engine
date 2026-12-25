@@ -1144,8 +1144,7 @@ pub(crate) fn remove_hot_file(store: &Store, path: &Path, kind: &HotKind, env: &
 fn held_by(md: &std::fs::Metadata, kind: &HotKind) -> u64 {
     #[cfg(unix)]
     if !kind.takes_ram() {
-        use std::os::unix::fs::MetadataExt;
-        return md.blocks() * 512;
+        return hot::taken(md);
     }
     let _ = kind;
     md.len()
@@ -1154,6 +1153,17 @@ fn held_by(md: &std::fs::Metadata, kind: &HotKind) -> u64 {
 /// [`held_by`] of the hot file `h` records; 0 without it.
 fn hot_bytes(h: &HotTier) -> u64 {
     std::fs::metadata(&h.path).map_or(0, |md| held_by(&md, &h.kind))
+}
+
+/// What comes back once the idle hot file that `h` records goes: 2 MiB pages are reserved for all of it,
+/// anywhere else its holes take nothing and, with no server on it, nobody is promised them
+/// ([`crate::room::of_holes`]).
+pub(crate) fn given_back_by(h: &HotTier) -> u64 {
+    #[cfg(unix)]
+    if h.kind != HotKind::Hugetlbfs {
+        return std::fs::metadata(&h.path).map_or(0, |md| hot::taken(&md));
+    }
+    hot_bytes(h)
 }
 
 /// A hugetlbfs hot tier the daemon may drop at start to make room for an instance
@@ -1259,11 +1269,11 @@ pub fn hot_can_leave(
 /// The hugetlbfs hot tiers that can go ([`hot_can_leave`]: no live instance restores from them),
 /// least recently used ([`last_used`]) first.
 pub fn evictable_hot(store: &Store) -> Vec<Evictable> {
-    evictable_as(store, Some(&HotKind::Hugetlbfs))
+    evictable_as(store, Some(&HotKind::Hugetlbfs), &hot::PlainDirs)
 }
 
-fn evictable_as(store: &Store, kind: Option<&HotKind>) -> Vec<Evictable> {
-    idle_hot(store, kind, &Ok(()))
+fn evictable_as(store: &Store, kind: Option<&HotKind>, env: &dyn HotEnv) -> Vec<Evictable> {
+    idle_hot(store, kind, &Ok(()), env)
 }
 
 /// The hot tiers (of `kind`; `None`: either) for which [`hot_can_leave`] says `verdict`, least
@@ -1272,6 +1282,7 @@ fn idle_hot(
     store: &Store,
     kind: Option<&HotKind>,
     verdict: &std::result::Result<(), HotStays>,
+    env: &dyn HotEnv,
 ) -> Vec<Evictable> {
     let instances = crate::instance::list_here(&store.instances());
     let idle = list(store)
@@ -1282,10 +1293,9 @@ fn idle_hot(
     by(|m| hot_in_use(store, m), idle)
         .into_iter()
         .map(|m| Evictable {
-            pages: crate::hugepool::pages_for_bytes(match &m.artifacts.mem.tiers.hot {
-                Some(h) if !h.kind.takes_ram() => hot_bytes(h),
-                _ => m.artifacts.mem.bytes,
-            }),
+            pages: crate::hugepool::pages_for_bytes(
+                (m.artifacts.mem.tiers.hot.as_ref()).map_or(0, |h| env.given_back_by(h)),
+            ),
             id: m.id,
         })
         .collect()
@@ -1383,7 +1393,7 @@ pub fn evict_other_kinds(store: &Store, kind: &HotKind, env: &dyn HotEnv) {
         if children(&store.hot_dir(other)).is_empty() {
             continue;
         }
-        for t in evictable_as(store, Some(other)) {
+        for t in evictable_as(store, Some(other), env) {
             evict_idle(store, &t.id, format_args!("servers restore from {kind} now"), env);
         }
     }
@@ -1410,7 +1420,7 @@ pub fn cool(store: &Store, m: &Manifest, evict: impl FnOnce() -> bool) -> Cooled
 /// restores from or a restore holds, never a memory-only one. The caller holds the store lock
 /// (shared). Returns what went, `None` when nothing can.
 pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evictable> {
-    for c in evictable_as(store, None) {
+    for c in evictable_as(store, None, env) {
         if except.contains(&c.id.as_str()) {
             continue;
         }
@@ -1429,7 +1439,7 @@ pub fn evict_one_for(
     env: &dyn HotEnv,
     short: &PropelError,
 ) -> Option<Evictable> {
-    if !eviction_could_help(store, except, short) {
+    if !eviction_could_help(store, except, env, short) {
         return None;
     }
     // Hot tiers are on a disk on macOS alone, whose directory is only there.
@@ -1445,11 +1455,11 @@ pub fn evict_one_for(
 /// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity
 /// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
 /// back to the kernel). One for anything else (slots, instances) never evicts.
-pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) -> bool {
+pub fn eviction_could_help(store: &Store, except: &[&str], env: &dyn HotEnv, short: &PropelError) -> bool {
     let Some(short_mib) = shortfall_mib(short) else {
         return false;
     };
-    let evictable = mib_of(&evictable_as(store, None), except);
+    let evictable = mib_of(&evictable_as(store, None, env), except);
     evictable > 0 && evictable >= short_mib
 }
 
@@ -1457,15 +1467,20 @@ pub fn eviction_could_help(store: &Store, except: &[&str], short: &PropelError) 
 /// them once it is — with every idle tier evictable now — could cover refusal `short`: what a
 /// request short of room has finished ([`crate::daemon::disk::DiskJobs::rush`]) before it is
 /// refused. Empty when they couldn't, or there are none.
-pub fn evictable_once_written(store: &Store, except: &[&str], short: &PropelError) -> Vec<String> {
+pub fn evictable_once_written(
+    store: &Store,
+    except: &[&str],
+    env: &dyn HotEnv,
+    short: &PropelError,
+) -> Vec<String> {
     let Some(short_mib) = shortfall_mib(short) else {
         return Vec::new();
     };
-    let pending: Vec<Evictable> = idle_hot(store, None, &Err(HotStays::DiskPending))
+    let pending: Vec<Evictable> = idle_hot(store, None, &Err(HotStays::DiskPending), env)
         .into_iter()
         .filter(|c| !except.contains(&c.id.as_str()))
         .collect();
-    let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None), except);
+    let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None, env), except);
     if pending.is_empty() || all < short_mib {
         return Vec::new();
     }

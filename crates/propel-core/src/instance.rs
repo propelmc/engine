@@ -16,17 +16,21 @@
 //! api.sock v.sock uffd.sock fc.log serial.log
 //! ```
 //!
-//! **Capacity (spec §3.3, T5: worst case, no overcommit).** Firecracker maps a hugetlbfs hot file
+//! **Capacity (spec §3.3, T5).** A new instance is admitted only when what it is promised fits beside
+//! what every live one was promised and hasn't taken yet ([`outstanding`]). What it takes is read
+//! precisely, and counts as nothing when unreadable, which only ever over-reserves.
+//!
+//! *In 2 MiB pages: worst case, no overcommit.* Firecracker maps a hugetlbfs hot file
 //! `MAP_PRIVATE | MAP_NORESERVE` (v1.18 `vstate/memory.rs`), so the kernel reserves nothing for a
 //! restored guest and a copy-on-write fault with an empty pool kills the VM ([A] f4). Propel
-//! therefore promises every instance `ceil(mem_mib / 2)` pages up front and keeps them usable:
-//! a new instance is admitted only when the pool holds its promise plus what every live
-//! instance hasn't consumed yet ([`outstanding`]). Consumption is read precisely — the anonymous
-//! (copy-on-write) hugepages of Firecracker's hugetlb mapping from `/proc/<pid>/numa_maps` — and
-//! counts as nothing when unreadable, which only ever over-reserves. `uffd-4k` and `file-4k`
-//! guests promise `mem_mib` of RAM the same way, checked against `MemAvailable`. What a `file-4k` hot
-//! file itself may still take is promised beside them, once for all the servers on it
-//! ([`crate::snapshots::hot::unfilled`]).
+//! therefore promises every instance `ceil(mem_mib / 2)` pages up front and keeps them usable; taken
+//! are the anonymous (copy-on-write) hugepages of Firecracker's hugetlb mapping
+//! (`/proc/<pid>/numa_maps`).
+//!
+//! *In ordinary memory* (`uffd-4k`, `file-4k`), checked against `MemAvailable`: what
+//! [`crate::room`] says, by default some room to grow and not the whole `mem_mib`. What a `file-4k` hot
+//! file itself may still take, as its servers use what is empty there, is promised besides
+//! ([`promised_to_holes`]).
 
 use crate::manifest::ImageRole;
 use crate::{PropelError, Result};
@@ -38,7 +42,7 @@ pub const ID_PREFIX: &str = "ins_";
 pub const RECORD: &str = "state.json";
 pub const HOLDER_LOCK: &str = "holder.lock";
 pub const RESERVED: &str = "reserved.json";
-/// RAM kept free beyond every 4 KiB guest's promise.
+/// RAM kept free beyond every promise.
 pub const RAM_HEADROOM_MIB: u64 = 512;
 /// What a staged `vmstate` may take besides guest memory (it is a few MiB at most): admitted with
 /// a snapshot VM's RAM (a build's, a hibernate's staging copy).
@@ -137,6 +141,9 @@ pub struct SpawnSpec {
     pub drives: Vec<Drive>,
     pub memory_backing: MemoryBacking,
     pub mem_mib: u32,
+    /// What its start takes of its memory right away.
+    #[serde(default)]
+    pub loads: crate::room::Loads,
     /// Guest ports in host-port order: the game port first, then the recipe's extra ports.
     pub ports: Vec<u16>,
     pub egress: propel_proto::guest::LaunchEgress,
@@ -197,6 +204,20 @@ pub struct SpawnSpec {
 }
 
 impl SpawnSpec {
+    /// What it holds against the host's capacity, servers counted as `room` says.
+    pub fn reservation(&self, room: propel_proto::api::RoomPolicy) -> Reservation {
+        crate::room::of_server(room, self.memory_backing, self.mem_mib, self.loads)
+    }
+
+    /// [`SpawnSpec::reservation`], and the hot file its server maps in RAM and fills with it.
+    pub fn claim(&self, room: propel_proto::api::RoomPolicy) -> Claim {
+        let res = self.reservation(room);
+        match self.maps_hot() {
+            true => Claim::restoring(res, self.memory_backing, &self.hot),
+            false => res.into(),
+        }
+    }
+
     /// Whether its restore maps its snapshot's hot file (`hot`): not one paged from the object
     /// store (`pages`) or a volume's chunks (`chunks`), nor a cold boot (no `hot`).
     pub fn maps_hot(&self) -> bool {
@@ -744,30 +765,189 @@ pub fn find<'a>(all: &'a [Listed], arg: &str) -> Result<&'a Listed> {
 pub enum Reservation {
     /// 2 MiB pages, for a guest's copy-on-write of a hugetlbfs hot file.
     Hugepages { pages: u64, fc_pid: Option<u32> },
-    /// Bytes of RAM, for a 4 KiB guest's anonymous (UFFD) or copy-on-write (file-4k) memory.
+    /// Bytes of RAM, known to be needed: a build's VM, a dump, a hot file being written, and with
+    /// `--room full` a 4 KiB guest's anonymous (UFFD) or copy-on-write (file-4k) memory.
     Ram { bytes: u64, fc_pid: Option<u32> },
+    /// A 4 KiB guest of `bytes`, promised what it is expected to need ([`crate::room::promised`]):
+    /// the `loads` bytes its start takes, and room to grow.
+    Server {
+        bytes: u64,
+        loads: u64,
+        fc_pid: Option<u32>,
+    },
     /// Bytes of RAM for a gVisor sandbox: its whole memory, which `runsc restore` copies into
     /// the sandbox's own memory file; consumed is its cgroup's `memory.current` (`pid` is
     /// `runsc`'s, in the instance cgroup with the sandbox).
     Sandbox { bytes: u64, pid: Option<u32> },
 }
 
-impl Reservation {
-    pub fn for_backing(b: MemoryBacking, mem_mib: u32) -> Reservation {
-        match b {
-            MemoryBacking::Hugetlb2m => Reservation::Hugepages {
-                pages: crate::backing::pages_for(mem_mib.into()),
-                fc_pid: None,
-            },
-            MemoryBacking::Uffd4k | MemoryBacking::File4k => Reservation::Ram {
-                bytes: u64::from(mem_mib) << 20,
-                fc_pid: None,
-            },
-            MemoryBacking::Memfd => Reservation::Sandbox {
-                bytes: u64::from(mem_mib) << 20,
-                pid: None,
-            },
+/// What is held for a live instance, or for one to come (`reserved.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    #[serde(flatten)]
+    pub res: Reservation,
+    /// The hot file that takes RAM besides, as its holes are filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot: Option<HotUse>,
+}
+
+/// Who fills the holes of a hot file in RAM (its name in that directory), and which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotUse {
+    /// A server that maps it: those where it uses its memory ([`crate::room::of_holes`]).
+    Maps(String),
+    /// It is being written: any of them, until that is over.
+    Fills(String),
+}
+
+impl HotUse {
+    pub(crate) fn file(&self) -> &str {
+        match self {
+            HotUse::Maps(name) | HotUse::Fills(name) => name,
         }
+    }
+}
+
+impl From<Reservation> for Claim {
+    fn from(res: Reservation) -> Claim {
+        Claim { res, hot: None }
+    }
+}
+
+impl Claim {
+    /// What a server on `backing` holds that restores from the hot file at `path`: with `file-4k` it maps it.
+    pub fn restoring(res: Reservation, backing: MemoryBacking, path: &Path) -> Claim {
+        let name = path.file_name().filter(|_| backing == MemoryBacking::File4k);
+        Claim {
+            res,
+            hot: name.map(|n| HotUse::Maps(n.to_string_lossy().into_owned())),
+        }
+    }
+
+    /// Hot file `name`, being written: what it lacks, and nothing else.
+    pub fn filling(name: &str) -> Claim {
+        Claim {
+            res: Reservation::Ram {
+                bytes: 0,
+                fc_pid: None,
+            },
+            hot: Some(HotUse::Fills(name.to_owned())),
+        }
+    }
+}
+
+/// What the holes of the hot files that `held` uses are promised. `file` gives a file's length and its holes
+/// (`None`: it isn't in RAM, or not there yet).
+pub fn promised_to_holes(held: &[Claim], file: &dyn Fn(&str) -> Option<(u64, u64)>) -> u64 {
+    let uses = || held.iter().filter_map(|h| Some((&h.res, h.hot.as_ref()?)));
+    let files: std::collections::BTreeSet<&str> = uses().map(|(_, u)| u.file()).collect();
+    let promised = |name: &str| {
+        let (len, holes) = file(name)?;
+        if uses().any(|(_, u)| matches!(u, HotUse::Fills(n) if n == name)) {
+            return Some(holes);
+        }
+        let on_it = uses().filter(|(_, u)| u.file() == name).map(|(res, _)| res);
+        Some(crate::room::of_holes(len, holes, on_it))
+    };
+    files.into_iter().filter_map(promised).sum()
+}
+
+/// The holes that a hot file still has, and how much of them is promised to those on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Holes {
+    pub all: u64,
+    pub promised: u64,
+}
+
+/// The [`Holes`] of the hot file that `server` maps, one of those in `held`: of that file alone, whatever
+/// others they map.
+pub fn holes_of(held: &[Claim], server: &Claim, file: &dyn Fn(&str) -> Option<(u64, u64)>) -> Holes {
+    let Some(hot) = &server.hot else {
+        return Holes::default();
+    };
+    let its = |name: &str| file(name).filter(|_| name == hot.file());
+    Holes {
+        all: its(hot.file()).map_or(0, |(_, holes)| holes),
+        promised: promised_to_holes(held, &its),
+    }
+}
+
+/// What `new` is promised of the holes of the hot file it maps, beside those in `held`.
+pub fn share_of_holes(held: &[Claim], new: &Claim, file: &dyn Fn(&str) -> Option<(u64, u64)>) -> u64 {
+    if new.hot.is_none() {
+        return 0;
+    }
+    let before = promised_to_holes(held, file);
+    let with: Vec<Claim> = held.iter().chain([new]).cloned().collect();
+    promised_to_holes(&with, file).saturating_sub(before)
+}
+
+impl Reservation {
+    /// What it is promised with `used` taken (2 MiB pages of it, or bytes): `(2 MiB pages, RAM bytes)`.
+    pub fn left(&self, used: u64) -> (u64, u64) {
+        match *self {
+            Reservation::Hugepages { pages, .. } => (pages.saturating_sub(used), 0),
+            Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => {
+                (0, bytes.saturating_sub(used))
+            }
+            Reservation::Server { bytes, loads, .. } => (0, crate::room::promised(bytes, loads, used)),
+        }
+    }
+
+    /// What has to be there for it to start.
+    pub fn need(&self) -> (u64, u64) {
+        self.left(0)
+    }
+
+    /// Whether `successor`, which takes over from this one, asks for no more RAM than this. That is let in
+    /// unchecked: a server that starts over must never be refused. While its predecessor was starting, that
+    /// one had, or was still promised, all it needs. Later it isn't any more, by what the predecessor had
+    /// never loaded: a few hundred MiB, promised for about the second that a start takes, out of what every
+    /// admission keeps free. (2 MiB pages have to be there, whoever had them.)
+    pub fn has_ram_for(&self, successor: &Reservation) -> bool {
+        let (pages, ram) = successor.need();
+        pages == 0 && ram <= self.need().1
+    }
+
+    /// Refusal `e`, saying what a server asks for, which isn't simply its memory: `holes` bytes of its
+    /// hot file are for it too ([`share_of_holes`]).
+    pub fn explains(&self, e: PropelError, holes: u64) -> PropelError {
+        let mib = |b: u64| b.div_ceil(1 << 20);
+        let e = match self.why() {
+            Some(why) => e.noting(why),
+            None => e,
+        };
+        match mib(holes) {
+            0 => e,
+            n => e.noting(format_args!(
+                "{n} MiB of it for what is still empty in its snapshot's memory"
+            )),
+        }
+    }
+
+    fn why(&self) -> Option<String> {
+        let Reservation::Server { bytes, loads, .. } = *self else {
+            return None;
+        };
+        let mib = |b: u64| b.div_ceil(1 << 20);
+        let grow = crate::room::to_grow(bytes);
+        if loads == bytes {
+            // A cold boot does, and a restore may of which nobody knows what isn't zero.
+            return Some(format!("its start may take all of its {} MiB", mib(bytes)));
+        }
+        if loads + grow >= bytes {
+            return None;
+        }
+        let loads = match loads {
+            0 => String::new(),
+            n => format!("the {} MiB its start loads and ", mib(n)),
+        };
+        Some(format!(
+            "a server of {} MiB counts with {loads}{} MiB to grow",
+            mib(bytes),
+            mib(grow)
+        ))
     }
 
     /// What a build's VM holds: `bytes` of RAM, as process `pid` on `backend` fills them.
@@ -786,6 +966,19 @@ impl Reservation {
         }
     }
 
+    /// Its start is over: it has what it loads. What it hasn't asked for until then is, like all it may still
+    /// take, in its room to grow.
+    pub fn started(self) -> Reservation {
+        match self {
+            Reservation::Server { bytes, fc_pid, .. } => Reservation::Server {
+                bytes,
+                loads: 0,
+                fc_pid,
+            },
+            other => other,
+        }
+    }
+
     pub fn with_pid(self, pid: u32) -> Reservation {
         match self {
             Reservation::Hugepages { pages, .. } => Reservation::Hugepages {
@@ -794,6 +987,11 @@ impl Reservation {
             },
             Reservation::Ram { bytes, .. } => Reservation::Ram {
                 bytes,
+                fc_pid: Some(pid),
+            },
+            Reservation::Server { bytes, loads, .. } => Reservation::Server {
+                bytes,
+                loads,
                 fc_pid: Some(pid),
             },
             Reservation::Sandbox { bytes, .. } => Reservation::Sandbox {
@@ -853,17 +1051,15 @@ pub fn anon_bytes(status: &str) -> u64 {
     crate::probe::meminfo_value(status, "RssAnon").map_or(0, |kb| kb << 10)
 }
 
-/// What live instances were promised and haven't consumed, per resource: `(hugepages, ram
-/// bytes)`. `consumed` reads a reservation's consumption so far (0 when unknown).
-pub fn outstanding(live: &[Reservation], consumed: &dyn Fn(&Reservation) -> u64) -> (u64, u64) {
-    live.iter().fold((0, 0), |(p, b), r| {
-        let used = consumed(r);
-        match r {
-            Reservation::Hugepages { pages, .. } => (p + pages.saturating_sub(used), b),
-            Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => {
-                (p, b + bytes.saturating_sub(used))
-            }
-        }
+/// What live instances are promised and haven't taken, per resource: `(hugepages, ram bytes)`.
+/// `consumed` reads what a reservation's process has taken so far (0 when unknown).
+pub fn outstanding<'a>(
+    live: impl IntoIterator<Item = &'a Reservation>,
+    consumed: &dyn Fn(&Reservation) -> u64,
+) -> (u64, u64) {
+    live.into_iter().fold((0, 0), |(p, b), r| {
+        let (pages, bytes) = r.left(consumed(r));
+        (p + pages, b + bytes)
     })
 }
 
@@ -900,7 +1096,7 @@ impl RamUse {
     pub fn of(r: &Reservation) -> Option<RamUse> {
         match r {
             Reservation::Hugepages { .. } => None,
-            Reservation::Ram { .. } => Some(RamUse::Guest4k),
+            Reservation::Ram { .. } | Reservation::Server { .. } => Some(RamUse::Guest4k),
             Reservation::Sandbox { .. } => Some(RamUse::Sandbox),
         }
     }
@@ -920,21 +1116,22 @@ pub fn ram_kept(outstanding: u64) -> String {
 
 /// Whether RAM admits `bytes` more for `what`: `MemAvailable` must cover it, every live guest's
 /// unconsumed promise and the headroom. A refusal counts MiB and says what it is made of
-/// (`build RAM (4112 MiB for it + 512 MiB kept free for the host)`, [`ram_kept`]).
+/// (`build RAM (4112 MiB for it + 512 MiB kept free for the host)`, [`ram_kept`]); what it needs is
+/// their sum, each part rounded up.
 pub fn ram_admits(mem_available: u64, outstanding: u64, bytes: u64, what: RamUse) -> Result<()> {
-    let need = bytes + outstanding + (RAM_HEADROOM_MIB << 20);
-    if mem_available >= need {
+    if mem_available >= bytes + outstanding + (RAM_HEADROOM_MIB << 20) {
         return Ok(());
     }
+    let mib = |b: u64| b.div_ceil(1 << 20);
     Err(PropelError::CapacityExhausted {
         unit: "MiB".into(),
         resource: format!(
             "{} ({} MiB for it + {})",
             what.resource(),
-            bytes.div_ceil(1 << 20),
+            mib(bytes),
             ram_kept(outstanding),
         ),
-        need: need.div_ceil(1 << 20),
+        need: mib(bytes) + mib(outstanding) + RAM_HEADROOM_MIB,
         available: mem_available >> 20,
         retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
     })
@@ -971,13 +1168,15 @@ pub fn admit_ram(
 /// Admits reservation `res` on `sys` beside what live instances still hold (`live()`: their
 /// unconsumed `(pages, bytes)`, read afresh at each check, since they keep faulting): a 2 MiB
 /// pool grown for its worst case (never past what 4 KiB guests were promised in RAM), or RAM
-/// checked against `MemAvailable` ([`admit_ram`]) — else `capacity_exhausted`. The daemon's
+/// checked against `MemAvailable` ([`admit_ram`]), `holes` bytes of its hot file with it
+/// ([`share_of_holes`]) — else `capacity_exhausted`. The daemon's
 /// [`host::admit`] runs it under the hot-tier lock; the host model (`hostmodel`, a test) runs it
 /// against a simulated host.
 pub fn admit_on(
     sys: &dyn crate::hugepool::PoolSys,
     live: &dyn Fn() -> (u64, u64),
     res: Reservation,
+    holes: u64,
 ) -> Result<()> {
     match res {
         Reservation::Hugepages { pages: need, .. } => {
@@ -1005,10 +1204,11 @@ pub fn admit_on(
                 }
             })
         }
-        Reservation::Ram { bytes: need, .. } | Reservation::Sandbox { bytes: need, .. } => {
+        Reservation::Ram { .. } | Reservation::Server { .. } | Reservation::Sandbox { .. } => {
             let (pages, bytes) = live();
             let what = RamUse::of(&res).unwrap_or(RamUse::Guest4k);
-            admit_ram(sys, pages, bytes, need, what)
+            let need = res.need().1 + holes;
+            admit_ram(sys, pages, bytes, need, what).map_err(|e| res.explains(e, holes))
         }
     }
 }
@@ -1040,6 +1240,40 @@ pub fn room_on(
     Ok(())
 }
 
+/// Checks on `sys` that the live server that holds `res`, with `used` bytes taken, may touch all of its memory
+/// and fill the `holes` of its hot file: that what it isn't promised of that fits too, beside what every live
+/// one is (`live()`, as in [`admit_on`], this one's with it). Returns how much that is, to be held meanwhile.
+///
+/// One that has all of it already (a world after its first boot) takes nothing. One that is counted whole was
+/// promised all of it as it started, so nobody else loses by it. But it has to be there still: other programs
+/// may have it by now, and the kernel would end the server that is about to be saved.
+pub fn all_of_on(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    res: &Reservation,
+    used: u64,
+    holes: Holes,
+) -> Result<u64> {
+    let (Reservation::Server { bytes, .. } | Reservation::Ram { bytes, .. }) = *res else {
+        // It has had all of it since its start.
+        return Ok(0);
+    };
+    let lacks = bytes.saturating_sub(used);
+    let takes = lacks + holes.all;
+    if takes == 0 {
+        return Ok(0);
+    }
+    let rest = lacks.saturating_sub(res.left(used).1) + holes.all.saturating_sub(holes.promised);
+    let whole = matches!(res, Reservation::Ram { .. }) && rest == 0;
+    let there = || sys.mem_available().unwrap_or(0);
+    if whole && there() >= takes + crate::room::SHORT_BELOW {
+        return Ok(0);
+    }
+    let (pages, promised) = live();
+    admit_ram(sys, pages, promised, rest, RamUse::Guest4k)?;
+    Ok(rest)
+}
+
 /// Runs `attempt`; while it is refused for capacity and `evict` frees something for that
 /// refusal (an idle hot tier whose disk tier is ready, never the one being restored; nothing
 /// when even all of them couldn't cover it), tries again. Propel's own cache never refuses
@@ -1054,6 +1288,11 @@ pub fn with_eviction<T>(
             other => return other,
         }
     }
+}
+
+/// What this machine has available of memory now, in bytes (`None` on macOS).
+pub fn available() -> Option<u64> {
+    mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes.

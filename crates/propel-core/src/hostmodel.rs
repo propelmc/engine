@@ -8,13 +8,25 @@
 //! A seeded chaos driver ([`Model::step`]) builds, spawns, faults, kills, checkpoints,
 //! hibernates, wakes, removes, drops idle hot tiers ([`Model::tend`]) and reboots at random, and
 //! after every step checks what must always hold ([`Model::check`]): no 2 MiB page Propel grew goes
-//! unrecorded, nothing is promised that the host can't deliver (`MemAvailable` stays ≥ 256 MiB past every live guest's
-//! untouched promise, the pool covers its guests' untouched pages), a refusal leaves instances,
+//! unrecorded, nothing is promised that the host can't deliver (below), a refusal leaves instances,
 //! reservations and the pool's growth as they were and names its own resource in its own unit,
 //! and no hot file a live instance maps is ever removed or written — tracked by the file, not
 //! the manifest: a checkpoint may hand its parent's hot file to the new snapshot
 //! ([`crate::snapshots::rehome_take`]) while the instance maps it, and writes it only once that
 //! instance is gone.
+//!
+//! **What is promised** depends on how servers are counted ([`crate::room`], [`Model::counting`]).
+//!
+//! - *Whole* (`full`, and in 2 MiB pages always): `MemAvailable` stays ≥ 256 MiB past every live
+//!   guest's untouched memory, and the pool covers its guests' untouched pages. The kernel never has to
+//!   end anything.
+//! - *As expected*: a server may take more than it was counted with, so that isn't true. What is: when
+//!   somebody is let in, all that run can take what they are counted with at that moment, all at once, and
+//!   as much stays free. That goes for the holes of their hot files too, each server filling others.
+//!   From then on whatever they take within that was there for them; only what one
+//!   takes beyond it ([`Model::beyond`]) comes out of what is free. So the kernel ends a server only
+//!   after servers took more than they were counted with, by more than those 256 MiB, and once a server is
+//!   gone the same holds for the others.
 //!
 //! A checkpoint runs the daemon's own admission ([`crate::checkpoint::admit`], the model being its
 //! [`PlanHost`]): a fresh hot tier or the parent's handed over, the dump staged in RAM (a tmpfs
@@ -31,22 +43,26 @@
 
 use crate::checkpoint::{MemPlan, NewHot, PlanCtx, PlanHost};
 use crate::hugepool::{PAGE_BYTES, PoolSys};
-use crate::instance::{RamUse, Reservation};
+use crate::instance::{Claim, RamUse, Reservation};
 use crate::manifest::{HotKind, HotTier, Manifest};
+use crate::oom::Who;
+use crate::room::{self, Loads};
 use crate::snapshots::hot::{Hold, HotEnv, HotFile};
 use crate::staging::{DumpHost, DumpOf};
 use crate::store::Store;
 use crate::{PropelError, Result};
 use propel_proto::ErrorCode;
-use propel_proto::api::{DumpStaging, MemoryBacking};
-use std::cell::Cell;
-use std::collections::VecDeque;
-use std::path::Path;
+use propel_proto::api::{DumpStaging, MemoryBacking, RoomPolicy};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 pub const MIB: u64 = 1 << 20;
-/// The floor `MemAvailable` never goes below past every untouched promise: the kernel's OOM
-/// killer stays away.
+/// The floor `MemAvailable` never goes below past every promise: the kernel's OOM killer stays away.
 pub const OOM_FLOOR: u64 = 256 * MIB;
+
+/// The snapshot of a server that sleeps: only on disk.
+const WOKEN: &str = "snp_durable";
 
 /// What happens while a checkpoint runs ([`Model::checkpoint_racing`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,6 +72,8 @@ pub struct Race {
     pub frees: u64,
     /// A restore of the parent snapshot starts after its admission.
     pub spawn_parent: bool,
+    /// The server tidies up first (`prep`).
+    pub prep: bool,
     /// It is refused before the pause (players stay online).
     pub refuse: bool,
 }
@@ -110,8 +128,11 @@ pub struct Host {
     /// Pages of hot files removed while a live instance still maps them (the kernel frees them
     /// with its VM).
     unlinked: Cell<u64>,
-    hugetlbfs: std::path::PathBuf,
-    tmpfs_hot: std::path::PathBuf,
+    /// How much of each tmpfs hot file is holes as it is made, and what servers filled of them since.
+    pub holes: Cell<u64>,
+    filled: RefCell<BTreeMap<PathBuf, u64>>,
+    hugetlbfs: PathBuf,
+    tmpfs_hot: PathBuf,
 }
 
 impl Host {
@@ -128,6 +149,8 @@ impl Host {
             anon: Cell::new(0),
             staging: Cell::new(0),
             unlinked: Cell::new(0),
+            holes: Cell::new(0),
+            filled: RefCell::default(),
             hugetlbfs: store.hot_dir(&HotKind::Hugetlbfs),
             tmpfs_hot: store.hot_dir(&HotKind::Tmpfs),
         }
@@ -138,16 +161,31 @@ impl Host {
         crate::hugepool::files_pages(&self.hugetlbfs) + self.unlinked.get()
     }
 
+    /// The tmpfs hot files: each one's path, length, and the holes it still has.
+    fn tmpfs_hot_files(&self) -> Vec<(PathBuf, u64, u64)> {
+        let filled = self.filled.borrow();
+        let files = std::fs::read_dir(&self.tmpfs_hot).into_iter().flatten().flatten();
+        files
+            .filter_map(|e| Some((e.path(), e.metadata().ok()?.len())))
+            .map(|(p, len)| {
+                let holes = self.holes.get().min(len) - filled.get(&p).copied().unwrap_or(0);
+                (p, len, holes)
+            })
+            .collect()
+    }
+
+    /// The length of the tmpfs hot file at `path` and the holes it still has.
+    fn tmpfs_hot_file(&self, path: &Path) -> Option<(u64, u64)> {
+        let files = self.tmpfs_hot_files();
+        files.iter().find(|(p, ..)| p == path).map(|f| (f.1, f.2))
+    }
+
     /// Bytes tmpfs hot files hold.
     pub fn tmpfs_hot_bytes(&self) -> u64 {
-        std::fs::read_dir(&self.tmpfs_hot)
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| e.metadata().ok())
-                    .map(|m| m.len())
-                    .sum()
-            })
-            .unwrap_or(0)
+        self.tmpfs_hot_files()
+            .iter()
+            .map(|(_, len, holes)| len - holes)
+            .sum()
     }
 
     /// `MemAvailable`: what is left once the pool, faulted memory and tmpfs are taken.
@@ -250,6 +288,12 @@ impl HotEnv for Env<'_> {
         }
         crate::hugepool::release(self.host, self.keep);
     }
+    fn given_back_by(&self, hot: &HotTier) -> u64 {
+        match self.host.tmpfs_hot_file(Path::new(&hot.path)) {
+            Some((len, holes)) => len - holes,
+            None => crate::snapshots::given_back_by(hot),
+        }
+    }
 }
 
 /// Something holding capacity: an instance or a build's VM (its pid known, so what it faulted in is
@@ -259,10 +303,15 @@ struct Holder {
     res: Reservation,
     /// What it really faulted in (the truth the invariants check).
     consumed: u64,
+    /// What it may still take of what it was counted with as somebody was last let in
+    /// ([`Model::counted`]).
+    credit: Cell<u64>,
+    /// The same of the holes of the hot file it maps ([`Holder::may_fill`]).
+    holes_credit: Cell<u64>,
     /// An instance: its id, snapshot and record lock (its record makes it live to the store).
     instance: Option<(String, String, crate::fsx::FileLock)>,
     /// The hot file an instance maps (followed when it is handed over).
-    maps: Option<std::path::PathBuf>,
+    maps: Option<PathBuf>,
     /// Pages of a hot file it maps that was removed meanwhile ([`Host::unlinked`]).
     unlinked: u64,
     /// Which hold it is ([`Model::hold`]); none for an instance.
@@ -276,6 +325,8 @@ impl Holder {
         Holder {
             res,
             consumed: 0,
+            credit: res.need().1.into(),
+            holes_credit: Cell::new(0),
             instance: None,
             maps: None,
             unlinked: 0,
@@ -292,7 +343,23 @@ impl Holder {
     fn size(&self) -> u64 {
         match self.res {
             Reservation::Hugepages { pages, .. } => pages,
-            Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => bytes,
+            Reservation::Ram { bytes, .. }
+            | Reservation::Server { bytes, .. }
+            | Reservation::Sandbox { bytes, .. } => bytes,
+        }
+    }
+
+    /// How much of a hot file as long as its memory it may fill, as an admission counts it.
+    fn may_fill(&self) -> u64 {
+        room::of_holes(self.size(), self.size(), [&self.res])
+    }
+
+    /// What it can count on: `(2 MiB pages, RAM bytes)`. A server that is counted as expected, on its
+    /// credit; anyone else on all of its reservation.
+    fn sure_of(&self) -> (u64, u64) {
+        match self.res {
+            Reservation::Server { .. } => (0, self.credit.get()),
+            whole => whole.left(self.consumed),
         }
     }
 }
@@ -342,9 +409,14 @@ pub struct Model {
     pub store: Store,
     pub host: Host,
     pub backing: MemoryBacking,
+    pub room: RoomPolicy,
     /// Every instance's memory.
     pub mem: u64,
     holders: Vec<Holder>,
+    /// What servers took beyond their credit since somebody was last let in.
+    beyond: Cell<u64>,
+    /// How many servers the kernel had to end.
+    pub ended: usize,
     /// Requests (spawns, builds) queued for capacity, the head first.
     queue: VecDeque<Queued>,
     clock: i64,
@@ -380,13 +452,21 @@ impl Model {
             store,
             host,
             backing,
+            room: RoomPolicy::Full,
             mem,
             holders: Vec::new(),
+            beyond: Cell::new(0),
+            ended: 0,
             queue: VecDeque::new(),
             clock: 0,
             holds: 0,
             log: Vec::new(),
         }
+    }
+
+    /// This host with its servers counted as `room` says (whole, unless told).
+    pub fn counting(self, room: RoomPolicy) -> Model {
+        Model { room, ..self }
     }
 
     fn hot_kind(&self) -> HotKind {
@@ -397,37 +477,95 @@ impl Model {
         }
     }
 
-    fn reservation(&self) -> Reservation {
-        Reservation::for_backing(self.backing, u32::try_from(self.mem / MIB).unwrap())
+    fn on(&self, backing: MemoryBacking) -> Reservation {
+        let loads = Loads::of_restore(backing, self.mem / 5 * 2);
+        room::of_server(self.room, backing, u32::try_from(self.mem / MIB).unwrap(), loads)
     }
 
-    /// Live holders' untouched `(pages, bytes)` as an admission reads them: what an instance or a
+    fn reservation(&self) -> Reservation {
+        self.on(self.backing)
+    }
+
+    /// What an instance of `snapshot` holds: a wake's memory comes from disk, whatever the backing.
+    fn reservation_of(&self, snapshot: &str) -> Reservation {
+        match snapshot {
+            WOKEN => self.on(MemoryBacking::Uffd4k),
+            _ => self.reservation(),
+        }
+    }
+
+    /// What an instance or a hold of `res` that restores from hot file `maps` holds.
+    fn claim(&self, res: Reservation, maps: Option<&Path>) -> Claim {
+        match maps {
+            Some(file) => Claim::restoring(res, self.backing, file),
+            None => res.into(),
+        }
+    }
+
+    fn claims(&self) -> Vec<Claim> {
+        let holders = self.holders.iter();
+        holders.map(|h| self.claim(h.res, h.maps.as_deref())).collect()
+    }
+
+    /// The hot file `name` in RAM, as an admission reads it: its length and its holes.
+    fn file(&self, name: &str) -> Option<(u64, u64)> {
+        self.host.tmpfs_hot_file(&self.host.tmpfs_hot.join(name))
+    }
+
+    /// Live holders' promises `(pages, bytes)` as an admission reads them: what an instance or a
     /// build's VM faulted in is known, what else fills a hold isn't (counted whole).
     fn live(&self) -> (u64, u64) {
         let (rs, used) = self.views();
-        crate::instance::outstanding(&rs, &|r| match r {
-            Reservation::Hugepages { fc_pid: Some(i), .. } | Reservation::Ram { fc_pid: Some(i), .. } => {
-                used[*i as usize]
-            }
+        let holes = crate::instance::promised_to_holes(&self.claims(), &|name| self.file(name));
+        let (pages, bytes) = crate::instance::outstanding(&rs, &|r| match r {
+            Reservation::Hugepages { fc_pid: Some(i), .. }
+            | Reservation::Ram { fc_pid: Some(i), .. }
+            | Reservation::Server { fc_pid: Some(i), .. } => used[*i as usize],
             _ => 0,
-        })
+        });
+        (pages, bytes + holes)
     }
 
-    /// The truth: every holder's real untouched share.
-    fn truly_outstanding(&self) -> (u64, u64) {
-        let (rs, _) = self.views();
-        let used: Vec<u64> = self.holders.iter().map(|h| h.consumed).collect();
-        let tagged: Vec<Reservation> = rs
+    /// Somebody was let in, so all that was promised then was there.
+    fn counted(&self) {
+        for h in &self.holders {
+            h.credit.set(h.res.left(h.consumed).1);
+            h.holes_credit.set(h.may_fill());
+        }
+        self.beyond.set(0);
+    }
+
+    /// What everybody can count on, `(pages, bytes)`.
+    fn sure(&self) -> (u64, u64) {
+        let files = self.host.tmpfs_hot_files().into_iter();
+        let files: u64 = files
+            .filter(|_| self.backing == MemoryBacking::File4k)
+            .map(|(p, _, holes)| {
+                let on_it = self.holders.iter().filter(|h| h.maps.as_ref() == Some(&p));
+                on_it.map(|h| h.holes_credit.get()).sum::<u64>().min(holes)
+            })
+            .sum();
+        self.holders
             .iter()
-            .enumerate()
-            .map(|(i, r)| r.with_pid(u32::try_from(i).unwrap()))
-            .collect();
-        crate::instance::outstanding(&tagged, &|r| match r {
-            Reservation::Hugepages { fc_pid: Some(i), .. } | Reservation::Ram { fc_pid: Some(i), .. } => {
-                used[*i as usize]
-            }
-            _ => 0,
-        })
+            .map(Holder::sure_of)
+            .fold((0, files), |(p, b), (pages, bytes)| (p + pages, b + bytes))
+    }
+
+    /// Admits an instance of `snapshot`, evicting idle hot tiers but its own.
+    fn let_in(&self, snapshot: &str) -> Result<()> {
+        let res = self.reservation_of(snapshot);
+        let new = self.claim(res, self.hot_file_of(snapshot).as_deref());
+        crate::instance::with_eviction(
+            || {
+                let holes = crate::instance::share_of_holes(&self.claims(), &new, &|name| self.file(name));
+                crate::instance::admit_on(&self.host, &|| self.live(), res, holes)
+            },
+            |e| self.evict(&[snapshot], e),
+        )?;
+        if res.need().1 > 0 {
+            self.counted();
+        }
+        Ok(())
     }
 
     /// Reservations, those of instances and build VMs tagged with their index as a pid, and what
@@ -501,8 +639,7 @@ impl Model {
         let kind = self.hot_kind();
         let path = self.store.hot_path(&kind, &m.id);
         if !path.exists() {
-            let f = std::fs::File::create(&path).unwrap();
-            f.set_len(self.mem).unwrap();
+            self.make_file(&path);
         }
         m.artifacts.mem.tiers.hot = Some(HotTier {
             kind,
@@ -516,12 +653,17 @@ impl Model {
         m.id
     }
 
+    /// A new hot file, already admitted: its data is there, its holes aren't.
+    fn make_file(&self, path: &Path) {
+        std::fs::File::create(path).unwrap().set_len(self.mem).unwrap();
+        self.host.filled.borrow_mut().remove(path);
+    }
+
     /// Re-warms snapshot `m`'s evicted hot tier from its disk tier (as a spawn does).
     fn rewarm(&self, m: &mut Manifest) {
         let kind = self.hot_kind();
         let path = self.store.hot_path(&kind, &m.id);
-        let f = std::fs::File::create(&path).unwrap();
-        f.set_len(m.artifacts.mem.bytes).unwrap();
+        self.make_file(&path);
         m.artifacts.mem.tiers.hot = Some(HotTier {
             kind,
             path: path.to_string_lossy().into_owned(),
@@ -531,16 +673,10 @@ impl Model {
     }
 
     /// The hot file a restore of `snapshot` maps now (none for a wake from disk).
-    fn hot_file_of(&self, snapshot: &str) -> Option<std::path::PathBuf> {
+    fn hot_file_of(&self, snapshot: &str) -> Option<PathBuf> {
         let m = crate::snapshots::load(&self.store, snapshot).ok()?;
         Self::hot_ready(&m)
-            .then(|| {
-                m.artifacts
-                    .mem
-                    .tiers
-                    .hot
-                    .map(|h| std::path::PathBuf::from(h.path))
-            })
+            .then(|| m.artifacts.mem.tiers.hot.map(|h| PathBuf::from(h.path)))
             .flatten()
     }
 
@@ -563,7 +699,11 @@ impl Model {
         crate::instance::with_eviction(
             || crate::snapshots::hot::admit_hot(&self.host, &|| self.live(), &kind, self.mem),
             |e| self.evict(except, e),
-        )
+        )?;
+        if kind != HotKind::Hugetlbfs {
+            self.counted();
+        }
+        Ok(())
     }
 
     fn start_instance(&mut self, snapshot: &str) {
@@ -577,12 +717,14 @@ impl Model {
 
     /// Instance `id` (its record there, held by `lock`) maps `snapshot`'s hot file from now on.
     fn run_instance(&mut self, id: String, snapshot: String, lock: crate::fsx::FileLock) {
-        let maps = self.hot_file_of(&snapshot);
-        self.holders.push(Holder {
+        let (maps, res) = (self.hot_file_of(&snapshot), self.reservation_of(&snapshot));
+        let h = Holder {
             maps,
             instance: Some((id, snapshot, lock)),
-            ..Holder::new(self.reservation())
-        });
+            ..Holder::new(res)
+        };
+        h.holes_credit.set(h.may_fill());
+        self.holders.push(h);
     }
 
     /// Ends holder `i`. An instance's faulted memory goes back to the host and its record goes
@@ -606,11 +748,19 @@ impl Model {
     /// Holds `res` (no pid: admissions count it whole) until [`Model::end_hold`] by the name
     /// returned.
     fn hold(&mut self, res: Reservation) -> u64 {
+        self.hold_on(res, None)
+    }
+
+    /// [`Model::hold`] for a server that will map hot file `maps`.
+    fn hold_on(&mut self, res: Reservation, maps: Option<PathBuf>) -> u64 {
         self.holds += 1;
-        self.holders.push(Holder {
+        let h = Holder {
             hold: Some(self.holds),
+            maps,
             ..Holder::new(res)
-        });
+        };
+        h.holes_credit.set(h.may_fill());
+        self.holders.push(h);
         self.holds
     }
 
@@ -641,6 +791,7 @@ impl Model {
             || crate::instance::room_on(&self.host, &|| self.live(), 0, need, what),
             |e| self.evict(&[], e),
         )?;
+        self.counted();
         let ram = |&bytes| Reservation::Ram { bytes, fc_pid: None };
         Ok(parts.iter().map(ram).collect())
     }
@@ -799,6 +950,9 @@ impl Model {
             || crate::instance::room_on(&self.host, &|| self.live(), hot_pages + pages, ram, what),
             |e| self.evict(&[id.as_str()], e),
         )?;
+        if ram > 0 {
+            self.counted();
+        }
         self.admit_hot(&[id.as_str()])?;
         self.rewarm(m);
         Ok(true)
@@ -813,11 +967,7 @@ impl Model {
         if !self.ensure_warm(&mut m)? {
             return Ok(false);
         }
-        let each = self.reservation();
-        crate::instance::with_eviction(
-            || crate::instance::admit_on(&self.host, &|| self.live(), each),
-            |e| self.evict(&[id], e),
-        )?;
+        self.let_in(id)?;
         Ok(true)
     }
 
@@ -940,10 +1090,13 @@ impl Model {
                     && !self.holders.iter().any(|h| h.snapshot() == Some(m.id.as_str()))
             })
             .collect();
-        let idle_mib: u64 = idle
-            .iter()
-            .map(|m| crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes) * crate::backing::HUGEPAGE_MIB)
-            .sum();
+        // What each takes.
+        let of = |m: &Manifest| {
+            let path = self.store.hot_path(&HotKind::Tmpfs, &m.id);
+            let file = self.host.tmpfs_hot_file(&path);
+            file.map_or(self.mem, |(len, holes)| len - holes)
+        };
+        let idle_mib: u64 = idle.iter().map(of).sum::<u64>() / MIB;
         let queued: Vec<&str> = idle
             .iter()
             .map(|m| m.id.as_str())
@@ -986,32 +1139,112 @@ impl Model {
         let each = self.reservation();
         let _plan =
             crate::fsx::lock_file_shared(&crate::snapshots::tier_lock_path(&self.store, &snap)).unwrap();
-        let held = self.hold(each);
+        let held = self.hold_on(each, self.hot_file_of(&snap));
         self.kill(i);
         if let Some(durable) = build {
             let _ = self.build(durable);
         }
         self.end_hold(held);
-        let r = crate::instance::with_eviction(
-            || crate::instance::admit_on(&self.host, &|| self.live(), each),
-            |e| self.evict(&[snap.as_str()], e),
-        );
-        if let Err(e) = r {
-            panic!("a reset's successor was refused its predecessor's room: {e}");
-        }
+        self.take_over(each, &snap)
+            .unwrap_or_else(|e| panic!("a reset's successor was refused its predecessor's room: {e}"));
         self.start_instance(&snap);
         Ok(())
     }
 
-    /// Instance `i` faults in `n` more (up to its reservation).
-    fn fault_holder(&mut self, i: usize, n: u64) {
-        let h = &mut self.holders[i];
-        let n = n.min(h.size() - h.consumed);
-        h.consumed += n;
-        match h.res {
-            Reservation::Hugepages { .. } => self.host.guest_pages.set(self.host.guest_pages.get() + n),
-            _ => self.host.anon.set(self.host.anon.get() + n),
+    /// An instance of `snapshot` admitted in the room `held` for it, as the daemon does
+    /// ([`crate::instance::host::admit_over`]).
+    fn take_over(&self, held: Reservation, snapshot: &str) -> Result<()> {
+        match held.has_ram_for(&self.reservation_of(snapshot)) {
+            true => Ok(()),
+            false => self.let_in(snapshot),
         }
+    }
+
+    /// Instance `i` faults in `n` more (up to its memory). Whether it is still there: with nothing left the
+    /// kernel ends somebody ([`Model::kernel_ends_one`]), and then goes on.
+    fn fault_holder(&mut self, mut i: usize, n: u64) -> bool {
+        let mut n = n.min(self.holders[i].size() - self.holders[i].consumed);
+        if matches!(self.holders[i].res, Reservation::Hugepages { .. }) {
+            self.holders[i].consumed += n;
+            self.host.guest_pages.set(self.host.guest_pages.get() + n);
+            return true;
+        }
+        loop {
+            let h = &mut self.holders[i];
+            let now = n.min(self.host.available());
+            h.consumed += now;
+            self.host.anon.set(self.host.anon.get() + now);
+            self.beyond
+                .set(self.beyond.get() + now.saturating_sub(h.credit.get()));
+            h.credit.set(h.credit.get().saturating_sub(now));
+            if let Reservation::Server { loads, .. } = h.res
+                && h.consumed >= loads / 4 * 3
+            {
+                // It answers by now, without all that was counted for it.
+                h.res = h.res.started();
+            }
+            n -= now;
+            if n == 0 {
+                return true;
+            }
+            let gone = self.kernel_ends_one();
+            if gone == i {
+                return false;
+            }
+            i -= usize::from(gone < i);
+        }
+    }
+
+    /// Whom the kernel ends with nothing left: who has the most, their [`crate::oom::Who`] counted in.
+    fn victim(&self) -> Option<usize> {
+        let score = |h: &Holder| {
+            let who = match (&h.instance, h.res) {
+                (Some(_), Reservation::Hugepages { .. }) => Who::PooledServer,
+                (Some(_), _) => Who::Server,
+                (None, _) => Who::Helper,
+            };
+            let has = match h.res {
+                Reservation::Hugepages { .. } => 0,
+                _ => h.consumed,
+            };
+            has.cast_signed() + who.adj() * (self.host.ram / 1000).cast_signed()
+        };
+        (0..self.holders.len())
+            .filter(|&i| self.holders[i].is_instance() || self.holders[i].filled)
+            .max_by_key(|&i| score(&self.holders[i]))
+    }
+
+    /// Nothing is left: the kernel ends a server, whose memory is free again. Which one it was.
+    fn kernel_ends_one(&mut self) -> usize {
+        assert!(
+            self.room == RoomPolicy::Expected && self.beyond.get() > OOM_FLOOR,
+            "out of memory with {} MiB taken beyond what servers were counted with\n{}",
+            self.beyond.get() / MIB,
+            self.log.join("\n")
+        );
+        let i = self.victim().expect("somebody has the memory");
+        self.log.push(format!(
+            "the kernel ends a server that has {} MiB",
+            self.holders[i].consumed / MIB
+        ));
+        self.kill(i);
+        self.ended += 1;
+        i
+    }
+
+    /// Instance `i` writes to `n` bytes of its hot file's holes (as many as there are, and as there is
+    /// memory for).
+    fn fill_holes(&self, i: usize, n: u64) {
+        let Some(file) = self.holders[i].maps.clone() else {
+            return;
+        };
+        let holes = self.host.tmpfs_hot_file(&file).map_or(0, |(_, holes)| holes);
+        let n = n.min(holes).min(self.host.available());
+        *self.host.filled.borrow_mut().entry(file).or_default() += n;
+        let credit = &self.holders[i].holes_credit;
+        self.beyond
+            .set(self.beyond.get() + n.saturating_sub(credit.get()));
+        credit.set(credit.get().saturating_sub(n));
     }
 
     /// A live instance faults in part of its memory.
@@ -1023,6 +1256,9 @@ impl Model {
             return;
         }
         let i = live[rng.below(live.len() as u64) as usize];
+        if self.backing == MemoryBacking::File4k && rng.chance(30) {
+            self.fill_holes(i, rng.below(self.mem / 2));
+        }
         let left = self.holders[i].size() - self.holders[i].consumed;
         if left > 0 {
             let n = 1 + rng.below(left);
@@ -1046,16 +1282,17 @@ impl Model {
             None => unreachable!("a checkpoint of a hold"),
         };
         let kind = self.hot_kind();
-        let fork = self.reservation();
+        let each = self.reservation();
         let new_id = crate::store::snapshot_id();
         let new_hot = self.store.hot_path(&kind, &new_id);
+        let fork = self.claim(each, Some(&new_hot));
         let ctx = PlanCtx {
             parent: &parent,
             source: &source,
             kind: &kind,
             hot_path: &new_hot,
             mem: self.mem,
-            fork,
+            fork: &fork,
             forks,
         };
         let mut host = PlanModel { model: self };
@@ -1077,6 +1314,9 @@ impl Model {
         }
         self.check("checkpoint: admitted and staged");
         self.host.anon.set(self.host.anon.get() - race.frees);
+        if race.prep {
+            self.tidy(i);
+        }
         if race.spawn_parent {
             // A restore of the parent meanwhile: it maps the parent's file, or re-warms it from
             // its disk tier when it was handed over (never the checkpoint's).
@@ -1119,12 +1359,7 @@ impl Model {
         // The forks: each admits itself as its hold goes.
         for r in a.fork_rooms {
             self.end_hold(r);
-            if crate::instance::with_eviction(
-                || crate::instance::admit_on(&self.host, &|| self.live(), fork),
-                |e| self.evict(&[new.as_str()], e),
-            )
-            .is_ok()
-            {
+            if self.take_over(each, &new).is_ok() {
                 self.start_instance(&new);
             }
         }
@@ -1148,7 +1383,7 @@ impl Model {
         match &rehomed {
             Some(r) => match crate::snapshots::rehome_give_back(&self.store, r, &env, || false) {
                 crate::snapshots::GaveBack::Returned => {
-                    self.holders[i].maps = Some(std::path::PathBuf::from(&r.hot.path));
+                    self.holders[i].maps = Some(PathBuf::from(&r.hot.path));
                 }
                 crate::snapshots::GaveBack::Removed => {
                     // The parent was re-warmed meanwhile: the instance maps a removed file.
@@ -1163,9 +1398,34 @@ impl Model {
         self.check("checkpoint: refused before the pause");
     }
 
+    /// Instance `i` tidies up before it is saved, if there is room for that: it may touch all of its memory, and
+    /// fill every hole of its hot file.
+    fn tidy(&mut self, i: usize) {
+        let (res, used, all) = {
+            let h = &self.holders[i];
+            (h.res, h.consumed, h.size())
+        };
+        let claims = self.claims();
+        let holes = crate::instance::holes_of(&claims, &claims[i], &|name| self.file(name));
+        let Ok(rest) = crate::instance::all_of_on(&self.host, &|| self.live(), &res, used, holes) else {
+            return;
+        };
+        if rest > 0 {
+            // It was let in on them, beside everybody else.
+            self.counted();
+            self.holders[i].credit.set(all - used);
+            self.holders[i].holes_credit.set(holes.all);
+            self.check("may tidy up");
+        }
+        self.fill_holes(i, holes.all);
+        assert!(self.fault_holder(i, all - used), "it was ended as it tidied up");
+        self.check("tidied up");
+    }
+
     /// `propel-engine hibernate` of a 4 KiB instance: where its memory is staged admitted before the
     /// pause.
     pub fn hibernate(&mut self, i: usize) -> Result<()> {
+        self.tidy(i);
         let a = self.admit_dump(DumpOf::Hibernate { disk: true })?;
         if a.staged == DumpStaging::Ram {
             let copy = self.hold(a.copy.expect("a copy in RAM is held"));
@@ -1254,6 +1514,9 @@ impl Model {
         if fits.is_err() {
             return false;
         }
+        if kind != HotKind::Hugetlbfs {
+            self.counted();
+        }
         self.rewarm(&mut m);
         let hot_after = self.snapshots().iter().filter(|m| Self::hot_ready(m)).count();
         assert_eq!(hot_after, hot_before + 1, "a pre-warm evicted a hot tier");
@@ -1327,7 +1590,8 @@ impl Model {
                 self.fault(rng);
                 ("fault".into(), Ok(()))
             }
-            52..60 => match pick_inst(rng) {
+            // (A server with a volume isn't reset, nor checkpointed.)
+            52..60 => match pick_inst(rng).filter(|&i| self.holders[i].snapshot() != Some(WOKEN)) {
                 Some(i) => {
                     let build = rng.chance(60).then(|| rng.chance(85));
                     (
@@ -1344,12 +1608,13 @@ impl Model {
                 }
                 None => return Outcome::Skipped,
             },
-            72..80 => match pick_inst(rng).filter(|&i| self.holders[i].snapshot() != Some("snp_durable")) {
+            72..80 => match pick_inst(rng).filter(|&i| self.holders[i].snapshot() != Some(WOKEN)) {
                 Some(i) => {
                     let forks = u32::try_from(rng.below(3)).unwrap();
                     let race = Race {
                         frees: 0,
                         spawn_parent: rng.chance(20),
+                        prep: rng.chance(30),
                         refuse: rng.chance(15),
                     };
                     let r = self.checkpoint_racing(i, forks, race);
@@ -1368,13 +1633,9 @@ impl Model {
             },
             86..90 => {
                 // A wake of a hibernated (disk-only) instance: admitted, no hot tier.
-                let each = self.reservation();
-                let r = crate::instance::with_eviction(
-                    || crate::instance::admit_on(&self.host, &|| self.live(), each),
-                    |e| self.evict(&[], e),
-                );
+                let r = self.let_in(WOKEN);
                 if r.is_ok() {
-                    self.start_instance("snp_durable");
+                    self.start_instance(WOKEN);
                 }
                 ("wake".into(), r)
             }
@@ -1406,13 +1667,11 @@ impl Model {
         out
     }
 
-    /// What a refusal must leave as it was.
+    /// What a refusal must leave as it was. (A server that starts may have answered meanwhile.)
     fn state(&self) -> (Vec<(Option<String>, Reservation)>, u64) {
+        let id = |h: &Holder| h.instance.as_ref().map(|(id, _, _)| id.clone());
         (
-            self.holders
-                .iter()
-                .map(|h| (h.instance.as_ref().map(|(id, _, _)| id.clone()), h.res))
-                .collect(),
+            self.holders.iter().map(|h| (id(h), h.res.started())).collect(),
             self.host.grown.get(),
         )
     }
@@ -1465,18 +1724,25 @@ impl Model {
         );
         // Nothing here takes a page as the pool shrinks, so a surplus one is miscounted.
         assert_eq!(h.pool(), h.persistent.get(), "surplus pages: {}", ctx());
-        let (pages, bytes) = self.truly_outstanding();
+        let (pages, bytes) = self.sure();
         assert!(
             h.free_pages() >= pages,
             "the pool can't deliver the {pages} pages live guests may still fault: {}",
             ctx()
         );
         assert!(
-            h.available() >= bytes + OOM_FLOOR,
-            "MemAvailable {} MiB can't cover {} MiB live guests may still fault plus {} MiB: {}",
+            h.available() + self.beyond.get() >= bytes + OOM_FLOOR,
+            "MemAvailable {} MiB (servers took {} beyond what they were counted with) can't cover {} MiB \
+             live guests can count on plus {} MiB: {}",
             h.available() / MIB,
+            self.beyond.get() / MIB,
             bytes / MIB,
             OOM_FLOOR / MIB,
+            ctx()
+        );
+        assert!(
+            self.room == RoomPolicy::Expected || self.beyond.get() == 0,
+            "a server counted whole took more: {}",
             ctx()
         );
         for h in &self.holders {
@@ -1549,10 +1815,15 @@ impl PlanHost for PlanModel<'_> {
     fn store(&self) -> &Store {
         &self.model.store
     }
-    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<u64>> {
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<u64>> {
         let m = &mut *self.model;
         crate::instance::room_on(&m.host, &|| m.live(), pages, ram, RamUse::CheckpointStaging)?;
-        Ok(holds.iter().map(|r| m.hold(*r)).collect())
+        if ram > 0 {
+            m.counted();
+        }
+        let dir = m.host.tmpfs_hot.clone();
+        let file = |c: &Claim| c.hot.as_ref().map(|u| dir.join(u.file()));
+        Ok(holds.iter().map(|c| m.hold_on(c.res, file(c))).collect())
     }
     fn let_go(&mut self, rooms: Vec<u64>) {
         for r in rooms {

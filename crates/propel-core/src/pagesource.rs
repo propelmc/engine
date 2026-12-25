@@ -322,10 +322,18 @@ pub(crate) fn read_chunked(
     Ok(true)
 }
 
-/// A whole file mapped read-only (`MAP_SHARED`: the hot file's own pages, never a copy).
+/// What a block that is a hole reads as ([`MappedFile`]): never written to, so it takes no memory.
+#[cfg(unix)]
+static ZEROS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| vec![0; crate::uffd::HUGE as usize]);
+
+/// A whole file mapped read-only (`MAP_SHARED`: the hot file's own pages, never a copy). Its holes aren't
+/// read: in a file in memory the kernel would fill them for that, and nobody counts on it.
 #[derive(Debug)]
 pub struct MappedFile {
     path: PathBuf,
+    /// On Windows `ptr` is a copy of it.
+    #[cfg(unix)]
+    file: std::fs::File,
     ptr: *const u8,
     len: u64,
     block: u64,
@@ -380,6 +388,7 @@ impl MappedFile {
         };
         Ok(MappedFile {
             path: path.to_path_buf(),
+            file: f,
             ptr,
             len,
             block: crate::uffd::BLOCK,
@@ -446,6 +455,12 @@ impl PageSource for MappedFile {
 
     fn mapped(&self, off: u64, len: usize) -> Option<&[u8]> {
         let end = off.checked_add(len as u64).filter(|&e| e <= self.len)?;
+        #[cfg(unix)]
+        if let Some(zeros) = ZEROS.get(..len)
+            && crate::snapshots::hot::is_hole(&self.file, off, end)
+        {
+            return Some(zeros);
+        }
         Some(&self.slice()[off as usize..end as usize])
     }
 
@@ -630,6 +645,43 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.mapped(0, 0), Some(&[][..]));
         assert!(MappedFile::open(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_holes_of_a_file_in_memory_stay_holes() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        const BLOCK: u64 = crate::uffd::BLOCK;
+        let d = tempfile::tempdir_in("/dev/shm").unwrap();
+        let p = d.path().join("a.mem");
+        let f = std::fs::File::create_new(&p).unwrap();
+        // A hole, data that begins within a block, and a hole up to the end.
+        f.set_len(8 * BLOCK + 100).unwrap();
+        let data = 3 * BLOCK + BLOCK / 2;
+        f.write_all_at(&[7; BLOCK as usize], data).unwrap();
+        let taken = || f.metadata().unwrap().blocks() * 512;
+        let before = taken();
+
+        let m = MappedFile::open(&p).unwrap();
+        let mut all = vec![1; m.len() as usize];
+        for (i, b) in all.chunks_mut(BLOCK as usize).enumerate() {
+            let off = i as u64 * BLOCK;
+            // The two that data is in are read as they are, and what is a hole of them is filled.
+            if off + BLOCK <= data || off >= data + BLOCK {
+                m.read_at(off, b).unwrap();
+            }
+        }
+        assert_eq!(taken(), before, "only the data takes memory");
+        for i in [3, 4] {
+            let b = &mut all[(i * BLOCK) as usize..][..BLOCK as usize];
+            m.read_at(i * BLOCK, b).unwrap();
+        }
+        assert!(all == std::fs::read(&p).unwrap());
+        // More than one block is wanted of it at once, too.
+        assert_eq!(
+            m.mapped(0, 3 * BLOCK as usize).unwrap(),
+            &all[..3 * BLOCK as usize]
+        );
     }
 
     #[test]

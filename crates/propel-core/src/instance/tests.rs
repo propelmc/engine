@@ -1,5 +1,7 @@
 use super::testing::{put, record};
 use super::*;
+use crate::room::Loads;
+use propel_proto::api::RoomPolicy;
 
 const A: &str = "ins_01JQ7Z0000000000000000000A";
 const B: &str = "ins_01JQ7Z1111111111111111111B";
@@ -28,7 +30,7 @@ fn the_record_flattens_the_api_object_and_round_trips() {
     assert_eq!(back, r);
 }
 
-fn spec() -> SpawnSpec {
+pub(super) fn spec() -> SpawnSpec {
     SpawnSpec {
         id: A.into(),
         name: None,
@@ -40,6 +42,7 @@ fn spec() -> SpawnSpec {
         hot: "/h".into(),
         memory_backing: MemoryBacking::Uffd4k,
         mem_mib: 2048,
+        loads: Loads::Bytes(830 << 20),
         ports: vec![25565, 8100],
         egress: propel_proto::guest::LaunchEgress::Nat,
         slot: None,
@@ -223,44 +226,266 @@ fn find_takes_ids_prefixes_and_names() {
     );
 }
 
+fn whole(b: MemoryBacking, mem_mib: u32) -> Reservation {
+    crate::room::of_server(RoomPolicy::Full, b, mem_mib, Loads::Nothing)
+}
+
+const MIB: u64 = 1 << 20;
+
+/// A server of 2 GiB, counted as expected, whose start loads `loads` MiB.
+fn server(loads: u64, fc_pid: Option<u32>) -> Reservation {
+    Reservation::Server {
+        bytes: 2 << 30,
+        loads: loads * MIB,
+        fc_pid,
+    }
+}
+
 #[test]
-fn reservations_are_the_worst_case_of_each_backing() {
+fn a_reservation_keeps_what_it_is_for_as_its_process_starts() {
     assert_eq!(
-        Reservation::for_backing(MemoryBacking::Hugetlb2m, 2048),
-        Reservation::Hugepages {
-            pages: 1024,
-            fc_pid: None
-        }
-    );
-    assert_eq!(
-        Reservation::for_backing(MemoryBacking::Hugetlb2m, 2049),
+        whole(MemoryBacking::Hugetlb2m, 2049),
         Reservation::Hugepages {
             pages: 1025,
             fc_pid: None
         }
     );
-    for b in [MemoryBacking::Uffd4k, MemoryBacking::File4k] {
+    let json = |r: Reservation| serde_json::to_value(r.with_pid(9)).unwrap();
+    for (r, on_disk) in [
+        (
+            whole(MemoryBacking::Hugetlb2m, 4),
+            serde_json::json!({"resource": "hugepages", "pages": 2, "fc_pid": 9}),
+        ),
+        (
+            whole(MemoryBacking::Uffd4k, 1),
+            serde_json::json!({"resource": "ram", "bytes": 1 << 20, "fc_pid": 9}),
+        ),
+        (
+            server(3, None),
+            serde_json::json!({"resource": "server", "bytes": 2u64 << 30, "loads": 3 << 20, "fc_pid": 9}),
+        ),
+    ] {
+        assert_eq!(json(r), on_disk);
         assert_eq!(
-            Reservation::for_backing(b, 2048),
-            Reservation::Ram {
-                bytes: 2 << 30,
-                fc_pid: None
-            }
+            serde_json::from_value::<Reservation>(on_disk).unwrap(),
+            r.with_pid(9)
         );
     }
-    let r = Reservation::for_backing(MemoryBacking::Hugetlb2m, 4).with_pid(9);
+    // Once its server answers it has loaded what it was to load, all of it or not. The others count as before.
+    let up = server(1536, Some(9)).started();
+    assert_eq!(up.left(1000 * MIB), (0, 512 * MIB));
+    assert_eq!(server(1536, Some(9)).left(1000 * MIB), (0, 1048 * MIB));
+    for b in [
+        MemoryBacking::Hugetlb2m,
+        MemoryBacking::Uffd4k,
+        MemoryBacking::Memfd,
+    ] {
+        assert_eq!(whole(b, 2048).started(), whole(b, 2048));
+    }
+}
+
+#[test]
+fn a_refusal_says_why_a_server_counts_with_less_than_its_memory() {
+    let sys = PoolHost {
+        ram: Some(2000 * MIB),
+        pool: 0.into(),
+        grown: 0.into(),
+        writes: Default::default(),
+    };
+    let with = |r: Reservation, holes| {
+        admit_on(&sys, &|| (0, 1000 * MIB + 1), r, holes)
+            .unwrap_err()
+            .to_string()
+    };
+    let refused = |r| with(r, 0);
     assert_eq!(
-        r,
-        Reservation::Hugepages {
-            pages: 2,
-            fc_pid: Some(9)
+        refused(server(0, None)),
+        "capacity exhausted: 4 KiB guest RAM (512 MiB for it + 1001 MiB promised to other VMs and copies, \
+         not yet used, + 512 MiB kept free for the host; a server of 2048 MiB counts with 512 MiB to grow) \
+         needs 2025 MiB, 2000 MiB available"
+    );
+    let e = refused(server(830, None));
+    assert!(
+        e.contains("(1342 MiB for it + ")
+            && e.contains(
+                "; a server of 2048 MiB counts with the 830 MiB its start loads and 512 MiB to grow)"
+            )
+            && e.contains("needs 2855 MiB"),
+        "{e}"
+    );
+    // Its hot file's part is its own, not something promised to others.
+    let e = with(server(0, None), 420 * MIB);
+    assert!(
+        e.contains("(932 MiB for it + 1001 MiB promised to other VMs")
+            && e.contains(
+                "; a server of 2048 MiB counts with 512 MiB to grow; 420 MiB of it for what is still empty in \
+                 its snapshot's memory)"
+            )
+            && e.contains("needs 2445 MiB"),
+        "{e}"
+    );
+    let e = refused(server(2048, None));
+    assert!(
+        e.contains("(2048 MiB for it + ") && e.contains("; its start may take all of its 2048 MiB)"),
+        "{e}"
+    );
+    // Whole after all: nothing to explain.
+    for r in [server(1536, None), whole(MemoryBacking::File4k, 2048)] {
+        let e = refused(r);
+        assert!(
+            e.contains("(2048 MiB for it + ") && !e.contains("counts with"),
+            "{e}"
+        );
+    }
+}
+
+/// Each server on a hot file may fill other holes of it than the rest; while it is written, anything may.
+#[test]
+fn the_holes_of_a_hot_file_are_promised_to_each_server_on_it() {
+    use std::slice::from_ref;
+    let file = |name: &str| match name {
+        "a.mem" => Some((2048 * MIB, 1200 * MIB)),
+        "b.mem" => Some((2048 * MIB, 100 * MIB)),
+        _ => None,
+    };
+    let on = |name: &str| {
+        let path = Path::new("/run/x").join(name);
+        Claim::restoring(server(0, None), MemoryBacking::File4k, &path)
+    };
+    let promised = |held: &[Claim]| promised_to_holes(held, &file) / MIB;
+    let share = |held: &[Claim], new: &Claim| share_of_holes(held, new, &file) / MIB;
+    let (a, b, woken) = (on("a.mem"), on("b.mem"), Claim::from(server(830, None)));
+    assert_eq!(promised(&[]), 0);
+    assert_eq!(promised(from_ref(&a)), 512);
+    assert_eq!(
+        promised(&[a.clone(), b.clone(), woken.clone(), a.clone()]),
+        1024 + 100
+    );
+    assert_eq!(promised(&vec![a.clone(); 3]), 1200, "no more than there are");
+    // What one more takes on.
+    assert_eq!(share(&[], &a), 512);
+    assert_eq!(share(&[a.clone(), b.clone()], &a), 512);
+    assert_eq!(share(&[a.clone(), a.clone()], &a), 176);
+    assert_eq!(share(&vec![a.clone(); 3], &a), 0);
+    assert_eq!(share(&vec![a.clone(); 3], &b), 100);
+    assert_eq!(share(from_ref(&a), &woken), 0, "it maps none");
+    // A file that isn't there yet, or not in RAM.
+    assert_eq!((promised(&[on("c.mem")]), share(&[], &on("c.mem"))), (0, 0));
+    // One being written: all it lacks, whoever waits for it.
+    let filling = Claim::filling("a.mem");
+    assert_eq!(filling.res.need(), (0, 0));
+    assert_eq!(promised(from_ref(&filling)), 1200);
+    assert_eq!(promised(&[a.clone(), filling]), 1200);
+    // Counted whole, one server may fill all of it.
+    let whole = whole(MemoryBacking::File4k, 2048);
+    let whole = Claim::restoring(whole, MemoryBacking::File4k, Path::new("a.mem"));
+    assert_eq!(promised(from_ref(&whole)), 1200);
+    assert_eq!(share(&[], &whole), 1200);
+    // Another backing's servers don't map it.
+    let uffd = Claim::restoring(server(830, None), MemoryBacking::Uffd4k, Path::new("a.mem"));
+    assert_eq!(uffd, woken);
+}
+
+/// A server that maps its hot file fills that file's holes; one that gets its memory another way maps none.
+#[test]
+fn a_spawn_names_the_hot_file_that_its_server_maps() {
+    let of = |f: &dyn Fn(&mut SpawnSpec)| {
+        let mut s = SpawnSpec {
+            hot: "/run/propel/shm/hot/snp_X.mem".into(),
+            memory_backing: MemoryBacking::File4k,
+            loads: Loads::Nothing,
+            ..spec()
+        };
+        f(&mut s);
+        for room in [RoomPolicy::Expected, RoomPolicy::Full] {
+            assert_eq!(s.claim(room).res, s.reservation(room));
         }
-    );
-    let r = Reservation::for_backing(MemoryBacking::Uffd4k, 1).with_pid(9);
-    assert_eq!(
-        serde_json::to_value(r).unwrap(),
-        serde_json::json!({"resource": "ram", "bytes": 1 << 20, "fc_pid": 9})
-    );
+        s.claim(RoomPolicy::Expected).hot
+    };
+    assert_eq!(of(&|_| ()), Some(HotUse::Maps("snp_X.mem".into())));
+    assert_eq!(of(&|s| s.memory_backing = MemoryBacking::Uffd4k), None);
+    assert_eq!(of(&|s| s.chunks = Some("/s".into())), None, "a volume's chunks");
+    assert_eq!(of(&|s| s.hot = PathBuf::new()), None, "a cold boot");
+}
+
+/// What a server may fill of its hot file, and what of that nobody is promised yet: of its own file, whatever
+/// runs on others.
+#[test]
+fn the_holes_of_a_servers_own_hot_file_are_what_it_may_fill() {
+    let file = |name: &str| matches!(name, "a.mem" | "b.mem").then_some((1024 * MIB, 1000 * MIB));
+    let on = |name: &str| Claim::restoring(server(0, None), MemoryBacking::File4k, Path::new(name));
+    let (a, b, woken) = (on("a.mem"), on("b.mem"), Claim::from(server(830, None)));
+    let of = |held: &[Claim], server: &Claim| {
+        let h = holes_of(held, server, &file);
+        (h.all / MIB, h.promised / MIB)
+    };
+    assert_eq!(of(std::slice::from_ref(&a), &a), (1000, 256));
+    let mut held = vec![a.clone(), woken.clone()];
+    held.extend(vec![b.clone(); 4]);
+    assert_eq!(of(&held, &a), (1000, 256), "four on another file change nothing");
+    assert_eq!(of(&held, &b), (1000, 1000));
+    held.push(a.clone());
+    assert_eq!(of(&held, &a), (1000, 512));
+    assert_eq!(of(&held, &woken), (0, 0), "it maps none");
+    assert_eq!(of(&[on("c.mem")], &on("c.mem")), (0, 0), "not in RAM");
+}
+
+/// A live server touches all of its memory only where what it lacks of it is there.
+#[test]
+fn a_server_may_touch_all_of_its_memory_where_there_is_room_for_it() {
+    let headroom = RAM_HEADROOM_MIB * MIB;
+    let limit = 2048 * MIB;
+    let expected = server(0, None);
+    let whole = whole(MemoryBacking::File4k, 2048);
+    let ask = |left, others, res: &Reservation, used, all, promised| {
+        let live = || (0, others + res.left(used).1 + promised);
+        all_of_on(
+            &PoolHost::with_ram(left),
+            &live,
+            res,
+            used,
+            Holes { all, promised },
+        )
+    };
+    // Expected to use a part: what it isn't promised yet has to fit beside what all are promised.
+    let used = 300 * MIB;
+    for others in [0, 700 * MIB] {
+        for (all, promised) in [(0, 0), (900 * MIB, 512 * MIB)] {
+            let enough = limit - used + all + others + headroom;
+            let rest = limit - used - 512 * MIB + all - promised;
+            assert_eq!(ask(enough, others, &expected, used, all, promised), Ok(rest));
+            assert!(ask(enough - 1, others, &expected, used, all, promised).is_err());
+        }
+    }
+    // It went beyond its share, so that nobody looked whether there is room for the rest: that is asked now.
+    let used = 1600 * MIB;
+    let enough = limit - used + headroom;
+    assert_eq!(ask(enough, 0, &expected, used, 0, 0), Ok(0));
+    assert!(ask(enough - 1, 0, &expected, used, 0, 0).is_err());
+    // Counted whole, there was room as it started, and others are promised theirs beside it: it only has to be
+    // there still. A woken server on a host that other programs filled is saved as it is.
+    let (used, others) = (990 * MIB, 4096 * MIB);
+    for holes in [0, 900 * MIB] {
+        let enough = limit - used + holes + crate::room::SHORT_BELOW;
+        assert_eq!(ask(enough, others, &whole, used, holes, holes), Ok(0));
+        assert!(ask(enough - 1, others, &whole, used, holes, holes).is_err());
+        assert!(ask(100 * MIB, others, &whole, used, holes, holes).is_err());
+    }
+    // One that has all of it takes nothing, however little is left.
+    for res in [expected, whole] {
+        assert_eq!(ask(0, others, &res, limit, 0, 0), Ok(0));
+        assert_eq!(
+            ask(0, others, &res, limit + 5 * MIB, 0, 0),
+            Ok(0),
+            "Firecracker's own on top"
+        );
+        assert!(ask(0, others, &res, limit, 1, 1).is_err(), "but for its hot file");
+    }
+    let pooled = Reservation::Hugepages {
+        pages: 1024,
+        fc_pid: None,
+    };
+    assert_eq!(ask(0, 0, &pooled, 0, 0, 0), Ok(0));
 }
 
 /// Firecracker's guest memory on a hugetlbfs hot file after a restore, in the kernel's
@@ -310,14 +535,20 @@ fn outstanding_is_the_unconsumed_promise_per_resource() {
             bytes: 1 << 30,
             fc_pid: None,
         },
+        // Room to grow by, for as long as it has any, and what it hasn't loaded yet.
+        server(830, Some(4)),
+        server(0, Some(5)),
     ];
     let used = |r: &Reservation| match r {
         Reservation::Hugepages { fc_pid: Some(1), .. } => 100,
         Reservation::Hugepages { fc_pid: Some(2), .. } => 5000,
         Reservation::Ram { fc_pid: Some(3), .. } => 1 << 30,
+        Reservation::Server { fc_pid: Some(4), .. } => 400 * MIB,
+        Reservation::Server { fc_pid: Some(5), .. } => 1800 * MIB,
         _ => 0,
     };
-    assert_eq!(outstanding(&live, &used), (924, (1 << 30) + (1 << 30)));
+    let servers = (430 + 512) * MIB + 248 * MIB;
+    assert_eq!(outstanding(&live, &used), (924, (1 << 30) + (1 << 30) + servers));
     assert_eq!(outstanding(&[], &used), (0, 0));
 }
 
@@ -333,6 +564,12 @@ fn ram_admission_needs_the_promise_the_others_and_headroom() {
         "capacity exhausted: 4 KiB guest RAM (2048 MiB for it + 2048 MiB promised to other VMs \
          and copies, not yet used, + 512 MiB kept free for the host) needs 4608 MiB, 4607 MiB \
          available"
+    );
+    // Each part is rounded up, and the sum is theirs.
+    let e = ram_admits(0, 1, 1, RamUse::Guest4k).unwrap_err().to_string();
+    assert!(
+        e.contains("(1 MiB for it + 1 MiB promised") && e.contains("needs 514 MiB"),
+        "{e}"
     );
     // Nothing promised: nothing said of it.
     let e = ram_admits(gib, 0, 4112 << 20, RamUse::Build).unwrap_err();
@@ -355,17 +592,11 @@ fn ram_admission_needs_the_promise_the_others_and_headroom() {
         assert!(!s.contains("4 KiB guest") || what == RamUse::Guest4k, "{s}");
     }
     assert_eq!(
-        RamUse::of(&Reservation::for_backing(MemoryBacking::Uffd4k, 1)),
+        RamUse::of(&whole(MemoryBacking::Uffd4k, 1)),
         Some(RamUse::Guest4k)
     );
-    assert_eq!(
-        RamUse::of(&Reservation::for_backing(MemoryBacking::Memfd, 1)),
-        Some(RamUse::Sandbox)
-    );
-    assert_eq!(
-        RamUse::of(&Reservation::for_backing(MemoryBacking::Hugetlb2m, 1)),
-        None
-    );
+    assert_eq!(RamUse::of(&whole(MemoryBacking::Memfd, 1)), Some(RamUse::Sandbox));
+    assert_eq!(RamUse::of(&whole(MemoryBacking::Hugetlb2m, 1)), None);
 }
 
 #[test]
@@ -668,7 +899,7 @@ fn a_record_names_itself_to_the_metadata_service() {
 
 #[test]
 fn a_gvisor_sandbox_reserves_ram_and_counts_its_cgroup() {
-    let r = Reservation::for_backing(MemoryBacking::Memfd, 2048);
+    let r = whole(MemoryBacking::Memfd, 2048);
     assert_eq!(
         r,
         Reservation::Sandbox {
@@ -758,6 +989,18 @@ struct PoolHost {
     grown: std::cell::Cell<u64>,
     /// Every `nr_hugepages` written.
     writes: std::cell::RefCell<Vec<u64>>,
+}
+
+impl PoolHost {
+    /// One with `ram` available and no pool.
+    fn with_ram(ram: u64) -> PoolHost {
+        PoolHost {
+            ram: Some(ram),
+            pool: 0.into(),
+            grown: 0.into(),
+            writes: Default::default(),
+        }
+    }
 }
 
 impl crate::hugepool::PoolSys for PoolHost {

@@ -14,7 +14,7 @@ which one changes as well.
 Of the first server and the last one, the same content is built layered and twice whole, and a plugin of a
 server of each lists what is registered there: plugins, tasks, channels, handlers, commands, permissions,
 services, recipes, and the files in plugins/. What two starts have in common a layered one has to have too
-(`compare`).
+(`compare`, which also says what may vary, and what nobody compares).
 
 The last line is JSON: how long the builds took, in seconds, and how much was compared.
 
@@ -33,6 +33,7 @@ import shutil
 import sys
 import time
 import zipfile
+from collections import Counter
 
 from engine import Engine, ok, until
 
@@ -76,7 +77,8 @@ dest = "plugins/Mine/config.yml"
 """
 
 
-# What isn't compared, and why: files in plugins/ that are others after each start,
+# Files in plugins/ that are others after each start, and why. A layered server has to have them, whatever is in
+# them, if both that started do.
 VARIES = {
     r"bStats/config\.yml": "the server's random id",
     r"spark/tmp/.*": "random names",
@@ -85,9 +87,9 @@ VARIES = {
     r"LuckPerms/translations/repository/status\.json": "when it looked for new ones",
     r"Essentials/userdata/.*": "when the warmup's player was there",
 }
-# and handlers that take themselves out at their first event, as EssentialsX comes with no signs turned on. It is
-# chance whether there was one before the snapshot, of sand that falls or a sheep that eats.
-GONE_AT_ONCE = "com.earth2me.essentials.signs."
+# Handlers that aren't compared, of this event alone: EssentialsX's for signs take themselves out at their first one,
+# as it comes with no signs turned on. It is chance whether sand fell or a sheep ate before the snapshot.
+GONE_AT_ONCE = ("org.bukkit.event.entity.EntityChangeBlockEvent", "com.earth2me.essentials.signs.")
 
 
 class Project:
@@ -109,14 +111,17 @@ class Project:
         self.built, self.awaited, self.others = [], set(), set()
         self.others = {b["id"] for b in self.bases()}
 
-    def put(self, name, version="1"):
-        """This version of the fixture's plugin `name`, which differs in its plugin.yml alone."""
+    def put(self, name, version="1", was="", now=""):
+        """This version of the fixture's plugin `name`, which differs in its plugin.yml alone: also in what `was`
+        there, and is `now`."""
         out = io.BytesIO()
         with zipfile.ZipFile(os.path.join(self.jars, f"{name}.jar")) as jar, zipfile.ZipFile(out, "w") as z:
             for item in jar.infolist():
                 body = jar.read(item)
                 if item.filename.endswith("plugin.yml"):
+                    ok(was.encode() in body, f"no {was} in it", body)
                     body = body.replace(b'version: "1"', f'version: "{version}"'.encode())
+                    body = body.replace(was.encode(), now.encode()) if was else body
                 z.writestr(item, body)
         with open(self.path(name), "wb") as f:
             f.write(out.getvalue())
@@ -150,7 +155,7 @@ class Project:
         for old in self.built[:-self.keeps]:
             self.e.run("snapshots", "rm", old)
         self.built = self.built[-self.keeps:]
-        how = snapshot["layering"]
+        how = self.how = snapshot["layering"]
         print(f"{self.name}: {took:6.1f} s  {', '.join(how.get('late', [])) if how['used'] else how['reason']}", flush=True)
         return how, took
 
@@ -201,7 +206,10 @@ class Project:
         if self.has("Later"):
             self.e.run("exec", name, "later", "--expect", "ticked true, waited true")
         listed = self.e.run("exec", name, "plugins").stdout
-        for plugin in ("First", "Second", "Mine", "Leans", "Whispers", "Quits", "Later", "Takes", "Starts", "Both"):
+        for plugin in (
+            *("First", "Second", "Mine", "Leans", "Whispers", "Quits", "Later", "Takes", "Starts", "Both", "Works"),
+            *("Lends", "Borrows", "Begs", "Grafts"),
+        ):
             ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
         for plugin, command, says in (
             ("Mine", "mine", f"version {self.version}, {self.greeting}"),
@@ -242,7 +250,7 @@ def parsed(text):
     all = {}
     for line in text.splitlines():
         kind, what, *said = line.split("\t")
-        if kind == "event" and said[2].startswith(GONE_AT_ONCE):
+        if kind == "event" and what == GONE_AT_ONCE[0] and said[2].startswith(GONE_AT_ONCE[1]):
             continue
         all.setdefault((kind, what), []).append(" ".join(said))
         if kind == "event":
@@ -252,20 +260,39 @@ def parsed(text):
 
 
 def whole_twice(p):
-    """What is registered in two servers that started with all of the last build's plugins."""
-    both = []
+    """What is registered in two servers that started with all of the last build's plugins, each from an image of its
+    own: its directories have another order in each, and so do the plugins that name no other."""
+    both, first = [], p.built[-1]
     for _ in range(2):
-        before = p.built[-1]
+        if both:
+            # The build after this one makes both anew.
+            images = p.e.json("snapshots", "inspect", p.built[-1])["artifacts"]["images"]
+            image = next(i["path"] for i in images if i["role"] == "server")
+            p.e.run("snapshots", "rm", p.built.pop())
+            os.remove(image)
         p.whole("disabled", "--no-layers", "--force")
-        ok(p.built[-1] != before, "nothing was built")
+        ok(p.built[-1] != first, "nothing was built")
         both.append(listed(p))
     return both
 
 
+def is_right(kind, one, two, layered):
+    """Whether a layered server has what two that started both have, and nothing that neither has. Of a file that is
+    another one after each start: whether it is there."""
+    if one and two and not layered:
+        return False
+    a, b, c = map(Counter, (one, two, layered))
+    return kind == "file" and one != two or a & b <= c <= a | b
+
+
 def compare(name, layered, whole):
-    """Where the two servers that were built whole agree, the layered one has to be the same. One thing may be
-    otherwise (docs/recipe.md): whose handlers of an event run first, of those with the same priority. Each new
-    server image has an order of its own there. All that differs is printed."""
+    """What `whole`, two servers that were built so, agree on the layered one has to have too (`is_right`). One thing
+    may be otherwise (docs/recipe.md): whose handlers of an event run first, of those with the same priority. All that
+    differs is printed.
+
+    This doesn't look at all that a server has: not at the help, a command's aliases and permission, the tree of
+    commands that a player gets, Minecraft's own recipes, worlds and their rules, files elsewhere than in plugins/,
+    and what a plugin keeps to itself."""
     one, two = whole
     varies, order, wrong, counts = [], [], [], {}
     for key in sorted({*one, *two, *layered}):
@@ -275,15 +302,18 @@ def compare(name, layered, whole):
         if a == b == c:
             continue
         why = next((why for path, why in VARIES.items() if kind == "file" and re.fullmatch(path, what)), None)
-        if a != b or why:
-            varies.append(f"{kind} {what}" + (f" ({why})" if why else ""))
+        said = f"{kind} {what}: {', '.join(a)} | {', '.join(b)} | {', '.join(c)}"
+        if kind == "order":
+            (order if a == b else varies).append(said)
+        elif is_right(kind, a, b, c) or why and (c or not (a and b)):
+            varies.append(f"{kind} {what} ({why})" if why else said)
         else:
-            (order if kind == "order" else wrong).append(f"{kind} {what}: {', '.join(a)} | {', '.join(c)}")
+            wrong.append(said)
     print(f"{name}: compared {counts}", flush=True)
     for title, all in (
-        ("not the same after two starts", varies),
-        ("in another order, after a start | layered", order),
-        ("wrong, after a start | layered", wrong),
+        ("may be another in each server", varies),
+        ("in another order, after a start | another | layered", order),
+        ("wrong, after a start | another | layered", wrong),
     ):
         print(f"{name}: {len(all)} {title}", *all, sep="\n    ", flush=True)
     ok(not wrong, "a layered server isn't what a start gives", wrong[:20])
@@ -470,15 +500,22 @@ def odd(e, scratch, jars):
     p.whole("needs_start")
     ok("only a start shows which of First and Takes gets the command /brig" in p.said, "why it was whole", p.said)
     p.runs()
-    p.put("Takes", "2")
+    # Another way to the same command, which may come to another end at a start.
+    alias = {"was": "brig: {", "now": "brag: {aliases: [brig], "}
+    p.put("Takes", "2", **alias)
+    p.whole("needs_start")
+    ok("only a start shows which of First and Takes gets the command /brig" in p.said, "why it was whole", p.said)
+    p.runs()
+    p.put("Takes", "3", **alias)
     p.whole("needs_start")
     ok("a start gives the command /brig of First and Takes to First" in p.said, "why it was whole", p.said)
     p.runs()
     p.await_base(*changing)
     # One that only works in a server that starts. A new version of it may do better, and is tried once more.
-    # After that it is in the base, whatever its version.
+    # After that it is in the base, whatever its version. What hasn't changed for five builds would be too.
     for version in "12":
         p.put("Starts", version)
+        change(f"5.{version}")
         p.whole("load_failed")
         p.await_base(*changing)
     p.runs()
@@ -490,11 +527,56 @@ def odd(e, scratch, jars):
     p.layered(*changing)
     p.runs()
 
+    # One that has work aside when all others are done: it is waited for, if not for as long as it likes.
+    for secs, problems in (("5", []), ("30", ["Works still had work running when the snapshot was made"])):
+        p.put("Works", secs)
+        p.layered(*changing, "Works")
+        ok(p.how.get("problems", []) == problems, "what may be otherwise", p.how)
+        e.spawn(p.name, p.name)
+        e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
+        e.run("kill", p.name)
+    p.remove("Works")
+
+    # One that puts its command where only Minecraft looks: alone it does no harm.
+    p.put("Grafts")
+    p.layered(*changing, "Grafts")
+    p.runs()
+    p.remove("Grafts")
+    # Two that have a command of the class that a third one lends them, so it isn't the class that says whose it is.
+    for name in ("Lends", "Borrows", "Begs"):
+        p.put(name)
+    p.whole("needs_start")
+    ok("only a start shows which of Begs and Borrows gets the command /lent" in p.said, "why it was whole", p.said)
+    has_it = lent(p)
+    change("7")
+    how, _ = p.build()
+    if how["used"]:
+        ok(lent(p) == has_it, f"a start gave /lent to {has_it}, and not to", lent(p))
+    else:
+        ok(f"a start gives the command /lent of Begs and Borrows to {has_it}" in p.said, "why it was whole", p.said)
+    p.remove("Begs")  # which is the one of the two that is held back now
+    # With the first one again: the other one takes the place of its command, or gets something added to its own.
+    p.put("Grafts")
+    p.whole("needs_start")
+    either = "Borrows took the command /lent from Grafts|nothing tells whose the command /lent is, which Borrows registered"
+    ok(re.search(either, p.said), "why it was whole", p.said)
+    p.runs()
+    for name in ("Borrows", "Lends", "Grafts"):
+        p.remove(name)
+
     # A Paper plugin, whatever it has besides.
     p.put("Both")
     p.whole("needs_start")
     p.runs()
     p.clear()
+
+
+def lent(p):
+    """Whose /lent is in the last snapshot."""
+    p.e.spawn(p.name, p.name)
+    said = p.e.run("exec", p.name, "lent", "--expect", "lent to me").stdout
+    p.e.run("kill", p.name)
+    return re.search(r"\[(\w+)\] lent to me", said)[1]
 
 
 def two(e, scratch, jars):

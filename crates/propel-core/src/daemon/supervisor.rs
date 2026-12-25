@@ -942,6 +942,24 @@ impl Inner {
         }
     }
 
+    /// Looks at the host's memory while something runs, until the shutdown ([`memory`]).
+    #[cfg(target_os = "linux")]
+    fn start_watch(self: &Arc<Self>) {
+        let me = self.clone();
+        let started = std::thread::Builder::new().name("memory".into()).spawn(move || {
+            memory::keep_looking(
+                &me.watch,
+                (&me.keeper_stop, memory::LOOK),
+                || (guard(&me.table).live.len(), guard(&me.builds).len()),
+                instance::available,
+                |told| crate::logln!("propel-engine serve: {told}"),
+            );
+        });
+        if let Err(e) = started {
+            crate::logln!("propel-engine serve: nobody says when this machine runs out of memory ({e})");
+        }
+    }
+
     /// The memory keeper's loop: the host's memory every so often ([`Keeper::nap`]); what Propel
     /// holds of it every [`keeper::TEND_EVERY`], and as soon as the host gets short. No `k`: nothing it holds goes. The store is pruned every
     /// [`keeper::PRUNE_EVERY`].
@@ -2083,7 +2101,13 @@ impl Inner {
                 mode: self.cfg.backing.mode,
                 reason: self.cfg.backing.reason.clone(),
             },
-            memory: Some(self.memory(promised)),
+            memory: Some(memory::info(
+                (self.cfg.room, self.cfg.backend),
+                instance::available(),
+                promised,
+                guard(&self.watch).is_short(),
+                self.uncounted.clone(),
+            )),
             hugepages: HugepageInfo {
                 policy: if self.cfg.static_hugepages {
                     HugepagePolicy::Static

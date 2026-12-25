@@ -142,6 +142,40 @@ mod tests {
     }
 
     #[test]
+    fn a_program_says_who_it_is_before_it_starts() {
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new("sleep");
+        // SAFETY: what it runs between fork and exec makes async-signal-safe calls alone.
+        unsafe {
+            let mark = marking(Who::Helper);
+            c.arg("60").pre_exec(move || {
+                mark();
+                Ok(())
+            });
+        }
+        let mut child = c.spawn().unwrap();
+        let is = adj_of(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(is, 1000);
+        // It says it of whoever calls it: up is always allowed, and back to where it was.
+        let own = adj_of(std::process::id());
+        let back = || std::fs::write("/proc/self/oom_score_adj", own.to_string()).unwrap();
+        marking(Who::Helper)();
+        assert_eq!(adj_of(std::process::id()), 1000);
+        back();
+        // The daemon says so, or hears that it may not.
+        match protect_daemon() {
+            Ok(()) => assert_eq!(adj_of(std::process::id()), -1000),
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+                assert_eq!(adj_of(std::process::id()), own);
+            }
+        }
+        back();
+    }
+
+    #[test]
     fn a_build_says_that_the_kernel_ended_its_vm_whatever_it_saw_of_that() {
         let closed = || PropelError::Internal("connection closed after 0 bytes".into());
         let noted = Noted::default();

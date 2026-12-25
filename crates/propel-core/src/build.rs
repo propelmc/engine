@@ -39,7 +39,9 @@ mod warmup_join;
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{HealthResult, MemInfo, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult};
+use propel_proto::control::{
+    HealthResult, JavaState, MemInfo, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult,
+};
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1275,12 +1277,13 @@ impl Builder<'_> {
         );
         if report.paper_exit_code != 0 {
             // A Paper that stopped by itself (a plugin crash, OOM) left a world to never cache.
+            let message = format!(
+                "{title} exited {} during the bake instead of at Propel's `{}`",
+                report.paper_exit_code,
+                launch.server.stop_command()
+            );
             return Err(PropelError::BootFailed {
-                message: format!(
-                    "{title} exited {} during the bake instead of at Propel's `{}`",
-                    report.paper_exit_code,
-                    launch.server.stop_command()
-                ),
+                message: boot::reason(message, &report.log_tail),
                 log_tail: report.log_tail,
             });
         }
@@ -1401,7 +1404,7 @@ impl Builder<'_> {
         });
 
         // 4–6 on the control channel; any failure kills the VM (the box drops).
-        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
         let t = Instant::now();
         for (i, w) in r.snapshot.warmup.iter().enumerate() {
             boot::stop_checkpoint("during the warmup")?;
@@ -1463,10 +1466,18 @@ impl Builder<'_> {
         let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
             paper_log.push(strip_ansi(&l.text));
             Ok(())
-        })?;
+        });
+        let log_end = log_end.map_err(explained)?;
         // The guest's CLOCK_MONOTONIC at the snapshot point (≈ the pause): a restore must not
         // advance it by the downtime (spec §4.4).
-        let health: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
+        let health: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT).map_err(explained)?;
+        if health.java.state == JavaState::Exited {
+            // Of a server that died of the collection, or as it settled.
+            let code = health.java.exit_code.unwrap_or(-1);
+            let message = format!("{} exited with {code} before the snapshot", r.server.kind.title());
+            let e = boot::boot_failure(message, &h.dir, &paper_log);
+            return Err(boot::explained_exit(e, &h.dir));
+        }
         if let Some(short) = short_of_memory(&health.mem).filter(|_| r.snapshot.prep && !gvisor) {
             crate::logln!("build: snapshot {id}: {short}");
             progress(BuildPhase::Prep, short);

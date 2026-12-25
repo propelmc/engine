@@ -13,6 +13,8 @@ use propel_core::vsock::{self, Control};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{BackendId, ClockFrom};
 use propel_proto::control::Op;
+#[cfg(target_os = "linux")]
+use propel_proto::control::{RENEW_TIMEOUT, RenewRandomResult};
 use propel_proto::guest::{DEFAULT_NAT_DNS, GuestServer, LaunchConfig, LaunchEgress, LaunchNetwork};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -384,6 +386,10 @@ fn hold(
     out.flush().map_err(PropelError::internal)?;
     if a.exit_when_ready {
         return Ok(());
+    }
+    // As a build's last question, it ends the guest's watch over a server that starts.
+    if let Ok((mut c, _)) = Control::connect(&b.dir.join(VSOCK_UDS), dur(a.timeout)) {
+        let _ = c.call::<RenewRandomResult>(Op::RenewRandom, RENEW_TIMEOUT);
     }
     loop {
         if boot::stop_requested() {

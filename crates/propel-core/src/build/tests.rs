@@ -38,6 +38,8 @@ enum Fail {
     Bake,
     /// The bake ran, but Paper exited non-zero.
     BakeExit,
+    /// So it did, for lack of memory.
+    BakeStarved,
     Boot,
     Pause,
     Snapshot,
@@ -266,8 +268,17 @@ impl Hypervisor for FakeHv {
         Ok(BakeReport {
             boot_ms: 9000.0,
             paper_done_secs: Some(8.0),
-            paper_exit_code: if self.fail.get() == Fail::BakeExit { 1 } else { 0 },
-            log_tail: vec!["[ERROR] plugin crashed".into()],
+            paper_exit_code: match self.fail.get() {
+                Fail::BakeExit => 1,
+                Fail::BakeStarved => 137,
+                _ => 0,
+            },
+            log_tail: match self.fail.get() {
+                Fail::BakeStarved => {
+                    vec!["propel-guest-init: the server ran out of memory: it has 1024 MiB".into()]
+                }
+                _ => vec!["[ERROR] plugin crashed".into()],
+            },
         })
     }
 }
@@ -1138,6 +1149,21 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
     assert_eq!(fx.calls().kills, 2);
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
+
+    // One that ends as it settles is no snapshot of a server.
+    let text = RECIPE
+        .replace("lp creategroup base", "stop")
+        .replace(", expect = \"successfully created\"", "")
+        .replace("[snapshot]", "[snapshot]\nwarmup_join = false");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::BootFailed, "{e}");
+    assert!(
+        e.to_string().contains("Paper exited with 0 before the snapshot"),
+        "{e}"
+    );
+    assert_eq!(fx.calls().kills, 3);
+    fx.assert_clean();
 }
 
 /// Unloading the warmup player's chunks early only spares the restored servers work: a server that
@@ -1718,6 +1744,13 @@ fn a_paper_that_exits_by_itself_fails_the_bake() {
         }
         other => panic!("{other:?}"),
     }
+    fx.hv.fail.set(Fail::BakeStarved);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let e = r.unwrap_err().to_string();
+    assert!(
+        e.contains("ran out of memory: it has 1024 MiB; set a larger"),
+        "{e}"
+    );
     assert_eq!(
         std::fs::read_dir(fx.store.images_dir()).unwrap().count(),
         0,

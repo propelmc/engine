@@ -233,53 +233,141 @@ pub fn retire_sockets(dir: &Path) {
     }
 }
 
-/// Why the server failed, if its VM's console (`serial`) says that it ran out of memory
-/// ([`guest::OUT_OF_MEMORY`]), and what to do about it.
-fn out_of_memory(serial: &[String]) -> Option<String> {
-    let had = serial
+/// What to do about too little memory.
+const MORE_MEMORY: &str = "set a larger `memory_mib` under [vm] in propel.toml";
+const MORE_HEAP: &str = " (or `heap` under [java], if you set it)";
+
+/// What followed `said` on a VM's console (`serial`), the last time since its server was up. The server's own
+/// words, which the guest repeats there at its end, don't count.
+fn since_up<'a>(serial: &'a [String], said: &str) -> Option<&'a str> {
+    serial
         .iter()
         .rev()
-        .find_map(|l| l.split_once(guest::OUT_OF_MEMORY).map(|(_, had)| had.trim_end()))?;
+        .filter(|l| !l.starts_with("[server] "))
+        .take_while(|l| !l.ends_with(guest::IS_UP))
+        .find_map(|l| l.split_once(said).map(|(_, had)| had.trim_end()))
+}
+
+/// Why the server ended, if its VM's console (`serial`) says that it was for lack of memory
+/// ([`guest::OUT_OF_MEMORY`]), and what to do about it.
+fn out_of_memory(serial: &[String]) -> Option<String> {
+    let had = since_up(serial, guest::OUT_OF_MEMORY)?;
     let heap = if had.starts_with(guest::HEAP_FULL) {
-        " (or `heap` under [java], if you set it)"
+        MORE_HEAP
     } else {
         ""
     };
+    Some(format!("{}{had}; {MORE_MEMORY}{heap}", guest::OUT_OF_MEMORY))
+}
+
+/// What to add to the reason of a server that failed as it started, when its heap had been full
+/// ([`guest::HEAP_NOTE`]) or its VM short of memory ([`guest::SHORT_NOTE`]) before: it may have run on.
+fn lacked_before(serial: &[String]) -> Option<String> {
+    let heap = since_up(serial, guest::HEAP_NOTE).and_then(|had| had.strip_suffix(" is full"));
+    if let Some(had) = heap {
+        return Some(format!(" ({had} was full before that; {MORE_MEMORY}{MORE_HEAP})"));
+    }
+    since_up(serial, guest::SHORT_NOTE)?;
     Some(format!(
-        "{}{had}; set a larger `memory_mib` under [vm] in propel.toml{heap}",
-        guest::OUT_OF_MEMORY
+        " (the server was short of memory before that; {MORE_MEMORY})"
     ))
+}
+
+/// The code that the server exited with, if its VM's console (`serial`) says so ([`guest::JVM_EXITED`]).
+fn exit_code(serial: &[String]) -> Option<i32> {
+    since_up(serial, guest::JVM_EXITED)?.parse().ok()
 }
 
 /// How long a server's end may take to show on its console.
 const LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
 
-/// `e` of a VM in `dir` that had booted: its server's lack of memory, if that is behind it.
+/// `e` of a step before the snapshot, in a VM in `dir` that had booted: that its server lacked memory or
+/// just exited, if that is behind it, with its last lines. `e` stays what it is where the server runs on, and
+/// where it only lacked memory before.
 pub fn explained(e: PropelError, dir: &Path) -> PropelError {
+    explain(e, dir, true)
+}
+
+/// [`explained`] for an `e` that says itself that the server exited.
+pub fn explained_exit(e: PropelError, dir: &Path) -> PropelError {
+    explain(e, dir, false)
+}
+
+fn explain(e: PropelError, dir: &Path, tell_exit: bool) -> PropelError {
     if stop_requested() {
         return e;
     }
     let serial = dir.join(crate::fc::config::SERIAL_LOG);
     let until = std::time::Instant::now() + LAST_WORDS;
     loop {
-        if out_of_memory(&tail(&serial, TAIL_LINES)).is_some() {
-            let paper = match &e {
-                PropelError::BootFailed { log_tail, .. } => log_tail.as_slice(),
-                _ => &[],
+        let console = tail(&serial, TAIL_LINES);
+        let over = std::time::Instant::now() >= until;
+        // Why it exited comes after that it did, and so do its last lines.
+        let exited = exit_code(&console).filter(|_| tell_exit && over);
+        if out_of_memory(&console).is_some() || exited.is_some() {
+            let (mut message, mut paper) = match &e {
+                PropelError::BootFailed { message, log_tail } => (message.clone(), log_tail.clone()),
+                e => (e.to_string(), vec![]),
             };
-            return boot_failure(e.to_string(), dir, paper);
+            if let Some(code) = exited {
+                message = format!("the server exited with {code} before the snapshot: {message}");
+            }
+            // One from `failure` has them all, of which the VM's may have grown since.
+            paper.retain(|l| !l.starts_with("fc: ") && !l.starts_with("serial: "));
+            for l in &mut paper {
+                *l = l.strip_prefix("paper: ").unwrap_or(l).to_owned();
+            }
+            return boot_failure(message, dir, &paper);
         }
-        if std::time::Instant::now() >= until {
-            return e;
+        if over {
+            return with_note(e, &console);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
+/// `e` with what [`lacked_before`] says, unless it says so already.
+fn with_note(mut e: PropelError, serial: &[String]) -> PropelError {
+    if let Some(note) = lacked_before(serial) {
+        match &mut e {
+            PropelError::BootFailed { message: to, .. }
+            | PropelError::Internal(to)
+            | PropelError::Timeout { what: to, .. }
+                if !to.ends_with(&note) =>
+            {
+                to.push_str(&note);
+            }
+            PropelError::ExpectNotMatched { lines, .. } => lines.push(note.trim_start().to_owned()),
+            _ => {}
+        }
+    }
+    e
+}
+
 /// A boot failure with the Firecracker and serial logs' tails; `KVM_EXIT_FAIL_ENTRY` (runner
-/// images #15441) is the retryable `infra_kvm_entry_failed`. A server that ran out of memory is told so,
-/// whatever it failed at.
+/// images #15441) is the retryable `infra_kvm_entry_failed`. A server that ended for lack of memory is told
+/// so, whatever was thought of it; one that only lacked some before, beside the `message`.
 pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> PropelError {
+    failure(message, dir, paper_tail, reason)
+}
+
+/// Why a server ended whose VM's console is `serial`: `message`, unless that says better.
+pub fn reason(message: String, serial: &[String]) -> String {
+    let note = lacked_before(serial).filter(|note| !message.ends_with(note));
+    out_of_memory(serial).unwrap_or_else(|| message + note.as_deref().unwrap_or_default())
+}
+
+/// [`boot_failure`] for a reason that is known: the `message` stays as it is.
+pub fn known_failure(message: String, dir: &Path, paper_tail: &[String]) -> PropelError {
+    failure(message, dir, paper_tail, |message, _| message)
+}
+
+fn failure(
+    message: String,
+    dir: &Path,
+    paper_tail: &[String],
+    explain: impl FnOnce(String, &[String]) -> String,
+) -> PropelError {
     let fc = tail(&dir.join(crate::fc::config::FC_LOG), TAIL_LINES);
     if fc.iter().any(|l| l.contains("KVM_EXIT_FAIL_ENTRY")) {
         return PropelError::InfraKvmEntryFailed {
@@ -287,7 +375,7 @@ pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> Prope
         };
     }
     let serial = tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES);
-    let message = out_of_memory(&serial).unwrap_or(message);
+    let message = explain(message, &serial);
     let mut log_tail: Vec<String> = fc.into_iter().map(|l| format!("fc: {l}")).collect();
     log_tail.extend(serial.into_iter().map(|l| format!("serial: {l}")));
     log_tail.extend(paper_tail.iter().map(|l| format!("paper: {}", strip_ansi(l))));

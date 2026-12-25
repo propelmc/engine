@@ -1,8 +1,8 @@
 //! A real cold boot, on a machine that runs VMs. See the parent module for the sequence.
 
 use super::{
-    STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs, ms,
-    retire_sockets,
+    STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs, explained_exit,
+    known_failure, ms, retire_sockets,
 };
 use crate::PropelError;
 use crate::fc::config::{self, BootConfig};
@@ -368,7 +368,7 @@ impl Instance {
                 break st;
             }
             if super::stop_requested() {
-                return Err(boot_failure(
+                return Err(known_failure(
                     super::stop_message("while the guest powered off"),
                     &dir,
                     &[],
@@ -496,7 +496,7 @@ impl ReadyWait {
         match end {
             Ok(()) if super::stop_requested() => Err(super::stopped("during boot")),
             Err(e) if super::stop_requested() || !matches!(e, PropelError::BootFailed { .. }) => Err(e),
-            _ => Err(boot_failure(
+            _ => Err(known_failure(
                 format!("the server logged: {line}"),
                 dir,
                 &self.tail_vec(),
@@ -612,14 +612,16 @@ impl ReadyWait {
                         self.observe(l, t_start.elapsed());
                         Ok(())
                     });
-                    return Err(boot_failure(
+                    let e = boot_failure(
                         format!(
                             "the server exited (code {:?}) before it was ready",
                             h.java.exit_code
                         ),
                         dir,
                         &self.tail_vec(),
-                    ));
+                    );
+                    // The guest may still be about to say why.
+                    return Err(explained_exit(e, dir));
                 }
             }
             if Instant::now() >= deadline {

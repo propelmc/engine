@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 /// `exec` captures at most this much of each stream; the rest is dropped with a marker.
@@ -37,6 +37,8 @@ pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(2);
 /// `prep`'s `jcmd GC.run` limit.
 pub const GC_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
+/// How long a `load_plugins` waits for the one before it, whose answer may be just out.
+const LOAD_TURN: Duration = Duration::from_millis(500);
 const TRUNCATED: &str = "\n[propel: output truncated]\n";
 
 /// Why an op failed, as its error reply carries it.
@@ -785,9 +787,8 @@ impl Guest {
             }
             self.java_running()?;
             let one = self
-                .loading
-                .try_lock()
-                .map_err(|_| (Code::Internal, "the server is loading other plugins".to_owned()))?;
+                .turn_to_load()
+                .ok_or_else(|| (Code::Internal, "the server is loading other plugins".to_owned()))?;
             crate::load::check(&self.paths.server_dir, files)?;
             Ok((one, crate::load::Staging::new(&self.paths.server_dir)?))
         };
@@ -808,6 +809,19 @@ impl Guest {
             self.send_last_words(id, log_offset, w)?;
         }
         send(w, &reply(id, result).encode())
+    }
+
+    /// The right to load plugins. The request before this one has it until its answer is out, so whoever asks on
+    /// that answer may be here a moment before it is free.
+    fn turn_to_load(&self) -> Option<MutexGuard<'_, ()>> {
+        let until = Instant::now() + LOAD_TURN;
+        loop {
+            match self.loading.try_lock() {
+                Ok(turn) => return Some(turn),
+                Err(_) if Instant::now() >= until => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
     }
 
     /// The last of what the server logged from `since` on, as events of request `id`.
@@ -1614,6 +1628,18 @@ mod tests {
             );
             assert!(f.guest.wait_loaded(Duration::from_millis(30)));
         }
+        // One whose answer is just out is no other.
+        let g = f.guest.clone();
+        let (is_held, held) = std::sync::mpsc::channel();
+        let before = std::thread::spawn(move || {
+            let _turn = g.loading.lock().unwrap();
+            is_held.send(()).unwrap();
+            std::thread::sleep(LOAD_TURN / 10);
+        });
+        held.recv().unwrap();
+        let e = h.fail(one_plugin(b"jar", 5000));
+        assert!(!e.message.contains("other plugins"), "{e}");
+        before.join().unwrap();
         let stopped = fixture(true, false);
         let mut h = Host::connect(&stopped.guest);
         assert_eq!(h.fail(one_plugin(b"jar", 5000)).code, Code::JavaNotRunning);

@@ -14,6 +14,7 @@
 //! build. The modules are portable so their tests run on every platform; only [`pid1`] and the
 //! `linux` submodules touch Linux-only syscalls.
 
+pub mod attach;
 pub mod control;
 pub mod flush;
 pub mod java;

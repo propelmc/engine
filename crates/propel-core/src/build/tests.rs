@@ -1130,14 +1130,11 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
 
-    // The fake guest has no jcmd, so prep fails like a broken JVM would.
+    // The fake guest's JVM takes no commands, so prep fails like a broken one's would.
     let text = RECIPE.replace("prep = false", "prep = true");
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let e = r.unwrap_err();
-    assert!(
-        e.to_string().contains("jcmd") || e.to_string().contains("nonexistent"),
-        "{e}"
-    );
+    assert!(e.to_string().contains("takes no commands"), "{e}");
     assert_eq!(fx.calls().kills, 2);
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
@@ -2543,7 +2540,7 @@ mod variants {
 fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let fx = Fx::new();
     fx.hv.gvisor.set(true);
-    // The fake guest has no jcmd: a prep would fail the build.
+    // The fake guest's JVM takes no commands: a prep would fail the build.
     let text = RECIPE.replace("prep = false", "prep = true");
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let b = r.unwrap();

@@ -48,7 +48,6 @@ pub const HOSTS_BASE: &str = "127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 l
 pub const GUEST_INIT: &str = "/sbin/propel-guest-init";
 pub const JDK_DIR: &str = "/opt/jdk";
 pub const JAVA: &str = "/opt/jdk/bin/java";
-pub const JCMD: &str = "/opt/jdk/bin/jcmd";
 pub const AGENT_JAR: &str = "/opt/propel/propel-guard-agent.jar";
 /// The flush plugin on the rootfs; durable mode links it into `<server>/plugins/` before Java
 /// starts (never in a bake or run boot, so a snapshot's image never carries it).
@@ -911,9 +910,7 @@ mod tests {
     fn the_cmdline_and_paths_agree_with_the_layout_constants() {
         assert!(KERNEL_CMDLINE.contains(&format!(" init={GUEST_INIT} ")));
         assert!(KERNEL_CMDLINE.contains(&format!(" root={ROOT_DEVICE} ")));
-        for p in [JAVA, JCMD] {
-            assert!(p.starts_with(&format!("{JDK_DIR}/bin/")), "{p}");
-        }
+        assert!(JAVA.starts_with(&format!("{JDK_DIR}/bin/")), "{JAVA}");
         assert_eq!(LaunchConfig::new(vec!["-X".into()]).java.jar, SERVER_JAR);
     }
 

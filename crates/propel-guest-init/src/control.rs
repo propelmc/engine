@@ -2,6 +2,7 @@
 //! requests in order; `logs.follow` turns the connection into a stream until the JVM is gone
 //! and its log drained, or the host hangs up; `load_plugins` takes its files off it.
 
+use crate::attach::Attach;
 use crate::java::Java;
 use crate::logstore::{LogStore, MAX_READ};
 use crate::reaper::Reaper;
@@ -35,7 +36,7 @@ pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
 /// How long a vanilla flush waits for its tick barrier (`list`'s answer) once `Saved the game`
 /// is logged: the world is on disk by then, so a lapse only logs and goes on to `syncfs`.
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(2);
-/// `prep`'s `jcmd GC.run` limit.
+/// `prep`'s limit for `GC.run`.
 pub const GC_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
 const TRUNCATED: &str = "\n[propel: output truncated]\n";
 
@@ -102,7 +103,7 @@ pub struct Paths {
     pub compact_memory: PathBuf,
     /// The smallest free block the kernel reports to the host, as a power of two of its pages.
     pub reporting_order: PathBuf,
-    pub jcmd: PathBuf,
+    pub attach: Attach,
     /// Paper's working directory (`forget_player` acts inside it).
     pub server_dir: PathBuf,
     /// Where the renew agent in the JVM listens.
@@ -119,7 +120,7 @@ impl Default for Paths {
             drop_caches: "/proc/sys/vm/drop_caches".into(),
             compact_memory: "/proc/sys/vm/compact_memory".into(),
             reporting_order: "/sys/module/page_reporting/parameters/page_reporting_order".into(),
-            jcmd: propel_proto::guest::JCMD.into(),
+            attach: Attach::default(),
             server_dir: propel_proto::guest::SERVER_DIR.into(),
             renew_socket: propel_proto::guest::RENEW_SOCKET.into(),
             load_socket: propel_proto::guest::LOAD_SOCKET.into(),
@@ -422,30 +423,6 @@ impl Guest {
             .map_err(|e| (Code::Internal, e))
     }
 
-    /// Runs `commands` in the server's JVM, one after another in one `jcmd` (itself a JVM to
-    /// start), which takes one per line and stops at the first that fails.
-    fn jcmd(&self, pid: i32, commands: &[&str]) -> Result<(), Fail> {
-        let argv = [
-            self.paths.jcmd.display().to_string(),
-            pid.to_string(),
-            commands.join("\n"),
-        ];
-        let r = run_captured(self.reaper, &argv, GC_TIMEOUT)?;
-        if r.status != 0 {
-            return Err((
-                Code::Internal,
-                format!(
-                    "jcmd {} exited {}: {}{}",
-                    commands.join(", "),
-                    r.status,
-                    r.stdout,
-                    r.stderr
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     fn prep(&self, gc: bool, drop_caches: bool, tidy: bool) -> Result<PrepResult, Fail> {
         let mut res = PrepResult { gc_ms: 0, drop_ms: 0 };
         if gc {
@@ -457,7 +434,12 @@ impl Guest {
             let t = Instant::now();
             // What the collection gave back, then goes back from the C library to the kernel.
             let trim = tidy.then_some("System.trim_native_heap");
-            self.jcmd(pid, &["GC.run"].into_iter().chain(trim).collect::<Vec<_>>())?;
+            for command in ["GC.run"].into_iter().chain(trim) {
+                self.paths
+                    .attach
+                    .run(pid, command, GC_TIMEOUT.saturating_sub(t.elapsed()))
+                    .map_err(|e| (Code::Internal, e))?;
+            }
             res.gc_ms = t.elapsed().as_millis() as u64;
         }
         if drop_caches {
@@ -917,7 +899,7 @@ fn peer_closed(s: &UnixStream) -> bool {
 mod tests {
     use super::*;
     use crate::java::tests::FAKE_SERVER;
-    use crate::testkit::{fake_java, wait_for_line};
+    use crate::testkit::{fake_java, jvm, wait_for_line};
     use propel_proto::control::ControlError;
     use std::io::BufRead;
 
@@ -963,13 +945,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("upper/plugins")).unwrap();
         std::fs::write(dir.join("upper/plugins/a"), [0u8; 100]).unwrap();
         std::fs::write(dir.join("upper/b"), [0u8; 23]).unwrap();
-        let jcmd = dir.join("jcmd");
-        write_exe(
-            &jcmd,
-            "#!/bin/sh\necho \"$2\" >> \"$0.asked\"\ncase \"$2\" in GC.run | \"GC.run\nSystem.trim_native_heap\")\n  \
-             echo \"$1:\" && echo Command executed successfully ;;\n*) exit 1 ;; esac\n",
-        );
-        let guest = crate::testkit::guest(&dir, logs, java, debug_exec, jcmd);
+        let guest = crate::testkit::guest(&dir, logs, java, debug_exec);
         Fixture {
             _dir: d,
             guest: Arc::new(guest),
@@ -1446,6 +1422,7 @@ mod tests {
     fn renew_random_asks_the_agent_in_the_jvm() {
         let f = fixture(true, true);
         let mut h = Host::connect(&f.guest);
+        jvm(&f.dir, f.guest.java.pid().unwrap(), |_| "0\n".into());
         // A JVM without the agent: an error, and prep goes on without its rehearsal.
         let e = h.fail(Op::RenewRandom);
         assert_eq!(e.code, Code::Internal);
@@ -1656,15 +1633,25 @@ mod tests {
     }
 
     #[test]
-    fn prep_runs_jcmd_and_drops_caches() {
+    fn prep_collects_the_garbage_and_drops_caches() {
         let f = fixture(true, true);
-        let jcmds = |f: &Fixture| std::fs::read_to_string(f.dir.join("jcmd.asked")).unwrap();
-        let mut h = Host::connect(&f.guest);
-        let _: PrepResult = h.ok(Op::Prep {
+        let gc = |drop_caches, tidy| Op::Prep {
             gc: true,
-            drop_caches: true,
-            tidy: false,
+            drop_caches,
+            tidy,
+        };
+        // Nobody listens for the JVM: it didn't answer the signal.
+        let mut h = Host::connect(&f.guest);
+        let e = h.fail(gc(false, false));
+        assert_eq!(e.code, Code::Internal);
+        assert!(e.message.contains("takes no commands"), "{}", e.message);
+        assert!(!f.dir.join("drop_caches").exists());
+
+        let asked = jvm(&f.dir, f.guest.java.pid().unwrap(), |command| match command {
+            "GC.run" | "System.trim_native_heap" => "0\nCommand executed successfully\n".into(),
+            _ => "1\nunknown".into(),
         });
+        let _: PrepResult = h.ok(gc(true, false));
         assert_eq!(std::fs::read_to_string(f.dir.join("drop_caches")).unwrap(), "3\n");
         let _: PrepResult = h.ok(Op::Prep {
             gc: false,
@@ -1672,12 +1659,8 @@ mod tests {
             tidy: false,
         });
         assert!(!f.dir.join("compact_memory").exists() && !f.dir.join("reporting_order").exists());
-        assert!(!jcmds(&f).contains("trim"));
-        let _: PrepResult = h.ok(Op::Prep {
-            gc: true,
-            drop_caches: true,
-            tidy: true,
-        });
+        assert_eq!(*asked.lock().unwrap(), ["GC.run"]);
+        let _: PrepResult = h.ok(gc(true, true));
         assert_eq!(
             std::fs::read_to_string(f.dir.join("compact_memory")).unwrap(),
             "1\n"
@@ -1686,29 +1669,9 @@ mod tests {
             std::fs::read_to_string(f.dir.join("reporting_order")).unwrap(),
             "4\n"
         );
-        assert!(
-            jcmds(&f).ends_with("GC.run\nSystem.trim_native_heap\n"),
-            "{}",
-            jcmds(&f)
-        );
-        // jcmd failing is an error with its output.
-        write_exe(&f.dir.join("jcmd"), "#!/bin/sh\necho boom; exit 1\n");
-        let e = h.fail(Op::Prep {
-            gc: true,
-            drop_caches: false,
-            tidy: false,
-        });
-        assert_eq!(e.code, Code::Internal);
-        assert!(e.message.contains("exited 1: boom"), "{}", e.message);
-        std::fs::remove_file(f.dir.join("jcmd")).unwrap();
         assert_eq!(
-            h.fail(Op::Prep {
-                gc: true,
-                drop_caches: false,
-                tidy: false,
-            })
-            .code,
-            Code::BadRequest
+            *asked.lock().unwrap(),
+            ["GC.run", "GC.run", "System.trim_native_heap"]
         );
         // An unwritable drop_caches path.
         std::fs::create_dir(f.dir.join("drop_caches.d")).unwrap();
@@ -1821,7 +1784,7 @@ mod tests {
         let argv: Vec<String> = ["sh", "-c", script].map(String::from).to_vec();
         java.start(&argv, d.path(), logs.clone()).unwrap();
         wait_for_line(&logs, "Done (");
-        let mut g = crate::testkit::guest(d.path(), logs, java, false, d.path().join("jcmd"));
+        let mut g = crate::testkit::guest(d.path(), logs, java, false);
         g.mode = GuestMode::Durable;
         std::fs::create_dir_all(&g.paths.server_dir).unwrap();
         (d, Arc::new(g))
@@ -1878,13 +1841,7 @@ done"#;
         assert!(matches!(e.code, Code::JavaNotRunning | Code::Timeout), "{e}");
 
         let f = fixture(false, false);
-        let mut g = crate::testkit::guest(
-            &f.dir,
-            f.guest.logs.clone(),
-            f.guest.java.clone(),
-            false,
-            f.dir.join("jcmd"),
-        );
+        let mut g = crate::testkit::guest(&f.dir, f.guest.logs.clone(), f.guest.java.clone(), false);
         g.mode = GuestMode::Durable;
         let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
         assert_eq!(e.code, Code::JavaNotRunning);
@@ -1916,13 +1873,7 @@ done"#;
             "{e}"
         );
         let f = fixture(false, false);
-        let mut g = crate::testkit::guest(
-            &f.dir,
-            f.guest.logs.clone(),
-            f.guest.java.clone(),
-            false,
-            f.dir.join("jcmd"),
-        );
+        let mut g = crate::testkit::guest(&f.dir, f.guest.logs.clone(), f.guest.java.clone(), false);
         g.mode = GuestMode::Durable;
         let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
         assert_eq!(e.code, Code::JavaNotRunning);

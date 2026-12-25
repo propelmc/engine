@@ -3,6 +3,7 @@
 //! socket that speaks Firecracker v1.18's hybrid-vsock `CONNECT <port>` / `OK <port>` handshake.
 //! Host-side tests (the vsock client, the CLI's debug commands) run against it on any Unix.
 
+use crate::attach::Attach;
 use crate::control::{Guest, Paths, Shutdown};
 use crate::java::Java;
 use crate::logstore::{LogStore, MAX_READ, ROTATE_AT};
@@ -89,10 +90,37 @@ pub fn load_agent(socket: &Path, answer: impl Fn(&Path) -> String + Send + 'stat
     asked
 }
 
-/// A run-mode [`Guest`] whose files live under `dir` and whose `jcmd` is `jcmd`. Its metadata
+/// Answers in `dir` for the JVM `pid` what `answer` says to each command ([`crate::attach`]); what it was
+/// asked.
+pub fn jvm(
+    dir: &Path,
+    pid: i32,
+    answer: impl Fn(&str) -> String + Send + 'static,
+) -> Arc<Mutex<Vec<String>>> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let l = UnixListener::bind(dir.join(format!(".java_pid{pid}"))).unwrap();
+    let got = asked.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { return };
+            let mut words = BufReader::new(&s)
+                .split(0)
+                .map(|w| String::from_utf8(w.unwrap()).unwrap());
+            assert_eq!([words.next(), words.next()].map(Option::unwrap), ["1", "jcmd"]);
+            let command = words.next().unwrap();
+            assert_eq!([words.next(), words.next()].map(Option::unwrap), ["", ""]);
+            got.lock().unwrap().push(command.clone());
+            let _ = (&s).write_all(answer(&command).as_bytes());
+        }
+    });
+    asked
+}
+
+/// A run-mode [`Guest`] whose files live under `dir`. Its metadata
 /// service state is fresh (version 0) and written to `dir/`[`MDS_STATE_FILE`]. Nobody listens on its
-/// `renew_socket` until [`renew_agent`], nor on its `load_socket` until [`load_agent`].
-pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool, jcmd: PathBuf) -> Guest {
+/// `renew_socket` until [`renew_agent`], nor on its `load_socket` until [`load_agent`], nor for its JVM's
+/// commands until [`jvm`].
+pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool) -> Guest {
     let mut launch = LaunchConfig::new(vec!["-Xmx1G".into()]);
     launch.debug_exec = debug_exec;
     Guest {
@@ -108,7 +136,10 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool,
             drop_caches: dir.join("drop_caches"),
             compact_memory: dir.join("compact_memory"),
             reporting_order: dir.join("reporting_order"),
-            jcmd,
+            attach: Attach {
+                tmp: dir.to_path_buf(),
+                proc: dir.join("proc"),
+            },
             server_dir: dir.join("server"),
             renew_socket: dir.join("renew.sock"),
             load_socket: dir.join("load.sock"),
@@ -208,7 +239,7 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
         .unwrap();
     // Like the real boot: console lines are sent once the server is up.
     wait_for_line(&logs, "Done (");
-    let guest = Arc::new(guest(d.path(), logs, java, debug_exec, "/nonexistent".into()));
+    let guest = Arc::new(guest(d.path(), logs, java, debug_exec));
     let clock = Arc::new(FakeClock {
         rt: AtomicI64::new(realtime_ns() - 3_600_000_000_000),
         lag_ns,

@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
-/// `prep`'s `jcmd GC.run` limit in the guest.
+/// `prep`'s limit for `GC.run` in the guest.
 pub const PREP_GC_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long the host waits for a whole `prep`: the rehearsal of `renew_random`, the GC, and a margin

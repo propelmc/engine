@@ -404,6 +404,7 @@ fn a_directory_boot_plans_its_launch_config() {
         propel_core::resolved::jvm_args(
             Default::default(),
             BackendId::Firecracker,
+            propel_core::recipe::DEFAULT_MEMORY_MIB,
             propel_core::recipe::DEFAULT_VCPUS,
             1024,
             &["-Dx=1".into()]
@@ -415,6 +416,6 @@ fn a_directory_boot_plans_its_launch_config() {
     assert_eq!(launch.network, propel_proto::guest::LaunchNetwork::default());
     assert_eq!(
         launch.java.args,
-        propel_core::resolved::jvm_args(Default::default(), BackendId::Firecracker, 8, 2048, &[])
+        propel_core::resolved::jvm_args(Default::default(), BackendId::Firecracker, 4096, 8, 2048, &[])
     );
 }

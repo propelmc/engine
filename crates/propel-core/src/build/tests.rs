@@ -38,6 +38,8 @@ enum Fail {
     Bake,
     /// The bake ran, but Paper exited non-zero.
     BakeExit,
+    /// So it did, for lack of memory.
+    BakeStarved,
     Boot,
     Pause,
     Snapshot,
@@ -267,8 +269,17 @@ impl Hypervisor for FakeHv {
         Ok(BakeReport {
             boot_ms: 9000.0,
             paper_done_secs: Some(8.0),
-            paper_exit_code: if self.fail.get() == Fail::BakeExit { 1 } else { 0 },
-            log_tail: vec!["[ERROR] plugin crashed".into()],
+            paper_exit_code: match self.fail.get() {
+                Fail::BakeExit => 1,
+                Fail::BakeStarved => 137,
+                _ => 0,
+            },
+            log_tail: match self.fail.get() {
+                Fail::BakeStarved => {
+                    vec!["propel-guest-init: the server ran out of memory: it has 1024 MiB".into()]
+                }
+                _ => vec!["[ERROR] plugin crashed".into()],
+            },
         })
     }
 }
@@ -1131,16 +1142,28 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
 
-    // The fake guest has no jcmd, so prep fails like a broken JVM would.
+    // The fake guest's JVM takes no commands, so prep fails like a broken one's would.
     let text = RECIPE.replace("prep = false", "prep = true");
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let e = r.unwrap_err();
-    assert!(
-        e.to_string().contains("jcmd") || e.to_string().contains("nonexistent"),
-        "{e}"
-    );
+    assert!(e.to_string().contains("takes no commands"), "{e}");
     assert_eq!(fx.calls().kills, 2);
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
+    fx.assert_clean();
+
+    // One that ends as it settles is no snapshot of a server.
+    let text = RECIPE
+        .replace("lp creategroup base", "stop")
+        .replace(", expect = \"successfully created\"", "")
+        .replace("[snapshot]", "[snapshot]\nwarmup_join = false");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::BootFailed, "{e}");
+    assert!(
+        e.to_string().contains("Paper exited with 0 before the snapshot"),
+        "{e}"
+    );
+    assert_eq!(fx.calls().kills, 3);
     fx.assert_clean();
 }
 
@@ -1722,6 +1745,13 @@ fn a_paper_that_exits_by_itself_fails_the_bake() {
         }
         other => panic!("{other:?}"),
     }
+    fx.hv.fail.set(Fail::BakeStarved);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let e = r.unwrap_err().to_string();
+    assert!(
+        e.contains("ran out of memory: it has 1024 MiB; set a larger"),
+        "{e}"
+    );
     assert_eq!(
         std::fs::read_dir(fx.store.images_dir()).unwrap().count(),
         0,
@@ -2544,7 +2574,7 @@ mod variants {
 fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let fx = Fx::new();
     fx.hv.gvisor.set(true);
-    // The fake guest has no jcmd: a prep would fail the build.
+    // The fake guest's JVM takes no commands: a prep would fail the build.
     let text = RECIPE.replace("prep = false", "prep = true");
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let b = r.unwrap();
@@ -3283,4 +3313,22 @@ mod fast {
         assert!(!fx.store.worlds_dir().join("x").exists());
         fx.assert_clean();
     }
+}
+
+#[test]
+fn a_server_with_hardly_any_memory_left_is_pointed_out() {
+    let of = |available: u64| {
+        short_of_memory(&MemInfo {
+            total: 984 << 20,
+            free: 0,
+            available: available << 20,
+        })
+    };
+    let said = of(21).unwrap();
+    assert!(said.starts_with(SHORT_OF_MEMORY), "{said}");
+    assert!(
+        said.contains("only 21 of its 984 MiB") && said.contains("`memory_mib` under [vm]"),
+        "{said}"
+    );
+    assert_eq!(of(TIGHT_MIB), None);
 }

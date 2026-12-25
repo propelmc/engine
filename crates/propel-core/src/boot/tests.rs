@@ -6,6 +6,7 @@ fn launch() -> LaunchConfig {
     LaunchConfig::new(crate::resolved::jvm_args(
         Default::default(),
         propel_proto::api::BackendId::Firecracker,
+        2048,
         2,
         1024,
         &["-Dx=1".into()],
@@ -177,6 +178,13 @@ fn builds_a_real_image_and_fscks_it() {
     assert!(fsck(&img).is_err());
 }
 
+fn boot_failure_of(line: &str) -> PropelError {
+    PropelError::BootFailed {
+        message: "snapshot.warmup_join: no answer".into(),
+        log_tail: vec![line.into()],
+    }
+}
+
 #[test]
 fn tails_and_failure_classification() {
     let d = tempfile::tempdir().unwrap();
@@ -207,6 +215,133 @@ fn tails_and_failure_classification() {
     std::fs::write(d.path().join("fc.log"), "Received KVM_EXIT_FAIL_ENTRY signal\n").unwrap();
     let e = boot_failure("boom".into(), d.path(), &[]);
     assert!(matches!(e, PropelError::InfraKvmEntryFailed { .. }), "{e:?}");
+}
+
+/// What the console of a VM says, and what comes of it.
+#[test]
+fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
+    let d = tempfile::tempdir().unwrap();
+    let says = |lines: &[&str]| {
+        let mut lines: String = lines
+            .iter()
+            .map(|l| format!("propel-guest-init: {l}\r\n"))
+            .collect();
+        lines += "[server] a plugin: the server ran out of memory: ha\r\n[server] the server is up\r\n";
+        std::fs::write(d.path().join("serial.log"), lines).unwrap();
+    };
+    let failed = |e: PropelError| match e {
+        PropelError::BootFailed { message, log_tail } => (message, log_tail),
+        e => panic!("{e:?}"),
+    };
+    let boom = || failed(boot_failure("boom".into(), d.path(), &["x".into()])).0;
+    let full = "its Java heap (-Xmx512M) is full";
+    let noted = format!("the server logged that {full}");
+    let died = format!("the server ran out of memory: {full}");
+    let more = "set a larger `memory_mib` under [vm] in propel.toml";
+    let or_heap = "(or `heap` under [java], if you set it)";
+    let late = PropelError::Internal("no answer".into());
+
+    // It was ended for it, or ended with its heap full before it was up: that is the reason.
+    let killed = "the server ran out of memory: it has 1024 MiB";
+    for (console, why) in [
+        (
+            vec![killed, "the JVM exited with 137"],
+            format!("{killed}; {more}"),
+        ),
+        (
+            vec![&*noted, "the JVM exited with 1", &died],
+            format!("{died}; {more} {or_heap}"),
+        ),
+        (vec!["the server is up", killed], format!("{killed}; {more}")),
+    ] {
+        says(&console);
+        assert_eq!(boom(), why);
+        for (e, logged) in [
+            (late.clone(), 0),
+            (boot_failure_of("x"), 1),
+            // One that has the tails already gets no second ones.
+            (boot_failure("boom".into(), d.path(), &["x".into()]), 1),
+        ] {
+            let (message, tail) = failed(explained(e, d.path()));
+            assert_eq!(message, why);
+            assert_eq!(tail.iter().filter(|l| *l == "paper: x").count(), logged);
+            assert_eq!(tail.len(), console.len() + 2 + logged, "{tail:?}");
+        }
+        // But not of a stop, or of what the recipe asked to fail at.
+        let known = known_failure("stopped (cancelled) during boot".into(), d.path(), &[]);
+        assert_eq!(failed(known).0, "stopped (cancelled) during boot");
+    }
+
+    // Its heap was full, but it ran on: what failed stays the reason.
+    says(&[&noted]);
+    let note = format!(" (its Java heap (-Xmx512M) was full before that; {more} {or_heap})");
+    assert_eq!(boom(), format!("boom{note}"));
+    let same = explained(boot_failure("boom".into(), d.path(), &[]), d.path());
+    assert_eq!(failed(same).0, format!("boom{note}"), "said once");
+    assert_eq!(
+        explained(late.clone(), d.path()),
+        PropelError::Internal(format!("no answer{note}"))
+    );
+    let e = explained(PropelError::timeout("the join", Duration::from_secs(3)), d.path());
+    assert_eq!(
+        e.to_string(),
+        format!("timed out after 3 s waiting for the join{note}")
+    );
+    let not_matched = |lines: &[&str]| PropelError::ExpectNotMatched {
+        expect: "created".into(),
+        lines: lines.iter().map(|l| (*l).to_owned()).collect(),
+    };
+    assert_eq!(
+        explained(not_matched(&["Unknown command"]), d.path()),
+        not_matched(&["Unknown command", note.trim_start()])
+    );
+    let other = PropelError::InvalidArgument("x".into());
+    assert_eq!(explained(other.clone(), d.path()), other);
+
+    // Its VM had hardly any memory left, and something else gave up first.
+    says(&["the server is short of memory"]);
+    let short = format!("boom (the server was short of memory before that; {more})");
+    assert_eq!(boom(), short);
+    let same = explained(boot_failure("boom".into(), d.path(), &[]), d.path());
+    assert_eq!(failed(same).0, short, "said once");
+    says(&["the server is short of memory", &noted]);
+    assert_eq!(boom(), format!("boom{note}"), "the one that says more");
+
+    // It exited in the middle of a step, which only knows that nobody answers any more.
+    says(&["the server is up", "the JVM exited with 1"]);
+    let gone = "the server exited with 1 before the snapshot: ";
+    let (message, tail) = failed(explained(late.clone(), d.path()));
+    assert_eq!(message, format!("{gone}{late}"));
+    assert_eq!(tail.last().unwrap(), "serial: [server] the server is up");
+    let (message, tail) = failed(explained(boot_failure_of("x"), d.path()));
+    assert_eq!(
+        message,
+        format!("{gone}snapshot.warmup_join: no answer"),
+        "without a second `boot failed`"
+    );
+    assert_eq!(tail.last().unwrap(), "paper: x");
+    // Whoever knows that it exited has said so.
+    assert_eq!(explained_exit(late.clone(), d.path()), late);
+    // One that had lacked memory before.
+    says(&["the server is short of memory", "the JVM exited with 1"]);
+    let e = explained(boot_failure("boom".into(), d.path(), &[]), d.path());
+    assert_eq!(failed(e).0, format!("{gone}{short}"), "said once");
+
+    // The host's kernel ended the VM: the server's own lack isn't why, and more for it would be no help.
+    says(&["the server is short of memory", &noted, killed]);
+    let machine = format!("{} during boot", crate::oom::ENDED);
+    let e = boot_failure(machine.clone(), d.path(), &[]);
+    assert_eq!(explained(e.clone(), d.path()), e);
+    assert_eq!(failed(e).0, machine);
+
+    // It came up all the same: nothing from before counts.
+    let short = "the server is short of memory";
+    says(&[&noted, short, &died, "the server is up", "flush: saved"]);
+    assert_eq!(boom(), "boom");
+    assert_eq!(explained(late.clone(), d.path()), late);
+    says(&["starting"]);
+    assert_eq!(boom(), "boom");
+    assert_eq!(explained(late.clone(), d.path()), late);
 }
 
 #[test]

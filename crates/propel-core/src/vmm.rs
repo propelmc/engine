@@ -6,7 +6,7 @@
 //! What is around it is the same everywhere: the slot and its forwarder, the admission, and
 //! everything that is said to the guest ([`crate::boot::host`], [`crate::instance::host`]).
 
-use crate::boot::{boot_failure, stop_message, stop_requested};
+use crate::boot::{boot_failure, known_failure, stop_message, stop_requested};
 use crate::net::slots::Slot;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
@@ -181,7 +181,7 @@ fn check(ended: Option<String>, dir: &Path, what: &str, tail: &[String]) -> Resu
         return Err(boot_failure(format!("{why} {what}"), dir, tail));
     }
     if stop_requested() {
-        return Err(boot_failure(stop_message(what), dir, tail));
+        return Err(known_failure(stop_message(what), dir, tail));
     }
     Ok(())
 }

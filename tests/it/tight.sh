@@ -70,10 +70,10 @@ balloon_down() {
   local f
   # The locker (its pid, once it reported, or as it is writing it), then the sudo before it.
   for f in "$BALLOON_PID" "$IT/balloon.ready" "$BALLOON_SUDO"; do
-    [ -s "$f" ] && sudo kill "$(cat "$f")" 2> /dev/null
+    # Gone already, with the one before: under `set -e` that would end the script, without a word.
+    if [ -s "$f" ]; then sudo kill "$(cat "$f")" 2> /dev/null || true; fi
   done
   rm -f "$BALLOON_PID" "$IT/balloon.ready" "$BALLOON_SUDO"
-  true
 }
 
 mem_line() { grep -E '^(MemAvailable|HugePages_(Total|Free|Rsvd))' /proc/meminfo | awk '{ print $1 $2 }' | paste -sd' '; }

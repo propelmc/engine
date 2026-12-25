@@ -48,7 +48,6 @@ pub const HOSTS_BASE: &str = "127.0.0.1 localhost\n127.0.1.1 propel-guest\n::1 l
 pub const GUEST_INIT: &str = "/sbin/propel-guest-init";
 pub const JDK_DIR: &str = "/opt/jdk";
 pub const JAVA: &str = "/opt/jdk/bin/java";
-pub const JCMD: &str = "/opt/jdk/bin/jcmd";
 pub const AGENT_JAR: &str = "/opt/propel/propel-guard-agent.jar";
 /// The flush plugin on the rootfs; durable mode links it into `<server>/plugins/` before Java
 /// starts (never in a bake or run boot, so a snapshot's image never carries it).
@@ -81,8 +80,31 @@ pub const KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vd
 /// clears all of the guest's memory with it as it starts, 1.6–4 s of a 2 GiB guest's boot.
 pub const KERNEL_CMDLINE_FAST: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
      init=/sbin/propel-guest-init quiet loglevel=3";
+/// What a VM with less than [`SMALL_MIB`] gets too: its kernel accounts for the time lost for lack of memory,
+/// by which guest init sees that a server starves. Not every VM, as servers seemed to tick some 4 % slower
+/// with it (8 machines, from 0 to 18 %).
+pub const PRESSURE: &str = "psi=1";
+/// A VM with less memory than this, in MiB, is a small one.
+pub const SMALL_MIB: u32 = 1536;
 /// The cmdline token selecting the guest mode.
 pub const MODE_TOKEN: &str = "propel.mode";
+
+/// What guest init says on the console when the server ran out of memory, followed by what it had. The
+/// host gives the line as the reason of whatever failed.
+pub const OUT_OF_MEMORY: &str = "the server ran out of memory: ";
+/// What it had when it ended because its Java heap was full (`its Java heap (-Xmx1G) is full`), and not the
+/// VM.
+pub const HEAP_FULL: &str = "its Java heap";
+/// What guest init says, followed by the same, as soon as the server logs that its heap is full. It may run
+/// on, so on its own that isn't yet the reason of what fails.
+pub const HEAP_NOTE: &str = "the server logged that ";
+/// What guest init says when the server has little memory left and waits for it much of the time. It may still
+/// come up, so on its own this isn't the reason of what fails either.
+pub const SHORT_NOTE: &str = "the server is short of memory";
+/// What it says when the server's JVM has exited, followed by the code.
+pub const JVM_EXITED: &str = "the JVM exited with ";
+/// What it says once the server is up: nothing from before explains what fails from then on.
+pub const IS_UP: &str = "the server is up";
 
 /// Which boot the guest is in. The wire enum lives in [`crate::control::GuestMode`].
 pub use crate::control::GuestMode;
@@ -90,18 +112,22 @@ pub use crate::control::GuestMode;
 /// The full cmdline for `mode`: bake and durable append `propel.mode=…`; a run boot is exactly
 /// [`KERNEL_CMDLINE`].
 pub fn kernel_cmdline(mode: GuestMode) -> String {
-    boot_cmdline(mode, false)
+    boot_cmdline(mode, false, SMALL_MIB)
 }
 
-/// [`kernel_cmdline`], on [`KERNEL_CMDLINE_FAST`] with `fast_boot`.
-pub fn boot_cmdline(mode: GuestMode, fast_boot: bool) -> String {
-    let base = if fast_boot {
+/// [`kernel_cmdline`] of a VM with `mem_mib`, on [`KERNEL_CMDLINE_FAST`] with `fast_boot`.
+pub fn boot_cmdline(mode: GuestMode, fast_boot: bool, mem_mib: u32) -> String {
+    let mut base = if fast_boot {
         KERNEL_CMDLINE_FAST
     } else {
         KERNEL_CMDLINE
-    };
+    }
+    .to_owned();
+    if mem_mib < SMALL_MIB {
+        base = format!("{base} {PRESSURE}");
+    }
     match mode {
-        GuestMode::Run => base.to_owned(),
+        GuestMode::Run => base,
         GuestMode::Bake => format!("{base} {MODE_TOKEN}=bake"),
         GuestMode::Durable => format!("{base} {MODE_TOKEN}=durable"),
     }
@@ -639,11 +665,21 @@ mod tests {
     #[test]
     fn a_fast_boot_differs_only_in_init_on_free() {
         for m in [GuestMode::Run, GuestMode::Bake, GuestMode::Durable] {
-            let (slow, fast) = (boot_cmdline(m, false), boot_cmdline(m, true));
+            let (slow, fast) = (boot_cmdline(m, false, 2048), boot_cmdline(m, true, 2048));
             assert_eq!(slow, kernel_cmdline(m));
             assert!(!fast.contains("init_on_free"), "{fast}");
             assert_eq!(slow.replace(" init_on_free=1", ""), fast);
             assert_eq!(parse_mode(&fast), Ok(m));
+        }
+    }
+
+    #[test]
+    fn only_a_small_vm_accounts_for_memory_pressure() {
+        for (m, fast) in [(GuestMode::Run, false), (GuestMode::Bake, true)] {
+            let small = boot_cmdline(m, fast, SMALL_MIB - 1);
+            assert!(small.contains(" psi=1"), "{small}");
+            assert_eq!(small.replace(" psi=1", ""), boot_cmdline(m, fast, SMALL_MIB));
+            assert_eq!(parse_mode(&small), Ok(m));
         }
     }
 
@@ -911,9 +947,7 @@ mod tests {
     fn the_cmdline_and_paths_agree_with_the_layout_constants() {
         assert!(KERNEL_CMDLINE.contains(&format!(" init={GUEST_INIT} ")));
         assert!(KERNEL_CMDLINE.contains(&format!(" root={ROOT_DEVICE} ")));
-        for p in [JAVA, JCMD] {
-            assert!(p.starts_with(&format!("{JDK_DIR}/bin/")), "{p}");
-        }
+        assert!(JAVA.starts_with(&format!("{JDK_DIR}/bin/")), "{JAVA}");
         assert_eq!(LaunchConfig::new(vec!["-X".into()]).java.jar, SERVER_JAR);
     }
 

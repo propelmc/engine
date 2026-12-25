@@ -128,6 +128,7 @@ pub(crate) fn sample() -> Manifest {
             java_args: crate::resolved::jvm_args(
                 Default::default(),
                 propel_proto::api::BackendId::Firecracker,
+                2048,
                 2,
                 1024,
                 &[],

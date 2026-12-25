@@ -773,6 +773,9 @@ pub fn remove(paths: &SystemPaths, run: &dyn Runner, o: &RemoveOptions) -> crate
         ),
         None => None,
     };
+    // A daemon that was killed may have left it stopped, and none starts here again.
+    #[cfg(target_os = "linux")]
+    crate::thp::tidying::goes_on_without(&run_dir, |p| paths.host(p));
     r.removed = prune_lib_dir(paths, None)?;
     let mut gone = |rel: &str| -> crate::Result<bool> {
         let p = paths.path(rel);
@@ -1760,6 +1763,27 @@ mod tests {
             RemoveReport::default()
         );
         assert!(r.lines().is_empty());
+    }
+
+    /// A daemon was killed while a guest started, and none has set it back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_sets_back_what_a_killed_daemon_left_the_kernel_at() {
+        for o in [RemoveOptions::default(), purge()] {
+            let (_d, paths) = installed();
+            mountinfo(&paths, "22 1 0:5 / /run rw - tmpfs tmpfs rw\n");
+            for (f, v) in [
+                ("proc/sys/vm/compaction_proactiveness", "0\n"),
+                ("proc/sys/kernel/random/boot_id", "b1\n"),
+                ("run/propel/compaction_proactiveness.was", "b1 35"),
+            ] {
+                std::fs::create_dir_all(paths.path(f).parent().unwrap()).unwrap();
+                std::fs::write(paths.path(f), v).unwrap();
+            }
+            remove(&paths, &Rec::default(), &o).unwrap();
+            let now = std::fs::read_to_string(paths.path("proc/sys/vm/compaction_proactiveness")).unwrap();
+            assert_eq!(now, "35", "{o:?}");
+        }
     }
 
     #[test]

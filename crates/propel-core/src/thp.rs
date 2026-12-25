@@ -27,13 +27,15 @@
 //!
 //! **What is still missing then** the guest starts without. Most of a host's blocks can hold a page that the
 //! kernel never moves, one of its own, and then there is no making room: gigabytes are free, and a few
-//! hundred blocks stay on small pages whatever is done. Three things keep the start short all the same:
+//! hundred blocks stay on small pages whatever is done. Four things keep the start short all the same:
 //! - All of the VM is on one CPU until its guest's kernel is up, as several get in each other's way there
 //!   ([`one_cpu`]).
 //! - The kernel clears all of the guest's memory as it starts, also of a guest that otherwise does without
 //!   ([`scarce`]). So the first touches all come at once, on that one CPU: left to the server, they come from
 //!   all of its threads, for as long as it runs.
-//! - Nothing makes room any more. A few more huge pages took the kernel so long, and whoever used the memory
+//! - The kernel is kept from moving memory by itself ([`tidying`]): until the guest is over, or all of its memory
+//!   is in huge pages after all.
+//! - Nothing else makes room any more. A few more huge pages took the kernel so long, and whoever used the memory
 //!   it moved, that a start with it took twice as long as one without. Once the server answers, if it is one
 //!   that stays ([`Pages::settle`]), a block becomes a huge page after all, but only out of what is free by
 //!   then ([`pieces`]). The guest waits for each, so they take a fifth of its time at most ([`REST`]), and end
@@ -46,6 +48,7 @@
 //! about it.
 
 use crate::uffd::{HUGE, MADV_COLLAPSE};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -57,10 +60,14 @@ use std::time::{Duration, Instant};
 
 mod one_cpu;
 mod pieces;
+pub mod tidying;
+mod toll;
 
 use crate::backing::Shortage;
 use one_cpu::OneCpu;
 use pieces::Room;
+use tidying::Stopped;
+use toll::Toll;
 
 /// How many blocks of 2 MiB the host has free in one piece each; `None`: the kernel doesn't say.
 pub(crate) fn free_blocks() -> Option<u64> {
@@ -238,6 +245,7 @@ impl Handover {
                     &|at| again.ask(at),
                     &pieces::free,
                     &orders,
+                    vec![],
                     &became,
                     RETRY_FOR,
                 );
@@ -276,6 +284,8 @@ const HOLD_ROUND: Duration = Duration::from_millis(500);
 const HELD_LONG: Duration = Duration::from_secs(1);
 /// How often a guest that started on one CPU is asked whether its kernel is up.
 const UP_POLL: Duration = Duration::from_millis(20);
+/// How often one that starts on small pages is looked at.
+const LOOK: Duration = Duration::from_secs(1);
 
 /// How long a guest needs to start on small pages for each block of its memory that is on them: what it is
 /// worth to make it a huge page.
@@ -393,17 +403,15 @@ impl Pages {
         let mut pages = Pages::start(Arc::default(), move |orders| {
             let ready = huge.and_then(|huge| {
                 let all = blocks(&await_memory(pid, bytes, &orders, MAPPED_WITHIN)?)?;
-                match while_held(&id, &huge, all, &orders, worth, &told, &up) {
-                    true => Ok(huge),
-                    false => Err("it was stopped".into()),
-                }
+                let around = Around {
+                    up: &up,
+                    stop_tidying: &tidying::stop,
+                };
+                let start = while_held(&id, &huge, all, &orders, worth, &told, &around)?;
+                Ok((huge, start))
             });
             match ready {
-                // What is missing comes back once the server is up ([`Pages::settle`]).
-                Ok(huge) => {
-                    let ask = |at| huge.ask(at);
-                    keep_at_it(&id, &ask, &pieces::free, &orders, &|| (), RETRY_FOR);
-                }
+                Ok((huge, start)) => runs(&id, start, &|at| huge.ask(at), &pieces::free, &orders),
                 Err(_) if orders.over() => {}
                 Err(why) => {
                     crate::logln!("{id}: the guest boots on whatever pages the kernel gives it: {why}")
@@ -499,18 +507,73 @@ impl Orders {
     }
 }
 
-/// Has the process of `huge` stand still while its `blocks` become huge pages ([`make_room`]). `told` hears what
-/// that cost and which are missing, and it goes on; on one CPU until it is `up`, if some are and small pages are
-/// slow. `false`: it is over before that. The log calls the guest `id`.
-fn while_held(
+/// What a guest that starts on small pages needs to know of its surroundings.
+struct Around<'a> {
+    /// Its kernel is up.
+    up: &'a dyn Fn() -> bool,
+    /// Keeps the host's kernel from moving memory by itself ([`tidying::stop`]).
+    stop_tidying: &'a dyn Fn() -> Option<Stopped<'static>>,
+}
+
+/// A guest that starts on small pages, where they are slow.
+struct Start<'a> {
+    toll: Toll<'a>,
+    /// The host's kernel moves no memory unasked as long as this lives. `None`: that can't be had.
+    stopped: Option<Stopped<'static>>,
+}
+
+impl Start<'_> {
+    /// Waits for the server to answer: the blocks that are missing then, if it stays. `None`: it is over before that.
+    fn answers(mut self, orders: &Orders) -> Option<(Vec<u64>, Option<Stopped<'static>>)> {
+        let mut missing = vec![];
+        while missing.is_empty() {
+            if !orders.wait(Duration::ZERO, Some(LOOK), |at| missing.push(at)) {
+                return None;
+            }
+            self.toll.look();
+        }
+        Some((missing, self.stopped))
+    }
+}
+
+/// From when a booted guest runs until it is over: what is missing of its huge pages comes once its server is up
+/// ([`Pages::settle`]). If it started on small pages, the host's kernel moves no memory unasked until none is
+/// missing: the first time that it does it takes what it can from the guest, however long that has been up.
+fn runs(
     id: &str,
+    start: Option<Start>,
+    ask: &dyn Fn(u64) -> Answer,
+    free: &dyn Fn() -> Option<u64>,
+    orders: &Orders,
+) {
+    let (missing, stopped) = match start.map(|s| s.answers(orders)) {
+        None => (vec![], None),
+        Some(Some(up)) => up,
+        Some(None) => return,
+    };
+    let (still, stopped) = (Cell::new(missing.len()), Cell::new(stopped));
+    let became = || {
+        still.set(still.get().saturating_sub(1));
+        if still.get() == 0 {
+            drop(stopped.take());
+        }
+    };
+    keep_at_it(id, ask, free, orders, missing, &became, RETRY_FOR);
+}
+
+/// Has the process of `huge` stand still while its `blocks` become huge pages ([`make_room`]). `told` hears what
+/// that cost and which are missing, and it goes on, on one CPU until it is up, if some are and small pages are
+/// slow: then this returns its [`Start`]. `Err`: it is over before that. The log calls the guest `id`.
+fn while_held<'a>(
+    id: &'a str,
     huge: &Huge,
     blocks: Vec<u64>,
     orders: &Orders,
     worth: Worth,
     told: &OnceLock<(Shortage, Vec<u64>)>,
-    up: &dyn Fn() -> bool,
-) -> bool {
+    around: &Around,
+) -> Result<Option<Start<'a>>, String> {
+    let is_over = || "it was stopped".to_owned();
     let held = huge.hold();
     let t = Instant::now();
     let made = make_room(blocks, orders, worth, &mut |at| {
@@ -518,14 +581,17 @@ fn while_held(
         huge.collapse(at)
     });
     let Some((cost, left)) = made else {
-        return false;
+        return Err(is_over());
     };
-    let one_cpu = (worth == Worth::SLOW && !left.is_empty())
-        .then(|| OneCpu::of(id, huge))
-        .flatten();
+    let slow = worth == Worth::SLOW && !left.is_empty();
+    let one_cpu = slow.then(|| OneCpu::of(id, huge)).flatten();
     let (took, missing) = (t.elapsed(), left.len());
     let _ = told.set((cost, left));
     drop(held);
+    let start = slow.then(|| Start {
+        toll: Toll::begins(id, huge.pid, missing),
+        stopped: (around.stop_tidying)(),
+    });
     if took >= HELD_LONG || missing > 0 {
         crate::logln!(
             "{id}: the guest was held for {:.1} s while the host made room for its memory in 2 MiB pages, \
@@ -540,13 +606,13 @@ fn while_held(
     if one_cpu.is_some() {
         // It is worth nothing any more once the kernel should long be up.
         let until = Instant::now() + 2 * cost.missing + MAPPED_WITHIN;
-        while !up() && Instant::now() < until {
+        while !(around.up)() && Instant::now() < until {
             if !orders.wait(Duration::ZERO, Some(UP_POLL), |_| ()) {
-                return false;
+                return Err(is_over());
             }
         }
     }
-    true
+    Ok(start)
 }
 
 /// Has `collapse` make huge pages of `blocks`, over and over: until all are, or a round ([`HOLD_ROUND`]) brought
@@ -601,10 +667,12 @@ fn keep_at_it(
     ask: &dyn Fn(u64) -> Answer,
     free: &dyn Fn() -> Option<u64>,
     orders: &Orders,
+    first: Vec<u64>,
     became: &dyn Fn(),
     within: Duration,
 ) {
-    let mut left: VecDeque<(u64, Instant)> = VecDeque::new();
+    let until = Instant::now() + within;
+    let mut left: VecDeque<(u64, Instant)> = first.into_iter().map(|at| (at, until)).collect();
     // The misses since a block last became one or came, and the pause once all have missed.
     let (mut missed, mut pause, mut room) = (0, RETRY, Room::default());
     let (mut said, mut given_up) = (false, 0);
@@ -911,7 +979,7 @@ mod tests {
                 true => Answer::Huge,
                 false => Answer::NotNow,
             };
-            keep_at_it("test", &ask, &|| None, &orders, &tell, within);
+            keep_at_it("test", &ask, &|| None, &orders, vec![], &tell, within);
         });
         blocks.into_iter().for_each(|at| pages.add(at));
         (pages, became)
@@ -1051,8 +1119,8 @@ mod tests {
         };
         // It has nothing mapped where these are, so neither becomes a huge page.
         let missing = vec![HUGE, 2 * HUGE];
-        let hold = |worth: Worth| {
-            let blocks = missing.clone();
+        let tidying_stopped = Arc::new(AtomicU64::new(0));
+        let hold_for = |worth: Worth, blocks: Vec<u64>| {
             let over = Arc::new(AtomicBool::new(false));
             let (more, blocks_to_come) = channel();
             let orders = Orders {
@@ -1060,19 +1128,27 @@ mod tests {
                 over: over.clone(),
             };
             let (is_up, told) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
-            let (up, tell) = (is_up.clone(), told.clone());
+            let (up, tell, stops) = (is_up.clone(), told.clone(), tidying_stopped.clone());
             let held = std::thread::spawn(move || {
                 let _more = more;
                 let huge = Huge::open(pid).unwrap();
                 let t = Instant::now();
-                let up = || up.load(Ordering::Relaxed);
+                let around = Around {
+                    up: &|| up.load(Ordering::Relaxed),
+                    stop_tidying: &|| {
+                        stops.fetch_add(1, Ordering::Relaxed);
+                        None
+                    },
+                };
                 (
-                    while_held("test", &huge, blocks, &orders, worth, &tell, &up),
+                    while_held("test", &huge, blocks, &orders, worth, &tell, &around),
                     t.elapsed(),
                 )
             });
             (held, over, is_up, told)
         };
+        let hold = |worth| hold_for(worth, missing.clone());
+        let stops = || tidying_stopped.load(Ordering::Relaxed);
         let cpus = || {
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
             let line = status.lines().find(|l| l.starts_with("Cpus_allowed:")).unwrap();
@@ -1094,30 +1170,37 @@ mod tests {
             "{cost:?}"
         );
         assert_eq!((cost.missing, left.len()), (Duration::from_millis(2 * 21), 2));
-        assert_eq!(cpus(), 1);
+        assert_eq!((cpus(), stops()), (1, 1));
         is_up.store(true, Ordering::Relaxed);
-        assert_eq!((held.join().unwrap().0, cpus()), (true, all));
+        assert_eq!((held.join().unwrap().0.is_ok(), cpus()), (true, all));
 
         // Elsewhere it needn't.
         let (held, _over, _, told) = hold(Worth::FAST);
         becomes(true);
         let (done, took) = held.join().unwrap();
-        assert_eq!((done, told.get().unwrap().1.len(), cpus()), (true, 2, all));
+        assert_eq!(
+            (done.is_ok(), told.get().unwrap().1.len(), cpus()),
+            (true, 2, all)
+        );
         assert!(took >= HOLD_ROUND && took < Duration::from_secs(30), "{took:?}");
         becomes(false);
+        // Nor where nothing is missing.
+        let (held, ..) = hold_for(Worth::SLOW, vec![]);
+        assert!(held.join().unwrap().0.is_ok());
+        assert_eq!((cpus(), stops()), (all, 1), "the kernel is left to itself");
 
         // Its VM is on its way out: while it is held, and while its kernel starts.
         let (held, over, _, told) = hold(Worth::SLOW);
         becomes(true);
         over.store(true, Ordering::Relaxed);
-        assert!(!held.join().unwrap().0);
+        assert!(held.join().unwrap().0.is_err());
         becomes(false);
         assert_eq!(told.get(), None);
         let (held, over, ..) = hold(Worth::SLOW);
         becomes(true);
         becomes(false);
         over.store(true, Ordering::Relaxed);
-        assert_eq!((held.join().unwrap().0, cpus()), (false, all));
+        assert_eq!((held.join().unwrap().0.is_err(), cpus()), (true, all));
         child.kill().unwrap();
         child.wait().unwrap();
     }
@@ -1231,7 +1314,7 @@ mod tests {
                 }
             };
             let free = || Some(has.load(Ordering::Relaxed));
-            keep_at_it("test", &ask, &free, &orders, &|| (), RETRY_FOR);
+            keep_at_it("test", &ask, &free, &orders, vec![], &|| (), RETRY_FOR);
         });
         // What a boot missed, once its server is up.
         let missing = (1..=300).map(|n| n * HUGE).collect();
@@ -1245,6 +1328,76 @@ mod tests {
         for _ in 0..300 {
             asked.recv_timeout(Duration::from_secs(60)).unwrap();
         }
+    }
+
+    /// Whenever it may move memory again, it takes the small pages of the guest first.
+    #[test]
+    fn the_kernel_moves_nothing_unasked_until_no_block_is_missing_or_the_guest_is_over() {
+        let d = tempfile::tempdir().unwrap();
+        let setting = d.path().join("setting");
+        let is = || std::fs::read_to_string(&setting).unwrap();
+        // A guest that started without two blocks, on a host with so many free pieces.
+        let guest = |free: &Arc<AtomicU64>| {
+            std::fs::write(&setting, "20").unwrap();
+            let stopped = tidying::stopped(&setting);
+            assert_eq!(is(), "0");
+            let (tell, asked) = channel();
+            let has = free.clone();
+            let pages = Pages::start(Arc::default(), move |orders| {
+                let start = Start {
+                    toll: Toll::begins("test", std::process::id(), 2),
+                    stopped: Some(stopped),
+                };
+                let ask = |at| {
+                    tell.send(at).unwrap();
+                    match has.load(Ordering::Relaxed) {
+                        0..=1 => Answer::NoRoom,
+                        _ => Answer::Huge,
+                    }
+                };
+                let free = || Some(has.load(Ordering::Relaxed));
+                runs("test", Some(start), &ask, &free, &orders);
+            });
+            pages
+                .shortage
+                .set((Shortage::default(), vec![HUGE, 2 * HUGE]))
+                .unwrap();
+            (pages, asked)
+        };
+        let long = Duration::from_secs(60);
+
+        // A build's is gone without ever having been one that stays.
+        let free = Arc::new(AtomicU64::new(1));
+        let (pages, asked) = guest(&free);
+        assert!(asked.recv_timeout(2 * LOOK).is_err());
+        assert_eq!(is(), "0");
+        drop(pages);
+        assert_eq!(is(), "20");
+
+        // One whose server answers, and that never gets its huge pages.
+        let (pages, asked) = guest(&free);
+        pages.settle();
+        asked.recv_timeout(long).unwrap();
+        assert!(asked.recv_timeout(Duration::from_millis(200)).is_err());
+        assert_eq!(is(), "0");
+        drop(pages);
+        assert_eq!(is(), "20");
+
+        // One that gets them.
+        let (pages, asked) = guest(&free);
+        pages.settle();
+        asked.recv_timeout(long).unwrap();
+        assert_eq!(is(), "0");
+        free.store(2, Ordering::Relaxed);
+        asked.recv_timeout(long).unwrap();
+        asked.recv_timeout(long).unwrap();
+        let t = Instant::now();
+        while is() != "20" && t.elapsed() < long {
+            std::thread::sleep(UP_POLL);
+        }
+        assert_eq!(is(), "20");
+        drop(pages);
+        assert_eq!(is(), "20");
     }
 
     #[test]

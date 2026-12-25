@@ -773,7 +773,8 @@ files the bake writes (`defaults`: path → content), and the whole `launch.json
 whose key already has an image reuses it, and concurrent builds of one key bake it only once.
 `assets_hash` covers Propel's pinned runtime inputs and guest payload, so a Propel release that
 changes them re-bakes everything. The image of a [base](#layered-builds) is named by its own content
-instead: snapshots made of the base take it to other stores, where no build may take it for its own.
+instead, `images/base-<sha256>.ext4`: snapshots made of the base take it to other stores, where no build may
+take it for its own.
 
 ### Patched once, started directly
 
@@ -807,14 +808,17 @@ gVisor.
   background and behind everything else that runs. A plugin that changed in one of the last five builds
   stays out of the bases, and so does whatever comes after it: who names it in `depend` or `softdepend`, is
   named in its `loadbefore`, or has code that asks for it (a class that calls `getPlugin` or
-  `isPluginEnabled` and has its name, or one that uses its classes).
+  `isPluginEnabled` and has its name, one that uses its classes, or a string with the name of one).
 - **A plugin is its jar and its files.** A changed `plugins/X/config.yml` loads `X` anew, with the new
   file. Anything else that changes makes it another server, which starts from the beginning: `server.properties`,
   a file outside `plugins/`, a file in `plugins/` that is in no plugin's folder, the memory.
 - **Everything that comes after a start comes after the plugins too**, as in any build: the warmup commands,
   the warmup join with its ticks and its save, `settle`. At least three seconds lie between the last plugin's
-  `onEnable` and the snapshot. `--fail-on-log` looks at what a start logs until it is ready: the lines of the
-  base's start, and those of the plugins as they load.
+  `onEnable` and the snapshot. If one of them still has work running aside then (`runTaskAsynchronously` and the
+  like), the build waits for it, up to ten seconds after they were loaded, and names the plugin if that wasn't
+  enough. It doesn't see threads that a plugin starts itself, nor the tasks of Paper's own `getAsyncScheduler()`.
+  `--fail-on-log` looks at what a start logs until it is ready: the lines of the base's start, and those of the
+  plugins as they load.
 - **With warmup commands the base is from before them**, taken as soon as its server was ready: they may be
   about the plugins, or about the world from its first moment on. So the first visit of a player to a cold
   server is in each layered build then, which takes some seconds longer.
@@ -829,15 +833,15 @@ or where the running server or its log show that it isn't:
 | `first_build` | This server wasn't built before. |
 | `no_base` | No base goes with these plugins. One is made after this build if that helps the next ones: if a plugin changed, and nothing else. |
 | `base_not_made` | There is none, as making one failed, or as its start logs what `--fail-on-log` looks for; `detail` says what was seen. |
-| `no_room` | There is none, and no room to make one: the disk is nearly full, or the host is short of memory (it takes twice the server's). It is made once there is. |
-| `needs_start` | A plugin that changed only works if it starts with the server: it has a `paper-plugin.yml`, beside a `plugin.yml` too, as a start takes it by that, or `load: STARTUP` (a server that somebody uses [takes both](api-v1.md#post-v1instancesidplugins)), or a file that a running server can't take. Or it was loaded and came too late: it takes part in generating land (a `BlockPopulator`, or a handler of `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`), offers other plugins a service that isn't its own, as an economy plugin does for Vault, or shares a command with another plugin, and a start gives that to another one of them than a late load does. EssentialsX and WorldEdit share nine and are fine: both give them to the same ones. Only a start shows that. So the first build of a set of plugins in which a late one shares a command is whole, and those after it compare with what it gave. |
+| `no_room` | There is none, and no room to make one: the disk is nearly full, or the host is short of memory (it takes twice the server's). It is made once there is. Or there was one, and it went meanwhile, to make room for this very build for example. |
+| `needs_start` | A plugin that changed only works if it starts with the server: it has a `paper-plugin.yml`, beside a `plugin.yml` too, as a start takes it by that, or `load: STARTUP` (a server that somebody uses [takes both](api-v1.md#post-v1instancesidplugins)), or a file that a running server can't take. Or it was loaded and came too late: it takes part in generating land (a `BlockPopulator`, or a handler of `ChunkPopulateEvent`, `AsyncStructureGenerateEvent` or `AsyncStructureSpawnEvent`), or offers other plugins a service that isn't its own, as an economy plugin does for Vault. Or it shares a command with another plugin ([see below](#commands-that-two-plugins-have)). |
 | `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. Or it was loaded, and the log shows that somebody but the server itself looked for a network. With `egress = "nat"` or `snapshot.bake = false` neither applies. Or the recipe has `snapshot.bake = true`. |
 | `load_failed` | The plugins didn't load into the running server, one was off before the snapshot, or one logged as it loaded what `--fail-on-log` looks for. |
 | `refused` | The server refused to load them, for example as one that they need isn't there. |
 | `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. |
 | `plugin_off` | A plugin was off after the last start, as one that turns itself off for want of a setting. Only a start shows whether it still is, beside what changed. So every build is whole until it runs, another version of it comes, or it goes; `detail` names it. |
 | `failed_before` | A plugin didn't do when it was loaded into a running server before. It is in the base from then on; `detail` says what was seen. |
-| `base_failed` | The base couldn't be restored, its server didn't answer, or its start had logged what `--fail-on-log` looks for. |
+| `base_failed` | The base couldn't be restored, its server didn't answer, or its start had logged what `--fail-on-log` looks for. Or one of its plugins was off once the late ones were loaded, or before the snapshot. |
 | `snapshot_failed` | The plugins run, but the host couldn't make a snapshot of that server. Or its garbage collection took longer than 10 s, as it does where KVM is nested and the host's free memory is in small pieces: a start is quicker then. |
 | `too_big` | The plugins that changed have more than 128 MiB or 500 files. |
 | `plugin_files` | A file in `plugins/` changed that is in no plugin's folder. |
@@ -871,7 +875,10 @@ What is different, and only told if it can be seen:
   (`ServerLoadEvent`, its first tick), doesn't find a late one, unless its `plugin.yml` or its code names it:
   then it is late too, and comes after it. One that turns itself off for want of another needs neither: Propel
   sees that when it makes the base, and leaves both out of the next. The other way round, a late plugin whose
-  code asks for one of the base finds it, though a start might not have had it yet; the build says so.
+  code asks for one of the base finds it, though a start might not have had it yet; the build says so. Code can
+  name a plugin in ways that Propel doesn't see: by a name that it puts together as it runs, or one that a class
+  hands on, as in `new Hook("Vault")`, whose base class then looks for the plugin. Name such a plugin in your
+  `softdepend`.
 - **Handlers of one event with the same priority** run in the order in which their plugins came up, so a late
   plugin's come last. A start may do that too: plugins that don't name each other come up in no particular
   order, which is another one with each server image. If it matters whether yours or EssentialsX hears of a
@@ -901,6 +908,19 @@ A layered snapshot has the server image of its base. A volume made of it gets on
 is made when it is first needed. A `snapshots push` uploads the base's image with the snapshot; to make a
 volume of it on another host, build the recipe there first, or push a snapshot that was built with
 `--no-layers`.
+
+#### Commands that two plugins have
+
+If two plugins register `/spawn`, one of them gets it, and the other one has it as `/itsname:spawn` alone. Which one
+depends on how both register it and which comes first, so a late plugin may end up with a command that it wouldn't
+have after a start, or without one that it would. Only a start shows that. So the first build of a set of plugins in
+which a late one shares a command is whole (`needs_start`). Propel remembers which plugin got what, and the next
+builds are layered as long as a late load gives the same ones the same. EssentialsX and WorldEdit share nine
+commands, for example, and get the same ones either way.
+
+If it goes another way, the late plugin belongs into the base, and builds are layered again once there is one with
+it. The build stays whole, too, if a late plugin takes a command that nobody can tell the owner of, as after one that
+adds it to Minecraft's own dispatcher.
 
 ### One world per recipe
 

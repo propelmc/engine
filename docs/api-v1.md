@@ -1683,7 +1683,7 @@ guest's memory.
 | field | type | |
 |---|---|---|
 | `loaded` | `[{"name", "version"}]` | the plugins, in the order they were enabled in. Paper's own `spark` passes over another one, which isn't in here |
-| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), each earlier plugin that would have come after one of these at a start, and what they do that comes too late now (generate land, hear of the chunks and mobs around the spawn, offer a service to plugins that have looked for it, share a command with another plugin, which may get it at a start), and each earlier plugin that is off. A line each, some 50 at most |
+| `problems` | string[] | what may be wrong with them all the same: each error that one logged meanwhile (many plugins log one at every start), each earlier plugin that would have come after one of these at a start, and what they do that comes too late now (generate land, hear of the chunks and mobs around the spawn, offer a service to plugins that have looked for it, share a command with another plugin, which may get it at a start, or that nothing tells the owner of), and each earlier plugin that is off. A line each, some 50 at most |
 | `duration_ms` | integer | how long the server took, without the files' way into the guest. Its main thread stands still for most of it: nobody can play meanwhile |
 
 **Errors.** Whatever isn't `422` has left the server as it was.
@@ -2265,7 +2265,7 @@ than cold-booting without the RAM it slept with.
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
 start (an order that came too late, events around the spawn that a plugin would have heard of, a plugin of the
-base that a late one uses and doesn't name), a line each. Else every plugin started with the server, for the `reason` (a word, see
+base that a late one uses and doesn't name, work that one still had running), a line each. Else every plugin started with the server, for the `reason` (a word, see
 [the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json

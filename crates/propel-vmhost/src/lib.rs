@@ -11,6 +11,7 @@
 //! - `machine` is the VM: its CPUs' threads, starting, pausing and snapshots, over the framework's
 //!   functions in `hv`. `cpu` is one CPU's registers, `pages` knows which of the memory was ever used,
 //!   `board` is what a guest finds where, and `state` a snapshot's format.
+//! - [`class`] is how much a thread gets of a busy Mac: a VM may give way to others until somebody waits.
 //! - `device` is virtio over MMIO; `blk`, `net`, `vsock`, `rng` and `balloon` are the devices,
 //!   `serial` the console.
 //! - `mem` and `queue` stand between all of them and the guest, **which is not trusted**: it runs
@@ -30,6 +31,8 @@
 mod balloon;
 mod blk;
 mod board;
+#[cfg(target_os = "macos")]
+pub mod class;
 pub mod client;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cpu;

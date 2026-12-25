@@ -53,16 +53,16 @@ final class Staged {
             if (loaded != null) {
                 boolean same = loaded.getName().equalsIgnoreCase(name);
                 String is = same ? " is loaded" : " is provided by " + loaded.getName();
-                throw new Refusal(name + is + " already, and a running server can't replace it");
+                throw new Refusal(name, name + is + " already, and a running server can't replace it");
             }
-            if (!names.add(key(name))) throw new Refusal("two of the jars are " + name);
+            if (!names.add(key(name))) throw new Refusal(name, "two of the jars are " + name);
             if (Files.exists(to.resolve(jar.fileName()))) {
-                throw new Refusal("the server has a plugins/" + jar.fileName() + " already");
+                throw new Refusal(name, "the server has a plugins/" + jar.fileName() + " already");
             }
             // Of two with one name the first stays. A start has the plugins' before the server's own.
             for (Permission p : jar.yml.getPermissions()) {
                 if (server.bukkit.getPluginManager().getPermission(p.getName()) != null) {
-                    throw new Refusal(name + " defines " + p.getName() + ", a permission the server has already");
+                    throw new Refusal(name, name + " defines " + p.getName() + ", a permission the server has already");
                 }
             }
         }
@@ -84,7 +84,8 @@ final class Staged {
         for (PluginJar jar : jars) {
             for (String needed : jar.yml.getDepend()) {
                 if (!names.contains(key(needed)) && plugin(server, needed) == null) {
-                    throw new Refusal(jar.yml.getName() + " needs " + needed + ", which isn't there");
+                    String name = jar.yml.getName();
+                    throw new Refusal(name, name + " needs " + needed + ", which isn't there");
                 }
             }
         }

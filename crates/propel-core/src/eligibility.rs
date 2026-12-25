@@ -85,7 +85,8 @@ pub trait ImageProbe {
 }
 
 /// Why `img` (of a snapshot built on `assets_hash`) is not an image this store holds, if it
-/// isn't: a server image must be `images/sha256-<key>.ext4`, a rootfs the installed
+/// isn't: a server image must be `images/sha256-<key>.ext4` or a base's
+/// ([`Store::base_image`](crate::store::Store::base_image)), a rootfs the installed
 /// `runtime/rootfs/sha256-<assets_hash>.ext4`. A manifest is data a publisher (or anyone who
 /// edits it) controls, and these paths become drives a VM opens as root — or the source of a
 /// volume's copy — so nothing else is ever used.
@@ -98,7 +99,7 @@ pub fn image_path_problem(home: &Path, assets_hash: &Digest, img: &ImageRef) -> 
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".ext4") && crate::store::Store::image_key(n).is_some())
+                    .is_some_and(crate::store::Store::is_image)
         }
         ImageRole::Rootfs => path == crate::assets::AssetStore::new(home).rootfs(assets_hash),
         _ => false,

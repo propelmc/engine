@@ -97,6 +97,24 @@ impl Table {
     }
 }
 
+/// All that isn't as after a start in the server that `l` was loaded into: who asked for that server has it
+/// as it is.
+fn otherwise(l: &Loaded) -> Vec<String> {
+    let names: Vec<&str> = l.plugins.iter().map(|p| p.name.as_str()).collect();
+    let off = |p: &String| format!("{p} doesn't run, and may at a start with {}", names.join(", "));
+    let unlike = l.unlike.iter().map(|u| u.what.clone());
+    let shared = l.shared.iter().map(|s| {
+        let all = s.of.keys().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let has = if s.has.is_empty() { "none" } else { &s.has };
+        format!(
+            "of {all}, {has} gets the command /{}: at a start it may be another",
+            s.command
+        )
+    });
+    let all = unlike.chain(shared).chain(l.off.iter().map(off));
+    all.chain(l.problems.iter().cloned()).collect()
+}
+
 /// What the caller hears of a load, and what the server is after it: no use if a load that came to
 /// nothing changed it. `ended`: the instance was killed or replaced meanwhile, so whatever went wrong is
 /// that.
@@ -109,8 +127,8 @@ fn outcome(
         Ok(l) => (
             ServerUse::Free,
             Ok(LoadPluginsResponse {
+                problems: otherwise(&l),
                 loaded: l.plugins,
-                problems: l.problems,
                 duration_ms: l.load_ms,
             }),
         ),
@@ -172,6 +190,7 @@ fn load(
     let ended = || stop.load(Ordering::SeqCst);
     let loaded = late_plugins::load(
         &l.dir.join(crate::fc::config::VSOCK_UDS),
+        late_plugins::Server::InUse,
         &files,
         Duration::from_millis(req.timeout_ms),
         || match ended() {
@@ -212,7 +231,7 @@ mod tests {
     use super::*;
     use propel_guest_init::testkit::load_agent;
     use propel_proto::ErrorCode;
-    use propel_proto::plugins::LoadedPlugin;
+    use propel_proto::plugins::{LoadedPlugin, Shared, Unlike};
     use std::path::Path;
 
     fn table(dir: &Path) -> (Table, Listed) {
@@ -270,6 +289,8 @@ mod tests {
             },
             changed: true,
             theirs: true,
+            is_lost: false,
+            plugin: Some("A".into()),
         };
         let (after, answer) = outcome("ins_a", Err(failed), false);
         let o = answer.unwrap_err().to_object();
@@ -361,22 +382,40 @@ mod tests {
                 version: "1".into(),
             }],
             problems: vec!["[A] no database".into()],
+            shared: [("A", "x", "A"), ("A", "y", "")]
+                .map(|(one, command, has)| Shared {
+                    command: command.into(),
+                    has: has.into(),
+                    of: [one, "Shop"].map(|p| (p.into(), "declared".into())).into(),
+                })
+                .into(),
+            unlike: vec![Unlike {
+                plugin: "A".into(),
+                what: "A makes land".into(),
+            }],
+            off: vec!["Shop".into()],
+            busy: vec!["A".into()],
             load_ms: 7,
             log_offset: 0,
         };
         let (after, answer) = outcome("ins_a", Ok(loaded), false);
         let a = answer.unwrap();
         assert_eq!((after, a.duration_ms, a.loaded.len()), (ServerUse::Free, 7, 1));
-        assert_eq!(a.problems, ["[A] no database"]);
+        // A server of somebody's isn't refused for it, as a build is.
+        let off = "Shop doesn't run, and may at a start with A";
+        let x = "of A and Shop, A gets the command /x: at a start it may be another";
+        let y = "of A and Shop, none gets the command /y: at a start it may be another";
+        assert_eq!(a.problems, ["A makes land", x, y, off, "[A] no database"]);
 
         // Of use as long as nothing was changed, whoever is to blame.
         let code = |r: Result<LoadPluginsResponse>| r.unwrap_err().code();
         let error = |error: PropelError, changed| {
-            let theirs = false;
             Err(LoadError {
                 error,
                 changed,
-                theirs,
+                theirs: false,
+                is_lost: false,
+                plugin: None,
             })
         };
         let refused = PropelError::InvalidArgument("no".into());

@@ -11,6 +11,10 @@
 //! to a checkpoint of its only live instance (the file moved, [`rehome_take`]; given back while
 //! unwritten, [`rehome_give_back`]).
 //!
+//! The bases of layered builds ([`crate::layers`]) are nobody's but Propel's. So whatever runs short, RAM or
+//! disk, for a request, a prune or by the keeper's looks, one that no build uses goes before anything else
+//! does: [`drop_a_base`] or a prune removes it, and [`crate::layers::surplus`] alone says which.
+//!
 //! Forward compatibility: a manifest this build can't read (a newer schema, an I/O error) or one
 //! with values it doesn't know is never removed by `prune`, and while one exists nothing it might
 //! reference (images, recipes, blobs) is collected either.
@@ -25,6 +29,7 @@ pub mod stamp;
 
 use crate::assets::download::sha256_file;
 use crate::chunks::{ChunkIndex, ChunkReader};
+use crate::daemon::keeper::Resource;
 use crate::digest::Sha256Hex;
 use crate::eligibility::{Eligibility, FsProbe, HostFacts};
 use crate::first::First;
@@ -38,6 +43,7 @@ use jiff::Timestamp;
 use propel_proto::api::{CooledHot, IneligibleKind, PruneRequest, PruneResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +56,22 @@ pub fn write_manifest(store: &Store, m: &Manifest) -> Result<()> {
         &m.to_json_pretty(),
         0o644,
     )
+}
+
+/// Makes `change` to the manifest of snapshot `id` as it is by then, and returns it: others write it too, for a tier of
+/// the snapshot's, and each reads and writes it under the tier lock. So this waits for that, unless a stop is asked for.
+pub fn amend(store: &Store, id: &str, change: impl FnOnce(&mut Manifest)) -> Result<Manifest> {
+    let lock = tier_lock_path(store, id);
+    let _alone = crate::fsx::lock_file_polled(
+        &lock,
+        crate::fsx::LockKind::Exclusive,
+        crate::boot::stop_requested,
+    )?
+    .ok_or_else(|| crate::boot::stopped("while waiting for a snapshot's tiers"))?;
+    let mut m = load(store, id)?;
+    change(&mut m);
+    write_manifest(store, &m)?;
+    Ok(m)
 }
 
 /// Makes a staging dir (vmstate, boot.log) durable, moves it to `snapshots/<id>/`, then writes the
@@ -88,7 +110,6 @@ pub fn commit_hibernate(
     op: &str,
     hot: Option<(&HotKind, &dyn HotEnv)>,
 ) -> Result<HibernateReport> {
-    let t = Instant::now();
     let staging = store.snapshot_staging(op);
     std::fs::create_dir_all(&staging).map_err(|e| PropelError::io("create", &staging, e))?;
     let guard = RemoveOnDrop::new(&staging);
@@ -106,10 +127,7 @@ pub fn commit_hibernate(
     m.stats
         .insert(crate::staging::STAT.to_owned(), json!(dump.place()));
     let Some((kind, env)) = hot else {
-        let (index, json) = write_chunk_files(&staging, m, mem, &AtomicBool::new(false), &compress_now)?;
-        dump.check_read()?;
-        m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
-        let report = record_disk_tier(m, &index, &json, t);
+        let report = stage_disk_tier(&staging, m, &dump, &AtomicBool::new(false), &compress_now)?;
         m.seal()?;
         commit(store, &staging, m)?;
         guard.disarm();
@@ -249,8 +267,8 @@ pub fn eligibility(store: &Store, m: &Manifest, host: Option<&HostFacts>, now: T
 }
 
 /// Resolves a snapshot argument (spec §5.1): an exact id, a unique id prefix (at least `snp_`
-/// plus 4), or a name — the newest ready snapshot with it that is eligible here, else the newest
-/// ready one (whose eligibility then explains why it can't be used).
+/// plus 4), or a name — the ready snapshot with it that was built last ([`last_built`]) and is eligible
+/// here, else the ready one built last (whose eligibility then explains why it can't be used).
 pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) -> Result<Manifest> {
     if store::is_snapshot_id(arg) {
         return load(store, arg);
@@ -269,16 +287,23 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
             }
         }
     }
-    let mut named: Vec<Manifest> = all
-        .into_iter()
-        .filter(|m| m.name.as_deref() == Some(arg) && m.state == SnapshotState::Ready)
-        .collect();
-    named.sort_by(newest_first);
-    let pick = named
-        .iter()
-        .position(|m| eligibility(store, m, host, now).is_eligible())
-        .unwrap_or(0);
-    named.into_iter().nth(pick).ok_or_else(|| not_found(arg))
+    let named = all.iter().filter(|m| m.name.as_deref() == Some(arg));
+    meant(store, named, host, now)
+        .cloned()
+        .ok_or_else(|| not_found(arg))
+}
+
+/// Of the snapshots of one name, the one that the name means: the one that was built last of those that can be
+/// restored here, or if none can, of all.
+fn meant<'a>(
+    store: &Store,
+    named: impl Iterator<Item = &'a Manifest>,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+) -> Option<&'a Manifest> {
+    let ready = by_last_built(store, named.filter(|m| m.state == SnapshotState::Ready));
+    let usable = |m: &&&Manifest| eligibility(store, m, host, now).is_eligible();
+    ready.iter().rev().find(usable).or(ready.last()).copied()
 }
 
 /// [`find`] for a removal: a snapshot that can't be read, or whose files aren't this store's, is found too, by
@@ -479,6 +504,22 @@ fn write_chunk_files(
     let json = index.to_json();
     crate::fsx::write_atomic(&index_path, &json, 0o444)?;
     Ok((index, json))
+}
+
+/// `dump`, the memory of a snapshot that is being made in `staging`, as its disk tier: ready with the
+/// commit, and without a hot tier.
+pub fn stage_disk_tier(
+    staging: &Path,
+    m: &mut Manifest,
+    dump: &hot::Dump<'_>,
+    cancel: &AtomicBool,
+    compress: Compress<'_>,
+) -> Result<DiskReport> {
+    let t = Instant::now();
+    let (index, json) = write_chunk_files(staging, m, dump.path(), cancel, compress)?;
+    dump.check_read()?;
+    m.artifacts.mem.nonzero_bytes = index.pages.len() as u64 * index.page_bytes;
+    Ok(record_disk_tier(m, &index, &json, t))
 }
 
 /// Records a written disk tier in `m` (ready) and returns its report.
@@ -985,7 +1026,17 @@ pub fn mark_restored(store: &Store, id: &str) {
 /// (`last_restored_at`), set in place — no temp file, no fsync — and never creating the dir of a
 /// snapshot removed meanwhile. Best effort: a failure is logged.
 pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
-    let p = store.snapshot_dir(id).join(store::RESTORED);
+    mark(store, id, store::RESTORED, at);
+}
+
+/// Records that a build found snapshot `id` up to date: its name means it again, also where one of
+/// another recipe was built since.
+pub fn mark_built(store: &Store, id: &str) {
+    mark(store, id, store::BUILT, std::time::SystemTime::now());
+}
+
+fn mark(store: &Store, id: &str, what: &str, at: std::time::SystemTime) {
+    let p = store.snapshot_dir(id).join(what);
     let r = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -993,7 +1044,7 @@ pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
         .open(&p)
         .and_then(|f| f.set_modified(at));
     if let Err(e) = r {
-        crate::logln!("propel-engine serve: {id}: its restore not recorded ({e})");
+        crate::logln!("propel-engine serve: {id}: not recorded as {what} now ({e})");
     }
 }
 
@@ -1003,7 +1054,8 @@ pub fn mark_restored_at(store: &Store, id: &str, at: std::time::SystemTime) {
 /// it is written once, not at every restore, and of two first servers at once whichever was last to look.
 ///
 /// Best effort: a failure is logged, and the next server learns it again. Called while an instance of `id`
-/// lives, so that no removal is under way; the dir of a snapshot that is gone is never made anew.
+/// lives, or a build holds that base, so that no removal is under way; the dir of a snapshot that is gone is
+/// never made anew.
 pub fn keep_first(store: &Store, id: &str, first: First) {
     let dir = store.snapshot_dir(id);
     if !first.is_unknown()
@@ -1019,7 +1071,17 @@ pub fn keep_first(store: &Store, id: &str, first: First) {
 /// When an instance restored from snapshot `id` last came up ([`mark_restored`]); `None` when
 /// none has (or the record can't be read).
 pub fn last_restored(store: &Store, id: &str) -> Option<Timestamp> {
-    let p = store.snapshot_dir(id).join(store::RESTORED);
+    marked(store, id, store::RESTORED)
+}
+
+/// When a build last answered with snapshot `m`: its creation, unless one found it up to date since
+/// ([`mark_built`]).
+pub fn last_built(store: &Store, m: &Manifest) -> Timestamp {
+    marked(store, &m.id, store::BUILT).map_or(m.created_at, |t| t.max(m.created_at))
+}
+
+fn marked(store: &Store, id: &str, what: &str) -> Option<Timestamp> {
+    let p = store.snapshot_dir(id).join(what);
     let t = std::fs::symlink_metadata(p).ok()?.modified().ok()?;
     Timestamp::try_from(t).ok()
 }
@@ -1030,24 +1092,49 @@ pub fn last_used(store: &Store, m: &Manifest) -> Timestamp {
     last_restored(store, &m.id).map_or(m.created_at, |t| t.max(m.created_at))
 }
 
+/// When each of `ms` was built last ([`last_built`]), or was made of one that has been since: no build
+/// finds a checkpoint up to date, and what somebody saved outlives the build it came from.
+fn built_or_saved(store: &Store, ms: &[Manifest]) -> Vec<Timestamp> {
+    let at: HashMap<&str, usize> = ms.iter().enumerate().map(|(i, m)| (m.id.as_str(), i)).collect();
+    let parent = |m: &Manifest| {
+        let id = m.extra.get(crate::checkpoint::LINEAGE)?.get("parent_snapshot")?;
+        at.get(id.as_str()?).map(|&i| &ms[i])
+    };
+    let built = |m: &Manifest| {
+        // As many as there can be: a manifest that isn't Propel's may go in a circle.
+        let line = std::iter::successors(Some(m), |m| parent(m)).take(ms.len());
+        line.map(|m| last_built(store, m)).max().unwrap_or(m.created_at)
+    };
+    ms.iter().map(built).collect()
+}
+
 /// Orders `ms` by [`last_used`], least recent first (ties: the older first).
 fn by_last_used(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
     by(|m| last_used(store, m), ms)
 }
 
-fn by(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = Manifest>) -> Vec<Manifest> {
-    let mut v: Vec<(Timestamp, Manifest)> = ms.into_iter().map(|m| (when(&m), m)).collect();
-    v.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| newest_first(b, a)));
+/// Orders `ms` by [`last_built`], least recent first (ties: the older first).
+pub fn by_last_built<M: Borrow<Manifest>>(store: &Store, ms: impl IntoIterator<Item = M>) -> Vec<M> {
+    by(|m| last_built(store, m), ms)
+}
+
+fn by<M: Borrow<Manifest>>(when: impl Fn(&Manifest) -> Timestamp, ms: impl IntoIterator<Item = M>) -> Vec<M> {
+    let mut v: Vec<(Timestamp, M)> = ms.into_iter().map(|m| (when(m.borrow()), m)).collect();
+    v.sort_by(|(ta, a), (tb, b)| {
+        let by_age = || newest_first(b.borrow(), a.borrow());
+        ta.cmp(tb).then_with(by_age)
+    });
     v.into_iter().map(|(_, m)| m).collect()
 }
 
 /// Of `ms`, the snapshot a pre-warm considers: the most recently used ([`last_used`]) that a
 /// re-warm could serve (ephemeral, its disk tier ready). Whether it needs one is the caller's.
 pub fn prewarm_candidate(store: &Store, ms: impl IntoIterator<Item = Manifest>) -> Option<Manifest> {
-    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier.
-    let ms = ms
-        .into_iter()
-        .filter(|m| m.lifecycle != crate::manifest::Lifecycle::Durable && disk_ready(m));
+    // A hibernate snapshot's wake restores it from its chunks, never from a hot tier. Nobody waits for a
+    // base.
+    let ms = ms.into_iter().filter(|m| {
+        m.lifecycle != crate::manifest::Lifecycle::Durable && !crate::layers::is_base(m) && disk_ready(m)
+    });
     by_last_used(store, ms).pop()
 }
 
@@ -1277,7 +1364,7 @@ fn evictable_as(store: &Store, kind: Option<&HotKind>, env: &dyn HotEnv) -> Vec<
 }
 
 /// The hot tiers (of `kind`; `None`: either) for which [`hot_can_leave`] says `verdict`, least
-/// recently used ([`hot_in_use`]) first.
+/// recently used ([`hot_in_use`]) first. A base's goes with that ([`drop_a_base`]).
 fn idle_hot(
     store: &Store,
     kind: Option<&HotKind>,
@@ -1289,6 +1376,7 @@ fn idle_hot(
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| e.manifest.ok())
+        .filter(|m| !crate::layers::is_base(m))
         .filter(|m| hot_can_leave(store, m, kind, &instances, None) == *verdict);
     by(|m| hot_in_use(store, m), idle)
         .into_iter()
@@ -1431,36 +1519,177 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
     None
 }
 
-/// [`evict_one`] for refusal `short`, unless even every idle hot tier together couldn't cover it
-/// ([`eviction_could_help`]): a request too big for the host leaves the cache alone.
+/// What a capacity refusal is short of: a dump that isn't in RAM goes to the store's disk.
+fn short_of(short: &PropelError) -> Resource {
+    match short {
+        PropelError::CapacityExhausted { resource, .. } if resource.starts_with(hot::DUMP_SPACE) => {
+            Resource::Disk
+        }
+        _ => Resource::Memory,
+    }
+}
+
+/// How much of `what` snapshot `m`, which nobody uses, takes in bytes.
+fn taken_by(store: &Store, m: &Manifest, what: Resource) -> u64 {
+    let in_ram = m.artifacts.mem.tiers.hot.as_ref().filter(|h| h.kind.takes_ram());
+    match what {
+        Resource::Memory => in_ram.map_or(0, given_back_by),
+        Resource::Disk => snapshot_bytes(store, m) - in_ram.map_or(0, hot_bytes),
+    }
+}
+
+/// The bases that nobody uses and that go ([`crate::layers::surplus`]), in their order, with why and what
+/// that frees in bytes: those kept for nothing or, if the host is `short_of` something, all that take some of it. One
+/// that a build has restored isn't among them: it can't go, so nobody may count on what it takes.
+fn idle_bases(
+    store: &Store,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short_of: Option<Resource>,
+) -> Result<Vec<(Manifest, &'static str, u64)>> {
+    let all = list(store)?;
+    let mut going = surplus_bases(store, &all, host, now, short_of.is_some());
+    let instances = crate::instance::list_here(&store.instances());
+    let is_free = |id: &str| matches!(crate::fsx::try_lock_file(&tier_lock_path(store, id)), Ok(Some(_)));
+    going.retain(|(id, _)| crate::instance::dependents_in(&instances, id).next().is_none() && is_free(id));
+    let mut bases: BTreeMap<_, _> = all
+        .into_iter()
+        .filter_map(Entry::ok)
+        .map(|m| (m.id.clone(), m))
+        .collect();
+    let going = going
+        .into_iter()
+        .filter_map(|(id, why)| Some((bases.remove(&id)?, why)));
+    Ok(going
+        .map(|(m, why)| {
+            let frees = taken_by(store, &m, short_of.unwrap_or(Resource::Disk));
+            (m, why, frees)
+        })
+        .filter(|(_, _, frees)| short_of.is_none() || *frees > 0)
+        .collect())
+}
+
+/// Removes the first of the bases that go ([`crate::layers::surplus`]) and that no build, no instance and
+/// nobody of `except` uses: one kept for nothing or, if the host is `short_of` something, whichever takes
+/// some of it. They are Propel's own, so they go before anything of a user's does. The caller holds the
+/// store lock (shared). Answers its id; `None`: there is none.
+pub fn drop_a_base(
+    store: &Store,
+    except: &[&str],
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short_of: Option<Resource>,
+    env: &dyn HotEnv,
+) -> Option<String> {
+    let drop_it = |m: &Manifest, why: &str, frees: u64| -> Result<bool> {
+        let id = &m.id;
+        // A build holds it while its VM is there.
+        let Some(_alone) = crate::fsx::try_lock_file(&tier_lock_path(store, id))? else {
+            return Ok(false);
+        };
+        if !crate::instance::dependents(&store.instances(), id).is_empty() {
+            return Ok(false);
+        }
+        let what = short_of.unwrap_or(Resource::Disk);
+        with_room_back(store, what, frees, || remove(store, id, Some(m), env))?;
+        crate::logln!(
+            "propel-engine serve: removed the base {id} ({} MiB): {why}",
+            frees >> 20
+        );
+        Ok(true)
+    };
+    let bases = idle_bases(store, host, now, short_of)
+        .inspect_err(|e| crate::logln!("propel-engine serve: bases stay: {e}"))
+        .ok()?;
+    let mut bases = bases
+        .into_iter()
+        .filter(|(m, ..)| !except.contains(&m.id.as_str()));
+    let gone = bases.find(|(m, why, frees)| {
+        drop_it(m, why, *frees).unwrap_or_else(|e| {
+            crate::logln!("propel-engine serve: the base {} stays: {e}", m.id);
+            false
+        })
+    });
+    gone.map(|(m, ..)| m.id)
+}
+
+/// Makes some of the room that refusal `short` names: a base goes ([`drop_a_base`]) or, without one, an idle
+/// hot tier ([`evict_one`]). Unless even all of them together couldn't cover it
+/// ([`eviction_could_help`]): a request too big for the host leaves them alone. Answers whose went.
 pub fn evict_one_for(
     store: &Store,
     except: &[&str],
     env: &dyn HotEnv,
     short: &PropelError,
-) -> Option<Evictable> {
+) -> Option<String> {
     if !eviction_could_help(store, except, env, short) {
         return None;
     }
-    // Hot tiers are on a disk on macOS alone, whose directory is only there.
-    let dir = store.hot_dir(&HotKind::Disk);
-    let room = dir.exists().then(|| hot::RoomBack::before(&dir));
-    let gone = evict_one(store, except, env)?;
-    if let Some(room) = room {
-        room.wait(shortfall_mib(short).unwrap_or(0) << 20);
+    let (what, now) = (short_of(short), Timestamp::now());
+    if let Some(id) = drop_a_base(store, except, None, now, Some(what), env) {
+        return Some(id);
     }
-    Some(gone)
+    let bytes = shortfall_mib(short).unwrap_or(0) << 20;
+    with_room_back(store, what, bytes, || evict_one(store, except, env)).map(|e| e.id)
 }
 
-/// Whether evicting every idle hot tier but `except`'s could cover the shortfall capacity
-/// refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
+/// Runs `attempt`, which takes space for a dump on the store's disk, again for as long as that is refused for
+/// space and a base goes for it, if there is enough of them. Hot tiers in RAM are no help there. The caller
+/// holds the store lock (shared).
+pub fn with_space_of_bases<T>(
+    store: &Store,
+    env: &dyn HotEnv,
+    attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    crate::instance::with_eviction(attempt, |short| {
+        let disk = Resource::Disk;
+        let is_enough = shortfall_mib(short).is_some_and(|mib| bases_mib(store, &[], disk) >= mib);
+        short_of(short) == disk
+            && is_enough
+            && drop_a_base(store, &[], None, Timestamp::now(), Some(disk), env).is_some()
+    })
+}
+
+/// `remove`, and then until `bytes` of `what` that frees are there. RAM is at once, if no hot tier is on a disk.
+fn with_room_back<T>(store: &Store, what: Resource, bytes: u64, remove: impl FnOnce() -> T) -> T {
+    // They are on macOS alone, and their directory is only there.
+    let hot = store.hot_dir(&HotKind::Disk);
+    let dir = match what {
+        Resource::Disk => store.snapshots_dir(),
+        Resource::Memory => hot,
+    };
+    let room = dir.exists().then(|| hot::RoomBack::before(&dir));
+    let gone = remove();
+    if let Some(room) = room {
+        room.wait(bytes);
+    }
+    gone
+}
+
+/// Whether the bases that nobody uses and every idle hot tier but `except`'s could cover the shortfall
+/// capacity refusal `short` names (in 2 MiB pages or MiB: either frees RAM, and a hot tier's pages go
 /// back to the kernel). One for anything else (slots, instances) never evicts.
 pub fn eviction_could_help(store: &Store, except: &[&str], env: &dyn HotEnv, short: &PropelError) -> bool {
     let Some(short_mib) = shortfall_mib(short) else {
         return false;
     };
-    let evictable = mib_of(&evictable_as(store, None, env), except);
+    let evictable = can_go_mib(store, except, env, short);
     evictable > 0 && evictable >= short_mib
+}
+
+/// What of the room that refusal `short` names can be had now, in MiB.
+fn can_go_mib(store: &Store, except: &[&str], env: &dyn HotEnv, short: &PropelError) -> u64 {
+    bases_mib(store, except, short_of(short)) + mib_of(&evictable_as(store, None, env), except)
+}
+
+/// How much of `what` the bases take that can go now, in MiB.
+fn bases_mib(store: &Store, except: &[&str], what: Resource) -> u64 {
+    let bases = idle_bases(store, None, Timestamp::now(), Some(what)).unwrap_or_default();
+    let taken = bases
+        .iter()
+        .filter(|(m, ..)| !except.contains(&m.id.as_str()))
+        .map(|(_, _, frees)| frees);
+    taken.sum::<u64>() >> 20
 }
 
 /// The idle hot tiers (but `except`'s) whose disk tier is still to be written, when evicting
@@ -1480,7 +1709,7 @@ pub fn evictable_once_written(
         .into_iter()
         .filter(|c| !except.contains(&c.id.as_str()))
         .collect();
-    let all = mib_of(&pending, except) + mib_of(&evictable_as(store, None, env), except);
+    let all = mib_of(&pending, except) + can_go_mib(store, except, env, short);
     if pending.is_empty() || all < short_mib {
         return Vec::new();
     }
@@ -1806,7 +2035,7 @@ pub enum PruneReason {
     Stale,
     /// `--verify` found a file whose content isn't the manifest's.
     Corrupt,
-    /// Beyond `--keep-last` for its name.
+    /// Beyond `--keep-last` for its name, or a base that no build is likely to use.
     Superseded,
     /// A hot file no snapshot records.
     OrphanHot,
@@ -2036,15 +2265,16 @@ pub fn check_prune(req: &PruneRequest) -> Result<()> {
 /// (needs `host`) snapshots unless `keep_expired` / `keep_stale` (never another backend's:
 /// `vmm.name` differs). `keep_last` and `verify` remove more. A snapshot this build can't fully judge
 /// (a newer schema or unknown values) is never removed. The caller holds the store lock
-/// exclusively.
+/// exclusively. `short` as for [`crate::layers::surplus`]: the disk is nearly full.
 pub fn prune(
     store: &Store,
     req: &PruneRequest,
     host: Option<&HostFacts>,
     now: Timestamp,
+    short: bool,
     env: &dyn HotEnv,
 ) -> Result<PruneReport> {
-    prune_as(store, req, host, now, env, Asker::Request)
+    prune_as(store, req, host, now, short, env, None)
 }
 
 /// How long the daemon's own cleanup ([`prune_unasked`]) leaves an expired snapshot, since a spawn
@@ -2052,17 +2282,8 @@ pub fn prune(
 /// references.
 pub const UNASKED_GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
 
-/// On whose word a prune removes.
-#[derive(Debug, Clone, Copy)]
-enum Asker<'a> {
-    /// A request's ([`prune`]).
-    Request,
-    /// Nobody's: the daemon's own ([`prune_unasked`]), which ends between two removals once the
-    /// flag is set.
-    Daemon(&'a AtomicBool),
-}
-
-/// What the daemon prunes by itself: snapshots that expired more than [`UNASKED_GRACE`] ago,
+/// What the daemon prunes by itself: snapshots that expired more than [`UNASKED_GRACE`] ago, bases that no
+/// build is likely to use ([`crate::layers::surplus`]; `short`: the disk is nearly full),
 /// leftovers of interrupted operations (hot files no snapshot records among them), and recipes,
 /// images, blobs and caches that nothing references and that haven't changed for as long. Never a
 /// snapshot for another reason (stale, invalid, lost, its manifest damaged): those may still be
@@ -2072,6 +2293,7 @@ pub fn prune_unasked(
     store: &Store,
     now: Timestamp,
     dry_run: bool,
+    short: bool,
     env: &dyn HotEnv,
     stop: &AtomicBool,
 ) -> Result<PruneReport> {
@@ -2081,24 +2303,25 @@ pub fn prune_unasked(
         grace_s: Some(UNASKED_GRACE.as_secs()),
         ..PruneRequest::default()
     };
-    prune_as(store, &req, None, now, env, Asker::Daemon(stop))
+    prune_as(store, &req, None, now, short, env, Some(stop))
 }
 
-/// [`prune`] or [`prune_unasked`].
+/// [`prune`], or with a `stop` [`prune_unasked`].
 fn prune_as(
     store: &Store,
     req: &PruneRequest,
     host: Option<&HostFacts>,
     now: Timestamp,
+    short: bool,
     env: &dyn HotEnv,
-    asker: Asker,
+    stop: Option<&AtomicBool>,
 ) -> Result<PruneReport> {
     check_prune(req)?;
     let mut plan = Plan {
         store,
         items: Vec::new(),
     };
-    let unasked = matches!(asker, Asker::Daemon(_));
+    let unasked = stop.is_some();
     // A snapshot that expired before this goes.
     let expired_by = if unasked {
         let kept = jiff::SignedDuration::try_from(UNASKED_GRACE).map_err(PropelError::internal)?;
@@ -2173,7 +2396,13 @@ fn prune_as(
     };
     let mut survivors: Vec<Manifest> = Vec::new();
     let mut verifier = Verifier::default();
-    for e in list(store)? {
+    let entries = list(store)?;
+    // With `keep_stale` a base that nothing here can use is a stale snapshot like any.
+    let judge = host.filter(|_| req.removes_stale());
+    let mut surplus: BTreeMap<_, _> = surplus_bases(store, &entries, judge, now, short)
+        .into_iter()
+        .collect();
+    for e in entries {
         let m = match e.manifest {
             Ok(m) => m,
             Err((unusable, err))
@@ -2198,11 +2427,15 @@ fn prune_as(
         let el = eligibility(store, &m, host, now);
         let has = |k: IneligibleKind| el.reasons.iter().any(|r| r.kind == k);
         let unsupported = has(IneligibleKind::Unsupported);
+        // No rule for bases takes one that no snapshot goes for.
+        let of_this_backend = |_: &_| !stale_fields(&el).contains(&OTHER_BACKEND);
         let verdict: Option<(PruneReason, Option<String>)> = if m.state == SnapshotState::Invalid && !unasked
         {
             Some((PruneReason::Invalid, Some(format!("state {}", m.state))))
         } else if unsupported {
             None
+        } else if let Some(why) = surplus.remove(&m.id).filter(of_this_backend) {
+            Some((PruneReason::Superseded, Some(format!("a base: {why}"))))
         } else if is_lost(&m) && !unasked {
             Some((
                 PruneReason::Lost,
@@ -2265,15 +2498,15 @@ fn prune_as(
         }
     }
 
-    // 3. --keep-last N per name (unnamed snapshots group by recipe).
+    // 3. --keep-last N per name (unnamed snapshots group by recipe), and the one that the name means: a build
+    // may have found it up to date before the checkpoints made of it since.
     if let Some(n) = req.keep_last {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        // Hibernate snapshots are retired by their volume's generation, never by count.
-        for (i, m) in survivors
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.lifecycle != crate::manifest::Lifecycle::Durable)
-        {
+        // Hibernate snapshots are retired by their volume's generation, never by count, and bases have
+        // rules of their own.
+        let by_count =
+            |m: &Manifest| m.lifecycle != crate::manifest::Lifecycle::Durable && !crate::layers::is_base(m);
+        for (i, m) in survivors.iter().enumerate().filter(|(_, m)| by_count(m)) {
             let key = m
                 .name
                 .clone()
@@ -2281,11 +2514,18 @@ fn prune_as(
             groups.entry(key).or_default().push(i);
         }
         let mut drop_idx = BTreeSet::new();
+        let built = built_or_saved(store, &survivors);
         for (_, mut idx) in groups {
-            idx.sort_by(|&a, &b| newest_first(&survivors[a], &survivors[b]));
+            let named = idx.iter().map(|&i| &survivors[i]).filter(|m| m.name.is_some());
+            let meant = meant(store, named, host, now).map(|m| m.id.clone());
+            idx.sort_by(|&a, &b| {
+                let by_age = || newest_first(&survivors[a], &survivors[b]);
+                built[b].cmp(&built[a]).then_with(by_age)
+            });
             drop_idx.extend(
                 idx.into_iter()
                     .skip(n as usize)
+                    .filter(|&i| meant.as_ref() != Some(&survivors[i].id))
                     .filter(|&i| in_use(&survivors[i].id).is_empty()),
             );
         }
@@ -2373,7 +2613,7 @@ fn prune_as(
     }
     if gc {
         // Every image a surviving snapshot names, whatever its role.
-        let live_images: HashSet<crate::digest::Digest> = survivors
+        let live_images: HashSet<String> = survivors
             .iter()
             .flat_map(|m| m.artifacts.images.iter())
             .map(|i| Path::new(&i.path))
@@ -2423,11 +2663,20 @@ fn prune_as(
     if let Some(w) = grace.warning() {
         warnings.push(w);
     }
+    // 6. What is remembered of servers that weren't built for long.
+    let long = Grace::new(now, crate::layers::RECORD_KEPT);
+    for p in children(&store.layers_dir()) {
+        if is_temp(&p) {
+            plan.path(p, PruneReason::Leftover);
+        } else if !long.young(&p) {
+            plan.path(p, PruneReason::Unreferenced);
+        }
+    }
 
     if !req.dry_run {
         let mut done = 0;
         for (action, _) in &plan.items {
-            if matches!(asker, Asker::Daemon(stop) if stop.load(Ordering::SeqCst)) {
+            if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 break;
             }
             match action {
@@ -2447,6 +2696,26 @@ fn prune_as(
         kept: survivors.into_iter().map(|m| m.id).collect(),
         warnings,
     })
+}
+
+/// [`crate::layers::surplus`] of the snapshots `all`. Without `host` nobody can say which of them are of no
+/// use here.
+fn surplus_bases(
+    store: &Store,
+    all: &[Entry],
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short: bool,
+) -> Vec<(String, &'static str)> {
+    let all: Vec<Manifest> = all
+        .iter()
+        .filter_map(|e| e.manifest.as_ref().ok())
+        .cloned()
+        .collect();
+    let usable = |m: &Manifest| {
+        m.state == SnapshotState::Ready && (host.is_none() || eligibility(store, m, host, now).is_eligible())
+    };
+    crate::layers::surplus(store, &all, &usable, now, short)
 }
 
 /// Plans the removal of `paths` whose key (of their file name) isn't `live`, but those under a
@@ -2582,6 +2851,9 @@ pub struct Row {
     pub eligible: bool,
     /// The fields that make it ineligible here (`host` when this host can't be known).
     pub ineligible: Vec<String>,
+    /// It is a base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<crate::layers::BaseOf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -2622,6 +2894,7 @@ impl Row {
             remote: m.artifacts.mem.tiers.remote.as_ref().map(|r| r.state.clone()),
             eligible,
             ineligible,
+            base: crate::layers::BaseOf::read(m),
             error: None,
         }
     }
@@ -2644,6 +2917,7 @@ impl Row {
             remote: None,
             eligible: false,
             ineligible: Vec::new(),
+            base: None,
             error: Some(error),
         }
     }

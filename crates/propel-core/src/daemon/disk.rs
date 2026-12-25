@@ -13,12 +13,19 @@
 //! daemon's threads at nice 19 (on macOS in the utility class). And it waits while a restore is in flight ([`Restores`]): between
 //! pages on threads, the helper stopped (`SIGSTOP`) until the restores are done.
 //!
+//! The disk tier of a base is there with it ([`crate::build::layered`]): whoever makes one has it compressed
+//! the same way ([`DiskJobs::compress`]).
+//!
 //! A tier written makes its idle hot tier evictable: [`DiskJobs::on_written`] tells the daemon,
 //! whose capacity gate lets a request waiting for room try again.
 
+use crate::Result;
+use crate::behind::rank;
+use crate::chunks::ChunkIndex;
 use crate::snapshots;
 use crate::store::Store;
 use std::collections::BTreeMap;
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,7 +57,7 @@ impl Placement {
         #[cfg(target_os = "linux")]
         if cgroup {
             let root = std::path::Path::new(crate::fc::cgroup::CGROUP_ROOT);
-            match crate::fc::cgroup::IdleCgroup::create(root) {
+            match crate::fc::cgroup::IdleCgroup::create(root, crate::fc::cgroup::DISK) {
                 Ok(cg) => {
                     return Placement::Helper {
                         // The running binary, even once an upgrade replaced its file.
@@ -68,7 +75,7 @@ impl Placement {
     }
 
     /// An idle cgroup's `cpu.idle` (`false` while a rush needs its jobs done: they then weigh
-    /// as any cgroup does). Threads rank themselves ([`set_priority`]).
+    /// as any cgroup does). Threads rank themselves ([`rank`]).
     fn set_idle(&self, idle: bool) {
         #[cfg(target_os = "linux")]
         if let Placement::Helper { cgroup, .. } = self
@@ -108,9 +115,9 @@ impl Drop for Restoring {
     }
 }
 
-/// A rush in progress ([`DiskJobs::rush`]); its drop ends it.
+/// Compression that somebody waits for ([`DiskJobs::hurry`]); its drop ends it.
 #[derive(Debug)]
-struct Rushing<'a>(&'a DiskJobs);
+pub struct Rushing<'a>(&'a DiskJobs);
 
 impl Drop for Rushing<'_> {
     fn drop(&mut self) {
@@ -244,32 +251,11 @@ impl DiskJobs {
     }
 
     fn run(&self, id: &str, cancel: &AtomicBool, generation: u64) {
-        let r = match &self.placement {
-            Placement::Threads { nice } => {
-                let rank = |rushed: bool| {
-                    if *nice {
-                        set_priority(rushed);
-                    }
-                };
-                rank(false);
-                // Called on each compression thread before a page.
-                let pause = || {
-                    let _rushed = self.restores.wait_idle(cancel);
-                    #[cfg(target_os = "macos")]
-                    rank(_rushed);
-                };
-                snapshots::finish_disk_tier(&self.store, id, cancel, &|mem, out, c| {
-                    snapshots::compress_here(mem, out, c, &pause)
-                })
-            }
-            #[cfg(target_os = "linux")]
-            Placement::Helper { exe, cgroup } => {
-                snapshots::finish_disk_tier(&self.store, id, cancel, &|mem, out, c| {
-                    helper::compress(exe, Some(cgroup), mem, out, c, &self.restores)
-                })
-            }
-        };
-        match r {
+        if matches!(self.placement, Placement::Threads { nice: true }) {
+            rank(false);
+        }
+        let compress = |mem: &Path, out: &Path, c: &AtomicBool| self.compress(mem, out, c);
+        match snapshots::finish_disk_tier(&self.store, id, cancel, &compress) {
             Ok(r) => {
                 crate::logln!(
                     "propel-engine serve: {id}: disk tier written ({} bytes, {:.0} ms)",
@@ -287,6 +273,39 @@ impl DiskJobs {
         if g.get(id).is_some_and(|j| j.generation == generation) {
             g.remove(id);
         }
+    }
+
+    /// Compresses as every job does ([`snapshots::Compress`]): behind all other work, and not while a
+    /// restore is in flight. Threads have their nice value from the calling one.
+    pub fn compress(&self, mem: &Path, out: &Path, cancel: &AtomicBool) -> Result<ChunkIndex> {
+        match &self.placement {
+            Placement::Threads { nice } => {
+                // Called on each compression thread before a page.
+                let pause = || {
+                    let rushed = self.restores.wait_idle(cancel);
+                    if *nice && cfg!(target_os = "macos") {
+                        rank(rushed);
+                    }
+                };
+                snapshots::compress_here(mem, out, cancel, &pause)
+            }
+            #[cfg(target_os = "linux")]
+            Placement::Helper { exe, cgroup } => {
+                helper::compress(exe, Some(cgroup), mem, out, cancel, &self.restores)
+            }
+        }
+    }
+
+    /// Somebody waits for what is compressed: until the returned value goes, it doesn't wait for restores
+    /// and, in its idle cgroup, gets CPU at a normal weight.
+    pub fn hurry(&self) -> Rushing<'_> {
+        let mut n = self.restores.lock();
+        if n.rushes == 0 {
+            self.placement.set_idle(false);
+        }
+        n.rushes += 1;
+        self.restores.cv.notify_all();
+        Rushing(self)
     }
 
     /// Stops snapshot `id`'s job, if any, and waits for it.
@@ -315,8 +334,8 @@ impl DiskJobs {
     }
 
     /// Finishes the disk tiers of `ids` now (each job started if none runs — say a previous
-    /// one failed): compression stops waiting for restores and, in its idle cgroup, gets CPU at
-    /// a normal weight, until every one of them ended or `wait` passed. Whether they all ended.
+    /// one failed) and in a hurry ([`DiskJobs::hurry`]), until every one of them ended or `wait` passed.
+    /// Whether they all ended.
     pub fn rush(self: &Arc<Self>, ids: &[String], wait: Duration) -> bool {
         let running = || {
             let g = self.lock();
@@ -328,15 +347,7 @@ impl DiskJobs {
         if !running() {
             return true;
         }
-        let _rushing = {
-            let mut n = self.restores.lock();
-            if n.rushes == 0 {
-                self.placement.set_idle(false);
-            }
-            n.rushes += 1;
-            self.restores.cv.notify_all();
-            Rushing(self)
-        };
+        let _rushing = self.hurry();
         let until = std::time::Instant::now() + wait;
         while running() {
             if std::time::Instant::now() >= until {
@@ -376,31 +387,6 @@ impl DiskJobs {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-}
-
-/// Puts the calling thread behind everything else that runs. On Linux that is `nice 19`, which the
-/// threads it starts inherit, and `rushed` changes nothing. On macOS each thread sets its own: the
-/// class of work nobody waits for, which may run on the slow cores alone, or the default one while
-/// `rushed` (a request waits for the result). `setpriority` would renice the whole process there.
-fn set_priority(rushed: bool) {
-    #[cfg(target_os = "linux")]
-    // SAFETY: setpriority on the calling thread.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let class = if rushed {
-            libc::qos_class_t::QOS_CLASS_DEFAULT
-        } else {
-            libc::qos_class_t::QOS_CLASS_UTILITY
-        };
-        // SAFETY: it changes the calling thread alone.
-        unsafe {
-            libc::pthread_set_qos_class_self_np(class, 0);
-        }
-    }
-    let _ = rushed;
 }
 
 /// The helper process side (Linux).

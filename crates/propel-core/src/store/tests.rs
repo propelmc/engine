@@ -277,10 +277,19 @@ fn derived_names_round_trip() {
     assert_eq!(Digest::from_file_stem("sha256-zz"), None);
     assert_eq!(Digest::from_file_stem(&"ab".repeat(32)), None);
     for name in [format!("{stem}.ext4"), format!("{stem}.json")] {
-        assert_eq!(Store::image_key(&name), Some(key), "{name}");
+        assert_eq!(Store::image_key(&name).as_ref(), Some(&stem), "{name}");
+        assert_eq!(Store::is_image(&name), name.ends_with(".ext4"));
     }
     assert_eq!(Store::image_key("README"), None);
     assert_eq!(Store::image_key(&format!("{stem}.txt")), None);
+    // One by whose name no version before it finds an image.
+    let bases = s.base_image(&key.into());
+    let name = bases.file_name().unwrap().to_string_lossy();
+    assert_eq!(name, format!("base-{}.ext4", "ab".repeat(32)));
+    assert!(Store::is_image(&name) && Digest::from_file_stem(name.strip_suffix(".ext4").unwrap()).is_none());
+    for bad in ["base-ab.ext4".to_owned(), name.replace(".ext4", ".json")] {
+        assert_eq!(Store::image_key(&bad), None, "{bad}");
+    }
     let tmp = s.image_tmp("op_1");
     assert!(Store::is_image_tmp(&tmp.file_name().unwrap().to_string_lossy()));
     assert!(!Store::is_image_tmp(&format!("{stem}.ext4")));

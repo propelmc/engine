@@ -320,7 +320,7 @@ pub fn only_snapshot(c: &Client) -> Result<String> {
             && field(s, "state").as_deref() == Some("ready")
             && field(s, "lifecycle").as_deref() != Some("durable")
     }) {
-        // Every snapshot of a name is one choice: spawning by name takes the newest.
+        // Every snapshot of a name is one choice: spawning by name takes the one that was built last.
         if let Some(l) = field(s, "name").or_else(|| field(s, "id"))
             && !labels.contains(&l)
         {

@@ -10,7 +10,9 @@
 //! it. Everything else is a [`LoadPluginsResult`].
 
 use propel_proto::control::ControlErrorCode as Code;
-use propel_proto::plugins::{self, LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, PluginFile};
+use propel_proto::plugins::{
+    self, LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, PluginFile, Shared, Unlike,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -29,8 +31,12 @@ pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Why nothing came of a request, the server being as it was.
 type Fail = (Code, String);
 
-/// Why `files` can't be taken into the server directory `server`, before any of them is sent.
+/// Why `files` can't be taken into the server directory `server`, before any of them is sent. None are a
+/// question after the plugins that run.
 pub fn check(server: &Path, files: &[PluginFile]) -> Result<(), Fail> {
+    if files.is_empty() {
+        return Ok(());
+    }
     // The host has checked them too, and says what is wrong with them.
     if let Some(p) = plugins::request_problem(files) {
         return Err((Code::BadRequest, p));
@@ -38,7 +44,7 @@ pub fn check(server: &Path, files: &[PluginFile]) -> Result<(), Fail> {
     let need = room(files);
     match free_bytes(server) {
         Ok(free) if free < need => Err((
-            Code::Unsupported,
+            Code::NoRoom,
             format!(
                 "{} MiB are free for the server's files, and these plugins need {} (vm.run_mib in the recipe)",
                 free >> 20,
@@ -182,6 +188,7 @@ pub fn load(
     let not_loaded = |theirs, why: String| {
         Ok(LoadPluginsResult::NotLoaded(NotLoaded {
             why,
+            plugin: None,
             changed: true,
             theirs,
         }))
@@ -224,8 +231,9 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
 }
 
 /// The agent's answer, as `guest/load`'s `Answer` writes it: lines that begin with a word and a tab. When
-/// the plugins run: `loaded`, name and version of each, `problem` and what it is, and at last `ok`. Else
-/// one line:
+/// the plugins run: `loaded`, name and version of each, `shared` ([`shared`]), `unlike`, whose it is and what,
+/// `off` and a plugin from before, `busy` and one that is at work, `problem` and what it is, and at last `ok`.
+/// Else one line, which may end with a tab and the plugin's name:
 ///
 /// | word | the server | the plugins' doing |
 /// |---|---|---|
@@ -234,9 +242,11 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
 /// | `failed` | changed | yes |
 /// | `broken` | changed | no |
 fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
-    let not_loaded = |changed, theirs, why: &str| {
+    let not_loaded = |changed, theirs, said: &str| {
+        let (why, plugin) = said.split_once('\t').map_or((said, None), |(w, p)| (w, Some(p)));
         Ok(LoadPluginsResult::NotLoaded(NotLoaded {
             why: why.into(),
+            plugin: plugin.map(str::to_owned),
             changed,
             theirs,
         }))
@@ -244,6 +254,10 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
     let mut all = Loaded {
         plugins: Vec::new(),
         problems: Vec::new(),
+        shared: Vec::new(),
+        unlike: Vec::new(),
+        off: Vec::new(),
+        busy: Vec::new(),
         load_ms: began.elapsed().as_millis() as u64,
     };
     let mut lines = text.lines();
@@ -254,6 +268,15 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
             Some(("failed", why)) => return not_loaded(true, true, why),
             Some(("broken", why)) => return not_loaded(true, false, why),
             Some(("problem", what)) => all.problems.push(what.into()),
+            Some(("shared", said)) if let Some(s) = shared(said) => all.shared.push(s),
+            Some(("unlike", said)) if let Some((plugin, what)) = said.split_once('\t') => {
+                all.unlike.push(Unlike {
+                    plugin: plugin.into(),
+                    what: what.into(),
+                });
+            }
+            Some(("off", plugin)) => all.off.push(plugin.into()),
+            Some(("busy", plugin)) => all.busy.push(plugin.into()),
             Some(("loaded", plugin)) if let Some((name, version)) = plugin.split_once('\t') => {
                 all.plugins.push(LoadedPlugin {
                     name: name.into(),
@@ -265,6 +288,18 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
         }
     }
     not_loaded(true, false, &format!("the load agent answered {text:?}"))
+}
+
+/// A command, whose it is, and then how each plugin came to it, a space, and that plugin's name.
+fn shared(said: &str) -> Option<Shared> {
+    let mut fields = said.split('\t');
+    let (command, has) = (fields.next()?.to_owned(), fields.next()?.to_owned());
+    let of = fields.map(|f| {
+        f.split_once(' ')
+            .map(|(how, plugin)| (plugin.to_owned(), how.to_owned()))
+    });
+    let of = of.collect::<Option<_>>()?;
+    Some(Shared { command, has, of })
 }
 
 #[cfg(test)]
@@ -287,8 +322,13 @@ mod tests {
     }
 
     fn not_loaded(why: &str, changed: bool, theirs: bool) -> LoadPluginsResult {
+        about(None, why, changed, theirs)
+    }
+
+    fn about(plugin: Option<&str>, why: &str, changed: bool, theirs: bool) -> LoadPluginsResult {
         LoadPluginsResult::NotLoaded(NotLoaded {
             why: why.into(),
+            plugin: plugin.map(str::to_owned),
             changed,
             theirs,
         })
@@ -299,6 +339,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let jar = file("plugins/A.jar", b"a");
         assert_eq!(check(d.path(), std::slice::from_ref(&jar)), Ok(()));
+        // Which plugins run can be asked of a server that has no room for any.
+        assert_eq!(check(&d.path().join("gone"), &[]), Ok(()));
         let (code, why) = check(d.path(), &[jar.clone(), file("ops.json", b"")]).unwrap_err();
         assert_eq!(code, Code::BadRequest);
         assert!(why.contains("isn't in plugins/"), "{why}");
@@ -314,7 +356,7 @@ mod tests {
         let free = free_bytes(d.path()).unwrap();
         match check(d.path(), &[huge]) {
             Ok(()) => assert!(free >= 2 * plugins::MAX_BYTES + SPARE),
-            Err((code, why)) => assert_eq!((code, why.contains("vm.run_mib")), (Code::Unsupported, true)),
+            Err((code, why)) => assert_eq!((code, why.contains("vm.run_mib")), (Code::NoRoom, true)),
         }
         let (code, why) = check(&d.path().join("gone"), &[jar]).unwrap_err();
         assert_eq!(code, Code::Internal);
@@ -394,20 +436,45 @@ mod tests {
             (l.plugins[1].name.as_str(), l.plugins[1].version.as_str()),
             ("My_Plugin", "1.0 \"b\"")
         );
+        // Each in one list alone.
         assert_eq!(l.problems, ["[LuckPerms] no database"]);
+        let land = ["My_Plugin", ""].map(|p| Unlike {
+            plugin: p.into(),
+            what: format!("{} makes land", if p.is_empty() { "somebody" } else { p }),
+        });
+        assert_eq!(l.unlike, land);
+        assert_eq!(
+            (l.off, l.busy),
+            (vec!["Shop".to_owned()], vec!["Shop".to_owned()])
+        );
+        let by = [("LuckPerms", "put+registered-alias"), ("My_Plugin", "declared")];
+        let ext = Shared {
+            command: "ext".into(),
+            has: "My_Plugin".into(),
+            of: by.map(|(p, how)| (p.into(), how.into())).into(),
+        };
+        assert_eq!(l.shared, [ext]);
 
         let mut words = words.split_inclusive('\n');
         let mut next = || parse(words.next().unwrap());
         let unable = next().unwrap_err();
         assert_eq!(unable, (Code::Unsupported, "this server takes no plugins".into()));
-        assert_eq!(next(), Ok(not_loaded("A needs B", false, true)), "refused");
-        assert_eq!(next(), Ok(not_loaded("A didn't enable", true, true)), "failed");
+        assert_eq!(next(), Ok(about(Some("A"), "A needs B", false, true)), "refused");
+        assert_eq!(next(), Ok(not_loaded("an alias is gone", true, true)), "failed");
+        assert_eq!(
+            next(),
+            Ok(about(Some("A"), "A didn't enable", true, true)),
+            "failed"
+        );
         assert_eq!(next(), Ok(not_loaded("no memory", true, false)), "broken");
         assert_eq!(words.next(), None);
         for bad in [
             "\n",
             "loaded\tA\t1\n",
             "loaded\tA\nok\n",
+            "unlike\tA makes land\nok\n",
+            "shared\text\nok\n",
+            "shared\text\tA\tA\nok\n",
             "what\nok\n",
             "loaded\tA\t1\nfine\n",
             "loaded\tA\t1\nok\nok\n",

@@ -1180,6 +1180,8 @@ fn a_proxy_that_leaves_ends_the_backends_side() {
     // A file that nobody listens at, and none, are nobody's game port.
     let old = dir.path().join("old");
     drop(UnixListener::bind(&old).unwrap());
+    // A program that another test started just now may hold it a moment longer.
+    until("nobody listens", || UnixStream::connect(&old).err());
     for p in [&old, &dir.path().join("none")] {
         s.stack.reach(vec![backend(1, p)]);
         s.stack.take(syn(backend(1, p).at, 7000));

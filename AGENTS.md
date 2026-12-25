@@ -194,6 +194,15 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   the instance is `failed` and its staging is removed.
 - **A build and a hibernate admit their dump through `staging::admit`** (the host model runs it
   too): RAM first, idle hot tiers evicted, else the store's disk; a hibernate decides before the pause.
+- **A layered snapshot is what a whole build would have made**, or the build goes whole, or whoever builds
+  is told what differs (`build::layered`, `layers::choose`). Late plugins go through every step after a start,
+  and what didn't work is remembered in one table with one end (`layers::Record`).
+- **Nobody waits for a base to be made**, unless that is the quicker way to their own build, and whoever
+  waits for its end, or for a lock that it holds, doesn't wait long (`daemon::bases`, `behind::up_front`).
+- **An unused base goes before anything of the user's**, whatever runs short. `snapshots::drop_a_base` and a
+  prune remove one for room, and `layers::surplus` alone says which.
+- **An image that goes to other stores is named by its content** (`Store::content_key`), never by a bake key:
+  a build would take it for its own.
 - **A hot file is written only while no VM maps it:** a parent's handed to its checkpoint
   (`snapshots::rehome_take`) only once that VM is gone, and until then it can go back.
 - **A zero-kick reset never idles a gate it handed off** (`daemon::handoff`): the gate is drained

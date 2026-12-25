@@ -1105,6 +1105,9 @@ fn snapshots_ls_and_inspect_render_the_daemons_view() {
     let v = d.run(&["-v", "snapshots", "ls"]);
     assert!(v.out.contains(&format!("{SNAPSHOT_ID}  lp-demo")), "{}", v.out);
     assert!(v.out.contains("2026-12-16 14:02"), "{}", v.out);
+    assert_eq!(d.calls().last().unwrap(), "list_snapshots");
+    assert_eq!(d.run(&["snapshots", "ls", "--bases"]).out, r.out);
+    assert_eq!(d.calls().last().unwrap(), "list_snapshots bases");
 
     let r = d.run(&["--json", "snapshots", "inspect", "lp-demo"]);
     assert_eq!(r.json(), serde_json::to_value(fake::snapshot()).unwrap());

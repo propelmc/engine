@@ -26,8 +26,9 @@ use crate::store::{hot_lock_path, instances_dir};
 use crate::vmm::{
     API_TIMEOUT, LOAD_TIMEOUT, Place, Started, Vm, consumed, guest_crashed, relabel, restore_failure,
 };
+use crate::vsock::{ClockStep, GuestClock};
 use crate::{PropelError, Result};
-use propel_proto::api::{ClockInfo, InstancePort, InstanceState, PortProto, PortRole};
+use propel_proto::api::{ClockFrom, ClockInfo, InstancePort, InstanceState, PortProto, PortRole};
 use propel_proto::guest::GAME_PORT;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -129,8 +130,10 @@ impl Drop for Admission {
     }
 }
 
-fn hot_lock(run_dir: &Path) -> Result<crate::fsx::FileLock> {
-    crate::fsx::lock_file(&hot_lock_path(run_dir))
+/// Every spawn takes it.
+fn hot_lock(run_dir: &Path) -> Result<(crate::fsx::FileLock, crate::behind::UpFront)> {
+    let up_front = crate::behind::up_front();
+    Ok((crate::fsx::lock_file(&hot_lock_path(run_dir))?, up_front))
 }
 
 /// Hands back grown hugepages that neither a hot file nor a live instance's promise needs,
@@ -522,6 +525,7 @@ fn place<'a>(spec: &'a SpawnSpec, dir: &'a Path, slot: &'a Slot) -> Place<'a> {
         slot,
         program: &spec.program,
         cgroup: spec.cgroup,
+        behind: None,
         egress: spec.egress,
         ports: &spec.ports,
     }
@@ -563,23 +567,8 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
     // A sandbox's clock is the host's.
     if spec.gvisor.is_none() {
         let t = Instant::now();
-        let step = crate::vsock::step_clock(
-            &dir.join(config::VSOCK_UDS),
-            crate::vsock::GuestClock::new(spec.clock_from, spec.clock_offset_ms),
-            spec.inject_entropy,
-            STEP_TIMEOUT,
-        )
-        .map_err(|e| {
-            // A dead VM explains a failed step better than the step's own error. Firecracker
-            // closes the vsock as it exits, before it is reaped: `fc.log` may already name a
-            // KVM_EXIT_FAIL_ENTRY (retryable) while its pid still runs.
-            vm.check_restoring("during the clock step")
-                .err()
-                .unwrap_or_else(|| match restore_failure(e.to_string(), dir) {
-                    k @ PropelError::InfraKvmEntryFailed { .. } => k,
-                    _ => e,
-                })
-        })?;
+        let clock = GuestClock::new(spec.clock_from, spec.clock_offset_ms);
+        let step = step_clock(vm, clock, spec.inject_entropy)?;
         record.instance.timings_ms.step = Some(ms(t.elapsed()));
         record.instance.clock = Some(ClockInfo {
             offset_ms: step.offset_ns / 1_000_000,
@@ -602,6 +591,55 @@ pub fn restore(spec: &SpawnSpec, dir: &Path, recorder: &Recorder, mut p: Prepare
         timeout,
         Some(arrival),
     ))
+}
+
+/// The clock step of the restored `vm`, with host entropy as `inject` says.
+fn step_clock(vm: &Vm, clock: GuestClock, inject: bool) -> Result<ClockStep> {
+    let uds = vm.dir().join(config::VSOCK_UDS);
+    crate::vsock::step_clock(&uds, clock, inject, STEP_TIMEOUT).map_err(|e| {
+        // A dead VM explains a failed step better than the step's own error. Firecracker
+        // closes the vsock as it exits, before it is reaped: `fc.log` may already name a
+        // KVM_EXIT_FAIL_ENTRY (retryable) while its pid still runs.
+        vm.check_restoring("during the clock step")
+            .err()
+            .unwrap_or_else(|| match restore_failure(e.to_string(), vm.dir()) {
+                k @ PropelError::InfraKvmEntryFailed { .. } => k,
+                _ => e,
+            })
+    })
+}
+
+/// Asks the restored `vm`'s server every millisecond until it answers, at most `timeout` from its clock
+/// step at `stepped`.
+fn await_answer(vm: &Vm, direct: SocketAddr, stepped: Instant, timeout: Duration) -> Result<slp::SlpResult> {
+    loop {
+        vm.check_restoring("before the server answered")?;
+        if let Ok(answer) = slp::ping_with(direct, SLP_CONNECT, slp::ANSWER_TIMEOUT) {
+            return Ok(answer);
+        }
+        if stepped.elapsed() >= timeout {
+            return Err(restore_failure(
+                format!(
+                    "no SLP answer on {direct} within {} ms of the clock step",
+                    timeout.as_millis()
+                ),
+                vm.dir(),
+            ));
+        }
+        std::thread::sleep(SLP_POLL);
+    }
+}
+
+/// A build's clone, just restored: gives it the host's time and new random numbers, and waits for its
+/// server ([`crate::vm::Hypervisor::restore`]).
+pub(crate) fn settle_in(vm: &Vm, id: &str, timeout: Duration) -> Result<slp::SlpResult> {
+    step_clock(vm, GuestClock::new(ClockFrom::Host, 0), true)?;
+    let stepped = Instant::now();
+    let over = || vm.check_restoring("while its random generators were renewed");
+    renew_random(&vm.dir().join(config::VSOCK_UDS), id, RENEW_TIMEOUT, over);
+    let answer = await_answer(vm, vm.direct(GAME_PORT), stepped, timeout)?;
+    vm.settle();
+    Ok(answer)
 }
 
 /// How a held instance ended.
@@ -745,24 +783,7 @@ impl Live {
     /// Polls SLP on the direct address every millisecond until Paper answers, waits for the
     /// guest's [`Arrival`], then opens the forwarder: `ready`.
     pub fn await_ready(&mut self, spec: &SpawnSpec) -> Result<()> {
-        let deadline = self.t_stepped + self.ready_timeout;
-        loop {
-            self.held.vm().check_restoring("before the server answered")?;
-            if slp::ping_with(self.direct, SLP_CONNECT, slp::ANSWER_TIMEOUT).is_ok() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(restore_failure(
-                    format!(
-                        "no SLP answer on {} within {} ms of the clock step",
-                        self.direct,
-                        self.ready_timeout.as_millis()
-                    ),
-                    &self.held.dir,
-                ));
-            }
-            std::thread::sleep(SLP_POLL);
-        }
+        await_answer(self.held.vm(), self.direct, self.t_stepped, self.ready_timeout)?;
         self.arrive(spec)?;
         let now = Instant::now();
         self.held.vm().settle();

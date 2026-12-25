@@ -19,14 +19,14 @@ def ok(cond, what, *more):
         raise Failed(" ".join([what, *(repr(m) for m in more)]))
 
 
-def until(cond, what, secs=10):
+def until(cond, what, secs=10, every=0.01):
     end = time.monotonic() + secs
     while True:
         got = cond()
         if got:
             return got
         ok(time.monotonic() < end, f"not within {secs} s: {what}")
-        time.sleep(0.01)
+        time.sleep(every)
 
 
 class Engine:

@@ -1,8 +1,10 @@
 //! Per-instance cgroup v2 placement (spec §3.2), optional: without a writable cgroup2 hierarchy
 //! Propel degrades to PDEATHSIG + PID tracking.
 //!
-//! Instances live in `<root>/propel/instances/<id>`. Cleanup is `cgroup.kill` (Linux ≥ 5.14),
-//! falling back to SIGKILL of every pid in `cgroup.procs`, then `rmdir` once the cgroup is empty.
+//! Instances live in `<root>/propel/instances/<id>`, the VM of a base that is being made in
+//! `<root>/propel-bases/<id>`, behind everything else on the host ([`behind`]). Cleanup is `cgroup.kill`
+//! (Linux ≥ 5.14), falling back to SIGKILL of every pid in `cgroup.procs`, then `rmdir` once the cgroup is
+//! empty.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,34 +16,37 @@ pub const BASE: &str = "propel/instances";
 const RENEW: Duration = Duration::from_millis(50);
 /// The background disk tiers' cgroup, beside the instances' ([`IdleCgroup`]).
 pub const DISK: &str = "propel/disk";
+/// Where the VMs of bases are ([`behind`]). `cpu.idle` only counts among siblings: beside the instances' it
+/// would put them behind other VMs, and not behind whatever else the host does.
+pub const BASES: &str = "propel-bases";
 
 /// A cgroup whose processes only get CPU no other cgroup wants (`cpu.idle = 1`, Linux ≥ 5.15):
-/// the daemon's background compression runs there, beside the instances' cgroups. `nice` and
-/// `SCHED_IDLE` only order threads within one cgroup — across sibling cgroups the scheduler
-/// weighs the groups, so a reniced thread in the daemon's cgroup still takes ~0.9 CPU from
-/// saturated VMs; one in an idle cgroup takes ~0.01.
+/// the daemon's background compression runs there, beside the instances' cgroups, and what makes a
+/// base ([`BASES`]). `nice` and `SCHED_IDLE` only order threads within one cgroup — across sibling
+/// cgroups the scheduler weighs the groups, so a reniced thread in the daemon's cgroup still takes
+/// ~0.9 CPU from saturated VMs; one in an idle cgroup takes ~0.01.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdleCgroup {
     pub path: PathBuf,
 }
 
 impl IdleCgroup {
-    /// Makes `<root>/propel/disk` with `cpu.idle = 1`: the cpu controller enabled for the root's
-    /// and `propel`'s children first where it isn't. An `Err` (no cgroup2 mount, no cpu
-    /// controller, a kernel without `cpu.idle`, no permission) means "renice instead".
-    pub fn create(root: &Path) -> io::Result<IdleCgroup> {
+    /// Makes `<root>/<name>` with `cpu.idle = 1`: the cpu controller enabled for the children of the root
+    /// and of all in between, where it isn't. An `Err` (no cgroup2 mount, no cpu controller, a kernel
+    /// without `cpu.idle`, no permission) means "renice instead".
+    pub fn create(root: &Path, name: &str) -> io::Result<IdleCgroup> {
         if !root.join("cgroup.controllers").is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("{} is not a cgroup2 mount", root.display()),
             ));
         }
-        let parent = root.join("propel");
-        std::fs::create_dir_all(&parent)?;
-        enable("cpu", root)?;
-        enable("cpu", &parent)?;
-        let path = root.join(DISK);
-        std::fs::create_dir_all(&path)?;
+        let mut path = root.to_owned();
+        for part in Path::new(name) {
+            enable("cpu", &path)?;
+            path.push(part);
+            std::fs::create_dir_all(&path)?;
+        }
         let idle = path.join("cpu.idle");
         if !idle.is_file() {
             return Err(io::Error::new(
@@ -77,22 +82,25 @@ fn enable(controller: &str, dir: &Path) -> io::Result<()> {
     std::fs::write(&ctl, format!("+{controller}"))
 }
 
-/// Lets the kernel count the memory of each instance's cgroup by itself: for what is read and set there
-/// ([`InstanceCgroup::out_of_memory`], [`InstanceCgroup::slowed`], a sandbox's memory).
-fn count_memory(root: &Path) -> io::Result<()> {
+/// Lets the kernel count the memory of each cgroup in `<root>/<of>`, a VM's, by itself: for what is read and set
+/// there ([`InstanceCgroup::out_of_memory`], [`InstanceCgroup::slowed`], a sandbox's memory).
+fn count_memory(root: &Path, of: &str) -> io::Result<()> {
     if !root.join("cgroup.controllers").is_file() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let instances = root.join(BASE);
-    std::fs::create_dir_all(&instances)?;
-    [root, &root.join("propel"), &instances]
-        .into_iter()
-        .try_for_each(|dir| enable("memory", dir))
+    let mut dir = root.to_owned();
+    enable("memory", &dir)?;
+    for part in Path::new(of) {
+        dir.push(part);
+        std::fs::create_dir_all(&dir)?;
+        enable("memory", &dir)?;
+    }
+    Ok(())
 }
 
 /// Why the kernel doesn't count the memory of each instance's cgroup here, if it doesn't.
 pub fn memory_uncounted(root: &Path) -> Option<String> {
-    count_memory(root).err().map(|e| match e.kind() {
+    count_memory(root, BASE).err().map(|e| match e.kind() {
         // cgroup v2: one with processes in it can't share out its memory (but for the machine's own).
         io::ErrorKind::ResourceBusy => format!(
             "{} has processes in it, as a container's has; only one without any can share out its memory",
@@ -121,7 +129,7 @@ impl InstanceCgroup {
         }
         let cg = InstanceCgroup::of(root, id);
         // Without it a VM runs as well.
-        let _ = count_memory(root);
+        let _ = count_memory(root, BASE);
         std::fs::create_dir_all(&cg.path)?;
         Ok(cg)
     }
@@ -214,6 +222,18 @@ impl InstanceCgroup {
     }
 }
 
+/// A cgroup for the VM `id` that gives way to everything else on the host, and the idle one it is in: that
+/// has a normal weight while somebody waits for the VM ([`IdleCgroup::set_idle`]), and is idle again for the
+/// next one.
+pub fn behind(root: &Path, id: &str) -> io::Result<(IdleCgroup, InstanceCgroup)> {
+    let idle = IdleCgroup::create(root, BASES)?;
+    // As in [`InstanceCgroup::create`].
+    let _ = count_memory(root, BASES);
+    let path = idle.path.join(id);
+    std::fs::create_dir_all(&path)?;
+    Ok((idle, InstanceCgroup { path }))
+}
+
 /// What `read` says, asked again for up to two seconds while there is no memory for the answer: in a cgroup
 /// with a limit (a container) that has nothing left, the kernel lets even opening a file fail, until it has
 /// back the memory of what it ended.
@@ -245,12 +265,12 @@ fn count(text: &str, name: &str) -> u64 {
     n.and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 
-/// Every leftover instance cgroup (reconcile: a crashed daemon's VMs).
+/// Every leftover VM's cgroup (reconcile: a crashed daemon's VMs).
 pub fn leftovers(root: &Path) -> Vec<InstanceCgroup> {
-    let Ok(rd) = std::fs::read_dir(root.join(BASE)) else {
-        return vec![];
-    };
-    let mut v: Vec<_> = rd
+    let mut v: Vec<_> = [BASE, BASES]
+        .into_iter()
+        .filter_map(|dir| std::fs::read_dir(root.join(dir)).ok())
+        .flatten()
         .flatten()
         .filter(|e| e.path().is_dir())
         .map(|e| InstanceCgroup { path: e.path() })
@@ -417,16 +437,17 @@ mod tests {
     #[test]
     fn an_idle_cgroup_is_made_beside_the_instances() {
         let d = tempfile::tempdir().unwrap();
-        let e = IdleCgroup::create(d.path()).unwrap_err();
+        let create = || IdleCgroup::create(d.path(), DISK);
+        let e = create().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         std::fs::write(d.path().join("cgroup.controllers"), "cpu memory").unwrap();
         // No subtree_control at the root: refused.
-        assert!(IdleCgroup::create(d.path()).is_err());
+        assert!(create().is_err());
         std::fs::write(d.path().join("cgroup.subtree_control"), "memory").unwrap();
         std::fs::create_dir_all(d.path().join("propel")).unwrap();
         std::fs::write(d.path().join("propel/cgroup.subtree_control"), "cpu").unwrap();
         // No `cpu.idle` (Linux < 5.15): unsupported.
-        let e = IdleCgroup::create(d.path()).unwrap_err();
+        let e = create().unwrap_err();
         assert!(e.to_string().contains("cpu.idle"), "{e}");
         // The root had no cpu for its children: it was asked for it; `propel` had it already.
         assert_eq!(
@@ -438,13 +459,44 @@ mod tests {
             "cpu"
         );
         std::fs::write(d.path().join(DISK).join("cpu.idle"), "0").unwrap();
-        let cg = IdleCgroup::create(d.path()).unwrap();
+        let cg = create().unwrap();
         assert_eq!(cg.path, d.path().join("propel/disk"));
         assert_eq!(std::fs::read_to_string(cg.path.join("cpu.idle")).unwrap(), "1");
         assert_eq!(cg.procs_file(), d.path().join("propel/disk/cgroup.procs"));
         // A `cpu.idle` that doesn't take the value.
         std::fs::remove_file(cg.path.join("cpu.idle")).unwrap();
         std::fs::create_dir(cg.path.join("cpu.idle")).unwrap();
-        assert!(IdleCgroup::create(d.path()).is_err());
+        assert!(create().is_err());
+    }
+
+    /// Its VM is found by the next daemon as any other is.
+    #[test]
+    fn a_base_is_made_beside_everything_else() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("cgroup.controllers"), "cpu").unwrap();
+        std::fs::write(d.path().join("cgroup.subtree_control"), "cpu").unwrap();
+        assert!(behind(d.path(), "build-a").is_err(), "no `cpu.idle`");
+        assert!(leftovers(d.path()).is_empty());
+        let cpu = d.path().join("propel-bases/cpu.idle");
+        std::fs::write(&cpu, "0").unwrap();
+        let (idle, vm) = behind(d.path(), "build-a").unwrap();
+        assert_eq!(vm.path, d.path().join("propel-bases/build-a"));
+        assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "1");
+        idle.set_idle(false).unwrap();
+        assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "0");
+        // Its memory is counted like any VM's, so that it is known if the kernel ended it for that.
+        let control = |dir: &str| d.path().join(dir).join("cgroup.subtree_control");
+        for dir in ["", BASES] {
+            std::fs::write(control(dir), "cpu").unwrap();
+        }
+        behind(d.path(), "build-b").unwrap();
+        for dir in ["", BASES] {
+            assert_eq!(std::fs::read_to_string(control(dir)).unwrap(), "+memory", "{dir}");
+        }
+        assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "1", "for the next one");
+        std::fs::write(control(""), "cpu memory").unwrap();
+        InstanceCgroup::create(d.path(), "ins_a").unwrap();
+        let left = leftovers(d.path());
+        assert!(left.len() == 3 && left.contains(&vm), "{left:?}");
     }
 }

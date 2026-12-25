@@ -9,7 +9,8 @@
 //! A server may also fill its Java heap, however much memory there is beside it. It says so itself, and may
 //! run on or not ([`Watch::heap_filled`], [`Watch::ended_of_heap`]).
 //!
-//! Both are only for a server that starts, up to its snapshot: one in use is never ended for it.
+//! Both are only for a server that starts, up to its snapshot: one in use is never ended for it. One that a build
+//! loads plugins into starts [`Watch::again`].
 
 use crate::logstore::{LogStore, MAX_READ};
 use std::path::PathBuf;
@@ -162,6 +163,14 @@ impl Watch {
     /// The server is up: it is in use from here on, or its snapshot is next. Whether it wasn't before.
     pub fn end(&self) -> bool {
         !self.over.swap(true, Ordering::SeqCst)
+    }
+
+    /// Nobody uses the server yet, and it gets more to start: it is looked after from here on as if it had just
+    /// begun to log to `logs`.
+    pub fn again(&self, logs: &LogStore) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Seen::default();
+        *self.log.lock().unwrap_or_else(PoisonError::into_inner) = Some(logs.end());
+        self.over.store(false, Ordering::SeqCst);
     }
 
     /// Whether a server that has ended did so as it started, with its heap full.
@@ -363,6 +372,32 @@ mod tests {
         bare.line("Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread \"main\"")
             .unwrap();
         assert!(Watch::default().heap_filled(&bare), "too full to say more");
+    }
+
+    #[test]
+    fn a_server_that_gets_plugins_in_a_build_is_looked_after_as_one_that_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = LogStore::create(&d.path().join("log"), crate::logstore::ROTATE_AT).unwrap();
+        let (w, start) = (Watch::default(), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(w.lacks(start, || Some(sample(1, 0))), None);
+        let short = w.lacks(at(5), || Some(sample(1, 5000)));
+        assert_eq!(short, Some(Lack::Short));
+        logs.line("java.lang.OutOfMemoryError: Java heap space").unwrap();
+        assert!(w.heap_filled(&logs));
+        w.end();
+        assert_eq!(w.lacks(at(6), || panic!("looked")), None);
+
+        w.again(&logs);
+        assert!(!w.heap_filled(&logs) && !w.ended_of_heap(), "that was before");
+        // Its first look only tells where it begins.
+        assert_eq!(w.lacks(at(100), || Some(sample(1, 90_000))), None);
+        assert_eq!(w.lacks(at(104), || Some(sample(1, 94_000))), None);
+        let short = w.lacks(at(105), || Some(sample(1, 95_000)));
+        assert_eq!(short, Some(Lack::Short), "said again");
+        logs.line("java.lang.OutOfMemoryError: Java heap space").unwrap();
+        assert!(w.heap_filled(&logs) && w.ended_of_heap());
+        assert!(w.end());
     }
 
     #[test]

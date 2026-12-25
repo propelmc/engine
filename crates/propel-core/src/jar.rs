@@ -2,10 +2,13 @@
 //! a plugin's `plugin.yml`, the vanilla bundler's `META-INF/libraries.list`, the image's fonts.
 //!
 //! Only what those need: the central directory (no zip64, no encryption), stored and deflated
-//! entries, every entry's CRC checked, and a size cap on what is inflated.
+//! entries, every entry's CRC checked, and a size cap on what is inflated. [`uses`] goes through all of a
+//! plugin's classes.
 
 use crate::digest::Sha256Hex;
 use std::io::{Read, Seek, SeekFrom};
+
+pub mod uses;
 
 /// One central directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +130,29 @@ impl<R: Read + Seek> Jar<R> {
         if named.next().is_some() {
             return Err(format!("{name}: the jar has more than one entry by that name"));
         }
+        self.copy_entry(&e, max, out).map(Some)
+    }
+
+    /// The content of each entry whose name `wanted` says yes to, in directory order, or why it can't be read:
+    /// `each` gets the name too. As [`Jar::read`] otherwise.
+    pub fn read_each(
+        &mut self,
+        wanted: impl Fn(&str) -> bool,
+        max: u64,
+        mut each: impl FnMut(&str, Result<&[u8], String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let some: Vec<Entry> = self.entries.iter().filter(|e| wanted(&e.name)).cloned().collect();
+        let mut body = Vec::new();
+        for e in some {
+            body.clear();
+            let copied = self.copy_entry(&e, max, &mut body);
+            each(&e.name, copied.map(|_| body.as_slice()))?;
+        }
+        Ok(())
+    }
+
+    fn copy_entry(&mut self, e: &Entry, max: u64, out: &mut dyn std::io::Write) -> Result<u64, String> {
+        let name = &e.name;
         if e.size > max {
             return Err(format!("{name}: {} bytes, more than the {max} read", e.size));
         }
@@ -162,7 +188,7 @@ impl<R: Read + Seek> Jar<R> {
         if crc.crc.sum() != e.crc {
             return Err(format!("{name}: CRC mismatch"));
         }
-        Ok(Some(crc.n))
+        Ok(crc.n)
     }
 }
 
@@ -438,19 +464,156 @@ pub fn world_hook(path: &std::path::Path) -> Option<String> {
         match yaml_top_level(&doc, "load") {
             Yaml::Absent => {}
             Yaml::Unclear => return Some(format!("Propel can't read the load order in its {name}")),
-            Yaml::Value(v) => {
-                let order: String = unquote(&v)
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_')
-                    .collect::<String>()
-                    .to_uppercase();
-                if order == "STARTUP" {
-                    return Some(format!("its {name} says load: {v}"));
-                }
-            }
+            Yaml::Value(v) if is_startup(&v) => return Some(format!("its {name} says load: {v}")),
+            Yaml::Value(_) => {}
         }
     }
     (!found).then(|| "it has no plugin.yml or paper-plugin.yml".to_owned())
+}
+
+/// Whether `load: v` enables a plugin before the worlds are there, and before every plugin that doesn't say so.
+fn is_startup(v: &str) -> bool {
+    let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+    let order: String = unquote(v).chars().filter(is_word).collect();
+    order.to_uppercase() == "STARTUP"
+}
+
+/// What a plugin's jar says of itself, as far as [`crate::layers`] has to know it. Names are
+/// [`plugin_key`]s, but `name` itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub name: String,
+    pub provides: Vec<String>,
+    /// The package of its main class. Empty where that isn't clear.
+    pub package: String,
+    /// The plugins it is loaded after, whether it needs them or not.
+    pub after: Vec<String>,
+    /// Those that it wants to be loaded before.
+    pub before: Vec<String>,
+    /// It is enabled before all that don't say `load: STARTUP` too.
+    pub is_early: bool,
+    /// What its log lines begin with, where that isn't its name.
+    pub prefix: Option<String>,
+    /// Why only a starting server can load it.
+    pub needs_start: Option<String>,
+    /// Paper downloads libraries for it.
+    pub has_libraries: bool,
+}
+
+/// A plugin's name as the server compares it.
+pub fn plugin_key(name: &str) -> String {
+    name.replace(' ', "_").to_lowercase()
+}
+
+/// The plugin that the jar at `path` is, or why that isn't clear.
+pub fn plugin_info(path: &std::path::Path) -> Result<PluginInfo, String> {
+    let mut jar = open(path)?;
+    let mut doc = |name: &str| -> Result<Option<String>, String> {
+        let b = jar.read(name, MAX_TEXT)?;
+        Ok(b.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    };
+    let (paper, bukkit) = (doc("paper-plugin.yml")?, doc("plugin.yml")?);
+    // The server reads its name in Paper's, if it has one.
+    let (file, main) = match (&paper, &bukkit) {
+        (Some(p), _) => ("paper-plugin.yml", p),
+        (None, Some(b)) => ("plugin.yml", b),
+        (None, None) => return Err("it has no plugin.yml or paper-plugin.yml".into()),
+    };
+    let Yaml::Value(name) = yaml_top_level(main, "name") else {
+        return Err(format!("Propel can't read the name in its {file}"));
+    };
+    // What Paper takes. In anything else there may be an escape, which this doesn't read.
+    let name = unquote(&name).replace(' ', "_");
+    let is_usual = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    if name.is_empty() || !name.chars().all(is_usual) {
+        return Err(format!("Propel can't read the name in its {file}"));
+    }
+    let package = match yaml_top_level(main, "main") {
+        Yaml::Value(class) => unquote(&class)
+            .rsplit_once('.')
+            .map(|(package, _)| package.to_owned()),
+        _ => None,
+    };
+    let mut info = PluginInfo {
+        name,
+        package: package.unwrap_or_default(),
+        is_early: matches!(yaml_top_level(main, "load"), Yaml::Value(v) if is_startup(&v)),
+        prefix: match yaml_top_level(main, "prefix") {
+            Yaml::Value(prefix) => Some(unquote(&prefix).to_owned()),
+            _ => None,
+        },
+        needs_start: world_hook(path),
+        ..PluginInfo::default()
+    };
+    let names = |file: &str, doc: &Option<String>, key: &str| match doc {
+        Some(d) => yaml_names(d, key).ok_or_else(|| format!("Propel can't read {key} in its {file}")),
+        None => Ok(Vec::new()),
+    };
+    for key in ["depend", "softdepend"] {
+        info.after.extend(names("plugin.yml", &bukkit, key)?);
+    }
+    info.before = names("plugin.yml", &bukkit, "loadbefore")?;
+    // Whom Paper's names, and what else is said there about them: a word too many does no harm.
+    for key in ["dependencies", "load-before", "load-after"] {
+        info.after.extend(names("paper-plugin.yml", &paper, key)?);
+    }
+    for (file, doc) in [("plugin.yml", &bukkit), ("paper-plugin.yml", &paper)] {
+        info.provides.extend(names(file, doc, "provides")?);
+        info.has_libraries |= !names(file, doc, "libraries")?.is_empty();
+    }
+    // A start loads it as Paper's then, with a plugin.yml beside it too: it finds the classes of no other plugin
+    // but those that it names there. A running server takes it for Bukkit's.
+    if paper.is_some() {
+        info.needs_start
+            .get_or_insert("it has a paper-plugin.yml, and only a start loads Paper's plugins".into());
+    }
+    Ok(info)
+}
+
+/// The words in the list, or the map, that is the value of top-level key `key`, as [`plugin_key`]s:
+/// none without the key. `None` where they aren't clear.
+fn yaml_names(doc: &str, key: &str) -> Option<Vec<String>> {
+    let doc = yaml_text(doc);
+    if !is_block_mapping(&doc) {
+        return None;
+    }
+    let lines: Vec<&str> = doc.lines().collect();
+    let Some((at, value)) = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| Some((i, value_of(l, key)?)))
+    else {
+        return Some(Vec::new());
+    };
+    let (mut words, mut open) = (Vec::new(), 0);
+    for (i, line) in std::iter::once(value)
+        .chain(lines[at + 1..].iter().copied())
+        .enumerate()
+    {
+        // The next key ends it, but not within brackets.
+        if i > 0 && open == 0 && !line.is_empty() && !line.starts_with([' ', '\t', '-', '#']) {
+            break;
+        }
+        let line = if line.trim_start().starts_with('#') {
+            ""
+        } else {
+            without_comment(line)
+        };
+        open += line.matches(['[', '{']).count();
+        open = open.saturating_sub(line.matches([']', '}']).count());
+        for word in line.split(['[', ']', '{', '}', ',', ':', '"', '\'']) {
+            let word = word.trim();
+            let word = word.strip_prefix('-').unwrap_or(word).trim_start();
+            match word.chars().next() {
+                None => {}
+                Some(_) if word == "~" || word == "null" => {}
+                Some('*' | '&' | '!' | '|' | '>' | '?' | '<') => return None,
+                Some(_) => words.push(plugin_key(word)),
+            }
+        }
+    }
+    Some(words)
 }
 
 /// A YAML scalar without its quotes.
@@ -468,55 +631,71 @@ enum Yaml {
     /// Its plain or quoted scalar, comments stripped.
     Value(String),
     /// Something this reader doesn't follow (a flow or indented document, a value on the next
-    /// line, a tag, an anchor, a block scalar): the caller assumes the worst.
+    /// line or going on there, a tag, an anchor, a block scalar): the caller assumes the worst.
     Unclear,
+}
+
+/// `doc` without a byte-order mark, its lines ended by `\n`.
+fn yaml_text(doc: &str) -> String {
+    let doc = doc.strip_prefix('\u{feff}').unwrap_or(doc);
+    doc.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Whether a line of YAML says anything.
+fn yaml_content(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && !t.starts_with('#') && t != "---"
+}
+
+/// Whether `doc` is a block mapping, which starts at column 0. Anything else (flow, indented, a
+/// directive) isn't read.
+fn is_block_mapping(doc: &str) -> bool {
+    !doc.lines()
+        .find(|l| yaml_content(l))
+        .is_some_and(|l| l.starts_with([' ', '\t', '{', '[', '%', '!', '&', '?']))
+}
+
+/// What follows `key:` where `line` is that key's, plain or quoted, at the top level.
+fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")]
+        .iter()
+        .find_map(|k| line.strip_prefix(k.as_str()))?;
+    let v = rest.trim_start_matches([' ', '\t']).strip_prefix(':')?;
+    (v.is_empty() || v.starts_with([' ', '\t'])).then_some(v)
+}
+
+fn without_comment(line: &str) -> &str {
+    match line.find(" #").or_else(|| line.find("\t#")) {
+        Some(i) => &line[..i],
+        None => line,
+    }
 }
 
 /// The scalar of top-level key `key` (plain or quoted) in a YAML document (enough for the one
 /// flat key read here; a nested key is not top-level). A repeated key is its last value, as
 /// SnakeYAML reads it. A BOM and any line ending (`\n`, `\r\n`, `\r`) read as SnakeYAML does.
 fn yaml_top_level(doc: &str, key: &str) -> Yaml {
-    let doc = doc.strip_prefix('\u{feff}').unwrap_or(doc);
-    let doc = doc.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = doc.lines().collect();
-    let content = |l: &str| {
-        let t = l.trim();
-        !t.is_empty() && !t.starts_with('#') && t != "---"
-    };
-    // A block mapping starts at column 0; anything else (flow, indented, a directive) isn't read.
-    if lines
-        .iter()
-        .find(|l| content(l))
-        .is_some_and(|l| l.starts_with([' ', '\t', '{', '[', '%', '!', '&', '?']))
-    {
+    let doc = yaml_text(doc);
+    if !is_block_mapping(&doc) {
         return Yaml::Unclear;
     }
-    let keys = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")];
+    let lines: Vec<&str> = doc.lines().collect();
     for (i, l) in lines.iter().enumerate().rev() {
-        let Some(rest) = keys.iter().find_map(|k| l.strip_prefix(k.as_str())) else {
+        let Some(v) = value_of(l, key) else {
             continue;
         };
-        let Some(v) = rest.trim_start_matches([' ', '\t']).strip_prefix(':') else {
-            continue;
-        };
-        if !v.is_empty() && !v.starts_with([' ', '\t']) {
-            continue;
-        }
-        let v = match v.find(" #").or_else(|| v.find("\t#")) {
-            Some(i) => &v[..i],
-            None => v,
-        };
-        let v = v.trim();
+        let v = without_comment(v).trim();
+        let next = lines[i + 1..].iter().find(|l| yaml_content(l));
+        let goes_on = next.is_some_and(|n| n.starts_with([' ', '\t']));
         if v.is_empty() || v.starts_with('#') {
-            // `key:` alone is null, unless its value continues on the next (indented) line.
-            let next = lines[i + 1..].iter().find(|l| content(l));
-            return if next.is_some_and(|n| n.starts_with([' ', '\t', '-'])) {
+            // `key:` alone is null, unless its value is on the next lines.
+            return if goes_on || next.is_some_and(|n| n.starts_with('-')) {
                 Yaml::Unclear
             } else {
                 Yaml::Absent
             };
         }
-        if v.starts_with(['!', '&', '*', '|', '>', '{', '[']) {
+        if goes_on || v.starts_with(['!', '&', '*', '|', '>', '{', '[']) {
             return Yaml::Unclear;
         }
         return Yaml::Value(v.to_owned());

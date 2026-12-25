@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Propel on a Mac, end to end: real VMs, real Paper, one daemon that the commands start.
 
-  python3 tests/it/mac.py ENGINE [--home DIR] [--late-plugins DIR] [NAME …]
+  python3 tests/it/mac.py ENGINE [--home DIR] [--late-plugins DIR] [--layers PART,…] [NAME …]
 
 ENGINE is a `propel-engine` of `cargo xtask dist --target aarch64-apple-darwin` (or a release's).
 Everything happens in DIR, a home of its own (default: `/tmp/propel-it-mac`, as its sockets need a
 short path; what is built there is used again by the next run), on an Apple silicon Mac with macOS 15.
 Nothing else is needed, and nothing else is used: the engine gets a `PATH` with macOS' own programs only.
 Hosted CI Macs run no VMs, so this is run by hand, on each generation of chip that is at hand. With NAMEs
-only those tests run; `plugins` tests all that it can only with `--late-plugins`. A line per test, then
-one of JSON with what was measured; the exit code says whether all passed.
+only those tests run; `plugins` tests all that it can only with `--late-plugins`, and `--layers` leaves only these
+parts of `layers`. A line per test, then one of JSON with what was measured; the exit code says whether all passed.
 
 The times it allows are several times what an M3 Pro needs: they catch what is broken, not what is
 slow.
@@ -39,6 +39,7 @@ import time
 import traceback
 
 import late
+import layers as layered
 import macusage
 from engine import Engine, Failed, ok, until
 
@@ -626,11 +627,12 @@ def full_disk(e):
     e.end_daemon()
     parts = [f"{e.home}/{d}" for d in ("runtime", "images", "snapshots")]
     # Room for two servers' memory files beside them, however many earlier runs left something there.
-    du = subprocess.run(["du", "-ck", *parts], check=True, capture_output=True, text=True).stdout
+    # (With what are holes there: the copies have none.)
+    du = subprocess.run(["du", "-Ack", *parts], check=True, capture_output=True, text=True).stdout
     with small_disk(int(du.splitlines()[-1].split()[0]) // (1 << 20) + 6) as disk:
         home = f"{disk}/home"
         os.mkdir(home)
-        # (Without its holes: with them a file takes `cp` many times as long.)
+        # (With holes a file takes `cp` many times as long.)
         for d in parts:
             subprocess.run(["cp", "-RS", d, home], check=True)
         # Files are recorded with their full paths.
@@ -748,9 +750,15 @@ def plugins(e):
         measured.setdefault("load_plugins_ms", {})[server] = late.late(e, server, os.path.join(e.home, "recipes-it"), e.late_plugins)
 
 
+def layers(e):
+    """Builds that load the plugins which changed into a base (layers.py)."""
+    ok(e.late_plugins, "needs --late-plugins")
+    measured["layers_build_s"] = layered.every(e, os.path.join(e.home, "recipes-it"), e.late_plugins, e.layers)
+
+
 TESTS = [
-    start, reset, checkpoint, plugins, volume, damaged, metadata, egress, group, prune, full_disk, daemon, ending,
-    commands
+    start, reset, checkpoint, plugins, layers, volume, damaged, metadata, egress, group, prune, full_disk, daemon,
+    ending, commands
 ]
 
 
@@ -760,16 +768,19 @@ def main():
     ap.add_argument("--home", default="/tmp/propel-it-mac")
     ap.add_argument("--e2fsprogs", metavar="ARCHIVE", help="one of third_party/e2fsprogs/build.sh, as if it "
                     "had been downloaded: for a pin that isn't published yet")
-    ap.add_argument("--late-plugins", metavar="DIR", help="what tests/fixtures/late/build.sh made, for `plugins`")
+    ap.add_argument("--late-plugins", metavar="DIR", help="what tests/fixtures/late/build.sh made, for `plugins` "
+                    "and `layers`")
+    ap.add_argument("--layers", metavar="PART,…", type=lambda parts: parts.split(","), default=list(layered.PARTS),
+                    help="of `layers` only these: " + " ".join(layered.PARTS))
     ap.add_argument("tests", nargs="*", metavar="NAME", help=" ".join(t.__name__ for t in TESTS))
     a = ap.parse_args()
-    unknown = set(a.tests) - {t.__name__ for t in TESTS}
+    unknown = set(a.tests) - {t.__name__ for t in TESTS} | (set(a.layers) - set(layered.PARTS))
     if unknown:
         ap.error("no such test: " + " ".join(sorted(unknown)))
     home = os.path.realpath(a.home)
     os.makedirs(home, exist_ok=True)
     e = Engine(os.path.realpath(a.engine), home)
-    e.late_plugins = a.late_plugins
+    e.late_plugins, e.layers = a.late_plugins, a.layers
     e.archive = None  # the sha256 of --e2fsprogs
     if a.e2fsprogs:
         with open(a.e2fsprogs, "rb") as f:

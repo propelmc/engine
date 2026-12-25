@@ -47,6 +47,14 @@ const HOME: Kept = Kept {
         ("instances.d", |n| {
             n.strip_suffix(".json").is_some_and(is_instance_id)
         }),
+        ("layers", |n| {
+            let of_a_jar = || {
+                let (version, jar) = n.strip_prefix("uses")?.strip_suffix(".json")?.split_once('-')?;
+                Some(version.bytes().all(|b| b.is_ascii_digit()) && is_hex(jar, 64))
+            };
+            let of_a_server = |n| Digest::from_file_stem(n).is_some();
+            n.strip_suffix(".json").is_some_and(of_a_server) || of_a_jar().unwrap_or(false)
+        }),
         ("patched", is_cached),
         ("recipes", |n| Digest::from_file_stem(n).is_some()),
         ("snapshots", |n| is_snapshot_id(n) || n == STAGING),
@@ -80,7 +88,7 @@ const RUN: Kept = Kept {
                     .and_then(|n| n.strip_suffix(".lock"))
                     .is_some_and(|n| is_hex(n, 64))
             };
-            ["bake-", "patch-", "world-"].into_iter().any(of)
+            ["bake-", "layers-", "patch-", "world-"].into_iter().any(of)
         }),
         ("shm/hot", is_hot),
         ("shm/staging", |n| is_id(OP_ID_PREFIX, n)),
@@ -295,6 +303,8 @@ mod tests {
             s.image(&key),
             s.image_meta(&key),
             s.image_tmp("op_1"),
+            s.layers_record(&key),
+            s.jar_uses(&sha),
             s.patched(&key).join("libraries/a.jar"),
             s.patched_meta(&key),
             s.patched_tmp("op_1"),
@@ -381,6 +391,7 @@ mod tests {
             "blobs/notes",
             "hot/sauce.txt",
             "patched/server.jar",
+            "layers/uses-of-tnt.json",
             "server.properties",
         ]
         .map(|p| s.home.join(p));
@@ -397,6 +408,7 @@ mod tests {
                 "blobs",
                 "hot",
                 "images",
+                "layers",
                 "patched",
                 "server.properties",
                 "snapshots",
@@ -433,6 +445,7 @@ mod tests {
             crate::instance::dir_of(&s.run, &new_id("bld-")).join("boot.log"),
             crate::instance::dir_of(&s.run, &crate::boot::debug_instance_id()).join("boot.log"),
             s.bake_lock(&key),
+            s.layers_lock(&key),
             s.patch_lock(&key),
             s.world_lock(&key),
             crate::snapshots::tier_lock_path(&s, &snap),

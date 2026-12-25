@@ -10,6 +10,9 @@
 //! ([`Builder::admission`]): the daemon queues both in its capacity gate, where they may wait for
 //! room, saying so once in the phase they wait in. The snapshot's memory is dumped into RAM when a
 //! copy of it fits too, else onto the store's disk ([`crate::staging`]).
+//!
+//! The VM that a snapshot is made of either booted from the recipe's image, or is a restored base that
+//! got the plugins which changed ([`layered`]). From then on both go the same way ([`Builder::take`]).
 
 use crate::assets::download::sha256_file;
 use crate::assets::installed::InstalledFile;
@@ -20,6 +23,7 @@ use crate::duration::HumanDuration;
 use crate::eligibility::{FsProbe, HostFacts};
 use crate::fsx::LockKind;
 use crate::fsx::RemoveOnDrop;
+use crate::layers;
 use crate::lock::Lock;
 use crate::manifest::{
     Artifacts, BootMemory, DiskMode, FileDigest, Fingerprint, GuestInfo, GuestPort, HotKind, HotTier,
@@ -35,9 +39,11 @@ use crate::vm::{Hypervisor, Ready, Started, VmSpec};
 use crate::vsock::Control;
 use crate::{PropelError, Result};
 
+pub mod layered;
 mod warmup_join;
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
+use layered::{Layers, Loaded};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
 use propel_proto::control::{
     HealthResult, JavaState, MemInfo, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult,
@@ -246,8 +252,10 @@ pub struct ImagePlan {
     /// [`ImageKind::FirstStart`]: no bake boot, the snapshot boot is the server's first start.
     pub kind: ImageKind,
     pub world: WorldPlan,
-    /// The image's bake key.
+    /// The image's bake key, or for a base what its record has it by.
     pub key: Digest,
+    /// It is a base's, which is named by its content ([`Store::base_image`]).
+    pub of_base: bool,
 }
 
 /// What the build does with the base world cache ([`world`]).
@@ -265,6 +273,9 @@ pub enum WorldPlan {
     Save { key: Digest, plugins: world::Plugins },
 }
 
+/// Why there is a bake where the recipe has `snapshot.bake = true`.
+pub(crate) const ASKS_FOR_BAKE: &str = "snapshot.bake asks for a start of its own";
+
 /// Why a recipe whose Paperclip is patched still needs a bake boot, or `None`: single boot. The
 /// bake boot is the server's first start with egress `nat` (a plugin may download what it needs,
 /// as LuckPerms does its storage drivers); a snapshot boot has the recipe's egress, so a recipe
@@ -272,9 +283,9 @@ pub enum WorldPlan {
 /// no such start (`snapshot.bake = false`).
 pub fn single_boot_refusal(r: &ResolvedRecipe) -> Option<String> {
     if r.snapshot.bake == Some(true) {
-        return Some("snapshot.bake asks for a start of its own".into());
+        return Some(ASKS_FOR_BAKE.into());
     }
-    if r.plugins_want_egress() && r.network.egress != crate::recipe::Egress::Nat {
+    if r.plugins_want_egress() && r.only_a_bake_is_online() {
         return Some(
             "its plugins may download what they need on their first start, which the bake does with egress"
                 .into(),
@@ -300,14 +311,67 @@ pub fn pinned_seed(r: &ResolvedRecipe) -> Option<i64> {
     (!is_given).then(|| i64::from_le_bytes(key.0[..8].try_into().expect("8 bytes")))
 }
 
+/// Which tiers a snapshot's memory gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The one that instances restore from.
+    Hot,
+    /// That, and then a copy that survives a restart of the host.
+    HotAndDisk,
+    /// That copy alone, there with the snapshot: a base's, where builds restore it from its chunks
+    /// ([`layered::CloneFrom::Chunks`]).
+    Disk,
+}
+
+impl From<propel_proto::api::Store> for Keep {
+    fn from(s: propel_proto::api::Store) -> Keep {
+        match s {
+            propel_proto::api::Store::Memory => Keep::Hot,
+            propel_proto::api::Store::Disk => Keep::HotAndDisk,
+        }
+    }
+}
+
 /// What this build's snapshot is called and how long it lives (the options over the recipe).
 #[derive(Debug, Clone)]
 struct Effective {
     name: Option<String>,
     max_age_s: u64,
-    store: propel_proto::api::Store,
+    keep: Keep,
     /// [`BuildOptions::fail_on_log`].
     fail_on_log: regex::RegexSet,
+    /// Whether it may be layered (`snapshot.layers`).
+    layers: bool,
+}
+
+/// A VM whose server is ready to become a snapshot, and the room that takes.
+///
+/// Dropped, it goes in this order: the staging's directory once nothing is allocated in it any more, the
+/// room once the VM that fills it is gone.
+struct Subject {
+    allocating: Option<snapshots::hot::Staging>,
+    vm: Box<dyn crate::vm::RunningVm>,
+    /// The VM's directory.
+    _instance: RemoveOnDrop,
+    staged: Staged,
+    /// The dump's room, until that shows as used itself.
+    copy_room: Option<snapshots::hot::Hold>,
+    /// The VM's, until its hot tier takes it over.
+    room: Option<snapshots::hot::Hold>,
+    op: String,
+    t_critical: Instant,
+    image: BakedImage,
+    /// What a restored base got. `None`: it booted.
+    loaded: Option<Loaded>,
+    /// That base, which stays as long as the VM may read it.
+    _base: Option<crate::fsx::FileLock>,
+}
+
+impl Subject {
+    /// `e` of a step before the snapshot, with what the VM's console says of it ([`boot::explained`]).
+    fn explained(&self, e: PropelError) -> PropelError {
+        boot::explained(e, &self.vm.handle().dir)
+    }
 }
 
 /// A baked image's record (`images/sha256-<key>.json`): what a build needs without rehashing.
@@ -359,6 +423,12 @@ pub struct Builder<'a> {
     /// Commit with the disk tier `pending` and leave step 10 to the caller (the daemon writes
     /// it in the background, [`snapshots::finish_disk_tier`]).
     pub defer_disk_tier: bool,
+    /// How a base's memory is compressed ([`Keep::Disk`]).
+    pub compress: snapshots::Compress<'a>,
+    /// What a layered build restores its base from here; `None` where no VM is restored for one.
+    pub clones: Option<layered::CloneFrom>,
+    /// Who makes bases when nothing else is to be done; it makes way for a build.
+    pub bases: Option<&'a dyn layered::Bases>,
 }
 
 /// How the ids of a build's VMs start: the bake VM's, and the snapshot VM's.
@@ -398,10 +468,14 @@ impl crate::staging::DumpHost for SnapshotVm<'_, '_> {
         Ok((Staged::beside_hot(kind, dir)?, copy))
     }
     fn disk_space(&mut self, need: u64) -> Result<()> {
-        snapshots::hot::DiskDump::space(&self.b.store.snapshots_dir(), need)
+        let Builder { store, hot_env, .. } = self.b;
+        snapshots::with_space_of_bases(store, *hot_env, || {
+            snapshots::hot::DiskDump::space(&store.snapshots_dir(), need)
+        })
     }
     fn on_disk(&mut self) -> Result<Staged> {
-        Staged::on_disk(self.b.store, self.op, self.mem)
+        let Builder { store, hot_env, .. } = self.b;
+        snapshots::with_space_of_bases(store, *hot_env, || Staged::on_disk(store, self.op, self.mem))
     }
 }
 
@@ -443,6 +517,7 @@ struct Prepared {
     cached: bool,
     /// Its server image came from the bake cache.
     bake_cached: bool,
+    bases: Option<layered::Wish>,
 }
 
 /// What a build produced.
@@ -460,6 +535,8 @@ pub struct Built {
     pub disk: Option<DiskReport>,
     /// This run's timings (a cached hit has only `resolve`).
     pub timings_ms: BTreeMap<String, f64>,
+    /// What it has to say of the bases of its server.
+    pub bases: Option<layered::Wish>,
 }
 
 /// `--name` ([`crate::recipe::validate_snapshot_name`]).
@@ -621,6 +698,28 @@ fn ms_since(t: Instant) -> f64 {
     boot::ms(t.elapsed())
 }
 
+/// One of the files that a build recorded its recipe in.
+fn recorded<T: serde::de::DeserializeOwned>(store: &Store, hash: &Digest, file: &str) -> Result<T> {
+    let p = store.recipe_dir(hash).join(file);
+    let b = std::fs::read(&p).map_err(|e| PropelError::NotFound {
+        kind: "recipe".into(),
+        id: format!("{} ({e}); rebuild it with `propel-engine build`", p.display()),
+    })?;
+    serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
+}
+
+/// The recipe with this hash, as a build of it recorded it.
+pub fn recorded_recipe(store: &Store, hash: &Digest) -> Result<ResolvedRecipe> {
+    let r: ResolvedRecipe = recorded(store, hash, store::RECIPE_JSON)?;
+    if r.recipe_hash() != *hash {
+        return Err(PropelError::Internal(format!(
+            "{} doesn't hash to its directory's name",
+            store.recipe_dir(hash).join(store::RECIPE_JSON).display()
+        )));
+    }
+    Ok(r)
+}
+
 /// The run-mode readiness of a recipe.
 pub fn ready_of(r: &ResolvedRecipe) -> Result<Ready> {
     Ok(match &r.snapshot.ready {
@@ -683,11 +782,12 @@ impl Builder<'_> {
         let eff = Effective {
             name,
             max_age_s: opts.max_age_s.unwrap_or(r.snapshot.max_age_s),
-            store: opts.store,
+            keep: opts.store.into(),
             fail_on_log,
+            layers: input.recipe.snapshot.layers != Some(false),
         };
         let reuse = if opts.force { Reuse::No } else { Reuse::OrSayWhyNot };
-        let p = self.prepare(r, &eff, reuse, &mut timings, progress)?;
+        let p = self.prepare(r, &out.lock, &eff, reuse, &mut timings, progress)?;
         Ok(Built {
             manifest: p.manifest,
             cached: p.cached,
@@ -697,6 +797,7 @@ impl Builder<'_> {
             downloads: out.downloads,
             disk: p.disk,
             timings_ms: timings,
+            bases: p.bases,
         })
     }
 
@@ -707,35 +808,20 @@ impl Builder<'_> {
         let _lock = self.store.lock_shared()?;
         self.hot_env.mount(&self.hot_kind)?;
         let hash = &stale.fingerprint.recipe_hash;
-        let dir = self.store.recipe_dir(hash);
-        fn read<T: serde::de::DeserializeOwned>(dir: &Path, f: &str) -> Result<T> {
-            let p = dir.join(f);
-            let b = std::fs::read(&p).map_err(|e| PropelError::NotFound {
-                kind: "recipe".into(),
-                id: format!("{} ({e}); rebuild it with `propel-engine build`", p.display()),
-            })?;
-            serde_json::from_slice(&b).map_err(|e| PropelError::Internal(format!("{}: {e}", p.display())))
-        }
-        let r: ResolvedRecipe = read(&dir, store::RECIPE_JSON)?;
-        if r.recipe_hash() != *hash {
-            return Err(PropelError::Internal(format!(
-                "{} doesn't hash to its directory's name",
-                dir.join(store::RECIPE_JSON).display()
-            )));
-        }
-        let lock: Lock = read(&dir, store::LOCK_JSON)?;
+        let r = recorded_recipe(self.store, hash)?;
+        let lock: Lock = recorded(self.store, hash, store::LOCK_JSON)?;
         let eff = Effective {
             name: stale.name.clone(),
             max_age_s: stale.max_age_s,
-            store: if stale.artifacts.mem.tiers.disk.is_some() {
-                propel_proto::api::Store::Disk
-            } else {
-                propel_proto::api::Store::Memory
+            keep: match stale.artifacts.mem.tiers.disk {
+                Some(_) => Keep::HotAndDisk,
+                None => Keep::Hot,
             },
             fail_on_log: regex::RegexSet::empty(),
+            layers: !layers::layering(stale).is_some_and(|l| l.is_disabled()),
         };
         let mut timings = BTreeMap::new();
-        let p = self.prepare(&r, &eff, Reuse::Yes, &mut timings, progress)?;
+        let p = self.prepare(&r, &lock, &eff, Reuse::Yes, &mut timings, progress)?;
         Ok(Built {
             manifest: p.manifest,
             cached: p.cached,
@@ -745,14 +831,16 @@ impl Builder<'_> {
             downloads: 0,
             disk: p.disk,
             timings_ms: timings,
+            bases: p.bases,
         })
     }
 
-    /// A resolved recipe's snapshot: an identical eligible one (as `reuse` says), else baked (or
-    /// from the bake cache) and taken.
+    /// A resolved recipe's snapshot: an identical eligible one (as `reuse` says), else one made of a
+    /// base ([`layered`]), else baked (or from the bake cache) and taken.
     fn prepare(
         &self,
         r: &ResolvedRecipe,
+        lock: &Lock,
         eff: &Effective,
         reuse: Reuse,
         timings: &mut BTreeMap<String, f64>,
@@ -768,12 +856,24 @@ impl Builder<'_> {
         };
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
-            let want_disk = eff.store == propel_proto::api::Store::Disk && !snapshots::disk_ready(&m);
+            snapshots::mark_built(self.store, &m.id);
+            // Whoever rebuilds it reads there whether it is to be whole, as was asked for last.
+            let is_disabled = layers::layering(&m).is_some_and(|l| l.is_disabled());
+            if is_disabled == eff.layers {
+                m = snapshots::amend(self.store, &m.id, |m| match eff.layers {
+                    true => drop(m.extra.remove(layers::LAYERING)),
+                    false => m.extra.extend(Layers::disabled(r)),
+                })?;
+            }
+            let want_disk = eff.keep == Keep::HotAndDisk && !snapshots::disk_ready(&m);
             let disk = if want_disk && self.defer_disk_tier {
                 // Pending already (being written), or marked now for the caller to write.
                 if !snapshots::disk_pending(&m) {
-                    snapshots::mark_disk_pending(&mut m);
-                    snapshots::write_manifest(self.store, &m)?;
+                    m = snapshots::amend(self.store, &m.id, |m| {
+                        if !snapshots::disk_ready(m) && !snapshots::disk_pending(m) {
+                            snapshots::mark_disk_pending(m);
+                        }
+                    })?;
                 }
                 None
             } else if want_disk {
@@ -789,6 +889,7 @@ impl Builder<'_> {
                 disk,
                 cached: true,
                 bake_cached: true,
+                bases: None,
             });
         }
         if reuse == Reuse::OrSayWhyNot
@@ -797,15 +898,32 @@ impl Builder<'_> {
             progress(BuildPhase::Resolve, format!("{BUILDING_AGAIN}{why}"));
         }
         boot::stop_checkpoint("before the bake")?;
-        let (image, bake_cached) = self.image(r, timings, progress)?;
+        let mut layers = self.layers(r, lock, eff, reuse == Reuse::No, timings, progress)?;
+        if let Some((manifest, disk)) = self.layered(r, &fp, eff, &mut layers, timings, progress)? {
+            return Ok(Prepared {
+                manifest,
+                disk,
+                cached: false,
+                bake_cached: true,
+                bases: self.built(layers, r, lock, eff),
+            });
+        }
+        let (image, bake_cached) = self.image(r, false, timings, progress)?;
         boot::stop_checkpoint("before the snapshot boot")?;
         // 3–10.
-        let (manifest, disk) = self.snapshot(r, fp, &image, eff, timings, progress)?;
+        let marks = layers.marks();
+        let subject = self.boot(r, &image, eff, timings, progress)?;
+        let ready = self.warm(r, &subject, timings, progress);
+        let ready = ready.and_then(|()| self.prep(r, &subject, PREP_TIMEOUT, timings, progress));
+        ready.map_err(|e| subject.explained(e))?;
+        self.see_how_they_ran(&mut layers, &subject, timings);
+        let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
             manifest,
             disk,
             cached: false,
             bake_cached,
+            bases: self.built(layers, r, lock, eff),
         })
     }
 
@@ -815,19 +933,18 @@ impl Builder<'_> {
         crate::fsx::write_json(&dir.join(store::LOCK_JSON), lock, 0o644)
     }
 
-    /// Why a build finds no cached snapshot although one has its name (the newest, never a
+    /// Why a build finds no cached snapshot although one has its name (the last one built, never a
     /// checkpoint): what about it changed. `None` when nothing has that name, so the first build
     /// says nothing.
     fn why_again(&self, r: &ResolvedRecipe, eff: &Effective) -> Result<Option<String>> {
         let Some(name) = &eff.name else {
             return Ok(None);
         };
-        let old = snapshots::list(self.store)?
+        let named = snapshots::list(self.store)?
             .into_iter()
             .filter_map(snapshots::Entry::ok)
-            .filter(|m| m.name.as_ref() == Some(name) && !crate::checkpoint::is_checkpoint(m))
-            .min_by(snapshots::newest_first);
-        Ok(old.map(|m| {
+            .filter(|m| m.name.as_ref() == Some(name) && !crate::checkpoint::is_checkpoint(m));
+        Ok(snapshots::by_last_built(self.store, named).pop().map(|m| {
             let reasons = crate::eligibility::check(&m, self.host, Timestamp::now(), &FsProbe).reasons;
             let about = |fields: &[&str]| {
                 reasons
@@ -848,6 +965,8 @@ impl Builder<'_> {
                 "can't be restored any more"
             } else if m.fingerprint.recipe_hash != r.recipe_hash() {
                 "was built from another recipe, or from other versions of what it names"
+            } else if !eff.layers && layers::is_layered(&m) {
+                "got plugins while its server ran already"
             } else {
                 "was built with another max_age"
             };
@@ -856,7 +975,7 @@ impl Builder<'_> {
     }
 
     /// The newest ready snapshot with this fingerprint, name and `max_age_s` that is eligible
-    /// here and restorable, never a checkpoint.
+    /// here and restorable, never a checkpoint nor a base; a layered one only if `eff` allows for it.
     fn cached(&self, fp_hash: &Digest, eff: &Effective) -> Result<Option<Manifest>> {
         let now = Timestamp::now();
         Ok(snapshots::list(self.store)?
@@ -866,20 +985,28 @@ impl Builder<'_> {
             .filter(|m| m.name == eff.name && m.max_age_s == eff.max_age_s)
             // A checkpoint shares its parent's fingerprint, but its RAM is mid-game.
             .filter(|m| !crate::checkpoint::is_checkpoint(m))
+            // A base goes when it isn't used, and nobody is told of it.
+            .filter(|m| !layers::is_base(m) && (eff.layers || !layers::is_layered(m)))
             .filter(|m| crate::eligibility::check(m, self.host, now, &FsProbe).is_eligible())
             .min_by(snapshots::newest_first))
     }
 
     /// §5.4 steps 2–3: the server image, from the bake cache or made now ([`ImagePlan`]). A
     /// per-key lock makes concurrent builds of one recipe make it once: the second waits, then
-    /// finds it cached.
+    /// finds it cached. `of_base`: it goes to other stores with what is made of it, so it is another
+    /// recipe's image there, and is never taken for one ([`Store::base_image`]).
     fn image(
         &self,
         r: &ResolvedRecipe,
+        of_base: bool,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<(BakedImage, bool)> {
-        let plan = self.plan(r, timings, progress);
+        let mut plan = self.plan(r, timings, progress);
+        if of_base {
+            plan.of_base = true;
+            plan.key = Digest::of(format!("{} of a base", plan.key).as_bytes());
+        }
         let key = plan.key;
         let t = Instant::now();
         let lock_path = self.store.bake_lock(&key);
@@ -899,9 +1026,8 @@ impl Builder<'_> {
                 .ok_or_else(|| boot::stopped("while waiting for another build's bake"))?
             }
         };
-        if let Some(meta) = self.cached_image(&key) {
+        if let Some((path, meta)) = self.cached_image(&plan) {
             progress(BuildPhase::Bake, format!("cached image {}", key.short()));
-            let path = self.store.image(&key);
             return Ok((
                 BakedImage {
                     path,
@@ -976,6 +1102,7 @@ impl Builder<'_> {
             kind,
             world,
             key,
+            of_base: false,
         }
     }
 
@@ -1044,11 +1171,19 @@ impl Builder<'_> {
         }
     }
 
-    fn cached_image(&self, key: &Digest) -> Option<ImageMeta> {
-        let meta: ImageMeta =
-            serde_json::from_slice(&std::fs::read(self.store.image_meta(key)).ok()?).ok()?;
-        let len = std::fs::metadata(self.store.image(key)).ok()?.len();
-        (len == meta.bytes).then_some(meta)
+    fn cached_image(&self, plan: &ImagePlan) -> Option<(PathBuf, ImageMeta)> {
+        let meta = std::fs::read(self.store.image_meta(&plan.key)).ok()?;
+        let meta: ImageMeta = serde_json::from_slice(&meta).ok()?;
+        let path = self.image_path(plan, &meta);
+        let len = std::fs::metadata(&path).ok()?.len();
+        (len == meta.bytes).then_some((path, meta))
+    }
+
+    fn image_path(&self, plan: &ImagePlan, image: &ImageMeta) -> PathBuf {
+        match plan.of_base {
+            true => self.store.base_image(&image.sha256),
+            false => self.store.image(&plan.key),
+        }
     }
 
     /// Room for a build VM's `parts` ([`HotEnv::room`]) through [`Builder::admission`]: a wait
@@ -1096,10 +1231,13 @@ impl Builder<'_> {
         &self,
         op: &str,
         mem: u64,
+        eff: &Effective,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<(Option<snapshots::hot::Hold>, Option<snapshots::hot::Hold>, Staged)> {
         let of = DumpOf::Build {
-            disk: crate::staging::disk_for(&self.hot_kind, snapshots::hot::mapped()),
+            // Nobody waits for a base: where there is no room for its dump, there is none for it.
+            disk: crate::staging::disk_for(&self.hot_kind, snapshots::hot::mapped())
+                && eff.keep != Keep::Disk,
         };
         // The holds pass through the admission (which wraps them); the place stays here.
         let mut staged = None;
@@ -1141,13 +1279,13 @@ impl Builder<'_> {
         Ok((tmp, tmp_guard, mib))
     }
 
-    /// shrink → hash → publish `images/sha256-<key>.ext4` (0444), then its record (whose
+    /// shrink → hash → publish it in `images/` ([`Builder::image_path`], 0444), then its record (whose
     /// presence means the image is complete).
     fn publish_image(&self, plan: &ImagePlan, tmp: &Path, tmp_guard: RemoveOnDrop) -> Result<BakedImage> {
         let bytes = self.images.shrink(tmp, IMAGE_SLACK_MIB)?;
         let sha256 = sha256_file(tmp).map_err(|e| PropelError::io("read", tmp, e))?;
         let meta = ImageMeta { bytes, sha256 };
-        let path = self.store.image(&plan.key);
+        let path = self.image_path(plan, &meta);
         crate::fsx::publish(tmp, &path, 0o444)?;
         tmp_guard.disarm();
         crate::fsx::write_json(&self.store.image_meta(&plan.key), &meta, 0o444)?;
@@ -1347,18 +1485,16 @@ impl Builder<'_> {
         self.publish_image(plan, &tmp, tmp_guard)
     }
 
-    /// §5.4 steps 4–11.
-    fn snapshot(
+    /// §5.4 step 4: the snapshot VM, booted from `image`.
+    fn boot(
         &self,
         r: &ResolvedRecipe,
-        fingerprint: Fingerprint,
         image: &BakedImage,
         eff: &Effective,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> Result<(Manifest, Option<DiskReport>)> {
+    ) -> Result<Subject> {
         let op = store::op_id();
-        let id = store::snapshot_id();
         let t_critical = Instant::now();
 
         // 3. boot
@@ -1367,8 +1503,7 @@ impl Builder<'_> {
         // Hugepages that nothing holds stay in the pool when all this fits beside them: the hot
         // tier takes them, and growing them anew takes the kernel over a second for 2 GiB.
         let mem_bytes = u64::from(r.vm.memory_mib) << 20;
-        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
-        let (room, mut copy_room, staged) = self.admit_snapshot_vm(&op, mem_bytes, progress)?;
+        let (room, copy_room, staged) = self.admit_snapshot_vm(&op, mem_bytes, eff, progress)?;
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
         let spec = VmSpec {
             id: format!("{SNAPSHOT_VM}{}", store::op_suffix(&op)),
@@ -1387,8 +1522,6 @@ impl Builder<'_> {
             .hv
             .boot(&spec, &mut |line| progress(BuildPhase::Boot, line))?;
         let h = vm.handle().clone();
-        let _instance = RemoveOnDrop::new(&h.dir);
-        let explained = |e| boot::explained(e, &h.dir);
         timings.insert("boot_to_ready".to_owned(), h.boot_ms);
         progress(
             BuildPhase::Boot,
@@ -1399,18 +1532,45 @@ impl Builder<'_> {
                 h.paper_done_secs.unwrap_or_default()
             ),
         );
+        let subject = Subject {
+            allocating: None,
+            vm,
+            _instance: RemoveOnDrop::new(&h.dir),
+            staged,
+            copy_room,
+            room,
+            op,
+            t_critical,
+            image: image.clone(),
+            loaded: None,
+            _base: None,
+        };
+        Ok(self.stage_ahead(subject, mem_bytes, eff.keep))
+    }
 
-        // Its file in RAM is allocated while the server warms up and settles (the VM's RAM and this
-        // copy are held already), on the 2 MiB-page tmpfs when it is copied into hugetlbfs; one on
-        // disk is allocated since it was admitted.
-        let ahead = !gvisor && !staged.dir().is_on_disk();
-        let allocating = ahead.then(|| {
+    /// Allocates the dump's file in RAM while the server warms up and settles (the VM's RAM and this
+    /// copy are held already), on the 2 MiB-page tmpfs when it is copied into hugetlbfs; one on disk is
+    /// allocated since it was admitted.
+    fn stage_ahead(&self, mut s: Subject, mem_bytes: u64, keep: Keep) -> Subject {
+        let is_ahead =
+            self.hv.backend() != propel_proto::api::BackendId::Gvisor && !s.staged.dir().is_on_disk();
+        s.allocating = is_ahead.then(|| {
             self.hot_env
-                .stage_ahead(staged.dir(), mem_bytes, copy_room.take())
+                .stage_ahead(s.staged.dir(), mem_bytes, s.copy_room.take(), keep != Keep::Disk)
         });
+        s
+    }
 
-        // 4–6 on the control channel; any failure kills the VM (the box drops).
-        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
+    /// §5.4 steps 5–6: the recipe's warmup lines, a player's join and the settle, for the subject's server.
+    /// What fails here is what the server does, plugins and all.
+    fn warm(
+        &self,
+        r: &ResolvedRecipe,
+        subject: &Subject,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<()> {
+        let h = subject.vm.handle();
         let t = Instant::now();
         for (i, w) in r.snapshot.warmup.iter().enumerate() {
             boot::stop_checkpoint("during the warmup")?;
@@ -1432,50 +1592,85 @@ impl Builder<'_> {
                 expect.as_ref(),
                 WARMUP_IDLE,
                 Duration::from_millis(w.timeout_ms),
-            )
-            .map_err(explained)?;
+            )?;
         }
         timings.insert("warmup".to_owned(), ms_since(t));
         if r.snapshot.warmup_join {
             boot::stop_checkpoint("before the warmup join")?;
+            let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
             let host = warmup_join::Host {
-                vm: &h,
+                vm: h,
                 ctl: &mut ctl,
                 recipe: r,
                 progress,
             };
-            warmup_join::before_snapshot(host, timings).map_err(explained)?;
+            warmup_join::before_snapshot(host, timings)?;
         }
-        let settle = Duration::from_millis(r.snapshot.settle_ms);
+        let still = subject.loaded.as_ref().map(Loaded::has_to_settle_for);
+        let settle = Duration::from_millis(r.snapshot.settle_ms).max(still.unwrap_or_default());
         progress(BuildPhase::Settle, format!("settling {} s", settle.as_secs_f64()));
         let t = Instant::now();
         sleep_checked(settle)?;
         timings.insert("settle".to_owned(), ms_since(t));
-        if r.snapshot.prep && !gvisor {
+        Ok(())
+    }
+
+    /// Has the subject's guest do what makes its memory small, or its restores quick, `within` that time.
+    fn prep(
+        &self,
+        r: &ResolvedRecipe,
+        subject: &Subject,
+        within: Duration,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<()> {
+        let (mut ctl, _) = Control::connect(&subject.vm.handle().vsock(), CONTROL_TIMEOUT)?;
+        if self.collects(r) {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
-            let p: PrepResult = ctl
-                .call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)
-                .map_err(explained)?;
+            let done = ctl.call::<PrepResult>(crate::vm::prep(self.hv.backend()), within);
+            let p = done.map_err(|e| match e {
+                PropelError::Timeout { .. } => {
+                    PropelError::timeout("the server's garbage collection", t.elapsed())
+                }
+                e => e,
+            })?;
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);
         } else if let Err(e) = ctl.call::<RenewRandomResult>(Op::RenewRandom, RENEW_TIMEOUT) {
             // `prep` rehearses the renewal that each restore waits for; here nothing else has. A
             // server without it only answers its first one slower.
-            crate::logln!("snapshot {id}: no rehearsal of renew_random: {e}");
+            crate::logln!("build {}: no rehearsal of renew_random: {e}", subject.op);
         }
-        // The Paper log so far, for boot.log (the guard agent's report is in it).
+        Ok(())
+    }
+
+    /// Whether the server of `r` is made small before its snapshot.
+    fn collects(&self, r: &ResolvedRecipe) -> bool {
+        r.snapshot.prep && self.hv.backend() != propel_proto::api::BackendId::Gvisor
+    }
+
+    /// Asks the guest `h` with the server of `r`, whose CPUs stop next, for what goes with its snapshot.
+    fn last_words(
+        &self,
+        r: &ResolvedRecipe,
+        h: &crate::vm::VmHandle,
+        mut loaded: Option<Loaded>,
+    ) -> Result<LastWords> {
+        let explained = |e| boot::explained(e, &h.dir);
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
         let mut paper_log = Vec::new();
-        // Its end is where a restored instance's log starts (`logs --from`).
         let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
+            let is_theirs = |loaded: &mut Loaded| loaded.log_offset.is_some_and(|at| l.offset >= at);
+            if let Some(l) = loaded.take_if(is_theirs) {
+                paper_log.push(l.boot_log_line());
+            }
             paper_log.push(strip_ansi(&l.text));
             Ok(())
         });
         let log_end = log_end.map_err(explained)?;
-        // The guest's CLOCK_MONOTONIC at the snapshot point (≈ the pause): a restore must not
-        // advance it by the downtime (spec §4.4).
         let health: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT).map_err(explained)?;
         if health.java.state == JavaState::Exited {
             // Of a server that died of the collection, or as it settled.
@@ -1484,11 +1679,51 @@ impl Builder<'_> {
             let e = boot::boot_failure(message, &h.dir, &paper_log);
             return Err(boot::explained_exit(e, &h.dir));
         }
-        if let Some(short) = short_of_memory(&health.mem).filter(|_| r.snapshot.prep && !gvisor) {
+        Ok(LastWords {
+            paper_log,
+            log_end,
+            uptime_ms: health.uptime_ms,
+            short: short_of_memory(&health.mem).filter(|_| self.collects(r)),
+        })
+    }
+
+    /// §5.4 steps 7–11: makes the snapshot of the subject's server, which is all [prepared](Self::prep), with
+    /// `marks` in its manifest. What fails here is the host's doing, or the guest's own: no plugin has a part in it.
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &self,
+        r: &ResolvedRecipe,
+        fingerprint: Fingerprint,
+        subject: Subject,
+        eff: &Effective,
+        marks: Map<String, Value>,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<(Manifest, Option<DiskReport>)> {
+        // Backwards, so that they go as the subject would.
+        let Subject {
+            image,
+            t_critical,
+            op,
+            mut room,
+            mut copy_room,
+            staged,
+            _instance,
+            vm,
+            allocating,
+            loaded,
+            _base,
+        } = subject;
+        let id = store::snapshot_id();
+        let h = vm.handle().clone();
+
+        // Any failure kills the VM (the box drops).
+        let last = self.last_words(r, &h, loaded);
+        let last = last.map_err(|e| vm.memory_failure().unwrap_or(e))?;
+        if let Some(short) = last.short {
             crate::logln!("build: snapshot {id}: {short}");
             progress(BuildPhase::Prep, short);
         }
-        drop(ctl);
         boot::stop_checkpoint("before the snapshot")?;
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
@@ -1508,6 +1743,7 @@ impl Builder<'_> {
         })?;
         drop(copy_room);
         timings.insert("snapshot_create".to_owned(), files.create_ms);
+        boot::stop_checkpoint("after the snapshot")?;
 
         // What is kept of the staging besides the memory, which a disk then frees once it is read.
         let commit = self.store.snapshot_staging(&op);
@@ -1528,40 +1764,18 @@ impl Builder<'_> {
         let mem_bytes = std::fs::metadata(dump.path())
             .map_err(|e| PropelError::io("read", dump.path(), e))?
             .len();
-        progress(
-            BuildPhase::Hot,
-            format!("{} MiB → {}", mem_bytes >> 20, self.hot_kind),
-        );
-        let hot_dst = self.store.hot_path(&self.hot_kind, &id);
-        let hot_guard = HotGuard {
-            path: Some(hot_dst.clone()),
-            kind: self.hot_kind.clone(),
-            store: self.store,
-            env: self.hot_env,
-        };
-        let hot = snapshots::hot::install_with(
-            self.hot_env,
-            &self.hot_kind,
-            dump,
-            &hot_dst,
-            room,
-            &mut |len, vm| {
-                let mut create = || self.hot_env.create(&self.hot_kind, &hot_dst, len, vm);
-                match self.admission {
-                    Some(a) => a.hot(&mut create, &mut |line| progress(BuildPhase::Hot, line)),
-                    None => create(),
-                }
-            },
-        )?;
-        // Its blocks go now: nothing waits for the disk to write a dump that was read.
-        drop(staged);
-        timings.insert("hot_copy".to_owned(), hot.ms);
-        timings.insert("hot_alloc".to_owned(), hot.alloc_ms);
+        let mut hot = None;
+        if eff.keep != Keep::Disk {
+            hot = Some(self.hot_tier(&id, dump, mem_bytes, room.take(), timings, progress)?);
+            boot::stop_checkpoint("after the memory was kept")?;
+        }
+        // The VM is gone, and nothing takes its room over.
+        drop(room);
 
         // 9. commit
         progress(BuildPhase::Commit, id.clone());
         let t = Instant::now();
-        write_boot_log(&commit.join(store::BOOT_LOG), &paper_log, &h.dir)?;
+        write_boot_log(&commit.join(store::BOOT_LOG), &last.paper_log, &h.dir)?;
         timings.insert("critical_path".to_owned(), ms_since(t_critical));
         let mut m = new_manifest(Taken {
             r,
@@ -1570,44 +1784,115 @@ impl Builder<'_> {
             fingerprint,
             vmstate,
             rootfs: self.rootfs,
-            image,
-            hot: &hot,
-            hot_kind: &self.hot_kind,
-            hot_path: &hot_dst,
+            image: &image,
+            mem_bytes,
+            nonzero_bytes: hot.as_ref().map_or(0, |h| h.nonzero_bytes),
+            hot: hot.as_ref().map(|h| HotTier {
+                kind: self.hot_kind.clone(),
+                path: h.path.to_string_lossy().into_owned(),
+                extra: Map::new(),
+            }),
             vm: &h,
-            log_end,
-            guest_uptime_ms: health.uptime_ms,
+            log_end: last.log_end,
+            guest_uptime_ms: last.uptime_ms,
             timings,
         });
         m.stats.insert(crate::staging::STAT.to_owned(), json!(staged_on));
+        if files.never_loaded > 0 {
+            m.stats
+                .insert("never_loaded_bytes".to_owned(), json!(files.never_loaded));
+        }
+        m.extra = marks;
         if let Some(d) = &pages_meta {
             m.artifacts.set_pages_meta(d);
         }
         // gVisor: no prep (its checkpoint copies out what the sandbox holds; the guest's page cache
         // is the host's).
-        if gvisor && r.snapshot.prep {
+        if self.hv.backend() == propel_proto::api::BackendId::Gvisor && r.snapshot.prep {
             m.stats.insert("prep_ms".to_owned(), Value::Null);
         }
-        if eff.store == propel_proto::api::Store::Disk && self.defer_disk_tier {
-            snapshots::mark_disk_pending(&mut m);
+        let mut disk = None;
+        match eff.keep {
+            Keep::Disk => {
+                let cancel = boot::current_cancel();
+                let dump = staged.dump(&files);
+                let d = snapshots::stage_disk_tier(&commit, &mut m, &dump, &cancel, self.compress)?;
+                timings.insert("disk_tier".to_owned(), d.ms);
+                disk = Some(d);
+            }
+            Keep::HotAndDisk if self.defer_disk_tier => snapshots::mark_disk_pending(&mut m),
+            Keep::Hot | Keep::HotAndDisk => {}
         }
+        // Its blocks go now: nothing waits for the disk to write a dump that was read.
+        drop(staged);
         m.seal()?;
+        boot::stop_checkpoint("before the commit")?;
         snapshots::commit(self.store, &commit, &m)?;
         commit_guard.disarm();
-        hot_guard.disarm();
+        if let Some(hot) = &mut hot {
+            hot.is_kept = true;
+        }
         timings.insert("commit".to_owned(), ms_since(t));
 
         // 10. disk tier
-        let disk = if eff.store == propel_proto::api::Store::Disk && !self.defer_disk_tier {
+        if let Some(hot) = hot.filter(|_| eff.keep == Keep::HotAndDisk && !self.defer_disk_tier) {
             progress(BuildPhase::Commit, "disk tier (zstd-1 per 2 MiB)".into());
-            let d = snapshots::write_disk_tier(self.store, &mut m, &hot_dst)?;
+            let d = snapshots::write_disk_tier(self.store, &mut m, &hot.path)?;
             timings.insert("disk_tier".to_owned(), d.ms);
-            Some(d)
-        } else {
-            None
-        };
+            disk = Some(d);
+        }
         Ok((m, disk))
     }
+
+    /// The memory in `dump` as the hot tier of snapshot `id`, in the `room` its VM had. It goes with its
+    /// guard, unless the snapshot is committed.
+    fn hot_tier(
+        &self,
+        id: &str,
+        dump: snapshots::hot::Dump<'_>,
+        mem_bytes: u64,
+        room: Option<snapshots::hot::Hold>,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<HotGuard<'_>> {
+        progress(
+            BuildPhase::Hot,
+            format!("{} MiB → {}", mem_bytes >> 20, self.hot_kind),
+        );
+        let path = self.store.hot_path(&self.hot_kind, id);
+        let mut guard = HotGuard {
+            path: path.clone(),
+            nonzero_bytes: 0,
+            is_kept: false,
+            kind: self.hot_kind.clone(),
+            store: self.store,
+            env: self.hot_env,
+        };
+        let hot =
+            snapshots::hot::install_with(self.hot_env, &self.hot_kind, dump, &path, room, &mut |len, vm| {
+                let mut create = || self.hot_env.create(&self.hot_kind, &path, len, vm);
+                match self.admission {
+                    Some(a) => a.hot(&mut create, &mut |line| progress(BuildPhase::Hot, line)),
+                    None => create(),
+                }
+            })?;
+        timings.insert("hot_copy".to_owned(), hot.ms);
+        timings.insert("hot_alloc".to_owned(), hot.alloc_ms);
+        guard.nonzero_bytes = hot.nonzero_bytes;
+        Ok(guard)
+    }
+}
+
+/// [`Builder::last_words`].
+struct LastWords {
+    /// The Paper log so far, for `boot.log` (the guard agent's report is in it).
+    paper_log: Vec<String>,
+    /// Its end, where a restored instance's log starts (`logs --from`).
+    log_end: u64,
+    /// The guest's CLOCK_MONOTONIC (≈ at the pause): a restore must not advance it by the downtime (spec §4.4).
+    uptime_ms: u64,
+    /// The [`SHORT_OF_MEMORY`] line, if it is.
+    short: Option<String>,
 }
 
 /// What a snapshot's manifest is made of.
@@ -1619,9 +1904,9 @@ struct Taken<'a> {
     vmstate: FileDigest,
     rootfs: &'a InstalledFile,
     image: &'a BakedImage,
-    hot: &'a snapshots::hot::HotInstall,
-    hot_kind: &'a HotKind,
-    hot_path: &'a Path,
+    mem_bytes: u64,
+    nonzero_bytes: u64,
+    hot: Option<HotTier>,
     vm: &'a crate::vm::VmHandle,
     /// The Paper log offset at the snapshot point.
     log_end: u64,
@@ -1710,14 +1995,10 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
                 ),
             ],
             mem: MemArtifact {
-                bytes: t.hot.bytes,
-                nonzero_bytes: t.hot.nonzero_bytes,
+                bytes: t.mem_bytes,
+                nonzero_bytes: t.nonzero_bytes,
                 tiers: Tiers {
-                    hot: Some(HotTier {
-                        kind: t.hot_kind.clone(),
-                        path: t.hot_path.to_string_lossy().into_owned(),
-                        extra: Map::new(),
-                    }),
+                    hot: t.hot,
                     disk: None,
                     remote: None,
                     extra: Map::new(),
@@ -1750,24 +2031,20 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
     }
 }
 
-/// Removes an uncommitted hot file and hands its pages back.
+/// A hot file: removed, its pages handed back, unless its snapshot was committed.
 struct HotGuard<'a> {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    nonzero_bytes: u64,
+    is_kept: bool,
     kind: HotKind,
     store: &'a Store,
     env: &'a dyn HotEnv,
 }
 
-impl HotGuard<'_> {
-    fn disarm(mut self) {
-        self.path = None;
-    }
-}
-
 impl Drop for HotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            snapshots::remove_hot_file(self.store, &p, &self.kind, self.env);
+        if !self.is_kept {
+            snapshots::remove_hot_file(self.store, &self.path, &self.kind, self.env);
         }
     }
 }

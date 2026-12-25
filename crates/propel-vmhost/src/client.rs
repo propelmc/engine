@@ -305,6 +305,18 @@ impl Host {
         }
     }
 
+    /// Its CPUs give way to nothing any more ([`Request::Hurry`]). One that is busy with somebody else's
+    /// question for longer than `busy` isn't asked. Once it was, its answer is waited for as any other: whoever
+    /// gave up on it would leave a host that can't be asked anything more.
+    pub fn hurry(&self, busy: Duration, p: Patience<'_>) -> Result<(), Error> {
+        let line = serde_json::to_string(&Request::Hurry).map_err(io::Error::other)?;
+        let mut t = self.talk(Wait::new(Patience { most: busy, ..p }))?;
+        match self.exchange_in(&mut t, &line, Wait::new(p))? {
+            Reply::Hurried => Ok(()),
+            r => Err(unexpected(&r)),
+        }
+    }
+
     /// Writes the paused guest to two files ([`Request::Snapshot`]); how many bytes of memory it had to
     /// keep.
     pub fn snapshot(
@@ -374,6 +386,7 @@ mod tests {
             disks: vec![],
             ports: vec![1, 2],
             egress: false,
+            behind: false,
         }
     }
 
@@ -523,6 +536,43 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(1));
             h.kill();
             assert!(snap.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn a_host_is_told_that_somebody_waits() {
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'; read b; [ "$b" = '"hurry"' ] || exit 9
+            echo '"hurried"'; read b; echo '"paused"'; read s; exec sleep 60"#,
+        )
+        .unwrap();
+        h.hurry(YES.most, YES).unwrap();
+        let e = h.hurry(YES.most, YES).unwrap_err().to_string();
+        assert!(e.contains("another question: Paused"), "{e}");
+        h.kill();
+        assert!(matches!(h.hurry(YES.most, YES), Err(Error::Ended(_))));
+    }
+
+    /// One that wouldn't be waited for couldn't be asked anything any more, and its VM would be lost.
+    #[test]
+    fn who_told_a_slow_host_waits_for_it_but_not_for_its_turn() {
+        let h = host(
+            r#"read s; echo '{"ready":{"ports":[]}}'; read b; sleep 0.3; echo '"hurried"'
+            read p; echo '"paused"'; read s; exec sleep 60"#,
+        )
+        .unwrap();
+        let soon = Duration::from_millis(50);
+        h.hurry(soon, YES).unwrap();
+        h.pause(YES).unwrap();
+        std::thread::scope(|s| {
+            let snap = s.spawn(|| h.snapshot("a".into(), "b".into(), YES));
+            until_busy(&h);
+            assert!(matches!(h.hurry(soon, YES), Err(Error::GaveUp)));
+            h.kill();
+            assert!(
+                matches!(snap.join().unwrap(), Err(Error::Ended(_))),
+                "it was asked as before"
+            );
         });
     }
 

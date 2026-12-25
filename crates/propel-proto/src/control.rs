@@ -150,10 +150,14 @@ pub enum Op {
     },
     /// Loads plugins into the server that runs ([`crate::plugins`]): the guest answers
     /// [`Event::Send`], the host then sends the bytes of `files`, and the guest its reply.
-    /// `timeout_ms` is the server's, from the last of these bytes on.
+    /// `timeout_ms` is the server's, from the last of these bytes on. `in_a_build`: nobody uses the server yet,
+    /// so until `prep` or `renew_random` it is looked after as one that starts, and ended if it has too little
+    /// memory.
     LoadPlugins {
         files: Vec<crate::plugins::PluginFile>,
         timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_a_build: bool,
     },
 }
 
@@ -201,8 +205,10 @@ pub enum ControlErrorCode {
     /// Unparseable frame or invalid fields.
     BadRequest,
     /// Unknown op, or one this guest does not serve: `flush` outside durable mode, `load_plugins` in a
-    /// server that can't take plugins or has no room for them.
+    /// server that can't take plugins.
     Unsupported,
+    /// `load_plugins` in a server that hasn't the room for these.
+    NoRoom,
     /// `hello.protocol` is not one this guest speaks.
     ProtocolMismatch,
     /// The op needs a running JVM and there is none.
@@ -226,6 +232,7 @@ impl ControlErrorCode {
         match self {
             ControlErrorCode::BadRequest => "bad_request",
             ControlErrorCode::Unsupported => "unsupported",
+            ControlErrorCode::NoRoom => "no_room",
             ControlErrorCode::ProtocolMismatch => "protocol_mismatch",
             ControlErrorCode::JavaNotRunning => "java_not_running",
             ControlErrorCode::ExecDisabled => "exec_disabled",
@@ -754,8 +761,9 @@ mod tests {
                         sha256: "ab".repeat(32),
                     }],
                     timeout_ms: 60_000,
+                    in_a_build: true,
                 },
-                json!({"id":1,"op":"load_plugins","timeout_ms":60_000,
+                json!({"id":1,"op":"load_plugins","timeout_ms":60_000,"in_a_build":true,
                        "files":[{"dest":"plugins/A.jar","bytes":9,"sha256":"ab".repeat(32)}]}),
             ),
         ]
@@ -890,6 +898,7 @@ mod tests {
         for code in [
             ControlErrorCode::BadRequest,
             ControlErrorCode::Unsupported,
+            ControlErrorCode::NoRoom,
             ControlErrorCode::ProtocolMismatch,
             ControlErrorCode::JavaNotRunning,
             ControlErrorCode::ExecDisabled,
@@ -959,17 +968,26 @@ mod tests {
             sync_ms: 3,
             mechanism: "plugin".into(),
         });
-        use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded};
+        use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, Shared};
         rt(LoadPluginsResult::Loaded(Loaded {
             plugins: vec![LoadedPlugin {
                 name: "LuckPerms".into(),
                 version: "5.5.71".into(),
             }],
             problems: vec!["[LuckPerms] no database".into()],
+            shared: vec![Shared {
+                command: "ext".into(),
+                has: String::new(),
+                of: [("A".into(), "declared".into())].into(),
+            }],
+            unlike: vec![],
+            off: vec![],
+            busy: vec!["A".into()],
             load_ms: 840,
         }));
         rt(LoadPluginsResult::NotLoaded(NotLoaded {
             why: "A needs B, which isn't there".into(),
+            plugin: Some("A".into()),
             changed: false,
             theirs: true,
         }));

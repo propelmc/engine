@@ -272,6 +272,9 @@ fn a_gate_change_releases_a_silent_upstream() {
 
 #[test]
 fn sessions_beyond_the_cap_are_refused_at_once() {
+    // Both ends of each are this process's, and a Mac's terminal gives 256 files.
+    #[cfg(target_os = "macos")]
+    propel_vmhost::more_files();
     let f = Forwarder::bind(Ipv4Addr::LOCALHOST, &[0]).unwrap();
     f.starting(Instant::now() + Duration::from_secs(30));
     let held: Vec<TcpStream> = (0..MAX_SESSIONS)

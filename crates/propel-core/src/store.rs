@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! $PROPEL_HOME/images/sha256-<bake key>.ext4    0444 baked server layers (+ .json: bytes, sha256)
+//!             images/base-<sha256>.ext4         the same for a base ([`Store::base_image`])
 //!             images/.tmp-<op>.ext4             bake scratch
 //!             blobs/sha256/<hex>                inputs: paper and plugin jars, files, world tars
 //!             blobs/sha512/<hex>                the sha256 of the blob with this sha512 (an index)
@@ -13,9 +14,14 @@
 //!             patched/sha256-<key>.json          its record, written last ([`crate::paperclip`])
 //!             worlds/sha256-<key>.tar            a cached base world (+ .json, written last)
 //!             recipes/<recipe_hash>/{recipe.json,lock.json}
+//!             layers/sha256-<key>.json          what is remembered of a server's plugins from build to
+//!                                               build ([`crate::layers::Record`])
+//!             layers/uses<version>-<jar's sha256>.json  whom the code of that plugin asks for
+//!                                               ([`crate::jar::uses`])
 //!             snapshots/<id>/{manifest.json,vmstate,boot.log,mem.chunks,mem.index.json,mem.first.json}
 //!             snapshots/<id>/restored           empty: its mtime is when an instance restored
 //!                                               from it last came up
+//!             snapshots/<id>/built              empty: its mtime is when a build last answered with it
 //!             snapshots/.staging/<op>/          a snapshot being committed
 //!             snapshots/.staging/dump-<op>/{mem,vmstate}  snapshot/create target when RAM is short
 //!             hot/<id>.mem                      hot tier on macOS: mapped from the disk
@@ -38,6 +44,7 @@
 //!                                               of the host ([`Store::claim_host`])
 //!             locks/bake-<key>.lock             one bake per bake key at a time
 //!             locks/patch-<key>.lock            one patch of a Paperclip at a time
+//!             locks/layers-<key>.lock           one writer of a server's record at a time
 //!             propel.sock                       the daemon's socket
 //!             start.lock                        held while a session daemon is started or replaced
 //!             propel-serve.log{,.1}             a session daemon's log, and the one's before it
@@ -91,6 +98,9 @@ pub const MEM_INDEX: &str = "mem.index.json";
 /// An empty file in a snapshot's dir whose mtime records its last restore
 /// ([`crate::snapshots::mark_restored`]).
 pub const RESTORED: &str = "restored";
+/// Another one, for the last build that found the snapshot up to date
+/// ([`crate::snapshots::mark_built`]).
+pub const BUILT: &str = "built";
 /// The staging memory file Firecracker writes.
 pub const STAGING_MEM: &str = "mem";
 pub const SNAPSHOT_ID_PREFIX: &str = "snp_";
@@ -100,6 +110,7 @@ pub const RECIPE_JSON: &str = "recipe.json";
 pub const LOCK_JSON: &str = "lock.json";
 pub const OP_ID_PREFIX: &str = "op_";
 const IMAGE_TMP_PREFIX: &str = ".tmp-";
+const BASE_IMAGE_PREFIX: &str = "base-";
 
 /// `$PROPEL_HOME/store.lock` ([`Store::lock_file`]).
 const STORE_LOCK: &str = "store.lock";
@@ -278,15 +289,32 @@ impl Store {
     pub fn image_meta(&self, key: &Digest) -> PathBuf {
         self.images_dir().join(format!("{}.json", key.file_stem()))
     }
+    /// A base's server image, named by its content. Every snapshot has it that was made of the base, and brings it
+    /// along to other stores: under a bake key it would be taken for theirs of that recipe. And it lacks the plugins
+    /// that came late, of which Propel up to 0.3.1 knows nothing: that finds no image by such a name, and so makes no
+    /// volume of it.
+    pub fn base_image(&self, sha256: &Sha256Hex) -> PathBuf {
+        self.images_dir()
+            .join(format!("{BASE_IMAGE_PREFIX}{sha256}.ext4"))
+    }
     pub fn image_tmp(&self, op: &str) -> PathBuf {
         self.images_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.ext4"))
     }
-    /// The bake key an `images/` file ([`Store::image`] or [`Store::image_meta`]) is named by.
-    pub fn image_key(name: &str) -> Option<Digest> {
-        let stem = name
-            .strip_suffix(".ext4")
-            .or_else(|| name.strip_suffix(".json"))?;
-        Digest::from_file_stem(stem)
+    /// What an `images/` file ([`Store::image`], [`Store::image_meta`] or [`Store::base_image`]) is named by: its
+    /// name without the extension.
+    pub fn image_key(name: &str) -> Option<String> {
+        let image = name.strip_suffix(".ext4");
+        let stem = image.or_else(|| name.strip_suffix(".json"))?;
+        let is_bases = || {
+            let sha256 = image?.strip_prefix(BASE_IMAGE_PREFIX)?;
+            sha256.parse::<Sha256Hex>().ok()
+        };
+        let is_one = Digest::from_file_stem(stem).is_some() || is_bases().is_some();
+        is_one.then(|| stem.to_owned())
+    }
+    /// Whether that is a server image, and not what is remembered of one.
+    pub fn is_image(name: &str) -> bool {
+        name.ends_with(".ext4") && Store::image_key(name).is_some()
     }
     /// Whether an `images/` file is bake scratch ([`Store::image_tmp`]).
     pub fn is_image_tmp(name: &str) -> bool {
@@ -330,6 +358,23 @@ impl Store {
     /// One writer or reader of a cached world at a time.
     pub fn world_lock(&self, key: &Digest) -> PathBuf {
         self.run.join("locks").join(format!("world-{}.lock", key.hex()))
+    }
+    /// What is remembered of a server that is built again and again ([`crate::layers::Record`]), by its
+    /// [`crate::layers::server_key`].
+    pub fn layers_dir(&self) -> PathBuf {
+        self.home.join("layers")
+    }
+    pub fn layers_record(&self, key: &Digest) -> PathBuf {
+        self.layers_dir().join(format!("{}.json", key.file_stem()))
+    }
+    /// What the code of a plugin's jar asks for ([`crate::jar::uses`]).
+    pub fn jar_uses(&self, jar: &Sha256Hex) -> PathBuf {
+        let version = crate::jar::uses::VERSION;
+        self.layers_dir().join(format!("uses{version}-{jar}.json"))
+    }
+    /// One writer of a record at a time.
+    pub fn layers_lock(&self, key: &Digest) -> PathBuf {
+        self.run.join("locks").join(format!("layers-{}.lock", key.hex()))
     }
     pub fn world_tmp(&self, op: &str) -> PathBuf {
         self.worlds_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.tar"))

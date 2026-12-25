@@ -9,6 +9,7 @@
 //! string out of the codebase.
 
 use crate::error::duration_ms;
+use crate::first::First;
 use crate::mc::slp::SlpResult;
 use crate::vsock::Control;
 use crate::{PropelError, Result};
@@ -17,6 +18,7 @@ use propel_proto::guest::LaunchEgress;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -201,6 +203,32 @@ pub struct VmSpec {
     pub started: Started,
 }
 
+/// A snapshot to restore as a VM that the next snapshot is made of.
+#[derive(Debug, Clone)]
+pub struct CloneSpec {
+    pub id: String,
+    pub vmstate: PathBuf,
+    pub memory: CloneMemory,
+    /// As for any restore ([`crate::instance::drives`]).
+    pub drives: Vec<crate::instance::Drive>,
+    pub mem_mib: u32,
+    pub egress: LaunchEgress,
+    pub extra_ports: Vec<u16>,
+    /// From its clock step to the server's first answer.
+    pub ready_timeout: Duration,
+    pub started: Started,
+}
+
+/// Where a [`CloneSpec`]'s memory is read from. What the VM writes is its own either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneMemory {
+    /// The snapshot's hot file, which is mapped.
+    Hot(PathBuf),
+    /// The directory of a snapshot whose disk tier is read as the VM needs it, page by page, into RAM
+    /// that is all the VM's: it takes the room that a boot does.
+    Chunks(PathBuf),
+}
+
 /// A ready VM.
 #[derive(Debug, Clone)]
 pub struct VmHandle {
@@ -212,7 +240,7 @@ pub struct VmHandle {
     pub direct: SocketAddr,
     /// The Paper log offset where readiness was reached.
     pub log_offset: u64,
-    /// Fork → ready.
+    /// Fork → ready. Of a restored VM: until its server answered.
     pub boot_ms: f64,
     pub paper_done_secs: Option<f64>,
     pub slp: Option<SlpResult>,
@@ -295,6 +323,19 @@ pub trait RunningVm: Send + std::fmt::Debug {
     fn pause(self: Box<Self>) -> Result<Box<dyn PausedVm>>;
     /// SIGKILL and reap.
     fn kill(self: Box<Self>) -> Result<Exited>;
+    /// Set once its memory can't be read any more: its guest answers nobody then.
+    fn lost(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
+    /// Why that is so, while it hasn't ended. It explains whatever else fails from then on.
+    fn memory_failure(&self) -> Option<PropelError> {
+        None
+    }
+    /// What its server asked for first of its memory until it answered, for the next one of its snapshot to
+    /// have that loaded ahead ([`crate::first`]).
+    fn first(&self) -> Option<First> {
+        None
+    }
 }
 
 /// A paused VM. It has no resume.
@@ -335,6 +376,9 @@ pub trait Hypervisor {
     /// A run-mode boot, returned once ready (`Done (` + `spec.ready`). `note` hears, as it happens, what
     /// makes it take longer than it should ([`crate::backing::Shortage::line`]).
     fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>>;
+    /// Restores a snapshot, returned once its server answers. It has the host's time then and random
+    /// numbers of its own, and nobody told it who it is.
+    fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>>;
     /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
     /// kills the VM and fails the bake. The image is left for the caller to fsck. `note`: as for a boot.
@@ -344,6 +388,11 @@ pub trait Hypervisor {
         note: &mut dyn FnMut(String),
         during: &mut dyn FnMut(&VmHandle) -> Result<()>,
     ) -> Result<BakeReport>;
+    /// Whether the kernel ended one of its VMs, which are all gone by now, for want of memory
+    /// ([`crate::oom::Noted`]). Whatever failed with it did because of that.
+    fn out_of_memory(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(all(test, unix))]

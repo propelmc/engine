@@ -552,6 +552,8 @@ pub fn manifest(parent: &Manifest, c: Captured<'_>) -> Result<Manifest> {
         json!({"kind": "checkpoint", "parent_snapshot": parent.id, "instance": c.instance,
                "metadata_version": c.metadata_version}),
     );
+    // Of a base it is somebody's snapshot like any other, not one of Propel's own.
+    crate::layers::BaseOf::unmark(&mut m);
     if !memory_only {
         crate::snapshots::mark_disk_pending(&mut m);
     }

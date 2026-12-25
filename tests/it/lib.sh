@@ -194,24 +194,28 @@ stats() {
   }'
 }
 
-# The timers' counters now: `<sched> <timer> <schedMinGapMs> <timerMinGapMs> <host ms>
+# The timers' counters now: `<sched> <timer> <schedMinThreeMs> <timerMinThreeMs>
 # <guest nanoTime ms since the probe's enable>`.
 timer_sample() {
-  probe "$1" /state | jq -r '"\(.sched) \(.timer) \(.schedMinGapMs) \(.timerMinGapMs) \(.nanosSinceEnableMs)"'
+  probe "$1" /state | jq -r '"\(.sched) \(.timer) \(.schedMinThreeMs) \(.timerMinThreeMs) \(.nanosSinceEnableMs)"'
 }
 
-# Ladder row 8: over the window between two samples, neither the SES nor the Timer bursts
-# (excess ≤ 2 runs, min gap ≥ 50 ms). Both run every 500 ms from 500 ms after enable, so their
-# counts against guest nanoTime also catch a storm that ended before the first sample (a
-# wall-clock Timer catching up a +24 h step runs 172,800 times). Windows are guest nanoTime,
-# read with the counts: the clock the timers run on, which no host clock step moves.
+# Ladder row 8: over the window between two samples, neither the SES nor the Timer bursts (excess ≤ 2
+# runs, three runs in a row take ≥ 450 ms). Both run every 500 ms from 500 ms after enable, so their
+# counts against guest nanoTime also catch a storm that ended before the first sample (a wall-clock
+# Timer catching up a +24 h step runs 172,800 times). Windows are guest nanoTime, read with the
+# counts: the clock the timers run on, which no host clock step moves.
+#
+# Three runs, not two: one that is late has the next close behind it, and the one after that is on
+# time. The garbage collection before each snapshot holds the whole server up for some 0.5 s. Runs that
+# are made up for come together, however many.
 #
 # `timers_ok TAG S1 S2 [catchup]`: with `catchup` (a wake from the disk tier, a gVisor restore),
-# one sub-50 ms gap passes while both counts stay within expect + 1. Faulting the world in from compressed chunks
-# can stall the guest ≥ 500 ms once, and a fixed-rate timer then runs its missed period back to
-# back: one pair, one extra run at most. The probe's min gap spans its last 16 runs (~8 s), so
-# it still sees that pair from the wake. A storm — a clock step's catch-up, a timer that keeps
-# bursting — shows up in the counts, which this never relaxes (nor the totals since enable).
+# three closer ones pass while both counts stay within expect + 1. Faulting the world in from
+# compressed chunks can stall the guest for longer than a period once, and a fixed-rate timer then runs
+# its missed period back to back: one pair, one extra run at most. The probe looks at its last 16 runs
+# (~8 s), so it still sees that pair from the wake. A storm — a clock step's catch-up, a timer that
+# keeps bursting — shows up in the counts, which this never relaxes (nor the totals since enable).
 timers_ok() {
   local a b
   read -r -a a <<< "$2"
@@ -219,7 +223,7 @@ timers_ok() {
   local dt=$((b[4] - a[4]))
   local expect=$(((dt + 250) / 500))
   local ds=$((b[0] - a[0])) dtm=$((b[1] - a[1]))
-  log "timers over ${dt} ms: sched +$ds timer +$dtm (expected ~$expect), min gaps ${b[2]} / ${b[3]} ms"
+  log "timers over ${dt} ms: sched +$ds timer +$dtm (expected ~$expect), least time for three ${b[2]} / ${b[3]} ms"
   [ $((ds - expect)) -le 2 ] || die "$1: SES burst (+$ds in ${dt} ms)"
   [ $((dtm - expect)) -le 2 ] || die "$1: Timer burst (+$dtm in ${dt} ms)"
   # And no stall: a timer that stopped after the restore must not pass for "no burst". The bar
@@ -230,9 +234,9 @@ timers_ok() {
     [ "$ds" -ge $((expect / 2)) ] || die "$1: SES stalled (+$ds in ${dt} ms, ~$expect due)"
     [ "$dtm" -ge $((expect / 2)) ] || die "$1: Timer stalled (+$dtm in ${dt} ms, ~$expect due)"
   fi
-  if ! awk -v s="${b[2]}" -v t="${b[3]}" 'BEGIN { exit !((s < 0 || s >= 50) && (t < 0 || t >= 50)) }'; then
+  if ! awk -v s="${b[2]}" -v t="${b[3]}" 'BEGIN { exit !((s < 0 || s >= 450) && (t < 0 || t >= 450)) }'; then
     [ "${4:-}" = catchup ] && [ $((ds - expect)) -le 1 ] && [ $((dtm - expect)) -le 1 ] \
-      || die "$1: a timer ran twice within 50 ms (catch-up storm)"
+      || die "$1: a timer ran three times within 450 ms (catch-up storm)"
     log "$1: tolerated one catch-up pair (counts within ~$expect + 1)"
   fi
   local due=$((b[4] / 500))

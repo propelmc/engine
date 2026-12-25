@@ -12,7 +12,8 @@
 //! ([`crate::snapshots::keep_first`]) for all others. That happens once: they all start from the same
 //! memory. One list serves them wherever that comes from, the hot file, the chunks on the disk or an
 //! object store, as all of them are loaded in units of 2 MiB. (Learned from chunks, it lacks those that are
-//! all zero: a start from the hot file asks for them itself.)
+//! all zero: a start from the hot file asks for them itself.) A base of layered builds has one from the first
+//! build that restored it ([`crate::build::layered`]).
 //!
 //! **What isn't needed any more leaves it again.** A chunk that was loaded ahead is never asked for, so
 //! it can't be seen whether it was needed. Each wake leaves out one in [`LEAVE_OUT`], another one each

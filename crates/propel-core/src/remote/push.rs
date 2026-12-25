@@ -2,17 +2,17 @@
 //! immutably and manifest last, then recorded locally as `tiers.remote`.
 //!
 //! The upload order mirrors the local commit rule: `vmstate`, `mem.index.json`, `mem.chunks`,
-//! `boot.log`, `mem.first.json`, and only then `manifest.json`, so a remote snapshot without a
-//! manifest is an upload in progress (or an interrupted one, which remote GC removes once it is
-//! old). Objects are never overwritten: an object already there with the expected size is an
-//! earlier, interrupted push of the same snapshot (each PUT is atomic and its payload sha256
-//! signed), so a retried push resumes where it stopped; one there with another size, or a manifest
-//! that describes another snapshot, refuses the push for good (`invalid_argument`: no retry can
-//! succeed). The [`super::OPTIONAL`] objects don't: one that is missing here isn't sent, and one
-//! already there stays, whatever its size. Right before the manifest, every object is checked again
-//! (HEAD, its size), so a remote prune that removed an old, interrupted upload meanwhile fails the
-//! push instead of publishing a manifest without its objects; the daemon also leases the snapshot
-//! while it pushes, which remote GC keeps.
+//! `boot.log`, `mem.first.json`, a layered snapshot's server image ([`super::image_of`]), and only
+//! then `manifest.json`, so a remote snapshot without a manifest is an upload in progress (or an
+//! interrupted one, which remote GC removes once it is old). Objects are never overwritten: an object
+//! already there with the expected size is an earlier, interrupted push of the same snapshot (each PUT
+//! is atomic and its payload sha256 signed), so a retried push resumes where it stopped; one there with
+//! another size, or a manifest that describes another snapshot, refuses the push for good
+//! (`invalid_argument`: no retry can succeed). The [`super::OPTIONAL`] objects don't: one that is
+//! missing here isn't sent, and one already there stays, whatever its size. Right before the manifest,
+//! every object is checked again (HEAD, its size), so a remote prune that removed an old, interrupted
+//! upload meanwhile fails the push instead of publishing a manifest without its objects; the daemon
+//! also leases the snapshot while it pushes, which remote GC keeps.
 
 use super::{ObjectStore, RemoteConfig, StoreError, snapshot_prefix};
 use crate::assets::download::{sha256_file, sha256_rest};
@@ -115,8 +115,12 @@ pub fn push(
         key_prefix: prefix.clone(),
         ..PushReport::default()
     };
+    if crate::layers::is_base(&m) {
+        return Err(not_pushable(&m, super::IS_A_BASE));
+    }
     if pushed_to(&m, cfg) {
-        report.already = true;
+        upload_missing_image(os, &m, &prefix, cancel, &mut report)?;
+        report.already = report.uploaded.is_empty();
         return Ok((m, report));
     }
     // Pushed, it would lose the mark that keeps it from being restored (and reach other hosts
@@ -168,15 +172,21 @@ pub fn push(
                 ));
             }
             report.skipped.push(store::MANIFEST.into());
+            upload_missing_image(os, &m, &prefix, cancel, &mut report)?;
         }
         Ok(None) => {
             let mut sent = Vec::new();
-            for name in &super::OBJECTS[..super::OBJECTS.len() - 1] {
+            let mut files: Vec<_> = super::OBJECTS[..super::OBJECTS.len() - 1]
+                .iter()
+                .map(|name| (*name, dir.join(name)))
+                .collect();
+            files.extend(super::image_of(&m).map(|i| (super::SERVER_IMAGE, i.path.clone().into())));
+            for (name, path) in &files {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(cancelled(id));
                 }
                 let key = format!("{prefix}/{name}");
-                if let Some(len) = upload(os, &m, &dir.join(name), &key, name, cancel, &mut report)? {
+                if let Some(len) = upload(os, &m, path, &key, name, cancel, &mut report)? {
                     sent.push((key, len));
                 }
             }
@@ -211,6 +221,29 @@ pub fn push(
     snapshots::write_manifest(store, &now)?;
     report.ms = crate::boot::ms(t.elapsed());
     Ok((now, report))
+}
+
+/// Uploads the image that goes with `m` ([`super::image_of`]) if its manifest is there without it: an older
+/// Propel knows of none, and nobody can pull the snapshot like that.
+fn upload_missing_image(
+    os: &dyn ObjectStore,
+    m: &Manifest,
+    prefix: &str,
+    cancel: &AtomicBool,
+    report: &mut PushReport,
+) -> Result<()> {
+    let Some(image) = super::image_of(m) else {
+        return Ok(());
+    };
+    let (name, path) = (super::SERVER_IMAGE, Path::new(&image.path));
+    let key = format!("{prefix}/{name}");
+    let there = os
+        .head(&key)
+        .map_err(|e| store_err(e, &format!("checking {key}")))?;
+    if there.is_none() {
+        upload(os, m, path, &key, name, cancel, report)?;
+    }
+    Ok(())
 }
 
 fn cancelled(id: &str) -> PropelError {

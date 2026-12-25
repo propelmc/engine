@@ -72,7 +72,10 @@ pub fn write_lock(path: &Path, lock: &Lock) -> Result<Option<String>> {
 
 pub fn load(a: &BuildArgs) -> Result<Loaded> {
     let path = crate::recipe_path(&a.recipe_arg());
-    let recipe = crate::check_recipe(&path, a.name.as_deref())?;
+    let mut recipe = crate::check_recipe(&path, a.name.as_deref())?;
+    if a.no_layers {
+        recipe.snapshot.layers = Some(false);
+    }
     let dir = propel_core::fsx::parent_dir(&path).to_path_buf();
     let lock_path = dir.join(LOCK_FILE);
     let lock = read_lock(&lock_path)?;
@@ -95,6 +98,24 @@ pub fn load(a: &BuildArgs) -> Result<Loaded> {
 fn shown(p: &Path) -> String {
     let p = p.strip_prefix(".").unwrap_or(p);
     p.display().to_string()
+}
+
+/// What whoever builds should know of how the plugins got into the new snapshot `m`: that all started with the
+/// server though there might have been a quicker way, or that a late one had a problem.
+fn layers_note(m: &Manifest) -> Option<String> {
+    let l = propel_core::layers::layering(m)?;
+    if let Some(why) = propel_core::layers::worth_saying(&l) {
+        return Some(format!("whole build: {why}"));
+    }
+    let (first, rest) = l.problems.split_first()?;
+    let more = match rest.len() {
+        0 => String::new(),
+        n => format!(
+            " (and {n} more: propel-engine snapshots inspect {})",
+            m.name.as_ref().unwrap_or(&m.id)
+        ),
+    };
+    Some(format!("late plugins: {first}{more}"))
 }
 
 /// Human summary of a build: `✓ name  snapshot ready  522 MiB  36.2s` (or `up to date
@@ -133,19 +154,36 @@ pub fn summary(
         if !cached {
             let st = |k: &str| m.stats.get(k).and_then(serde_json::Value::as_f64);
             let secs = |k: &str| st(k).map_or("–".to_owned(), |ms| format!("{:.1} s", ms / 1e3));
-            v.push(s.dim(format!(
-                "  bake {}  ·  boot→ready {}  ·  snapshot path {}",
-                if m.stats.contains_key("bake_ms") {
+            let started = if m.stats.contains_key("restore_ms") {
+                let restored = format!("base restored in {}", secs("restore_ms"));
+                // None are, if the recipe only lost some.
+                if m.stats.contains_key("load_plugins_ms") {
+                    format!("{restored}  ·  plugins loaded in {}", secs("load_plugins_ms"))
+                } else {
+                    restored
+                }
+            } else {
+                let bake = if m.stats.contains_key("bake_ms") {
                     secs("bake_ms")
                 } else if m.stats.contains_key("image_ms") {
                     // Single boot: the image was packed, and the snapshot boot first-started it.
                     format!("none ({} single boot)", secs("image_ms"))
                 } else {
                     "cached".to_owned()
-                },
-                secs("boot_to_ready_ms"),
-                secs("critical_path_ms"),
+                };
+                format!("bake {bake}  ·  boot→ready {}", secs("boot_to_ready_ms"))
+            };
+            v.push(s.dim(format!(
+                "  {started}  ·  snapshot path {}",
+                secs("critical_path_ms")
             )));
+            for (i, l) in crate::snapshots::layers_lines(m).iter().enumerate() {
+                v.push(s.dim(if i == 0 {
+                    format!("  plugins: {l}")
+                } else {
+                    format!("    {l}")
+                }));
+            }
         }
         let hot = mem
             .tiers
@@ -161,8 +199,12 @@ pub fn summary(
             Some(d) => format!("  disk tier {} · {} MiB ({})", d.state, d.bytes >> 20, d.format),
             None => "  disk tier none (--store memory: lost on reboot)".to_owned(),
         }));
-    } else if mem.tiers.disk.is_none() && !cached {
-        v.push(s.dim("  memory only (--store memory): lost on reboot"));
+    } else if !cached {
+        // The progress lines said it, and are gone.
+        v.extend(layers_note(m).map(|l| s.dim(format!("  {l}"))));
+        if mem.tiers.disk.is_none() {
+            v.push(s.dim("  memory only (--store memory): lost on reboot"));
+        }
     }
     if let Some(p) = lock_written {
         v.push(s.dim(format!("  wrote {}", shown(p))));

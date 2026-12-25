@@ -3,6 +3,7 @@ package dev.propel.load;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,9 +20,13 @@ import org.bukkit.command.CommandMap;
 import org.bukkit.command.FormattedCommandAlias;
 import org.bukkit.command.defaults.HelpCommand;
 import org.bukkit.event.Event;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.entity.CreatureSpawnEvent;
+import org.bukkit.event.entity.EntitySpawnEvent;
 import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.event.world.WorldInitEvent;
 import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.generator.BlockPopulator;
 import org.bukkit.help.HelpMap;
 import org.bukkit.help.HelpTopic;
 import org.bukkit.plugin.Plugin;
@@ -29,6 +34,7 @@ import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.PluginLoadOrder;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.RegisteredListener;
+import org.bukkit.plugin.RegisteredServiceProvider;
 
 /**
  * What Paper does with its plugins as it starts, for those of a request, on the server's thread and in
@@ -50,8 +56,17 @@ final class LateStart {
     private final Set<Plugin> earlier;
     /** Those of them that ran. */
     private final List<Plugin> running;
+    /** Whose of them each command is, as {@link Commands#ofPlugins} has it, before anything is changed. */
+    private Map<String, Map.Entry<String, List<Object>>> theirs;
+    /** Whose they were after the last late plugin was enabled, if there are several. */
+    private Map<String, Map.Entry<String, List<Object>>> between;
+    /** What each world's new land gets from plugins. */
+    private final Map<World, List<BlockPopulator>> populators = new HashMap<>();
     /** The request's plugins, in the order they were enabled in. */
     private final List<Plugin> loaded = new ArrayList<>();
+    /** What a start would have made another server of, and which of the request's plugins does it, or "". */
+    private final Map<String, String> unlike = new LinkedHashMap<>();
+    private String shared = "";
 
     LateStart(Internals paper, Staged request, Errors errors) {
         this.paper = paper;
@@ -71,9 +86,11 @@ final class LateStart {
         paper.watchdog(false);
         errors.loadedBy(Thread.currentThread());
         try {
+            theirs = new Commands(paper).ofPlugins();
             Map<String, HelpTopic> topics = clearHelp();
             Map<String, Command> aliases = unregisterLateCommands();
             List<World> worlds = List.copyOf(server.getWorlds());
+            for (World w : worlds) populators.put(w, List.copyOf(w.getPopulators()));
 
             List<PluginDescriptionFile> expected = request.expected();
             load(expected);
@@ -106,16 +123,94 @@ final class LateStart {
         }
     }
 
-    /** That all still run a tick later, and so do those from before. */
-    void check() throws Failure {
+    /** That all still run a tick later, and so do those from before. What they have come too late for. */
+    void check() throws Exception {
         for (Plugin p : loaded) {
             if (!p.isEnabled()) {
-                throw new Failure(p.getName() + " was disabled within a tick" + errors.about(p.getDescription(), null));
+                throw new Failure(p.getName(), p.getName() + " was disabled within a tick" + errors.about(p.getDescription(), null));
             }
         }
         for (Plugin p : running) {
             if (!p.isEnabled()) throw new Failure(p.getName() + ", which ran before, was disabled");
         }
+        late().forEach(this::missedAtItsStart);
+        Commands now = new Commands(paper);
+        now.compare(theirs);
+        shared = now.shared();
+        unlike.putAll(now.unlike());
+    }
+
+    /**
+     * What {@code p} does for a server as that begins, whose land around the spawn is there, and whose other
+     * plugins have looked for what they need.
+     */
+    private void missedAtItsStart(Plugin p) {
+        ClassLoader own = p.getClass().getClassLoader();
+        String name = p.getName();
+        String land = ", and the land around the spawn is there already";
+        if (paper.generation.stream().flatMap(LateStart::handlers).anyMatch(l -> l.getPlugin() == p)) {
+            unlike.put(name + " takes part in how land is generated" + land, name);
+        }
+        populators.forEach((world, before) -> {
+            for (BlockPopulator b : world.getPopulators()) {
+                if (b.getClass().getClassLoader() == own && !before.contains(b)) {
+                    unlike.put(name + " adds something to new land in " + world.getName() + land, name);
+                }
+            }
+        });
+        if (!running.isEmpty()) {
+            for (RegisteredServiceProvider<?> r : server.getServicesManager().getRegistrations(p)) {
+                // Whoever uses a class of its own needs it, and so is there after it.
+                if (late().stream().noneMatch(l -> l.getClass().getClassLoader() == r.getService().getClassLoader())) {
+                    String service = r.getService().getSimpleName();
+                    unlike.put(name + " offers " + service + " to plugins that have looked for it already", name);
+                }
+            }
+        }
+    }
+
+    private static Stream<RegisteredListener> handlers(HandlerList event) {
+        return Arrays.stream(event.getRegisteredListeners());
+    }
+
+    /**
+     * Whether {@code l}, of the list {@code event}, hears of new land or of creatures: whoever wants an item's or
+     * an arrow's event is in the same list as these.
+     */
+    private static boolean isForLandOrCreatures(HandlerList event, RegisteredListener l) {
+        if (event != EntitySpawnEvent.getHandlerList()) return true;
+        List<Class<?>> spawns;
+        try {
+            spawns = Arrays.stream(l.getListener().getClass().getDeclaredMethods())
+                    .filter(m -> m.getParameterCount() == 1)
+                    .<Class<?>>map(m -> m.getParameterTypes()[0])
+                    .filter(EntitySpawnEvent.class::isAssignableFrom)
+                    .toList();
+        } catch (LinkageError e) {
+            // A method of its class names one that isn't there, so it can't be told.
+            return true;
+        }
+        return spawns.isEmpty() || spawns.contains(EntitySpawnEvent.class) || spawns.contains(CreatureSpawnEvent.class);
+    }
+
+    /** See {@link Answer#unlike}: what, and whose. Known once {@link #check} is over. */
+    Map<String, String> unlike() {
+        return unlike;
+    }
+
+    /** What a later {@link Commands#compare} goes by. */
+    Map<String, Map.Entry<String, List<Object>>> theirs() {
+        return theirs;
+    }
+
+    /** {@link Commands#shared}, as {@link #check} saw it. */
+    String shared() {
+        return shared;
+    }
+
+    /** The plugins from before that don't run. They didn't before either ({@link #check}). */
+    List<Plugin> off() {
+        return earlier.stream().filter(p -> !p.isEnabled()).toList();
     }
 
     List<Plugin> loaded() {
@@ -123,8 +218,8 @@ final class LateStart {
     }
 
     /**
-     * What may be otherwise than after a start: orders that came too late, as the one of the two runs
-     * already, and the errors that the plugins logged.
+     * What else may be otherwise than after a start: orders that came too late, as the one of the two runs
+     * already, what a plugin would have heard of new land, and the errors that the plugins logged.
      */
     List<String> problems() {
         List<String> problems = new ArrayList<>();
@@ -137,6 +232,11 @@ final class LateStart {
                     problems.add("at a start " + order + ", which runs already");
                 }
             }
+        }
+        for (Plugin p : late()) {
+            boolean hears = paper.newLand.stream()
+                    .anyMatch(e -> handlers(e).anyMatch(l -> l.getPlugin() == p && isForLandOrCreatures(e, l)));
+            if (hears) problems.add(p.getName() + " didn't hear of the land around the spawn, nor of the mobs there");
         }
         problems.addAll(errors.of(late().stream().map(Plugin::getDescription).toList()));
         return problems;
@@ -160,7 +260,7 @@ final class LateStart {
             String name = jar.yml.getName();
             boolean isThere = late().stream().anyMatch(p -> p.getName().equals(name));
             if (expected.contains(jar.yml) && !isThere) {
-                throw new Failure(name + " didn't load" + errors.about(jar.yml, jar.fileName()));
+                throw new Failure(name, name + " didn't load" + errors.about(jar.yml, jar.fileName()));
             }
         }
         // Paper goes on to enable such a plugin. Whoever sees it do that should see it at a start.
@@ -173,8 +273,14 @@ final class LateStart {
             if (p.isEnabled() || p.getDescription().getLoad() != when) continue;
             paper.enable(p);
             if (!p.isEnabled()) {
-                throw new Failure(p.getName() + " didn't enable" + errors.about(p.getDescription(), null));
+                throw new Failure(p.getName(), p.getName() + " didn't enable" + errors.about(p.getDescription(), null));
             }
+            if (late().size() < 2) continue;
+            // What one takes from another is gone once all are there.
+            Commands now = new Commands(paper);
+            if (between != null) now.takenSince(between);
+            unlike.putAll(now.unlike());
+            between = now.ofPlugins();
         }
     }
 

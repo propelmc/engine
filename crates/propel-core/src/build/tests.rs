@@ -1,5 +1,6 @@
 use super::*;
 use crate::assets::download::tests::{Fake, http, ok};
+use crate::first::First;
 use crate::manifest::{Arch, DiskTierState, HostKernel, Vmm};
 use crate::mc::join::tests::{Script, fake_server};
 use crate::mc::slp::SlpResult;
@@ -10,11 +11,12 @@ use crate::resolve::tests::{
 };
 use crate::snapshots::hot::PAGE;
 use crate::vm::StagingDir;
-use crate::vm::{BakeReport, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
-use propel_guest_init::testkit::{FakeVm, fake_vm, renew_agent};
+use crate::vm::{BakeReport, CloneSpec, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
+use propel_guest_init::testkit::{FakeVm, fake_vm, jvm, load_agent, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
@@ -43,6 +45,14 @@ enum Fail {
     Boot,
     Pause,
     Snapshot,
+    /// A base can't be restored.
+    Restore,
+    /// Nor a clone be made a snapshot of.
+    PauseClone,
+    /// A clone's memory can't be read any more: from the load of the plugins on, which it never answers, or
+    /// just as it is made a snapshot of.
+    MemoryAtLoad,
+    MemoryAtPause,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +64,9 @@ struct Calls {
     /// Every boot's [`VmSpec::fast_boot`], the bakes' included, in order.
     fast_boots: Vec<bool>,
     boots: Vec<VmSpec>,
+    clones: Vec<CloneSpec>,
+    /// The files that each clone was to load.
+    loads: Vec<Vec<String>>,
     kills: u32,
     snapshots: u32,
     /// The chunks the agent in the JVM was asked to hold, and `left` when the warmup player left.
@@ -88,6 +101,74 @@ struct FakeHv {
     bake_serves: Cell<bool>,
     /// What every boot says of itself.
     note: Cell<Option<&'static str>>,
+    /// What a clone's load agent answers: that it loaded every jar, without this. `unable` is any server's word.
+    load_says: Cell<Option<&'static str>>,
+    /// What a clone's server logs as it loads plugins.
+    load_logs: Cell<Option<&'static str>>,
+    /// The first plugin turns itself off in a server that starts without the second.
+    needs: Cell<Option<(&'static str, &'static str)>>,
+    /// A plugin that turns itself off in every server.
+    off: Cell<Option<&'static str>>,
+    /// One that does so after a while in a server that plugins were loaded into.
+    off_late: Cell<Option<&'static str>>,
+    /// A command that two plugins have.
+    shares: Cell<Option<Shares>>,
+    /// How often a clone's load agent says that plugin A has work running before it is done.
+    works: Cell<usize>,
+    /// The page that each clone's server asks for first.
+    asks_first: Cell<Option<u64>>,
+    /// Whether the JVMs take commands, and whether the next garbage collection needs long.
+    collects: Cell<bool>,
+    slow_gc: Arc<Mutex<bool>>,
+    /// What the guest says on the console of a VM that boots, and of a clone.
+    says: Cell<[&'static str; 2]>,
+    /// How much of its memory a clone's server never asked for.
+    never_asked_for: Cell<u64>,
+    /// Whatever fails did because the kernel ended the VM for want of memory.
+    out_of_memory: Cell<bool>,
+    /// Who may end the VMs from outside.
+    behind: RefCell<Option<Arc<crate::behind::Behind>>>,
+}
+
+impl crate::behind::Running for propel_guest_init::testkit::Connections {
+    fn end(&self) {
+        self.cut();
+    }
+    fn hurry(&self) {}
+}
+
+/// The plugins whose jars are among `files`, by the names that these tests give them.
+fn plugin_names<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let jar = |f: &str| Some(f.strip_prefix("plugins/")?.strip_suffix(".jar")?.to_uppercase());
+    files.into_iter().filter_map(jar).collect()
+}
+
+/// What the load agent says of plugins that run.
+fn loaded(names: &[String]) -> String {
+    names.iter().map(|n| format!("loaded\t{n}\t1.0\n")).collect()
+}
+
+/// Both of two plugins have the command `/x`.
+#[derive(Debug, Clone, Copy)]
+struct Shares {
+    plugins: [&'static str; 2],
+    /// Who gets it where all have started, and who where some came late, unless they don't share it there.
+    start: Option<&'static str>,
+    late: Option<&'static str>,
+    /// It is only there a while after a late one has loaded.
+    later: bool,
+}
+
+impl Shares {
+    /// What the load agent says of it in a server with the plugins `names`.
+    fn said(self, names: &[String], has: &str) -> String {
+        let [a, b] = self.plugins;
+        if [a, b].iter().all(|p| names.iter().any(|n| n == p)) {
+            format!("shared\tx\t{has}\tdeclared {a}\tdeclared {b}\n")
+        } else {
+            String::new()
+        }
+    }
 }
 
 impl FakeHv {
@@ -109,6 +190,20 @@ impl FakeHv {
             gvisor: Cell::new(false),
             bake_serves: Cell::new(false),
             note: Cell::new(None),
+            load_says: Cell::new(None),
+            load_logs: Cell::new(None),
+            needs: Cell::new(None),
+            off: Cell::new(None),
+            off_late: Cell::new(None),
+            shares: Cell::new(None),
+            works: Cell::new(0),
+            asks_first: Cell::new(None),
+            collects: Cell::new(false),
+            slow_gc: Arc::default(),
+            says: Cell::default(),
+            never_asked_for: Cell::new(0),
+            out_of_memory: Cell::new(false),
+            behind: RefCell::new(None),
         }
     }
 }
@@ -129,11 +224,30 @@ struct FakeRunning {
     fail: Fail,
     calls: Arc<Mutex<Calls>>,
     gvisor: bool,
+    lost: Arc<AtomicBool>,
+    loses_at_pause: bool,
+    asked_first: Option<u64>,
+    never_loaded: u64,
+}
+
+/// The guest of the VM in `dir` says these `lines` on its console.
+fn say(dir: &Path, lines: &str) {
+    let log = dir.join(crate::fc::config::SERIAL_LOG);
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    for l in lines.lines() {
+        write!(log, "propel-guest-init: {l}\r\n").unwrap();
+    }
 }
 
 impl Drop for FakeRunning {
     fn drop(&mut self) {
         self.calls.lock().unwrap().kills += 1;
+        // Ends its game server, which gets no player any more.
+        drop(std::net::TcpStream::connect(self.handle.direct));
     }
 }
 
@@ -149,6 +263,10 @@ impl RunningVm for FakeRunning {
                 log_tail: vec![],
             });
         }
+        if self.loses_at_pause {
+            self.lost.store(true, Ordering::SeqCst);
+            return Err(self.memory_failure().unwrap());
+        }
         Ok(Box::new(FakePaused(*self)))
     }
     fn kill(self: Box<Self>) -> Result<Exited> {
@@ -156,6 +274,17 @@ impl RunningVm for FakeRunning {
             code: None,
             signal: Some(9),
         })
+    }
+    fn lost(&self) -> Arc<AtomicBool> {
+        self.lost.clone()
+    }
+    fn memory_failure(&self) -> Option<PropelError> {
+        let is_lost = self.lost.load(Ordering::SeqCst);
+        is_lost.then(|| crate::vmm::guest_crashed("the UFFD handler failed: chunk 7".into(), vec![]))
+    }
+    fn first(&self) -> Option<First> {
+        let page = self.asked_first?;
+        Some(First::unknown(crate::uffd::HUGE).next(vec![page]))
     }
 }
 
@@ -193,7 +322,7 @@ impl PausedVm for FakePaused {
                 mem: dst.mem(),
                 pages_meta,
                 create_ms: 12.0,
-                never_loaded: 0,
+                never_loaded: vm.never_loaded,
             },
             Exited {
                 code: None,
@@ -218,17 +347,97 @@ impl Hypervisor for FakeHv {
         }
     }
 
+    fn out_of_memory(&self) -> bool {
+        self.out_of_memory.get()
+    }
+
     fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>> {
         self.note.get().into_iter().for_each(|n| note(n.into()));
         self.calls.lock().unwrap().boots.push(spec.clone());
         self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         if self.fail.get() == Fail::Boot {
-            return Err(PropelError::BootFailed {
-                message: "not ready in time".into(),
-                log_tail: vec![],
-            });
+            let d = tempfile::tempdir().unwrap();
+            say(d.path(), self.says.get()[0]);
+            return Err(boot::boot_failure("not ready in time".into(), d.path(), &[]));
         }
-        Ok(Box::new(self.start(spec)))
+        let vm = self.start(spec);
+        say(&vm.handle.dir, self.says.get()[0]);
+        let names = self.started_with(&spec.server_image);
+        let unable = self.load_says.get().filter(|s| s.starts_with("unable"));
+        let shared = self
+            .shares
+            .get()
+            .and_then(|s| Some(s.said(&names, s.start?)))
+            .unwrap_or_default();
+        load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
+            assert!(
+                !dir.join("plugins").exists(),
+                "it is only asked which plugins run"
+            );
+            unable.map_or_else(|| loaded(&names) + &shared + "ok\n", str::to_owned)
+        });
+        Ok(Box::new(vm))
+    }
+
+    fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>> {
+        self.calls.lock().unwrap().clones.push(spec.clone());
+        if self.fail.get() == Fail::Restore {
+            return Err(PropelError::restore_failed("snapshot/load: 400 boom"));
+        }
+        let mut vm = self.start_as(&spec.id, &spec.started, true);
+        say(&vm.handle.dir, self.says.get()[1]);
+        vm.asked_first = self.asks_first.get();
+        vm.never_loaded = self.never_asked_for.get();
+        match self.fail.get() {
+            Fail::PauseClone => vm.fail = Fail::Pause,
+            Fail::MemoryAtPause => vm.loses_at_pause = true,
+            _ => {}
+        }
+        let lost = (self.fail.get() == Fail::MemoryAtLoad).then(|| vm.lost.clone());
+        let (calls, says, logs) = (self.calls.clone(), self.load_says.get(), self.load_logs.get());
+        let guest = vm._vm.guest.clone();
+        // The rootfs is the first drive.
+        let running = Mutex::new(self.started_with(&spec.drives[1].path));
+        let off = [self.off.get(), self.off_late.get()].map(Option::unwrap_or_default);
+        let shares = self.shares.get();
+        let works = Mutex::new(0..self.works.get());
+        let shared = move |names: &[String]| {
+            shares
+                .and_then(|s| Some(s.said(names, s.late?)))
+                .unwrap_or_default()
+        };
+        load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
+            let mut running = running.lock().unwrap();
+            if !dir.join("plugins").exists() {
+                let busy = works.lock().unwrap().next().map_or("", |_| "busy\tA\nbusy\tB\n");
+                return loaded(&running) + &shared(&running) + busy + "ok\n";
+            }
+            if let Some(lost) = &lost {
+                lost.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(20));
+                return String::new();
+            }
+            let files: Vec<String> = tree(dir).into_keys().collect();
+            if let Some(line) = logs {
+                guest.java.console(line).unwrap();
+                propel_guest_init::testkit::wait_for_line(&guest.logs, line);
+            }
+            let names = plugin_names(files.iter().map(String::as_str));
+            let mut all = loaded(&names);
+            running.extend(names);
+            if shares.is_some_and(|s| !s.later) {
+                all += &shared(&running);
+            }
+            running.retain(|n| !off.contains(&&**n));
+            calls.lock().unwrap().loads.push(files);
+            match says {
+                // The plugins run all the same.
+                Some(but) if but.starts_with("unlike") || but.starts_with("off") => all + but + "ok\n",
+                Some(not) => not.to_owned(),
+                None => all + "problem\t[A] no database\nok\n",
+            }
+        });
+        Ok(Box::new(vm))
     }
 
     fn bake(
@@ -244,7 +453,7 @@ impl Hypervisor for FakeHv {
         self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
         if self.fail.get() == Fail::Bake {
             return Err(PropelError::BootFailed {
-                message: "the server exited (code Some(1)) before it was ready".into(),
+                message: "the server exited with 1 before it was ready".into(),
                 log_tail: vec![],
             });
         }
@@ -295,15 +504,43 @@ impl Hypervisor for FakeHv {
 }
 
 impl FakeHv {
+    /// The plugins that run once the server in `image` has started.
+    fn started_with(&self, image: &Path) -> Vec<String> {
+        let image = std::fs::read_to_string(image).unwrap_or_default();
+        let all = plugin_names(image.lines());
+        let lacks = |name: &str| !all.iter().any(|n| n == name);
+        let is_off = |n: &str| {
+            let needs = self.needs.get().filter(|(one, _)| *one == n);
+            self.off.get() == Some(n) || needs.is_some_and(|(_, other)| lacks(other))
+        };
+        all.iter().filter(|n| !is_off(n)).cloned().collect()
+    }
+
     /// A running fake VM for `spec`: the guest's control server over a fake vsock, a fake game
     /// server on its direct address.
     fn start(&self, spec: &VmSpec) -> FakeRunning {
-        spec.started.tell(1);
+        self.start_as(&spec.id, &spec.started, matches!(spec.ready, Ready::Slp))
+    }
+
+    fn start_as(&self, id: &str, started: &Started, pings: bool) -> FakeRunning {
+        started.tell(1);
         let vm = fake_vm(0, 0, true, LP_CREATED);
         if let Some(f) = self.ticks.get() {
             std::fs::write(vm.dir.path().join(f), b"").unwrap();
         }
         let server_dir = vm.dir.path().join("server");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        if self.collects.get() {
+            let slow = self.slow_gc.clone();
+            jvm(vm.dir.path(), vm.guest.java.pid().unwrap(), move |_| {
+                let is_slow = std::mem::take(&mut *slow.lock().unwrap());
+                std::thread::sleep(Duration::from_secs(if is_slow { 20 } else { 0 }));
+                "0\nCommand executed successfully\n".into()
+            });
+        }
+        if let Some(b) = &*self.behind.borrow() {
+            b.runs(Arc::new(vm.connections.clone()));
+        }
         if self.unremovable_player.get() {
             std::fs::create_dir_all(server_dir.join(WARMUP_FILES[0]).join("in-the-way")).unwrap();
         }
@@ -339,21 +576,21 @@ impl FakeHv {
             }
         });
         // Like Firecracker's: an instance dir that outlives the VM, holding the vsock and logs.
-        let dir = self.instances.path().join(&spec.id);
+        let dir = self.instances.path().join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&vm.uds, dir.join(propel_proto::guest::VSOCK_UDS)).unwrap();
         std::fs::write(dir.join(crate::fc::config::SERIAL_LOG), "[    0.1] serial line\n").unwrap();
         let handle = VmHandle {
-            id: spec.id.clone(),
+            id: id.to_owned(),
             dir,
             pid: 1,
             slot: 3,
             direct: game,
-            log_offset: 0,
+            log_offset: vm.guest.logs.end(),
             boot_ms: 1500.0,
             paper_done_secs: Some(1.0),
             // A log readiness never pinged: the warmup join pings for the protocol itself.
-            slp: matches!(spec.ready, Ready::Slp).then(|| SlpResult {
+            slp: pings.then(|| SlpResult {
                 address: game.to_string(),
                 version: "Paper 26.3".into(),
                 protocol: self.protocol.get(),
@@ -370,6 +607,10 @@ impl FakeHv {
             fail: self.fail.get(),
             calls: self.calls.clone(),
             gvisor: self.gvisor.get(),
+            lost: Arc::default(),
+            loses_at_pause: false,
+            asked_first: None,
+            never_loaded: 0,
         }
     }
 }
@@ -475,6 +716,8 @@ struct Pool {
     frees: RefCell<Option<Arc<crate::daemon::gate::Gate>>>,
     /// Each staging file's size, and the holds alive once it was there ([`HotEnv::stage_ahead`]).
     staged: RefCell<Vec<(u64, u32)>>,
+    /// Whether each of them was to become a hot file.
+    becomes_hot: RefCell<Vec<bool>>,
     /// What [`HotEnv::stage`] says: allocated or not, or no room on its tmpfs (`None`).
     allocates: Cell<Option<bool>>,
 }
@@ -504,6 +747,7 @@ impl Pool {
             refuse_calls: RefCell::default(),
             frees: RefCell::default(),
             staged: RefCell::default(),
+            becomes_hot: RefCell::default(),
             allocates: Cell::new(Some(true)),
         }
     }
@@ -558,10 +802,12 @@ impl HotEnv for Pool {
         to: &crate::vm::StagingDir,
         bytes: u64,
         room: Option<snapshots::hot::Hold>,
+        becomes_hot: bool,
     ) -> snapshots::hot::Staging {
         let s = snapshots::hot::Staging::over(self.stage(to, bytes), room);
         let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
         self.staged.borrow_mut().push((bytes >> 20, held));
+        self.becomes_hot.borrow_mut().push(becomes_hot);
         s
     }
     fn room(&self, parts: &[u64], what: crate::instance::RamUse) -> Result<Vec<snapshots::hot::Hold>> {
@@ -615,6 +861,8 @@ struct Fx {
     seen: Arc<Mutex<Vec<String>>>,
     /// The daemon's admission through its capacity gate (none: refused at once).
     admission: std::cell::RefCell<Option<crate::daemon::gate::BuildAdmission>>,
+    clones: Cell<Option<layered::CloneFrom>>,
+    bases: Option<Box<dyn layered::Bases>>,
 }
 
 const RECIPE: &str = r#"plugins = ["./plugins", "modrinth:luckperms@5.5.71"]
@@ -670,6 +918,8 @@ impl Fx {
             break_commit: std::cell::Cell::new(false),
             seen: Arc::default(),
             admission: std::cell::RefCell::default(),
+            clones: Cell::new(None),
+            bases: None,
         }
     }
 
@@ -703,6 +953,9 @@ impl Fx {
             hot_env: &self.pool,
             admission: admission.map(|a| a as &dyn Admission),
             defer_disk_tier: self.defer.get(),
+            compress: &snapshots::compress_now,
+            clones: self.clones.get(),
+            bases: self.bases.as_deref(),
         }
     }
 
@@ -1776,7 +2029,7 @@ fn concurrent_builds_of_one_recipe_bake_once() {
     let fx = Fx::new();
     let first = fx.build(&BuildOptions::default());
     let image = Path::new(&first.manifest.artifacts.images[1].path);
-    let key = Store::image_key(&image.file_name().unwrap().to_string_lossy()).unwrap();
+    let key = Digest::from_file_stem(&image.file_stem().unwrap().to_string_lossy()).unwrap();
     // Another build holds the key's bake lock until this one waits for it.
     let held = crate::fsx::try_lock_file(&fx.store.bake_lock(&key))
         .unwrap()
@@ -3365,3 +3618,5 @@ fn a_server_with_hardly_any_memory_left_is_pointed_out() {
     );
     assert_eq!(of(TIGHT_MIB), None);
 }
+
+mod layers;

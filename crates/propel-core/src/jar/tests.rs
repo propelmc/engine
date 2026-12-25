@@ -496,3 +496,93 @@ fn copy_streams_an_entry_and_checks_it() {
             .contains("more than the 10")
     );
 }
+
+#[test]
+fn a_plugin_says_whom_it_needs_and_whether_it_needs_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = |files: &[(&str, &str)]| {
+        let e: Vec<(&str, &[u8], bool)> = files.iter().map(|(n, b)| (*n, b.as_bytes(), true)).collect();
+        plugin_info(&write_jar(dir.path(), "x.jar", &e))
+    };
+    let yml = "\u{feff}name: \"My Plugin\"\r\nversion: 1\r\nload: postworld\r\nprefix: 'My' # short\r\ndepend: [Vault, 'Luck Perms'] # both\r\n\
+               softdepend:\r\n- WorldEdit\r\n  # not Chunky\r\n- \"ProtocolLib\" # maybe\r\n\r\n\
+               loadbefore: [\r\n  A,\r\nB\r\n]\r\nprovides:\r\n  - Old\r\nlibraries: null\r\ncommands:\r\n  x: {}\r\n";
+    let words = |w: &[&str]| w.iter().map(|&w| w.to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        info(&[("plugin.yml", yml)]),
+        Ok(PluginInfo {
+            name: "My_Plugin".into(),
+            provides: words(&["old"]),
+            after: words(&["vault", "luck_perms", "worldedit", "protocollib"]),
+            before: words(&["a", "b"]),
+            is_early: false,
+            prefix: Some("My".into()),
+            needs_start: None,
+            has_libraries: false,
+            package: String::new(),
+        })
+    );
+
+    let package = |main: &str| {
+        info(&[("plugin.yml", &format!("name: P\nmain: {main}\n"))])
+            .unwrap()
+            .package
+    };
+    assert_eq!(package("'net.essentialsx.Main'"), "net.essentialsx");
+    assert_eq!((package("Main"), package("|")), (String::new(), String::new()));
+
+    // A Paper plugin: the server knows it by that name.
+    let paper = "name: P\nloader: p.L\ndependencies:\n  server:\n    Vault:\n      load: BEFORE\n";
+    let p = info(&[
+        ("paper-plugin.yml", paper),
+        ("plugin.yml", "name: Q\nlibraries:\n- a:b:1\n"),
+    ])
+    .unwrap();
+    assert_eq!(p.name, "P");
+    assert!(p.after.contains(&"vault".into()), "{p:?}");
+    let papers = "it has a paper-plugin.yml, and only a start";
+    assert!(p.has_libraries && p.needs_start.unwrap().starts_with(papers));
+    for (files, why) in [
+        (&[("paper-plugin.yml", "name: P\n")][..], papers),
+        // One for each kind of server: Paper reads its own.
+        (
+            &[("paper-plugin.yml", "name: P\n"), ("plugin.yml", "name: P\n")],
+            papers,
+        ),
+        (
+            &[
+                ("paper-plugin.yml", "name: P\nbootstrapper: p.B\n"),
+                ("plugin.yml", "name: P\nlibraries: []\nsoftdepend: ~\n"),
+            ],
+            "a bootstrapper",
+        ),
+        (&[("plugin.yml", "name: P\nload: STARTUP\n")], "load: STARTUP"),
+    ] {
+        let p = info(files).unwrap();
+        assert!(p.needs_start.as_ref().unwrap().contains(why), "{p:?}");
+        assert_eq!((p.is_early, p.prefix), (why.contains("STARTUP"), None));
+        assert_eq!((p.after, p.has_libraries), (vec![], false));
+    }
+
+    for (files, why) in [
+        (&[("a.txt", "")][..], "no plugin.yml"),
+        (&[("plugin.yml", "main: a.A\n")], "the name in its plugin.yml"),
+        (&[("plugin.yml", "{name: A, depend: [B]}\n")], "the name"),
+        // One that goes on, and an escape.
+        (&[("plugin.yml", "name: My\n  Plugin\nmain: a.A\n")], "the name"),
+        (&[("plugin.yml", "name: \"My\\u0050lugin\"\n")], "the name"),
+        (&[("plugin.yml", "name: \"\"\n")], "the name"),
+        (
+            &[("plugin.yml", "name: A\ndepend: *all\n")],
+            "depend in its plugin.yml",
+        ),
+        (
+            &[("plugin.yml", "name: A\nlibraries: !!seq []\n")],
+            "libraries in its plugin.yml",
+        ),
+    ] {
+        let e = info(files).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(plugin_info(&dir.path().join("gone.jar")).is_err());
+}

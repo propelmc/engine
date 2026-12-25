@@ -159,6 +159,10 @@ fn reply(m: &Machine, line: &str) -> Reply {
             m.link.reach(b);
             Ok(Reply::Linked)
         }
+        Ok(Request::Hurry) => {
+            m.hurry();
+            Ok(Reply::Hurried)
+        }
         Ok(Request::Snapshot { vmstate, mem }) => {
             m.snapshot(&vmstate, &mem).map(|bytes| Reply::Saved { bytes })
         }
@@ -187,7 +191,12 @@ fn start(s: Spec, end: Sender<End>) -> Result<(Arc<Machine>, Vec<u16>), String> 
         ));
     }
     let console = Log::open(SERIAL_LOG.as_ref()).map_err(|e| failed(SERIAL_LOG, e))?;
-    let parts = Parts { disks, console, end };
+    let parts = Parts {
+        disks,
+        console,
+        end,
+        behind: s.behind,
+    };
     let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| failed(&p.display().to_string(), e));
     let m = match s.start {
         Start::Boot {

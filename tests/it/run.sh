@@ -83,10 +83,17 @@
 #                                #   1.21.11 and 1.21.4: four real ones and those that
 #                                #   tests/fixtures/late/build.sh made in DIR; refusals, a snap, a reset,
 #                                #   failures
-#   run.sh it24                  # servers that share their snapshot's memory (tests/it/shared.sh), as
+#   run.sh it24 DIR              # servers that share their snapshot's memory (tests/it/shared.sh), as
 #                                #   on bare metal: 2 at once, a reset, a checkpoint and its fork, a
-#                                #   world's sleep and wake, a build; the hot files of the backing
-#                                #   before go at the daemon's start, there and back
+#                                #   world's sleep and wake, a layered build with a plugin from DIR and 2
+#                                #   servers of it, a build; the hot files of the backing before go at
+#                                #   the daemon's start, there and back
+#   run.sh it25 DIR              # layered builds (layers.py): one server built over and over as its plugins,
+#                                #   from DIR, change; what each build has to have, a world made of one;
+#                                #   plugins that a running server may not do right by; two recipes in
+#                                #   turn; one of 1 GiB, also with its heap full; a server with four real
+#                                #   ones; what is registered in layered servers and in ones built whole;
+#                                #   the build times. `it25 DIR PART …` for only some of it
 #   run.sh it26                  # servers counted with what they are expected to use (tests/it/room.sh), on
 #                                #   a machine of 7 GiB (a cgroup): how many start, whole and expected; all
 #                                #   use their room at once; next to nothing left (said once; no start, no
@@ -228,8 +235,9 @@ build_record() {
   log "build ($2): ${3} ms wall, $(jq -r '"image \(.stats.image // "?"), direct launch \(.stats.direct_launch // "?"), critical path \(.stats.critical_path_ms) ms"' "$1")"
 }
 
-# A plugin rebuild, the dev loop's build: the IT recipe with PropelProbe.jar changed (one more
-# entry, still the same plugin), its lock kept. Its snapshot goes again at once.
+# A plugin rebuild, whole (IT-25 has the layered ones, and no base is made after this one): the IT
+# recipe with PropelProbe.jar changed (one more entry, still the same plugin), its lock kept. Its
+# snapshot goes again at once.
 build_rebuild() {
   local re=$IT/rebuild t0 wall
   sudo rm -rf "$re"
@@ -241,7 +249,7 @@ with zipfile.ZipFile(sys.argv[1], "a") as z:
     z.writestr("propel-it-rebuild.txt", "a plugin rebuild\n")
 PY
   t0=$(mono_ms)
-  sudo "$P" --json build "$re" > "$IT/build-rebuild.json" 2> "$IT/build-rebuild.err" \
+  sudo "$P" --json build "$re" --no-layers > "$IT/build-rebuild.json" 2> "$IT/build-rebuild.err" \
     || { cat "$IT/build-rebuild.err"; die "the plugin rebuild"; }
   wall=$(($(mono_ms) - t0))
   jq -e '.state == "ready" and .name == "it-rebuild" and (.cached // false) == false' "$IT/build-rebuild.json" > /dev/null \
@@ -1327,7 +1335,7 @@ cmd_it6() {
   fi
   [ "$ms" -le 15000 ] || die "IT-6c: the stop took $ms ms"
   [ -z "$(sudo ip netns list | awk '/^propel-s/')" ] || { sudo ip netns list; die "IT-6c: slot netns left"; }
-  [ -z "$(sudo find /sys/fs/cgroup/propel/instances -mindepth 1 -maxdepth 1 -type d 2> /dev/null)" ] \
+  [ -z "$(sudo find /sys/fs/cgroup/propel/instances /sys/fs/cgroup/propel-bases -mindepth 1 -maxdepth 1 -type d 2> /dev/null)" ] \
     || die "IT-6c: instance cgroups left"
   baseline_ok IT-6c
   log "IT-6c: SIGTERM → exit 0 in $ms ms, pool at baseline"
@@ -2792,6 +2800,14 @@ cmd_it23() {
     >> "$IT/results.jsonl"
 }
 
+# ---- IT-25: layered builds ------------------------------------------------------------------------
+
+cmd_it25() {
+  sudo python3 -B "$here/layers.py" "$P" "$IT/layers" "$@" | tee "$IT/it25.txt" >&2
+  tail -n 1 "$IT/it25.txt" | jq -c --arg runner "${RUNNER_LABEL:-local}" '. + {it: "it25", runner: $runner}' \
+    >> "$IT/results.jsonl"
+}
+
 cmd_leftovers() {
   if strays; then die "an instance, firecracker, gVisor sandbox or native Paper is left (above)"; fi
   # A daemon just started may be pre-warming: the room for that is held in a directory here.
@@ -3060,6 +3076,7 @@ deadline() {
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
     it24 | it26) echo 1800 ;;
+    it25) echo 3000 ;;
     it27) echo 900 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
@@ -3087,7 +3104,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it26 | it27 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | it27 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

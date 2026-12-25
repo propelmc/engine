@@ -54,8 +54,8 @@ cmd_it21() {
   # gVisor's procfs lists no inotify watches: the ladder counts the probe's WatchService events.
   # shellcheck disable=SC2034 # read by lib.sh's watch_ok
   LADDER_NO_FDINFO=1
-  # The probe's min gap spans its last 16 runs (~8 s): on a slow host (seen on both CI runners)
-  # that reaches back past the checkpoint into the build's warmup join, where one stall leaves a
+  # The least time that three runs of the probe took is of its last 16 (~8 s): on a slow host (seen on both CI
+  # runners) that reaches back past the checkpoint into the build's warmup join, where one stall leaves a
   # fixed-rate pair in every restore of that snapshot. One pair passes; the counts (≤ expected + 1) and the totals
   # since enable still catch any storm.
   # shellcheck disable=SC2034 # read by lib.sh's ladder

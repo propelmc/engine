@@ -8,6 +8,10 @@ import java.nio.charset.StandardCharsets;
 import java.lang.instrument.Instrumentation;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * Checks the agent without a server: that it answers, and in the words that guest init knows, that
@@ -34,11 +38,19 @@ final class LoadCheck {
         // Guest init's own test reads the same file.
         String said = Answer.loaded("LuckPerms", "5.5.71")
                 + Answer.loaded("My_Plugin", "1.0\n\"b\"")
+                + Answer.shared("ext", "My_Plugin", new TreeMap<>(Map.of(
+                        "LuckPerms", new TreeSet<>(Set.of("registered-alias", "put")),
+                        "My_Plugin", Set.of("declared"))))
+                + Answer.unlike("My_Plugin", "My_Plugin makes land")
+                + Answer.unlike("", "somebody makes land")
+                + Answer.off("Shop")
+                + Answer.busy("Shop")
                 + Answer.problem("[LuckPerms] no database")
                 + Answer.OK
                 + Answer.line(Answer.UNABLE, "this server takes no plugins")
-                + Answer.line(Answer.REFUSED, "A needs B")
-                + Answer.line(Answer.FAILED, "A didn't enable")
+                + Answer.line(Answer.REFUSED, "A needs B", "A")
+                + Answer.line(Answer.FAILED, "an alias is gone", null)
+                + Answer.line(Answer.FAILED, "A didn't\nenable", "A")
                 + Answer.line(Answer.BROKEN, "no memory");
         check(said.equals(Files.readString(Path.of(args[1], "answers.txt"))), said);
 

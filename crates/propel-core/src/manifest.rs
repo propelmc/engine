@@ -287,6 +287,11 @@ pub struct Artifacts {
 pub const PAGES_META: &str = "pages_meta";
 
 impl Artifacts {
+    /// The server directory's image, which a guest has as its second drive.
+    pub fn server_image(&self) -> Option<&ImageRef> {
+        self.images.iter().find(|i| i.role == ImageRole::Server)
+    }
+
     /// The gVisor `pages_meta.img` digest, when the snapshot has one.
     pub fn pages_meta(&self) -> Option<FileDigest> {
         serde_json::from_value(self.extra.get(PAGES_META)?.clone()).ok()

@@ -52,10 +52,19 @@
 # (HTTPS, the IT CA in the JVM's truststore): an encrypting client reaches Play on a spawn, after
 # a zero-kick reset, through the gateway and on a +24h restore.
 #
-# It ends with IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3, 1.21.11 and
+# Then IT-23 (tests/it/late.py): plugins loaded into running servers of Paper 26.3, 1.21.11 and
 # 1.21.4 (`POST …/plugins`), four from Modrinth and those of tests/fixtures/late: their commands,
 # Brigadier ones too, completion, permission, aliases, help and events, a snapshot and a reset of such a
 # server, and what is refused, breaks, hangs or ends the server.
+#
+# It ends with IT-25 (tests/it/layers.py): one server built over and over while its plugins change, a jar,
+# a config, one that others need, one less. The builds load what changed into a base, and the server has
+# what its recipe has each time; a world made of one too. The same with plugins that a running server may
+# not do right by: one that only a start can load, a Paper one, one that is off without another or always,
+# one that does something later, one whose command another one has. Then two recipes of one server in turn,
+# with a warmup line, and a server with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which
+# EssentialsX changes. What is registered in three of the layered servers is compared with that in two built
+# whole of the same content.
 #
 # The `remote` job is IT-19a, IT-19b and IT-19c (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc
@@ -83,9 +92,9 @@
 # The `shared-memory` job is IT-24 (tests/it/shared.sh): servers that share their snapshot's memory
 # (`file-4k`), which `auto` takes on bare metal. The daemon is told that the runner is that
 # (`PROPEL_FAKE_PROBE`: the runner's own facts without the hypervisor). Two servers on one snapshot, a
-# reset, a checkpoint with a fork, a world's hibernate and wake, a build; and the hot files that a
-# daemon on another backing left go at the next one's start, there and back. In a VM on a VM a start
-# takes seconds, so nothing is timed.
+# reset, a checkpoint with a fork, a world's hibernate and wake, a layered build and two servers of it, a
+# build; and the hot files that a daemon on another backing left go at the next one's start, there and
+# back. In a VM on a VM a start takes seconds, so nothing is timed.
 #
 # The `tight-ram` job is IT-tight (tests/it/tight.sh): the runner held to what a small VM has
 # (6 GiB: ~5.6 GiB MemAvailable through an mlock balloon, swap off, a 3 GiB
@@ -166,7 +175,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it26 it27 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it25 it26 it27 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -760,7 +769,7 @@ jobs:
           set +e
           pgrep -a firecracker
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 200 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 200
           cat build*.err warm*.err
           sudo ls -laR /var/lib/propel/snapshots /var/lib/propel/images /run/propel 2>&1 | head -80
           for d in /run/propel/instances/*; do sudo tail -n 40 "$d/fc.log"; sudo tail -n 80 "$d/serial.log"; done
@@ -934,7 +943,7 @@ jobs:
         run: |
           set +e
           tests/it/run.sh strays
-          sudo journalctl -u propel.service -n 300 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 300
           cat /run/systemd/system/propel.service.d/it.conf
           for d in /run/propel/instances/*; do
             echo "== $d"; sudo ls -la "$d"; sudo cat "$d/state.json"; echo
@@ -1039,7 +1048,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it6a-*.err
           for d in /run/propel/instances/*; do
@@ -1148,7 +1157,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it14-*.err "$IT"/it15-*.err "$IT"/it15w-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
@@ -1184,7 +1193,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') || contains(format(' {0} ', inputs.only), ' it23 ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it16 ') || contains(format(' {0} ', inputs.only), ' it17 ') || contains(format(' {0} ', inputs.only), ' it18 ') || contains(format(' {0} ', inputs.only), ' it23 ') || contains(format(' {0} ', inputs.only), ' it25 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1249,6 +1258,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it23 ') }}
         run: tests/it/run.sh it23 inputs/late
 
+      - name: IT-25 layered builds (one server over and over, plugins that need a start, two recipes in turn, four real ones)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it25 ') }}
+        run: tests/it/run.sh it25 inputs/late
+
       - name: nothing left
         run: tests/it/run.sh leftovers
 
@@ -1259,7 +1272,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/it16-*.err "$IT"/it17-*.err "$IT"/it18-*.err "$IT"/*.client.err
           tail -n 40 "$IT"/it16-*.client "$IT"/it17-*.client "$IT"/it18-*.client
@@ -1368,7 +1381,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it22-*.err "$IT"/it14f-*.err "$IT"/it27-*.err "$IT"/*.client.err
           tail -n 40 "$IT"/*.client
@@ -1453,7 +1466,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it22*.err "$IT"/*.client.err
           tail -n 40 "$IT"/*.client
@@ -1570,7 +1583,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           # The drop-in holds the store's credentials: everything but them.
           sudo grep -v '^Environment=PROPEL_REMOTE_SECRET' /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it19*.err "$IT"/push-*.err "$IT"/*.client.err
@@ -1678,7 +1691,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/itu-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
@@ -1766,7 +1779,7 @@ jobs:
 
       - name: IT-24 servers share their snapshot's memory (file-4k), as on bare metal
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it24 ') }}
-        run: tests/it/run.sh it24
+        run: tests/it/run.sh it24 inputs/late
 
       - name: IT-26 more servers than fit whole on a machine of 7 GiB; what the kernel ends when it is full
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it26 ') }}
@@ -1782,9 +1795,9 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 20 "$IT"/it24-*.err "$IT"/it26-*.err
+          tail -n 20 "$IT"/it24-*.err "$IT/it24-layers.txt" "$IT"/it26-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
           sudo ls -la /run/propel/hugetlbfs /run/propel/shm /run/propel/shm/hot
           mount | grep /run/propel
@@ -1883,7 +1896,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
           tail -n 20 "$IT"/itt*.err
           cat "$IT/ramwatch.min"
@@ -1985,7 +1998,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /etc/systemd/system/propel.service /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it21-*.err "$IT"/*.client.err
           for d in /run/propel/instances/*; do
@@ -2091,7 +2104,7 @@ jobs:
           set +e
           tests/it/run.sh strays
           systemctl status propel.socket propel.service --no-pager
-          sudo journalctl -u propel.service -n 400 --no-pager
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /etc/systemd/system/propel.service /run/systemd/system/propel.service.d/it.conf
           tail -n 40 "$IT"/it21-*.err "$IT"/*.client.err
           for d in /run/propel/instances/*; do

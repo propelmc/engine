@@ -7,12 +7,14 @@
 //! everything that is said to the guest ([`crate::boot::host`], [`crate::instance::host`]).
 
 use crate::backing::Shortage;
+use crate::behind::Behind;
 use crate::boot::{boot_failure, known_failure, stop_message, stop_requested};
 use crate::net::slots::Slot;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -42,6 +44,8 @@ pub struct Place<'a> {
     pub program: &'a Path,
     /// In a cgroup of its own, where one can be made (Linux).
     pub cgroup: bool,
+    /// It gives way to everything else on the host, for as long as nobody waits for it.
+    pub behind: Option<&'a Arc<Behind>>,
     pub egress: LaunchEgress,
     /// The guest ports the host reaches ([`Vm::direct`]), the game port first.
     pub ports: &'a [u16],

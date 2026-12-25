@@ -599,9 +599,10 @@ fn builds_and_spawns_are_admitted_in_arrival_order() {
     until(|| g.waiters() == 2);
     let later = spawn("later");
     until(|| g.waiters() == 3);
-    for _ in 0..3 {
+    for admitted in 1..=3 {
         u.give(&g);
-        until(|| u.n.load(Ordering::SeqCst) == 0);
+        // Whoever took it says so a moment later.
+        until(|| order.lock().unwrap().len() == admitted);
     }
     head.join().unwrap().unwrap();
     let (holds, told) = build.join().unwrap();

@@ -1,19 +1,25 @@
 package dev.propel.load;
 
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.tree.CommandNode;
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.function.Predicate;
 import org.bukkit.Bukkit;
 import org.bukkit.Server;
+import org.bukkit.command.Command;
 import org.bukkit.command.CommandMap;
 import org.bukkit.event.Event;
+import org.bukkit.event.HandlerList;
 import org.bukkit.help.HelpMap;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
@@ -37,6 +43,9 @@ final class Internals {
     private final Method registerServerAliases;
     private final Object paperCommands;
     private final Method setValid;
+    private final Method getDispatcherInternal;
+    private final Method getServersDispatcher;
+    private final Class<?> nodeCommand;
     private final Object lifecycle;
     private final Method callEvent;
     private final Object commandsEvent;
@@ -49,6 +58,11 @@ final class Internals {
     final boolean aliasesComeFirst;
     /** Null on a Paper from before the event, 1.21.4 for one. */
     private final Constructor<?> newRegionsInitEvent;
+
+    /** Who takes part in making new land. */
+    final List<HandlerList> generation;
+    /** Who hears of new land, and of what appears there. */
+    final List<HandlerList> newLand;
 
     static Internals find() throws Unable {
         try {
@@ -77,6 +91,9 @@ final class Internals {
         Class<?> brigadier = type("io.papermc.paper.command.brigadier.PaperCommands");
         paperCommands = brigadier.getField("INSTANCE").get(null);
         setValid = brigadier.getMethod("setValid");
+        getDispatcherInternal = brigadier.getMethod("getDispatcherInternal");
+        getServersDispatcher = type("io.papermc.paper.command.brigadier.ApiMirrorRootNode").getMethod("getDispatcher");
+        nodeCommand = type("org.bukkit.craftbukkit.command.VanillaCommandWrapper");
         String events = "io.papermc.paper.plugin.lifecycle.event.";
         Class<?> runner = type(events + "LifecycleEventRunner");
         lifecycle = runner.getField("INSTANCE").get(null);
@@ -99,6 +116,22 @@ final class Internals {
         aliasesComeFirst = Arrays.stream(bukkit.getClass().getDeclaredMethods())
                 .anyMatch(m -> m.getName().equals("setVanillaCommands"));
         newRegionsInitEvent = regionsInitEvent();
+        generation = handlers(
+                "org.bukkit.event.world.ChunkPopulateEvent",
+                "org.bukkit.event.world.AsyncStructureGenerateEvent",
+                "org.bukkit.event.world.AsyncStructureSpawnEvent");
+        newLand = handlers(
+                "org.bukkit.event.world.ChunkLoadEvent",
+                "org.bukkit.event.entity.EntitySpawnEvent",
+                "com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent");
+    }
+
+    private static List<HandlerList> handlers(String... events) throws ReflectiveOperationException {
+        List<HandlerList> lists = new ArrayList<>();
+        for (String event : events) {
+            lists.add((HandlerList) type(event).getMethod("getHandlerList").invoke(null));
+        }
+        return lists;
     }
 
     private static Constructor<?> regionsInitEvent() throws ReflectiveOperationException {
@@ -182,6 +215,21 @@ final class Internals {
         call(callEvent, lifecycle, commandsEvent, event, of);
     }
 
+    /** The commands as Bukkit's map has them, by label. */
+    CommandNode<?> registeredCommands() throws ReflectiveOperationException {
+        return ((CommandDispatcher<?>) getDispatcherInternal.invoke(paperCommands)).getRoot();
+    }
+
+    /** The commands as the server runs them, by label. */
+    CommandNode<?> runCommands() throws ReflectiveOperationException {
+        return ((CommandDispatcher<?>) getServersDispatcher.invoke(registeredCommands())).getRoot();
+    }
+
+    /** Whether {@code c} only stands for a node, one of Minecraft's or of a plugin's. */
+    boolean isNode(Command c) {
+        return nodeCommand.isInstance(c);
+    }
+
     /**
      * The last event of a start, after {@code ServerLoadEvent}; null where there is none. Every newer
      * Paper has it, not only Folia.
@@ -201,7 +249,11 @@ final class Internals {
 
     /** Whether Paper passes the plugin over, having its own. */
     static boolean isBundled(PluginDescriptionFile plugin) {
-        if (!plugin.getMain().equals("me.lucko.spark.bukkit.BukkitSparkPlugin")) return false;
+        return plugin.getMain().equals("me.lucko.spark.bukkit.BukkitSparkPlugin") && hasOwnSpark();
+    }
+
+    /** Whether it is Paper's own spark that runs, and no plugin. */
+    static boolean hasOwnSpark() {
         try {
             return !(boolean) type("io.papermc.paper.SparksFly").getMethod("isPluginPreferred").invoke(null);
         } catch (ReflectiveOperationException e) {

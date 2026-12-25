@@ -429,9 +429,18 @@ async fn create_snapshot(
     Ok(ndjson_response(rx, guard))
 }
 
-async fn list_snapshots(State(app): State<App>) -> Result<Response, ApiError> {
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BasesQuery {
+    bases: bool,
+}
+
+async fn list_snapshots(
+    State(app): State<App>,
+    ApiQuery(q): ApiQuery<BasesQuery>,
+) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
-    Ok(Json(blocking(&app, |b| b.list_snapshots()).await?).into_response())
+    Ok(Json(blocking(&app, move |b| b.list_snapshots(q.bases)).await?).into_response())
 }
 
 async fn get_snapshot(State(app): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {

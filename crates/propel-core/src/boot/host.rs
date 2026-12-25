@@ -1,10 +1,11 @@
 //! A real cold boot, on a machine that runs VMs. See the parent module for the sequence.
 
 use super::{
-    STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs, explained_exit,
-    known_failure, ms, retire_sockets,
+    NOT_IN_TIME, STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs,
+    explained_exit, explained_start, known_failure, ms, retire_sockets,
 };
 use crate::PropelError;
+use crate::behind::Behind;
 use crate::fc::config::{self, BootConfig};
 use crate::gvisor::GvisorBoot;
 use crate::mc::slp::{self, SlpResult};
@@ -19,6 +20,7 @@ use propel_proto::vsock::CONTROL_PORT;
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
@@ -54,6 +56,8 @@ pub struct BootSpec {
     pub id: String,
     /// Place the VM in its own cgroup when a cgroup2 hierarchy is writable.
     pub cgroup: bool,
+    /// [`crate::vmm::Place::behind`].
+    pub behind: Option<Arc<Behind>>,
     pub ready_timeout: Duration,
     /// Bind the slot's host ports and forward them once ready (run mode). A build's snapshot
     /// boot has no clients, so it doesn't.
@@ -117,7 +121,7 @@ pub(crate) struct Held {
     /// down, once everything that used it is gone.
     pub(crate) release: Option<SlotRelease>,
     /// Told if the kernel ended its VM for want of memory.
-    noted: crate::oom::Noted,
+    pub(crate) noted: crate::oom::Noted,
 }
 
 impl std::fmt::Debug for Held {
@@ -245,6 +249,7 @@ impl Instance {
             slot: &slot,
             program: &spec.program,
             cgroup: spec.cgroup,
+            behind: spec.behind.as_ref(),
             egress: spec.egress,
             ports: &guest_ports,
         };
@@ -554,16 +559,16 @@ impl ReadyWait {
     }
 
     /// A control request's error: a timeout is retried next poll, anything else (a closed
-    /// channel, a guest error) ends the boot with the log tail.
+    /// channel, a guest error) ends the boot with the log tail. The VM goes with its server, so that may be
+    /// all that is seen of a server that exited.
     fn transient<T>(&self, r: crate::Result<T>, dir: &Path) -> crate::Result<Option<T>> {
         match r {
             Ok(v) => Ok(Some(v)),
             Err(PropelError::Timeout { .. }) => Ok(None),
-            Err(e) => Err(boot_failure(
-                format!("the guest's control channel failed during boot: {e}"),
-                dir,
-                &self.tail_vec(),
-            )),
+            Err(e) => {
+                let e = format!("the guest's control channel failed during boot: {e}");
+                Err(explained_start(boot_failure(e, dir, &self.tail_vec()), dir))
+            }
         }
     }
 
@@ -594,7 +599,8 @@ impl ReadyWait {
         let dir = vm.dir();
         let mut last_health: Option<Instant> = None;
         loop {
-            vm.check("during boot", &self.tail_vec())?;
+            let runs = vm.check("during boot", &self.tail_vec());
+            runs.map_err(|e| explained_start(e, dir))?;
             self.drain(c, dir, t_start)?;
             if self.failed(t_start.elapsed()) {
                 return Ok(());
@@ -623,14 +629,9 @@ impl ReadyWait {
                         self.observe(l, t_start.elapsed());
                         Ok(())
                     });
-                    let e = boot_failure(
-                        format!(
-                            "the server exited (code {:?}) before it was ready",
-                            h.java.exit_code
-                        ),
-                        dir,
-                        &self.tail_vec(),
-                    );
+                    let code = h.java.exit_code.unwrap_or(-1);
+                    let e = format!("the server exited with {code} before it was ready");
+                    let e = boot_failure(e, dir, &self.tail_vec());
                     // The guest may still be about to say why.
                     return Err(explained_exit(e, dir));
                 }
@@ -642,7 +643,7 @@ impl ReadyWait {
                     (Some(_), None) => "no SLP answer on the direct address".to_owned(),
                 };
                 return Err(boot_failure(
-                    format!("not ready in time: {what}"),
+                    format!("{NOT_IN_TIME}: {what}"),
                     dir,
                     &self.tail_vec(),
                 ));
@@ -796,5 +797,12 @@ mod tests {
         let e = w.transient(e, d.path()).unwrap_err();
         assert!(matches!(e, PropelError::BootFailed { .. }), "{e:?}");
         assert!(e.to_string().contains(vsock::CHANNEL_CLOSED), "{e}");
+
+        // The guest was off before anybody had asked it how the server is.
+        std::fs::write(d.path().join(config::SERIAL_LOG), "the JVM exited with 7\n").unwrap();
+        let e: crate::Result<u8> = Err(PropelError::Internal(vsock::CHANNEL_CLOSED.into()));
+        let e = w.transient(e, d.path()).unwrap_err().to_string();
+        let gone = "boot failed: the server exited with 7 before it was ready: the guest's control channel";
+        assert!(e.starts_with(gone), "{e}");
     }
 }

@@ -4,6 +4,7 @@ use crate::digest::Digest;
 use crate::manifest::{Arch, FileDigest, ImageRef, ImageRole};
 use propel_proto::ErrorCode;
 use std::cell::RefCell;
+use std::io::Write as _;
 
 /// [`super::prune`] with no grace unless the request names one: fixtures are written now, while
 /// [`now`] is a fixed earlier date (the grace has its own tests).
@@ -18,7 +19,7 @@ fn prune(
         grace_s: req.grace_s.or(Some(0)),
         ..req.clone()
     };
-    super::prune(store, &req, host, now, env)
+    super::prune(store, &req, host, now, false, env)
 }
 
 /// A store in a temp dir with one rootfs and one server image of known content.
@@ -1087,7 +1088,7 @@ fn the_daemons_own_prune_takes_only_what_expired_long_ago() {
     std::fs::write(&manifest, &whole[..whole.len() / 2]).unwrap();
 
     let go = AtomicBool::new(false);
-    let own = |dry_run| prune_unasked(s, now(), dry_run, &PlainDirs, &go).unwrap();
+    let own = |dry_run| prune_unasked(s, now(), dry_run, false, &PlainDirs, &go).unwrap();
     let what = |r: &PruneReport| -> Vec<String> { r.removed.iter().map(|p| p.what.clone()).collect() };
     let dry = own(true);
     assert!(load(s, &old.id).is_ok() && what(&dry).contains(&old.id));
@@ -1124,7 +1125,7 @@ fn the_daemons_own_prune_takes_only_what_expired_long_ago() {
     let again = own(false);
     assert!(again.removed.is_empty(), "{:?}", again.removed);
     // A clock before the epoch's first days is no reason to panic.
-    assert!(prune_unasked(s, Timestamp::MIN, true, &PlainDirs, &go).is_err());
+    assert!(prune_unasked(s, Timestamp::MIN, true, false, &PlainDirs, &go).is_err());
 }
 
 // prune runs in the Linux daemon (its report names `/`-separated paths, and Windows can't rename an open file).
@@ -1255,6 +1256,54 @@ fn the_prune_report_serializes_as_the_api_response_plus_details() {
     ] {
         assert_eq!(serde_json::to_value(r).unwrap(), serde_json::json!(r.as_str()));
     }
+}
+
+/// After a change and its undoing: the name means the snapshot that the last build answered with, and that
+/// is the one `keep_last` keeps.
+#[test]
+fn a_name_means_the_snapshot_that_was_built_last() {
+    let fx = Fx::new();
+    let (first, other) = (fx.snapshot(Some("lp"), 1, 1), fx.snapshot(Some("lp"), 2, 2));
+    let host = host_for(&first);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, other.id);
+    mark_built(&fx.store, &first.id);
+    assert!(last_built(&fx.store, &first) > other.created_at);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, first.id);
+    let req = PruneRequest {
+        keep_last: Some(1),
+        ..PruneRequest::default()
+    };
+    let r = prune(&fx.store, &req, Some(&host), now(), &PlainDirs).unwrap();
+    assert!(r.removed.iter().any(|p| p.what.contains(&other.id)), "{r:?}");
+    assert!(load(&fx.store, &first.id).is_ok());
+
+    // What was saved of its server, and what was of that one, stays as long as it does: a build found it up
+    // to date since, but can make it again. The name still means it, so it stays beside them.
+    let saved = |of: &Manifest, t: u8| {
+        let mut m = fx.snapshot(Some("lp"), 1, t);
+        let lineage = serde_json::json!({"kind": "checkpoint", "parent_snapshot": of.id});
+        m.extra.insert(crate::checkpoint::LINEAGE.into(), lineage);
+        write_manifest(&fx.store, &m).unwrap();
+        m
+    };
+    let once = saved(&first, 3);
+    let twice = saved(&once, 4);
+    mark_built(&fx.store, &first.id);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, first.id);
+    let keep = |n| {
+        let req = PruneRequest {
+            keep_last: Some(n),
+            ..PruneRequest::default()
+        };
+        prune(&fx.store, &req, Some(&host), now(), &PlainDirs).unwrap();
+        [&first, &once, &twice].map(|m| load(&fx.store, &m.id).is_ok())
+    };
+    assert_eq!(keep(2), [true, true, true]);
+    assert_eq!(keep(1), [true, false, true]);
+    assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, first.id);
+    // One that is gone meanwhile stays gone.
+    mark_built(&fx.store, "snp_gone");
+    assert!(!fx.store.snapshot_dir("snp_gone").exists());
 }
 
 /// A name resolves to its newest *eligible* snapshot; with none eligible, to the newest ready one.
@@ -2784,7 +2833,7 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
         ..PruneRequest::new(true, true)
     };
     let now = Timestamp::now();
-    let r = super::prune(s, &dry, None, now, &PlainDirs).unwrap();
+    let r = super::prune(s, &dry, None, now, false, &PlainDirs).unwrap();
     let o = k_old.file_stem();
     let mut want = vec![
         (format!("blobs/sha256/{old}"), PruneReason::Unreferenced),
@@ -2814,16 +2863,16 @@ fn prune_spares_unreferenced_files_younger_than_its_grace() {
         grace_s: Some(3 * 3600),
         ..dry.clone()
     };
-    let r = super::prune(s, &three_hours, None, later, &PlainDirs).unwrap();
+    let r = super::prune(s, &three_hours, None, later, false, &PlainDirs).unwrap();
     assert!(r.removed.is_empty(), "{:?}", reasons(&r));
     // A later one, the young ones an hour old: past the default grace.
-    let r = super::prune(s, &dry, None, later, &PlainDirs).unwrap();
+    let r = super::prune(s, &dry, None, later, false, &PlainDirs).unwrap();
     assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
     let none = PruneRequest {
         grace_s: Some(0),
         ..PruneRequest::new(true, true)
     };
-    let r = super::prune(s, &none, None, now, &PlainDirs).unwrap();
+    let r = super::prune(s, &none, None, now, false, &PlainDirs).unwrap();
     assert_eq!(r.removed.len(), 2 * want.len(), "{:?}", reasons(&r));
     assert!(r.warnings.is_empty());
     assert!(!s.blob(&young).exists() && s.lookup_sha512(&h512(7)).is_none());
@@ -3034,4 +3083,266 @@ fn a_crash_during_a_hand_over_leaves_only_orphans() {
         let r = ensure_hot(s, &mut now, Some(&HotKind::Tmpfs), &PlainDirs, &mut |_| Ok(())).unwrap();
         assert!(r.warm_ms.is_some());
     }
+}
+
+/// `m` as the base of a server whose memory is so large.
+fn into_base(fx: &Fx, m: &Manifest, memory_mib: u32) -> Manifest {
+    let mut r: ResolvedRecipe = serde_json::from_slice(&recipe_record(Sha256Hex([1; 32]))).unwrap();
+    r.vm.memory_mib = memory_mib;
+    let mut m = m.clone();
+    m.fingerprint.recipe_hash = r.recipe_hash();
+    m.fingerprint_hash = m.fingerprint.hash().unwrap();
+    m.name = None;
+    let base = crate::layers::BaseOf {
+        server: crate::layers::server_key(&r),
+        ..crate::layers::tests::a_base(&["A"])
+    };
+    m.extra.extend(base.mark());
+    let dir = fx.store.recipe_dir(&m.fingerprint.recipe_hash);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(store::RECIPE_JSON), serde_json::to_vec(&r).unwrap()).unwrap();
+    write_manifest(&fx.store, &m).unwrap();
+    m
+}
+
+#[test]
+fn bases_go_by_rules_of_their_own() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let base = |seed: u8, memory_mib| into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
+    let bases = [base(1, 1024), base(2, 1024), base(3, 2048), base(4, 3072)];
+    for (m, ago) in bases.iter().zip([5, 4, 3, 90]) {
+        restored_ago(s, &m.id, ago);
+    }
+    let host = host_for(&bases[0]);
+    // Nobody waits for one of them after a start.
+    assert!(prewarm_candidate(s, bases.iter().cloned()).is_none());
+
+    // The older one of a server, and the third's.
+    let by_request = |req: PruneRequest| prune(s, &req, Some(&host), now(), &PlainDirs).unwrap();
+    let dry = by_request(PruneRequest {
+        dry_run: true,
+        keep_last: Some(1),
+        ..PruneRequest::default()
+    });
+    let mut want = [&bases[0], &bases[3]].map(|m| (m.id.clone(), PruneReason::Superseded));
+    want.sort();
+    let mut said = reasons(&dry);
+    said.retain(|(_, why)| *why == PruneReason::Superseded);
+    said.sort();
+    assert_eq!(said, want, "{dry:?}");
+
+    // One that an instance runs from stays for now, as does one that a build has.
+    let live = live_instance(s, &bases[0]);
+    let held = crate::fsx::lock_file_shared(&tier_lock_path(s, &bases[3].id)).unwrap();
+    let drop_one = |short_of| drop_a_base(s, &[], Some(&host), now(), short_of, &PlainDirs);
+    assert_eq!(drop_one(None), None);
+    drop(held);
+    assert_eq!(drop_one(None), Some(bases[3].id.clone()));
+    drop(live);
+    std::fs::remove_dir_all(s.instances()).unwrap();
+    assert_eq!(drop_one(None), Some(bases[0].id.clone()));
+    assert_eq!(drop_one(None), None);
+
+    // Whoever prunes, all of them go when the disk is full.
+    let go = AtomicBool::new(false);
+    let dry = PruneRequest {
+        dry_run: true,
+        ..PruneRequest::default()
+    };
+    for short in [false, true] {
+        let own = prune_unasked(s, now(), true, short, &PlainDirs, &go).unwrap();
+        let asked = super::prune(s, &dry, Some(&host), now(), short, &PlainDirs).unwrap();
+        for r in [own, asked] {
+            let is_base = |p: &&Pruned| p.reason == PruneReason::Superseded;
+            let why: Vec<_> = r
+                .removed
+                .iter()
+                .filter(is_base)
+                .map(|p| p.detail.clone())
+                .collect();
+            let all = vec![Some("a base: the host is short of room".to_owned()); 2];
+            assert_eq!(why, if short { all } else { vec![] });
+        }
+    }
+}
+
+/// What a requested prune never removes, or was told to keep, it keeps of the bases too.
+#[test]
+fn a_requested_prune_keeps_the_bases_that_it_would_keep_as_snapshots() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let base = into_base(&fx, &fx.with_disk(None, 1, 1), 1024);
+    restored_ago(s, &base.id, 1);
+    let host = host_for(&base);
+    let pruned = |keep_stale, host: &HostFacts| {
+        let req = PruneRequest {
+            dry_run: true,
+            ..PruneRequest::new(false, keep_stale)
+        };
+        let r = prune(s, &req, Some(host), now(), &PlainDirs).unwrap();
+        let mut gone = reasons(&r);
+        gone.retain(|(what, _)| what.starts_with("snp_"));
+        (gone, r.warnings)
+    };
+    let nothing = (vec![], vec![]);
+    assert_eq!(pruned(false, &host), nothing);
+    // Another kernel's: no build here restores it again.
+    let mut newer = host.clone();
+    newer.host_kernel.release = "7.0.0".into();
+    let (gone, _) = pruned(false, &newer);
+    assert_eq!(gone, [(base.id.clone(), PruneReason::Superseded)]);
+    assert_eq!(pruned(true, &newer), nothing);
+    // Another backend's: one does once the host is switched back.
+    let mut gvisor = host.clone();
+    gvisor.vmm.name = "gvisor".into();
+    let (gone, warnings) = pruned(false, &gvisor);
+    assert!(gone.is_empty(), "{gone:?}");
+    assert!(
+        warnings[0].contains("built for the firecracker backend"),
+        "{warnings:?}"
+    );
+    // One that a newer version made is its to judge.
+    let mut newer = base.clone();
+    newer.state = SnapshotState::Other("dreaming".into());
+    write_manifest(s, &newer).unwrap();
+    assert_eq!(pruned(false, &host).0, []);
+}
+
+/// Whatever is short, a request gets the room of a base before that of anything of a user's.
+#[test]
+fn a_base_goes_before_the_users_hot_tiers() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let short = |resource: &str, need: u64| PropelError::CapacityExhausted {
+        unit: "MiB".into(),
+        resource: resource.into(),
+        need,
+        available: 0,
+        retry_after_s: 1,
+    };
+    let disk = format!("{}/x", hot::DUMP_SPACE);
+    let (user, env) = (fx.with_disk(Some("a"), 1, 1), Counting::default());
+    // 6 MiB of RAM, where its hot file has holes, and more than 4 of the disk.
+    let base = |seed, memory_mib| {
+        let mut m = into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
+        m.artifacts.mem.bytes = 12 << 20;
+        let mut hot = std::fs::File::create(s.shm_hot(&m.id)).unwrap();
+        hot.write_all(&vec![1; 6 << 20]).unwrap();
+        hot.set_len(12 << 20).unwrap();
+        std::fs::write(s.snapshot_dir(&m.id).join("more"), vec![1; 4 << 20]).unwrap();
+        write_manifest(s, &m).unwrap();
+        m
+    };
+    let evict =
+        |except: &[&str], resource: &str, need| evict_one_for(s, except, &env, &short(resource, need));
+
+    // What a file has data in: its holes give nothing back. Not every system makes some.
+    let back = |m: &Manifest| given_back_by(m.artifacts.mem.tiers.hot.as_ref().unwrap());
+    let users = crate::hugepool::pages_for_bytes(back(&user)) * crate::backing::HUGEPAGE_MIB;
+    let first = base(2, 1024);
+    let firsts = back(&first) >> 20;
+    if cfg!(target_os = "linux") {
+        assert_eq!(firsts, 6);
+    }
+    // Beside what the user's takes. Of the disk a hot tier in RAM is no part.
+    for (resource, all) in [("RAM", users + firsts), (disk.as_str(), users + 4)] {
+        assert!(eviction_could_help(s, &[], &env, &short(resource, all)));
+        assert!(!eviction_could_help(
+            s,
+            &[&*first.id],
+            &env,
+            &short(resource, all)
+        ));
+        assert_eq!(evict(&[], resource, all + 1), None, "all of it wouldn't do");
+    }
+    // Two bases: the longer unused first, but not the one that the request starts from.
+    let next = base(3, 2048);
+    restored_ago(s, &first.id, 2);
+    restored_ago(s, &next.id, 9);
+    assert_eq!(evict(&[&*next.id], "RAM", 1), Some(first.id));
+    assert_eq!(evict(&[], &disk, 1), Some(next.id));
+    assert_eq!(evict(&[], "RAM", 1), Some(user.id.clone()));
+    assert_eq!(hot_state(&load(s, &user.id).unwrap()), HotState::None);
+
+    // One that takes nothing of what is short stays.
+    let mut cold = base(4, 1024);
+    evict_idle(s, &cold.id, "a test", &env).unwrap();
+    cold = load(s, &cold.id).unwrap();
+    assert_eq!(
+        (taken_by(s, &cold, Resource::Memory), evict(&[], "RAM", 1)),
+        (0, None)
+    );
+    assert_eq!(
+        drop_a_base(s, &[], None, now(), Some(Resource::Disk), &env),
+        Some(cold.id)
+    );
+}
+
+/// Nor may one keep a hibernate, a build or a checkpoint from the disk that these stage a dump on.
+#[test]
+fn a_base_gives_a_dump_its_space() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let (user, env) = (fx.with_disk(Some("a"), 1, 1), Counting::default());
+    let bases = [2, 3].map(|seed| {
+        let m = into_base(&fx, &fx.with_disk(None, seed, seed), u32::from(seed) << 10);
+        std::fs::write(s.snapshot_dir(&m.id).join("more"), vec![1; 4 << 20]).unwrap();
+        restored_ago(s, &m.id, seed.into());
+        m
+    });
+    let is_there = |m: &Manifest| s.snapshot_dir(&m.id).exists();
+    // Refused for as long as more than `left` bases are there.
+    let dump = |left: usize, need_mib: u64| {
+        with_space_of_bases(s, &env, || {
+            let there = bases.iter().filter(|m| is_there(m)).count();
+            if there > left {
+                return Err(hot::no_dump_space("/x", (need_mib << 20) + (1 << 30), 1 << 30));
+            }
+            Ok(there)
+        })
+    };
+    // All of them wouldn't do, or RAM is what is short.
+    assert!(dump(1, 9).is_err() && bases.iter().all(is_there));
+    let ram = || -> Result<()> {
+        Err(PropelError::CapacityExhausted {
+            unit: "MiB".into(),
+            resource: "RAM".into(),
+            need: 1,
+            available: 0,
+            retry_after_s: 1,
+        })
+    };
+    assert!(with_space_of_bases(s, &env, ram).is_err() && bases.iter().all(is_there));
+    // One that a build has restored can't go, so the other one alone wouldn't do either.
+    let held = crate::fsx::lock_file_shared(&tier_lock_path(s, &bases[0].id)).unwrap();
+    assert!(dump(0, 5).is_err() && bases.iter().all(is_there));
+    drop(held);
+    // The longer unused first, and no more than it takes.
+    assert_eq!(dump(1, 5).unwrap(), 1);
+    assert!(is_there(&bases[0]) && !is_there(&bases[1]));
+    assert_eq!(dump(0, 1).unwrap(), 0);
+    // Nothing of a user's goes for it.
+    assert!(with_space_of_bases(s, &env, || Err::<(), _>(hot::no_dump_space("/x", 1, 0))).is_err());
+    assert_ne!(hot_state(&load(s, &user.id).unwrap()), HotState::None);
+}
+
+#[test]
+fn what_is_remembered_of_a_server_goes_when_it_wasnt_built_for_long() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let record = |n: u8, days: u64| {
+        let key = crate::digest::Digest([n; 32]);
+        crate::layers::remember(s, &key, &key, |_| ()).unwrap();
+        let p = s.layers_record(&key);
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        // Windows lets nobody set it who can only read.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(at).unwrap();
+        p
+    };
+    let (old, young) = (record(1, 31), record(2, 29));
+    let go = AtomicBool::new(false);
+    prune_unasked(s, Timestamp::now(), false, false, &PlainDirs, &go).unwrap();
+    assert!(!old.exists() && young.exists());
 }

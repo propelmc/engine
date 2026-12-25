@@ -1,7 +1,9 @@
 package dev.propel.load;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.Bukkit;
@@ -20,9 +22,13 @@ public final class Loading {
 
     /**
      * Loads the plugins that are in {@code plugins/} of the directory {@code staged}, with their files.
-     * Returns the {@link Answer}, whose problems are what may be otherwise than after a start.
+     * Returns the {@link Answer}, which says too what may be otherwise than after a start. Without that
+     * directory nothing is loaded, and the answer is which plugins run.
+     *
+     * @param kept what one request leaves for the next, in classes that both have: whose the commands were before
+     *     the last plugins came ({@link Commands#ofPlugins}). Null: all of them came as the server started.
      */
-    public static String load(Path staged) {
+    public static String load(Path staged, Object[] kept) {
         Internals server;
         Staged request;
         Errors errors;
@@ -31,11 +37,12 @@ public final class Loading {
                 throw new Unable("the server is still starting");
             }
             server = Internals.find();
+            if (!Files.exists(staged.resolve("plugins"))) return running(server, before(kept));
             request = Staged.read(staged.resolve("plugins"));
             request.check(server);
             errors = Errors.listen();
         } catch (Refusal e) {
-            return Answer.line(Answer.REFUSED, e.getMessage());
+            return Answer.line(Answer.REFUSED, e.getMessage(), e.plugin);
         } catch (Unable e) {
             return Answer.line(Answer.UNABLE, e.getMessage());
         } catch (Exception | LinkageError e) {
@@ -47,9 +54,10 @@ public final class Loading {
             server.onItsThread(start::run);
             letATickPass();
             server.onItsThread(start::check);
-            return answer(start.loaded(), start.problems());
+            kept[0] = start.theirs();
+            return answer(start);
         } catch (Failure e) {
-            return Answer.line(Answer.FAILED, e.getMessage());
+            return Answer.line(Answer.FAILED, e.getMessage(), e.plugin);
         } catch (Throwable e) {
             LOG.log(Level.SEVERE, "Loading plugins came to nothing", e);
             return Answer.line(Answer.BROKEN, e.toString());
@@ -68,10 +76,47 @@ public final class Loading {
         }
     }
 
-    private static String answer(List<Plugin> loaded, List<String> problems) {
+    private static String answer(LateStart start) {
         StringBuilder answer = new StringBuilder();
-        for (Plugin p : loaded) answer.append(Answer.loaded(p.getName(), p.getDescription().getVersion()));
-        problems.stream().limit(MOST_PROBLEMS).forEach(p -> answer.append(Answer.problem(p)));
+        start.loaded().forEach(p -> answer.append(loaded(p)));
+        answer.append(start.shared());
+        start.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
+        start.off().forEach(p -> answer.append(Answer.off(p.getName())));
+        start.problems().stream().limit(MOST_PROBLEMS).forEach(p -> answer.append(Answer.problem(p)));
         return answer.append(Answer.OK).toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Map.Entry<String, List<Object>>> before(Object[] kept) {
+        return (Map<String, Map.Entry<String, List<Object>>>) kept[0];
+    }
+
+    private static String running(Internals server, Map<String, Map.Entry<String, List<Object>>> before) {
+        StringBuilder answer = new StringBuilder();
+        try {
+            // Only there nobody changes the commands meanwhile.
+            server.onItsThread(() -> {
+                for (Plugin p : server.bukkit.getPluginManager().getPlugins()) {
+                    if (p.isEnabled()) answer.append(loaded(p));
+                }
+                // It isn't among them, but whoever has its jar in plugins/ has it.
+                if (Internals.hasOwnSpark()) answer.append(Answer.loaded("spark", "Paper's own"));
+                Commands now = new Commands(server);
+                now.compare(before);
+                answer.append(now.shared());
+                now.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
+                server.bukkit.getScheduler().getActiveWorkers().stream()
+                        .map(w -> w.getOwner().getName())
+                        .distinct()
+                        .forEach(p -> answer.append(Answer.busy(p)));
+            });
+        } catch (Throwable e) {
+            return Answer.line(Answer.BROKEN, e.toString());
+        }
+        return answer.append(Answer.OK).toString();
+    }
+
+    private static String loaded(Plugin p) {
+        return Answer.loaded(p.getName(), p.getDescription().getVersion());
     }
 }

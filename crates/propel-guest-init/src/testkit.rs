@@ -51,7 +51,8 @@ pub fn wait_for_line(logs: &LogStore, needle: &str) -> u64 {
 /// Where a test guest under `dir` keeps the metadata service's state file.
 pub const MDS_STATE_FILE: &str = "metadata.json";
 
-/// A renew agent on `socket` that gives each request `answer`'s; the requests it got.
+/// A renew agent on `socket` that gives each request `answer`'s; the requests it got. It ends as somebody
+/// connects who asks for nothing ([`FakeVm`]'s end does).
 pub fn renew_agent(
     socket: &Path,
     answer: impl Fn(&str) -> String + Send + 'static,
@@ -64,6 +65,9 @@ pub fn renew_agent(
             let Ok(mut s) = s else { return };
             let mut request = String::new();
             let _ = BufReader::new(&s).read_line(&mut request);
+            if request.is_empty() {
+                return;
+            }
             let request = request.trim_end().to_owned();
             let line = answer(&request);
             got.lock().unwrap().push(request);
@@ -73,7 +77,8 @@ pub fn renew_agent(
     asked
 }
 
-/// A load agent on `socket` that answers each request's directory with `answer`; how many it got.
+/// A load agent on `socket` that answers each request's directory with `answer`; how many it got. It ends as
+/// [`renew_agent`] does.
 pub fn load_agent(socket: &Path, answer: impl Fn(&Path) -> String + Send + 'static) -> Arc<AtomicU32> {
     let asked = Arc::new(AtomicU32::new(0));
     let l = UnixListener::bind(socket).unwrap();
@@ -82,7 +87,10 @@ pub fn load_agent(socket: &Path, answer: impl Fn(&Path) -> String + Send + 'stat
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
             let mut dir = String::new();
-            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut dir);
+            let _ = BufReader::new(&s).read_line(&mut dir);
+            if dir.is_empty() {
+                return;
+            }
             n.fetch_add(1, Ordering::SeqCst);
             let _ = s.write_all(answer(Path::new(dir.trim_end())).as_bytes());
         }
@@ -193,6 +201,8 @@ impl StepSys for FakeClock {
     fn mark_ready(&self, _: i64) {}
 }
 
+/// A VM's stand-in. All that runs in it, and what the host has open to it, ends when it is dropped: tests start
+/// hundreds of them in one process, which may only have so many files open, on a Mac above all.
 pub struct FakeVm {
     pub dir: tempfile::TempDir,
     pub uds: PathBuf,
@@ -201,6 +211,32 @@ pub struct FakeVm {
     /// The guest's metadata service state (the same as `guest.mds`): what the host pushed with
     /// `mds_set`, for host-side tests to assert on ([`Mds::snapshot`]).
     pub mds: Arc<Mds>,
+    /// The host's connections to it.
+    pub connections: Connections,
+}
+
+impl Drop for FakeVm {
+    fn drop(&mut self) {
+        let _ = self.guest.java.console("stop");
+        let paths = &self.guest.paths;
+        for listens in [&self.uds, &paths.renew_socket, &paths.load_socket] {
+            drop(UnixStream::connect(listens));
+        }
+        self.connections.cut();
+    }
+}
+
+/// What a host has open to a [`FakeVm`].
+#[derive(Debug, Clone, Default)]
+pub struct Connections(Arc<Mutex<Vec<UnixStream>>>);
+
+impl Connections {
+    /// Breaks them off, as the VM's death does.
+    pub fn cut(&self) {
+        for s in self.0.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// The stand-in server: prints Paper's Done line, answers each console line with the real
@@ -238,7 +274,7 @@ impl std::fmt::Debug for FakeVm {
 }
 
 /// Spawns the fake VM. `refuse_first` connections are closed before `OK`, as Firecracker does
-/// while no guest listener exists.
+/// while no guest listener exists. Its JVM takes no commands until [`jvm`] answers for it.
 pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) -> FakeVm {
     let (d, logs, java) = fake_java();
     let uds = d.path().join(VSOCK_UDS);
@@ -259,11 +295,15 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
     });
     let l = UnixListener::bind(&uds).unwrap();
     let (g, c) = (guest.clone(), clock.clone());
+    let connections = Connections::default();
+    let open = connections.clone();
     std::thread::spawn(move || {
         let mut refused = 0;
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
-            let line = read_handshake_line(&mut s).ok().flatten().unwrap_or_default();
+            let Ok(Some(line)) = read_handshake_line(&mut s) else {
+                return; // nobody asks for anything: the VM's end
+            };
             if refused < refuse_first {
                 refused += 1;
                 continue; // dropped: Firecracker's "no listener" behaviour
@@ -271,14 +311,20 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
             let port = decode_connect(&line).unwrap();
             s.write_all(encode_connect_reply(1 << 30).as_bytes()).unwrap();
             let (g, c) = (g.clone(), c.clone());
-            std::thread::spawn(move || match port {
-                CONTROL_PORT => {
-                    let _ = g.serve(s);
+            let ours = s.try_clone().unwrap();
+            open.0.lock().unwrap().push(s.try_clone().unwrap());
+            std::thread::spawn(move || {
+                match port {
+                    CONTROL_PORT => {
+                        let _ = g.serve(s);
+                    }
+                    STEP_PORT => {
+                        let _ = crate::step::serve(s, &*c);
+                    }
+                    _ => {}
                 }
-                STEP_PORT => {
-                    let _ = crate::step::serve(s, &*c);
-                }
-                _ => {}
+                // Dropping it isn't enough, as there is another one.
+                let _ = ours.shutdown(std::net::Shutdown::Both);
             });
         }
     });
@@ -289,5 +335,6 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
         guest,
         clock,
         mds,
+        connections,
     }
 }

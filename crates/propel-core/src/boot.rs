@@ -273,6 +273,23 @@ fn lacked_before(serial: &[String]) -> Option<String> {
     ))
 }
 
+/// Whether the server lacked memory, says `e` that a step before its snapshot failed with: as the reason, or
+/// before it.
+pub fn lacked_memory(e: &PropelError) -> bool {
+    // Whichever it was, it comes with what to do about it.
+    e.to_string().contains(MORE_MEMORY)
+}
+
+/// Whether `e` says that the server ended for lack of memory, and not only that it had lacked some.
+pub fn ended_for_memory(e: &PropelError) -> bool {
+    matches!(e, PropelError::BootFailed { message, .. } if message.starts_with(guest::OUT_OF_MEMORY))
+}
+
+/// Whether the server of the VM in `dir`, which runs, has lacked memory by now.
+pub fn has_lacked(dir: &Path) -> bool {
+    lacked_before(&tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES)).is_some()
+}
+
 /// The code that the server exited with, if its VM's console (`serial`) says so ([`guest::JVM_EXITED`]).
 fn exit_code(serial: &[String]) -> Option<i32> {
     since_up(serial, guest::JVM_EXITED)?.parse().ok()
@@ -285,15 +302,21 @@ const LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 })
 /// just exited, if that is behind it, with its last lines. `e` stays what it is where the server runs on, and
 /// where it only lacked memory before.
 pub fn explained(e: PropelError, dir: &Path) -> PropelError {
-    explain(e, dir, true)
+    explain(e, dir, Some("the snapshot"))
+}
+
+/// [`explained`] for the `e` of a server that wasn't ready yet.
+pub fn explained_start(e: PropelError, dir: &Path) -> PropelError {
+    explain(e, dir, Some("it was ready"))
 }
 
 /// [`explained`] for an `e` that says itself that the server exited.
 pub fn explained_exit(e: PropelError, dir: &Path) -> PropelError {
-    explain(e, dir, false)
+    explain(e, dir, None)
 }
 
-fn explain(e: PropelError, dir: &Path, tell_exit: bool) -> PropelError {
+/// That it exited is told as before `what`, if at all.
+fn explain(e: PropelError, dir: &Path, what: Option<&str>) -> PropelError {
     let known = matches!(&e, PropelError::BootFailed { message, .. } if of_the_machine(message));
     if known || stop_requested() {
         return e;
@@ -304,14 +327,14 @@ fn explain(e: PropelError, dir: &Path, tell_exit: bool) -> PropelError {
         let console = tail(&serial, TAIL_LINES);
         let over = std::time::Instant::now() >= until;
         // Why it exited comes after that it did, and so do its last lines.
-        let exited = exit_code(&console).filter(|_| tell_exit && over);
+        let exited = what.filter(|_| over).zip(exit_code(&console));
         if out_of_memory(&console).is_some() || exited.is_some() {
             let (mut message, mut paper) = match &e {
                 PropelError::BootFailed { message, log_tail } => (message.clone(), log_tail.clone()),
                 e => (e.to_string(), vec![]),
             };
-            if let Some(code) = exited {
-                message = format!("the server exited with {code} before the snapshot: {message}");
+            if let Some((what, code)) = exited {
+                message = format!("the server exited with {code} before {what}: {message}");
             }
             // One from `failure` has them all, of which the VM's may have grown since.
             paper.retain(|l| !l.starts_with("fc: ") && !l.starts_with("serial: "));
@@ -526,6 +549,17 @@ pub fn cancelled() -> bool {
             .iter()
             .any(|f| f.load(std::sync::atomic::Ordering::SeqCst))
     })
+}
+
+/// How the message of a boot begins that wasn't ready by its deadline.
+const NOT_IN_TIME: &str = "not ready in time";
+
+/// Whether `e` says no more than that something took longer than it may, as it does on a busy host.
+pub fn took_too_long(e: &crate::PropelError) -> bool {
+    match e {
+        crate::PropelError::BootFailed { message, .. } => message.starts_with(NOT_IN_TIME),
+        e => e.code() == propel_proto::ErrorCode::Timeout,
+    }
 }
 
 /// Asks every long operation in this process to stop, as SIGINT/SIGTERM does (the daemon's

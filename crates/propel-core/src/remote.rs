@@ -15,6 +15,7 @@
 //!
 //! ```text
 //! snapshots/<fingerprint_hash>/<snapshot_id>/{vmstate, mem.index.json, mem.chunks, boot.log, mem.first.json, manifest.json}
+//!                                        and server.ext4 ([`image_of`])
 //! leases/<snapshot_id>/<host_id>        {"expires_at": …}
 //! ```
 //!
@@ -36,6 +37,7 @@ pub mod sigv4;
 pub(crate) mod testkit;
 
 use crate::digest::Sha256Hex;
+use crate::store::Store;
 use crate::{PropelError, Result};
 use jiff::Timestamp;
 use std::io::{Read, Write};
@@ -370,6 +372,22 @@ pub const OPTIONAL: [(&str, u64); 2] = [
 ];
 /// What an object that is read whole may take (a manifest, `mem.index.json`, a lease).
 pub const SMALL_OBJECT_LIMIT: u64 = 64 << 20;
+
+/// Why a base is neither pushed nor pulled ([`crate::layers::is_base`]).
+const IS_A_BASE: &str = "it is a base that builds made for themselves, which only they use and remove. Push a \
+                         snapshot that was built";
+
+/// The server image of a snapshot that brings it along ([`image_of`]).
+pub const SERVER_IMAGE: &str = "server.ext4";
+
+/// The server image that goes with `m` when it is pushed and pulled: a base's, by its name
+/// ([`crate::store::Store::base_image`]), which every snapshot has that was made of it ([`crate::layers`]). Any other is the recipe's own, which a host that restores the snapshot is given as
+/// before.
+pub fn image_of(m: &crate::manifest::Manifest) -> Option<&crate::manifest::ImageRef> {
+    let image = m.artifacts.server_image()?;
+    let bases = Store::new(Path::new(""), Path::new("")).base_image(&image.sha256);
+    (Path::new(&image.path).file_name() == bases.file_name()).then_some(image)
+}
 
 /// A snapshot's key prefix: `<prefix>/snapshots/sha256-<fingerprint hash>/<id>`.
 pub fn snapshot_prefix(cfg: &RemoteConfig, fingerprint_hash: &crate::digest::Digest, id: &str) -> String {

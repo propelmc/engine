@@ -139,7 +139,7 @@ fn the_summary_reads_well() {
         "\x1b[1;32m✓\x1b[0m \x1b[1;97mlp-demo\x1b[0m  snapshot ready  1.3 GiB  \x1b[1;32m36.2s\x1b[0m"
     );
     m.stats.remove("bake_ms");
-    m.artifacts.mem.tiers.disk = None;
+    let with_disk = m.artifacts.mem.tiers.disk.take();
     m.artifacts.mem.tiers.hot = None;
     let v = summary(&m, false, None, took, p, true);
     assert!(v[2].starts_with("  bake cached"), "{}", v[2]);
@@ -151,6 +151,46 @@ fn the_summary_reads_well() {
         single[2]
     );
     m.stats.remove("image_ms");
+    let mut layered = m.clone();
+    layered.stats.insert("restore_ms".into(), serde_json::json!(40.0));
+    layered
+        .stats
+        .insert("load_plugins_ms".into(), serde_json::json!(3100.0));
+    layered.extra.insert(
+        propel_core::layers::LAYERING.into(),
+        serde_json::json!({"used": true, "base": "snp_1", "late": ["A"]}),
+    );
+    let l = summary(&layered, false, None, took, p, true);
+    assert_eq!(
+        l[2],
+        "  base restored in 0.0 s  ·  plugins loaded in 3.1 s  ·  snapshot path –"
+    );
+    assert_eq!(l[3], "  plugins: A loaded into base snp_1");
+    // Nothing was loaded: the recipe only lost a plugin.
+    layered.stats.remove("load_plugins_ms");
+    let l = summary(&layered, false, None, took, p, true);
+    assert_eq!(l[2], "  base restored in 0.0 s  ·  snapshot path –");
+    // What is worth knowing is there without `-v`, but not for a snapshot that was there before.
+    let mut second = |how: serde_json::Value, cached| {
+        layered.artifacts.mem.tiers.disk = with_disk.clone();
+        layered.extra.insert(propel_core::layers::LAYERING.into(), how);
+        summary(&layered, cached, None, took, p, false)
+            .get(1)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut late = serde_json::json!({"used": true, "base": "snp_1", "late": ["A"], "problems": ["[A] no"]});
+    assert_eq!(second(late.clone(), false), "  late plugins: [A] no");
+    assert_eq!(second(late.clone(), true), "");
+    late["problems"] = serde_json::json!(["[A] no", "x", "y"]);
+    let more = "  late plugins: [A] no (and 2 more: propel-engine snapshots inspect lp-demo)";
+    assert_eq!(second(late.clone(), false), more);
+    late["problems"] = serde_json::json!([]);
+    assert_eq!(second(late, false), "");
+    let whole =
+        |reason: &str| serde_json::json!({"used": false, "reason": reason, "detail": "there is none"});
+    assert_eq!(second(whole("no_base"), false), "  whole build: there is none");
+    assert_eq!(second(whole("first_build"), false), "");
     assert!(v[3].ends_with("hot none"), "{}", v[3]);
     assert_eq!(v[4], "  disk tier none (--store memory: lost on reboot)");
     let terse = summary(&m, false, None, took, p, false);
@@ -214,6 +254,8 @@ fn the_command_line_maps_onto_the_build_request() {
     let back: Recipe = serde_json::from_value(r.recipe.clone()).unwrap();
     assert_eq!(back, l.recipe);
     assert_eq!(r.recipe["server"]["type"], "paper@26.3");
+    // An older daemon refuses unknown keys.
+    assert!(r.recipe["snapshot"].get("layers").is_none());
 
     let a = args(&[
         dir,
@@ -227,6 +269,7 @@ fn the_command_line_maps_onto_the_build_request() {
         "90m",
         "--wait-capacity",
         "2m",
+        "--no-layers",
     ]);
     let mut l = load(&a).unwrap();
     l.lock = Some(propel_core::daemon::fake::lock());
@@ -237,6 +280,7 @@ fn the_command_line_maps_onto_the_build_request() {
     let r = request(&a, &l, Some(inputs.clone())).unwrap();
     assert_eq!(r.name.as_deref(), Some("lp"));
     assert_eq!(r.store, Store::Memory);
+    assert_eq!(r.recipe["snapshot"]["layers"], false);
     assert!(r.force && r.locked);
     assert_eq!(r.max_age_s, Some(5400));
     assert_eq!(r.wait_capacity_ms, 120_000);

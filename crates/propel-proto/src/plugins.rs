@@ -9,13 +9,22 @@
 //! 5. Its reply is a [`LoadPluginsResult`].
 //!
 //! Two things matter of a load that came to nothing, and [`NotLoaded`] says both: whether the server is
-//! still what it was, and whether it is the plugins' doing. Only both together are for good: the files
-//! were looked at, and no such server takes them. That plugins failed, or ended the server, says no more
+//! still what it was, and whether it is the plugins' doing. Only both together are in the nature of the
+//! plugins: the files were looked at, and no such server takes them. That plugins failed, or ended the server, says no more
 //! than whom to look at first; an outage may be behind it, or a guest short of memory. An error reply, at
 //! whatever step, means that nothing was changed and that it isn't the plugins: no agent, no room, a
 //! damaged file.
+//!
+//! A server that runs them isn't always the one that a start with them would have given. The agent says
+//! what it sees of that, in lists that have nothing in common: for some of it a caller may rather
+//! start the server anew ([`Loaded::unlike`]), some only a started server can tell ([`Loaded::shared`]),
+//! some is about plugins from before ([`Loaded::off`]), and the rest are [`Loaded::problems`].
+//!
+//! An empty list of files loads nothing. It asks which plugins run, the [`Loaded::plugins`], what is
+//! [`Loaded::shared`] and [`Loaded::unlike`] by now, and who is at work, the [`Loaded::busy`].
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The most that one request may carry: the files stay in the guest's RAM.
 pub const MAX_BYTES: u64 = 128 << 20;
@@ -62,15 +71,57 @@ pub struct Loaded {
     /// In the order they were enabled in.
     pub plugins: Vec<LoadedPlugin>,
     /// What may be otherwise than after a start with them, a line each: the errors they logged as they
-    /// loaded, and orders between plugins that came too late.
+    /// loaded, orders between plugins that came too late, and what they do that comes too late now.
     pub problems: Vec<String>,
+    /// The commands that more than one plugin wants, by their names. Which of them gets one may be otherwise after
+    /// a start: a build compares. In a server that plugins were loaded into, only those that the last load or what
+    /// came after it has touched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<Shared>,
+    /// What makes it another server than the one of a start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlike: Vec<Unlike>,
+    /// The plugins from before that don't run, by name. They didn't before either, but may at a start with
+    /// the new ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+    /// The plugins that have work running aside, by name, as far as they gave it to Bukkit's scheduler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy: Vec<String>,
     /// From the last byte received to the tick after the plugins were enabled.
     pub load_ms: u64,
+}
+
+/// A command that more than one plugin wants, or one that doesn't get it. One has it, and the others have it with
+/// their prefix alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shared {
+    /// Without its slash.
+    pub command: String,
+    /// The plugin that gets it, by name. Empty: the server itself, or nobody. [`Shared::UNKNOWN`]: nothing tells.
+    pub has: String,
+    /// All that want it, by name, and how each came to it, in the agent's words.
+    pub of: BTreeMap<String, String>,
+}
+
+impl Shared {
+    pub const UNKNOWN: &str = "?";
+}
+
+/// Why a server isn't the one that a start with the plugins gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unlike {
+    /// Which of the new ones it is about, by name. Empty if nobody knows.
+    pub plugin: String,
+    pub what: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotLoaded {
     pub why: String,
+    /// The plugin that it is about, by name, if it is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     /// The server may have a part of them, and is no use any more. Else it is as it was.
     pub changed: bool,
     /// The plugins' doing, as far as that can be told: never when it only took too long. Such a server
@@ -92,6 +143,12 @@ fn ends_with_jar(name: &str) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case(".jar"))
 }
 
+/// Whether `dest` is in the folder whose files a starting server moves into `plugins/`.
+pub fn is_update(dest: &str) -> bool {
+    let first = dest.strip_prefix(DIR).and_then(|name| name.split('/').next());
+    first.is_some_and(|d| d.eq_ignore_ascii_case("update"))
+}
+
 /// Why a running server can't be given a file at `dest`, if so.
 pub fn dest_problem(dest: &str) -> Option<String> {
     let problem = |why: &str| Some(format!("{dest:?} {why}"));
@@ -104,11 +161,7 @@ pub fn dest_problem(dest: &str) -> Option<String> {
     if !plain || dest.len() > MAX_DEST {
         return problem("isn't a plain path");
     }
-    if rest
-        .split('/')
-        .next()
-        .is_some_and(|d| d.eq_ignore_ascii_case("update"))
-    {
+    if is_update(dest) {
         return problem("is something only a starting server takes");
     }
     // Paper takes `.jar` as it stands there and no other spelling.

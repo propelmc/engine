@@ -291,6 +291,10 @@ pub struct BuildArgs {
     /// regex on the ANSI-stripped line; repeatable).
     #[arg(long, value_name = "REGEX")]
     pub fail_on_log: Vec<String>,
+    /// Start the server with all its plugins, even if only some changed (the recipe's
+    /// `snapshot.layers = false`).
+    #[arg(long)]
+    pub no_layers: bool,
 }
 
 impl BuildArgs {
@@ -808,7 +812,11 @@ pub struct KillArgs {
 #[derive(Debug, Subcommand)]
 pub enum SnapshotsCmd {
     /// List snapshots with their tiers and eligibility on this host.
-    Ls,
+    Ls {
+        /// Also the bases that builds load changed plugins into: Propel makes and removes them itself.
+        #[arg(long)]
+        bases: bool,
+    },
     /// Show one snapshot (id, unique id prefix, or name).
     Inspect { snapshot: String },
     /// Remove a snapshot and its hot and disk tiers.
@@ -836,7 +844,8 @@ pub enum SnapshotsCmd {
         /// Stale snapshots are removed by default now; accepted so scripts keep working.
         #[arg(long, hide = true)]
         stale: bool,
-        /// Keep only the newest N snapshots of each name (unnamed ones group by recipe).
+        /// Keep only the N snapshots of each name that were built last (unnamed ones group by recipe). A
+        /// checkpoint counts as built when the snapshot it came from was, if that is later.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         keep_last: Option<u32>,
         /// Report what would be removed; change nothing.

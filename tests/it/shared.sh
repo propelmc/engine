@@ -74,6 +74,7 @@ says_pages() {
   [ "$all" -gt 0 ] && [ "$all" -lt 1900 ] || die "IT-24: the memory of $1 takes $all MiB"
 }
 
+# `cmd_it24 DIR`: DIR is what tests/fixtures/late/build.sh made.
 cmd_it24() {
   local a b c hot_a hot_b f g id vol=it24-world snap t took probe=$IT/it24-probe.json row
   daemon_flags
@@ -158,7 +159,12 @@ cmd_it24() {
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
 
-  # 6. A build's memory becomes the hot file. The daemon dies before (or just as) its disk tier is written,
+  # 6. A layered build: its base takes no RAM, and what is made of that is shared like any other.
+  # shellcheck disable=SC2154 # run.sh sets `here`
+  sudo python3 -B "$here/layers.py" "$P" "$IT/layers" "$1" shared | tee "$IT/it24-layers.txt" >&2
+  says_pages "$(tail -n 1 "$IT/it24-layers.txt" | jq -r .snapshot)" "$t"
+
+  # 7. A build's memory becomes the hot file. The daemon dies before (or just as) its disk tier is written,
   # and the next one is on the pool again: it finishes that tier, then the file on the tmpfs goes.
   sp --json build "$(cat "$IT/recipe-dir")" --force > "$IT/it24-build.json" 2> "$IT/it24-build.err" \
     || { cat "$IT/it24-build.err" >&2; die "IT-24: a build"; }
@@ -183,5 +189,5 @@ cmd_it24() {
   [[ "$(shm_options)" != *huge=* ]] || die "IT-24: /run/propel/shm stays mounted $(shm_options)"
   kill_checked "$f"
   trap - EXIT
-  log "IT-24: 2 servers on one snapshot, a reset, a checkpoint with a fork, a sleep and a wake, a build; there and back"
+  log "IT-24: 2 servers on one snapshot, a reset, a checkpoint with a fork, a sleep and a wake, a layered build, a build; there and back"
 }

@@ -544,3 +544,148 @@ fn pulling_a_public_snapshot_again_with_its_publisher_trusted_makes_it_restorabl
     // And once is enough.
     assert!(pull(&s, &os, &trusted, ID, false, &no()).unwrap().1.already);
 }
+
+/// Where a snapshot that [`testkit::commit_with`] made is, once it is pushed.
+fn pushed(m: &Manifest) -> Source {
+    Source {
+        store: testkit::cfg().store_id(),
+        prefix: snapshot_prefix(&testkit::cfg(), &m.fingerprint_hash, ID),
+        public: false,
+        trusted: false,
+    }
+}
+
+#[test]
+fn a_layered_snapshot_brings_its_server_image() {
+    let (_d, other) = testkit::store();
+    let m = testkit::commit_layered(&other);
+    let os = MemStore::new();
+    let (_, up) = crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
+    let names = [
+        "vmstate",
+        "mem.index.json",
+        "mem.chunks",
+        "boot.log",
+        "mem.first.json",
+        "server.ext4",
+        "manifest.json",
+    ];
+    assert_eq!(up.uploaded, names);
+    let src = pushed(&m);
+    let image = |s: &Store, m: &Manifest| {
+        let i = crate::remote::image_of(m).unwrap();
+        assert_eq!(Path::new(&i.path).parent(), Some(s.images_dir().as_path()));
+        std::fs::read(&i.path).ok()
+    };
+
+    // Another host: the image, but no record of it as of one that a build made.
+    let (_d, here) = testkit::store();
+    let (got, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
+    assert!(r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
+    assert_eq!(image(&here, &got).unwrap(), testkit::SERVER_DIR);
+    assert_eq!(std::fs::read_dir(here.images_dir()).unwrap().count(), 1);
+
+    // Without it the snapshot can't be restored: pulled again, it brings what is missing, and that alone.
+    std::fs::remove_file(&crate::remote::image_of(&got).unwrap().path).unwrap();
+    let (got, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
+    assert_eq!(r.downloaded, ["manifest.json", "server.ext4"]);
+    assert_eq!(image(&here, &got).unwrap(), testkit::SERVER_DIR);
+    assert!(pull(&here, &os, &src, ID, false, &no()).unwrap().1.already);
+
+    // One that is here isn't written over: others may use it, and a restore checks it.
+    let (_d, has_one) = testkit::store();
+    let bases = has_one.base_image(&Sha256Hex::of(testkit::SERVER_DIR));
+    std::fs::create_dir_all(has_one.images_dir()).unwrap();
+    std::fs::write(bases, "mine").unwrap();
+    let (got, r) = pull(&has_one, &os, &src, ID, false, &no()).unwrap();
+    assert!(!r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
+    assert_eq!(image(&has_one, &got).unwrap(), b"mine");
+
+    // What isn't the manifest's: nothing of it stays.
+    let key = format!("{}/server.ext4", src.prefix);
+    os.delete(&key).unwrap();
+    crate::remote::put_bytes(&os, &key, b"another directory!").unwrap();
+    let (_d, bad) = testkit::store();
+    let e = pull(&bad, &os, &src, ID, false, &no()).unwrap_err();
+    assert!(e.to_string().contains("server.ext4: 18 bytes"), "{e}");
+    assert!(!bad.images_dir().exists() && snapshots::load(&bad, ID).is_err());
+}
+
+/// An older Propel pushed it, which knows of no image that goes with a snapshot.
+#[test]
+fn a_push_brings_the_image_that_is_missing() {
+    let (_d, first) = testkit::store();
+    let m = testkit::commit_layered(&first);
+    let os = MemStore::new();
+    let push = |s: &Store| {
+        crate::remote::push::push(s, &testkit::cfg(), &os, ID, &no())
+            .unwrap()
+            .1
+    };
+    push(&first);
+    let key = format!("{}/server.ext4", pushed(&m).prefix);
+    let (_d, second) = testkit::store();
+    testkit::commit_layered(&second);
+    // The host that pushed it, by what it knows, and another one that has it too.
+    for (host, already) in [(&first, false), (&second, false), (&first, true)] {
+        if !already {
+            os.delete(&key).unwrap();
+        }
+        let r = push(host);
+        let image: &[&str] = if already { &[] } else { &["server.ext4"] };
+        assert_eq!(
+            (r.already, r.uploaded),
+            (already, image.iter().map(|n| (*n).to_owned()).collect())
+        );
+        assert!(os.head(&key).unwrap().is_some());
+    }
+}
+
+/// The host that has it makes and removes them as its builds go, and no other could use it for one.
+#[test]
+fn a_base_stays_where_it_was_made() {
+    let (_d, other) = testkit::store();
+    let mut m = testkit::commit_layered(&other);
+    let os = MemStore::new();
+    let push = || crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no());
+    // One that got there all the same.
+    m.extra.extend(crate::layers::tests::a_base(&["A"]).mark());
+    let (up, _) = push().unwrap();
+    let mut up = crate::remote::push::remote_manifest(&up, up.artifacts.mem.tiers.remote.clone().unwrap());
+    up.extra.clone_from(&m.extra);
+    let src = pushed(&m);
+    let key = format!("{}/manifest.json", src.prefix);
+    os.delete(&key).unwrap();
+    crate::remote::put_bytes(&os, &key, &up.to_json_pretty()).unwrap();
+    let (_d, here) = testkit::store();
+    let e = pull(&here, &os, &src, ID, false, &no()).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("can't be pulled: it is a base"), "{e}");
+    assert!(snapshots::load(&here, ID).is_err());
+
+    snapshots::write_manifest(&other, &m).unwrap();
+    let e = push().unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert!(e.to_string().contains("can't be pushed: it is a base"), "{e}");
+}
+
+/// Whoever pushes writes the manifest: one that calls its image as a build here would call its own doesn't get
+/// it there.
+#[test]
+fn no_snapshot_brings_an_image_for_the_builds_of_this_host() {
+    let (_d, other) = testkit::store();
+    let bake_key = crate::digest::Digest([7; 32]);
+    let m = testkit::commit_with(&other, &other.image(&bake_key));
+    assert!(
+        crate::layers::is_layered(&m),
+        "it says that it has one of its own"
+    );
+    let os = MemStore::new();
+    crate::remote::push::push(&other, &testkit::cfg(), &os, ID, &no()).unwrap();
+    let src = pushed(&m);
+    crate::remote::put_bytes(&os, &format!("{}/server.ext4", src.prefix), testkit::SERVER_DIR).unwrap();
+    let (_d, here) = testkit::store();
+    let (_, r) = pull(&here, &os, &src, ID, false, &no()).unwrap();
+    assert!(!r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
+    assert!(!here.image(&bake_key).exists() && !here.image_meta(&bake_key).exists());
+}

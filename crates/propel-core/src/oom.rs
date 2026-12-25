@@ -95,9 +95,13 @@ impl Noted {
         self.0.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_noted(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
     /// `e`, which the build failed with, or why it came to that.
     pub fn explain(&self, e: PropelError) -> PropelError {
-        if !self.0.load(Ordering::SeqCst) {
+        if !self.is_noted() {
             return e;
         }
         let log_tail = match e {

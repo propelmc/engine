@@ -24,6 +24,8 @@ final class Listener implements Runnable {
 
     private final ServerSocketChannel socket;
     private final Instrumentation inst;
+    /** What {@link Loading} leaves for its next request. */
+    private final Object[] kept = new Object[1];
 
     private Listener(ServerSocketChannel socket, Instrumentation inst) {
         this.socket = socket;
@@ -78,9 +80,9 @@ final class Listener implements Runnable {
             if (server == null) return Answer.line(Answer.UNABLE, "no Minecraft server has started in this JVM");
             Path files = Path.of(staged);
             own = new OneRequest(LoadAgent.class.getProtectionDomain().getCodeSource().getLocation(), server);
-            Method load = Class.forName("dev.propel.load.Loading", true, own).getMethod("load", Path.class);
+            Method load = Class.forName("dev.propel.load.Loading", true, own).getMethod("load", Path.class, Object[].class);
             begun = true;
-            return (String) load.invoke(null, files);
+            return (String) load.invoke(null, files, kept);
         } catch (Throwable e) {
             return failed(begun, e instanceof InvocationTargetException ? e.getCause() : e);
         } finally {

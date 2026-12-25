@@ -1,9 +1,12 @@
 //! `propel-engine serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a
 //! [`Backend`]; [`listen`] opens its listeners (the Unix socket, the token-authenticated localhost
 //! TCP port, systemd socket activation) and runs it until SIGTERM/SIGINT or idle exit; [`gate`]
-//! orders admissions FIFO; [`keeper`] keeps the daemon's cache out of the host's way. The backend —
-//! the supervisor that owns every instance — lives in `supervisor` (Linux and macOS); [`fake`] is an in-memory backend for client tests.
+//! orders admissions FIFO; [`bases`] says when the bases of layered builds are made; [`keeper`] keeps
+//! the daemon's cache out of the host's way. The backend — the supervisor that owns every instance —
+//! lives in `supervisor` (Linux and macOS); [`fake`] is an in-memory backend for client tests.
 
+#[cfg(unix)]
+pub mod bases;
 pub mod convert;
 pub mod disk;
 pub mod gate;
@@ -89,7 +92,8 @@ pub trait Backend: Send + Sync + 'static {
 
     /// `GET /v1/snapshots`: every snapshot, oldest first. One whose manifest can't be used is
     /// listed as `{"id":…,"state":"broken","error":…}`, never eligible.
-    fn list_snapshots(&self) -> Result<Vec<Snapshot>>;
+    /// `bases`: those of layered builds too.
+    fn list_snapshots(&self, bases: bool) -> Result<Vec<Snapshot>>;
 
     /// `GET /v1/snapshots/{id}`.
     fn get_snapshot(&self, arg: &str) -> Result<Snapshot>;

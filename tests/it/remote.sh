@@ -423,6 +423,10 @@ cmd_it19b() {
   f=$IT/it19b-lease.json
   spawn_into "$f" "$SNAP" || die "IT-19b: a lazy spawn failed"
   jq -e '.state == "ready" and .memory_backing == "uffd-4k"' "$f" > /dev/null || { jq . "$f" >&2; die "IT-19b: the lazy spawn isn't a uffd restore"; }
+  # It is counted with all that it loads, also what is still on its way.
+  sudo jq -e --argjson loads "$(snap_json "$SNAP" | jq .artifacts.mem.nonzero_bytes)" \
+    '$loads > 0 and .resource == "server" and .loads == $loads' "$INSTANCES/$(id_of "$f")/reserved.json" > /dev/null \
+    || { sudo cat "$INSTANCES/$(id_of "$f")/reserved.json" >&2; die "IT-19b: the lazy spawn isn't counted with what it loads"; }
   s3ls "leases/$sid/" | jq -e --arg k "$S3_BUCKET/$S3_PREFIX/leases/$sid/$hid" 'map(.key) == [$k]' > /dev/null \
     || { s3ls leases/ >&2; die "IT-19b: no lease $sid/$hid while the instance lives"; }
   health | jq -e '.remote.leases == 1' > /dev/null || die "IT-19b: health doesn't count the lease"

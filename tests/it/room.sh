@@ -172,6 +172,9 @@ no_room() {
     || { cat "$1" >&2; die "IT-26: $new + $promised + $headroom isn't $need, or $left are enough for it"; }
 }
 
+# `promised_in ERRFILE`: how much of the machine a refusal says is promised to what runs, in MiB.
+promised_in() { jq -r .error.message "$1" | sed -nE 's/.* \+ ([0-9]+) MiB promised.*/\1/p'; }
+
 # `fill TAG`: starts servers until one has no room, into $IT/it26-TAG-<n>.json, and prints how many.
 fill() {
   local n=0 f
@@ -209,7 +212,7 @@ taken_mib() {
 # memory since. On a machine with MIB left it is saved all the same: that takes no more memory, and not much longer.
 # Then it wakes with all it had, what it never asked for too, which only its next sleep and wake show.
 saved_with() {
-  local f=$2 id own ooms ms
+  local f=$2 id own ooms ms t
   id=$(id_of "$f")
   restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id didn't wake from its snapshot"; }
   own=$(anon_mib "$f")
@@ -217,10 +220,13 @@ saved_with() {
   marker "$id" "$3"
   ooms=$(machine_ooms)
   machine_leaves "$1"
+  t=$(date +%s)
   hibernate_into "$IT/it26-h.json" "$id" --timeout "$IT26_WAIT"
   ms=$(jq '.timings_ms.hibernate | round' "$IT/it26-h.json")
   [ "$(machine_ooms)" = "$ooms" ] || die "IT-26: the kernel ended something as $id was saved with $1 MiB left"
   [ "$ms" -le 60000 ] || die "IT-26: with $1 MiB left it took $ms ms to save $id"
+  # The garbage collection before would go through all of its memory, for which there is no room.
+  [ "$(log_says "$t" "$id: saved without a garbage collection")" = 1 ] || die "IT-26: with $1 MiB left $id wasn't saved as it is"
   log "IT-26: with $1 MiB left, a woken server that had $own MiB was saved in $ms ms"
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson left "$1" --argjson own "$own" --argjson ms "$ms" \
     '{it: "it26", runner: $runner, hibernate_with_mib_left: $left, own_mib: $own, hibernate_ms: $ms}' >> "$IT/results.jsonl"
@@ -383,6 +389,9 @@ cmd_it26() {
   many=$(fill expected)
   [ "$many" -ge $((3 * whole)) ] || die "IT-26: only $many servers fit, $whole when counted whole"
   for i in $(seq 0 $((many - 1))); do up+=("$IT/it26-expected-$i.json"); done
+  # Each is promised 512 MiB to grow, and all of them what is still empty in the file they map.
+  i=$(promised_in "$IT/it26-expected-$many.json.err")
+  [ "$i" -gt $((512 * many)) ] || die "IT-26: $i MiB are promised to $many servers: nothing for the holes of their hot file"
 
   # 2. All of them take what they were counted with, at once. All are still there, and the machine never came
   # close to its end.
@@ -428,8 +437,12 @@ cmd_it26() {
   if sp --json snap "$(id_of "${up[0]}")" > /dev/null 2> "$IT/it26-no.err"; then die "IT-26: a checkpoint was made"; fi
   jq -e '.error.code == "capacity_exhausted"' "$IT/it26-no.err" > /dev/null || { cat "$IT/it26-no.err" >&2; die "IT-26: the checkpoint's refusal"; }
   answers "${up[0]}"
-  # A world is saved, which is what helps, and stays asleep for as long as there is no room for it.
+  # A world is saved, which is what helps, and stays asleep for as long as there is no room for it. After its
+  # first boot it has all of its memory, so tidying up first takes no more.
+  i=$(anon_mib "$IT/it26-w.json")
   hibernate_into "$IT/it26-h.json" "$id" --timeout "$IT26_WAIT"
+  [ "$(log_says "$t" "$id: saved without a garbage collection")" = 0 ] \
+    || die "IT-26: a world that had $i MiB after its first boot was saved without a garbage collection"
   machine_leaves 100
   if sp --json wake "$id" > /dev/null 2> "$IT/it26-no.err"; then die "IT-26: a server woke"; fi
   no_room "$IT/it26-no.err"

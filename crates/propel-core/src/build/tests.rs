@@ -3280,3 +3280,21 @@ mod fast {
         fx.assert_clean();
     }
 }
+
+#[test]
+fn a_server_with_hardly_any_memory_left_is_pointed_out() {
+    let of = |available: u64| {
+        short_of_memory(&MemInfo {
+            total: 984 << 20,
+            free: 0,
+            available: available << 20,
+        })
+    };
+    let said = of(21).unwrap();
+    assert!(said.starts_with(SHORT_OF_MEMORY), "{said}");
+    assert!(
+        said.contains("only 21 of its 984 MiB") && said.contains("`memory_mib` under [vm]"),
+        "{said}"
+    );
+    assert_eq!(of(TIGHT_MIB), None);
+}

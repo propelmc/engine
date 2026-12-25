@@ -39,7 +39,7 @@ mod warmup_join;
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult};
+use propel_proto::control::{HealthResult, MemInfo, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult};
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -595,6 +595,25 @@ enum Reuse {
 /// How the progress line starts that says why a snapshot is built again rather than reused
 /// ([`Builder::why_again`]); clients show it past the build.
 pub const BUILDING_AGAIN: &str = "building again: ";
+
+/// How the progress line starts that says that a server has hardly any memory left once it is up; clients show
+/// it past the build.
+pub const SHORT_OF_MEMORY: &str = "short of memory: ";
+
+/// With less left than this just before its snapshot, a server is likely to end as soon as somebody plays: those
+/// that did had 2 to 20 MiB, and a plain Paper in 1 GiB, which keeps its players, has 53 or more.
+const TIGHT_MIB: u64 = 40;
+
+/// The [`SHORT_OF_MEMORY`] line of a guest whose memory is `mem`.
+fn short_of_memory(mem: &MemInfo) -> Option<String> {
+    let [total, left] = [mem.total, mem.available].map(|b| b >> 20);
+    (left < TIGHT_MIB).then(|| {
+        format!(
+            "{SHORT_OF_MEMORY}only {left} of its {total} MiB are left before anyone plays, so the server may run \
+             out of memory; set a larger `memory_mib` under [vm] in propel.toml"
+        )
+    })
+}
 
 fn ms_since(t: Instant) -> f64 {
     boot::ms(t.elapsed())
@@ -1447,7 +1466,11 @@ impl Builder<'_> {
         })?;
         // The guest's CLOCK_MONOTONIC at the snapshot point (≈ the pause): a restore must not
         // advance it by the downtime (spec §4.4).
-        let uptime: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
+        let health: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
+        if let Some(short) = short_of_memory(&health.mem).filter(|_| r.snapshot.prep && !gvisor) {
+            crate::logln!("build: snapshot {id}: {short}");
+            progress(BuildPhase::Prep, short);
+        }
         drop(ctl);
         boot::stop_checkpoint("before the snapshot")?;
 
@@ -1536,7 +1559,7 @@ impl Builder<'_> {
             hot_path: &hot_dst,
             vm: &h,
             log_end,
-            guest_uptime_ms: uptime.uptime_ms,
+            guest_uptime_ms: health.uptime_ms,
             timings,
         });
         m.stats.insert(crate::staging::STAT.to_owned(), json!(staged_on));

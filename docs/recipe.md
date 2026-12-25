@@ -341,7 +341,14 @@ sha256 changes only when its content does.
 
 #### How much memory
 
-MEMORY_TABLE
+| `memory_mib` | Good for |
+|---|---|
+| 768 | No Paper gets through its first start. |
+| 1024 | A plain Paper and a few players who walk. Where someone flies far, `view-distance = 6` keeps it from stuttering. |
+| 1280 | The same with two or three plugins (measured with LuckPerms, ViaVersion and EssentialsX). |
+| 2048, the default | Most servers. |
+
+Measured with Paper 1.21.4, 1.21.11 and 26.3.
 
 Beside its heap a Minecraft server's JVM takes some 340 MiB, whatever the size of the heap, and what it writes
 to its disk is in the same memory. So a server with less than 1536 MiB, a proxy excepted, is set up as a small
@@ -355,6 +362,9 @@ so:
 ```
 the server ran out of memory: it has 512 MiB; set a larger `memory_mib` under [vm] in propel.toml
 ```
+
+A build that passes with hardly any memory left says `short of memory: ` and how much: a server started from
+that snapshot is likely to end soon after somebody joins.
 
 Where it says `its Java heap (-Xmx480M) is full` instead of what the server has, a larger `java.heap` can help
 too.

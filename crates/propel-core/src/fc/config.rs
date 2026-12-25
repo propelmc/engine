@@ -43,13 +43,31 @@ fn put(path: &'static str, body: Value) -> Call {
     Call { path, body }
 }
 
+/// On x86, the guest isn't offered `KVM_FEATURE_PV_UNHALT` (bit 7 of EAX in KVM's CPUID leaf), and so has no
+/// paravirtual spinlocks. With those a CPU that waits for a lock halts, interrupts off, until the lock's owner has KVM
+/// wake it, and a host kernel from 6.15 on forgets that when a page arrives for the same CPU just then: it sleeps for
+/// good, and the server with it. (`kvm_arch_async_page_present` goes through `kvm_set_mp_state`, which clears
+/// `pv_unhalted`.) A restore through userfaultfd has thousands of pages arrive: up to one in seven never answered. The
+/// guest kernel then takes its lock for virtual machines, which only spins; `nopvspin` would give it the one for real
+/// ones, whose queue stands still when the host takes the CPU from the next in line.
+fn cpu_call(arch: &str) -> Option<Call> {
+    (arch == "x86_64").then(|| {
+        let bitmap = format!("0b{}0{}", "x".repeat(24), "x".repeat(7));
+        put(
+            "/cpu-config",
+            json!({"cpuid_modifiers": [{"leaf": "0x40000001", "subleaf": "0x0", "flags": 0,
+                "modifiers": [{"register": "eax", "bitmap": bitmap}]}]}),
+        )
+    })
+}
+
 impl BootConfig {
     /// Every configuration call, then `InstanceStart`. Boot memory is always ordinary
     /// memory (no `huge_pages`), so one snapshot restores under both memory backings (§6.2); the
     /// kernel makes its 2 MiB pages (`crate::thp`).
     pub fn calls(&self) -> Vec<Call> {
         let [root, server] = self.drive_calls();
-        vec![
+        let mut calls = vec![
             put(
                 "/boot-source",
                 json!({"kernel_image_path": self.kernel, "boot_args": boot_cmdline(self.mode, self.fast_boot)}),
@@ -66,8 +84,10 @@ impl BootConfig {
             ),
             put("/vsock", json!({"guest_cid": GUEST_CID, "uds_path": VSOCK_UDS})),
             put("/entropy", json!({})),
-            put("/actions", json!({"action_type": "InstanceStart"})),
-        ]
+        ];
+        calls.extend(cpu_call(std::env::consts::ARCH));
+        calls.push(put("/actions", json!({"action_type": "InstanceStart"})));
+        calls
     }
 }
 
@@ -155,6 +175,7 @@ mod tests {
         let calls = cfg(GuestMode::Run).calls();
         let wire: Vec<(String, Value)> = calls
             .iter()
+            .filter(|c| c.path != "/cpu-config")
             .map(|c| (format!("PUT {}", c.path), c.body.clone()))
             .collect();
         assert_eq!(
@@ -188,6 +209,27 @@ mod tests {
         );
         // Never hugepage-backed boot memory.
         assert!(calls.iter().all(|c| c.body.get("huge_pages").is_none()));
+    }
+
+    #[test]
+    fn an_x86_guest_has_no_paravirtual_spinlocks() {
+        let call = cpu_call("x86_64").unwrap();
+        assert_eq!(call.path, "/cpu-config");
+        assert_eq!(
+            call.body,
+            json!({"cpuid_modifiers":[{"leaf":"0x40000001","subleaf":"0x0","flags":0,
+                "modifiers":[{"register":"eax","bitmap":"0bxxxxxxxxxxxxxxxxxxxxxxxx0xxxxxxx"}]}]})
+        );
+        // Arm has none, and Firecracker refuses a CPUID there.
+        assert_eq!(cpu_call("aarch64"), None);
+        // Every boot has it, and before the start.
+        for mode in [GuestMode::Run, GuestMode::Bake, GuestMode::Durable] {
+            let calls = cfg(mode).calls();
+            let at = calls.iter().position(|c| c.path == "/cpu-config");
+            assert_eq!(at.is_some(), cfg!(target_arch = "x86_64"));
+            assert!(at.is_none_or(|i| calls[i] == call && i + 1 < calls.len()));
+            assert_eq!(calls.last().unwrap().path, "/actions");
+        }
     }
 
     #[test]

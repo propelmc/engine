@@ -350,7 +350,7 @@ fn hold(
     };
     progress(err, format!("Booting {id} ({mode:?}) in slot {} …", a.slot));
     boot::install_stop_signals();
-    let mut inst = Instance::boot(&spec)?;
+    let mut inst = Instance::boot(&spec, &mut |line| progress(err, line))?;
     let b = inst.booted.clone();
     progress(
         err,

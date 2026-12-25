@@ -210,8 +210,9 @@ pub struct Instance {
 
 impl Instance {
     /// Boots `spec` and waits until it is ready: in run mode the `Done (` line **and** a real
-    /// SLP on the direct address; in bake mode the `Done (` line.
-    pub fn boot(spec: &BootSpec) -> crate::Result<Instance> {
+    /// SLP on the direct address; in bake mode the `Done (` line. `note`: as for
+    /// [`crate::vm::Hypervisor::boot`].
+    pub fn boot(spec: &BootSpec, note: &mut dyn FnMut(String)) -> crate::Result<Instance> {
         let t0 = Instant::now();
         check_extra_ports(&spec.extra_ports)?;
         let slot = spec.net.slot(spec.slot).map_err(PropelError::InvalidArgument)?;
@@ -263,7 +264,10 @@ impl Instance {
         let vm = held.vm.insert(vm);
         let t_start = started.at;
 
-        let deadline = t_start + spec.ready_timeout;
+        if let Some(line) = started.shortage.and_then(|s| s.line()) {
+            note(line.to_owned());
+        }
+        let deadline = t_start + started.allow(spec.ready_timeout);
         if let Some(f) = &held.forwarder {
             f.starting(deadline);
         }

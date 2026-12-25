@@ -1952,18 +1952,15 @@ fn a_hibernate_stream_without_a_result_is_an_error() {
 
 #[test]
 fn a_volume_spawn_and_a_wake_wait_for_a_cold_boot() {
+    // Of 8 GiB, all of it in small pieces.
+    let cold_boot = 300 + 3 * 86;
     let mut req = CreateInstanceRequest::new("s");
     let plain = crate::instances::spawn_budget(&req);
     req.volume = Some("w".into());
-    assert_eq!(
-        crate::instances::spawn_budget(&req),
-        plain + crate::instances::VOLUME_BUDGET
-    );
+    let more = crate::instances::spawn_budget(&req) - plain;
+    assert_eq!((more - crate::instances::VOLUME_BUDGET).as_secs(), cold_boot);
     let w = propel_proto::api::WakeRequest::default();
-    assert_eq!(
-        crate::instances::wake_budget(&w),
-        std::time::Duration::from_secs(360)
-    );
+    assert_eq!(crate::instances::wake_budget(&w).as_secs(), cold_boot + 60);
 }
 
 // ---- snap / metadata -----------------------------------------------------------------------

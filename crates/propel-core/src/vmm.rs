@@ -6,6 +6,7 @@
 //! What is around it is the same everywhere: the slot and its forwarder, the admission, and
 //! everything that is said to the guest ([`crate::boot::host`], [`crate::instance::host`]).
 
+use crate::backing::Shortage;
 use crate::boot::{boot_failure, known_failure, stop_message, stop_requested};
 use crate::net::slots::Slot;
 use crate::{PropelError, Result};
@@ -57,6 +58,8 @@ pub struct Started {
     pub run: Duration,
     /// When that began.
     pub at: Instant,
+    /// What it cost that the host's free memory is in small pieces, where that is known.
+    pub shortage: Option<Shortage>,
 }
 
 impl Started {
@@ -67,7 +70,13 @@ impl Started {
             configure: Duration::ZERO,
             run: at.elapsed(),
             at,
+            shortage: None,
         }
+    }
+
+    /// How long its server may take to answer that gets `allowed` on any other host ([`Shortage::allow`]).
+    pub fn allow(&self, allowed: Duration) -> Duration {
+        self.shortage.unwrap_or_default().allow(allowed)
     }
 }
 
@@ -231,6 +240,18 @@ mod tests {
         let e = relabel(PropelError::Internal("x".into()), restore_failed);
         assert!(matches!(e, PropelError::Internal(_)), "{e:?}");
         assert!(fresh_logs(&d.path().join("gone")).is_err());
+    }
+
+    #[test]
+    fn a_server_gets_longer_to_answer_where_its_host_is_short_of_large_pages() {
+        let s = Duration::from_secs;
+        let mut started = Started::at_once(Instant::now());
+        assert_eq!(started.allow(s(60)), s(60));
+        started.shortage = Some(Shortage {
+            held: s(1),
+            missing: s(8),
+        });
+        assert_eq!(started.allow(s(60)), s(78));
     }
 
     #[test]

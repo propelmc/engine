@@ -23,6 +23,7 @@
 use crate::PropelError;
 use crate::probe::{Classification, EnvClass, HostFacts, THP_SHMEM_SYSFS, UffdFacts, sysfs_choice};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 pub use propel_proto::api::MemoryBacking;
 
@@ -86,6 +87,54 @@ pub fn hugetlb_required(env: EnvClass) -> bool {
 /// exception: a guest's start takes 0.3 s with small pages there, and 0.5 s with huge ones.
 pub fn small_pages_slow(env: EnvClass) -> bool {
     !matches!(env, EnvClass::BareMetal | EnvClass::HypervNested)
+}
+
+/// What a block of 2 MiB in small pages costs a guest's start where they are slow ([`small_pages_slow`]): 512
+/// first touches of 42 µs each, which is what they take on one CPU.
+pub const SMALL_BLOCK: Duration = Duration::from_millis(21);
+
+/// What it costs the start of a guest that too little of the host's free memory is in pieces of 2 MiB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shortage {
+    /// How long the guest waited while the host made room, from the first block on that it had none for.
+    pub held: Duration,
+    /// How much longer its start takes for what is still in small pieces.
+    pub missing: Duration,
+}
+
+impl Shortage {
+    /// What nobody notices isn't said.
+    const SAID_FROM: Duration = Duration::from_secs(2);
+
+    /// The most it can be for a guest of `bytes`: a guest is held only as long as that gains it more than it
+    /// takes.
+    pub fn worst(bytes: u64) -> Shortage {
+        let blocks = u32::try_from(bytes / (HUGEPAGE_MIB << 20)).unwrap_or(u32::MAX);
+        Shortage {
+            held: Duration::ZERO,
+            missing: SMALL_BLOCK.saturating_mul(blocks),
+        }
+    }
+
+    /// How much longer the start takes in all.
+    pub fn longer(&self) -> Duration {
+        self.held + self.missing
+    }
+
+    /// How long a start may take that gets `allowed` on any other host: what this one costs it isn't the
+    /// server's fault, and may be twice that on a busy one.
+    pub fn allow(&self, allowed: Duration) -> Duration {
+        allowed + 2 * self.longer()
+    }
+
+    /// That it takes longer, for whoever waits for the server. Not how much: one host takes half of
+    /// [`Shortage::longer`], another three times as long.
+    pub fn line(&self) -> Option<&'static str> {
+        (self.longer() >= Shortage::SAID_FROM).then_some(
+            "this start takes longer than usual: the host has enough free memory, but only in small pieces, and a \
+             server starts slower on those",
+        )
+    }
 }
 
 /// What the probe learned about the pool's capacity.

@@ -296,8 +296,19 @@ impl PausedVm for HeldPaused {
         let created = created
             .inspect(|_| dumped())
             .map_err(|e| vm.failure("snapshot", e));
+        let unloaded = vm.held.vm().unloaded();
+        let dir = vm.handle.dir.clone();
         let ended = vm.end();
-        Ok((created?, ended))
+        let mut files = created?;
+        // With the VM gone its memory is free again, for the file pages this takes.
+        if let Some(u) = unloaded {
+            let t = Instant::now();
+            u.copy_into(&files.mem, &crate::boot::stop_requested)
+                .map_err(|e| failure("snapshot", e, &dir))?;
+            files.never_loaded = u.bytes();
+            files.create_ms += ms(t.elapsed());
+        }
+        Ok((files, ended))
     }
 
     fn kill(self: Box<Self>) -> Result<Exited> {

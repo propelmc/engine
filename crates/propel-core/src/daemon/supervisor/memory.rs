@@ -5,6 +5,7 @@
 //! swaps.)
 
 use super::{Inner, guard};
+use crate::instance::available;
 #[cfg(any(target_os = "linux", test))]
 use crate::room::{Turn, Watch};
 use propel_proto::api::{BackendId, MemoryInfo, RoomPolicy};
@@ -14,11 +15,6 @@ use std::{sync::Arc, time::Duration};
 /// How often it is looked at: a server's chunks come in at some 100 MiB a second at most.
 #[cfg(target_os = "linux")]
 const LOOK: Duration = Duration::from_secs(1);
-
-/// `MemAvailable`, in bytes (`None` on macOS).
-fn available() -> Option<u64> {
-    crate::instance::mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
-}
 
 /// One look by `watch` while `servers` and `builds` run, at what `available` reads; what the log says of it.
 /// None with nothing running, unless memory was short.

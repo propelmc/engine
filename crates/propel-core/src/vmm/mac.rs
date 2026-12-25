@@ -309,7 +309,13 @@ impl Vm {
             mem: dst.mem(),
             pages_meta: None,
             create_ms: ms(t.elapsed()),
+            never_loaded: 0,
         })
+    }
+
+    /// Nothing: its dump is whole.
+    pub fn unloaded(&self) -> Option<crate::uffd::unloaded::Unloaded> {
+        None
     }
 
     /// SIGKILLs and reaps it; how it ended.

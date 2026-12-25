@@ -21,6 +21,7 @@ use crate::pagesource::{ChunkSource, MappedFile, PageSource};
 use crate::snapshots::hot::Mapped;
 use crate::thp::Pages;
 use crate::uffd::linux::UffdServer;
+use crate::uffd::unloaded::Unloaded;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
 use propel_proto::api::{MemoryBacking, UffdStats};
@@ -66,6 +67,13 @@ pub struct Vm {
     cgroup: Option<InstanceCgroup>,
     spawner: Option<Spawner>,
     oom: Who,
+}
+
+/// Whether the dump of a VM that is `who` to the kernel may be slowed down ([`Vm::as_fast_as_the_disk`]).
+/// Not of a server in 2 MiB pages: they aren't counted in its cgroup, and the kernel slows down by how far
+/// one is past its limit in proportion to that. Next to nothing being in there, it all but stops.
+fn may_be_slowed(who: Who) -> bool {
+    who != Who::PooledServer
 }
 
 impl Drop for Vm {
@@ -467,7 +475,7 @@ impl Vm {
     pub fn pause(&self) -> Result<()> {
         // They would only be in the way of the dump that comes next.
         self.memory.as_ref().inspect(|m| m.end());
-        self.uffd.as_ref().inspect(|u| u.end_huge_pages());
+        self.uffd.as_ref().inspect(|u| u.saving());
         match &self.sandbox {
             Some(sb) => sb.pause(),
             None => self.while_served(|lost| {
@@ -478,7 +486,8 @@ impl Vm {
     }
 
     /// Writes the paused VM's full snapshot into `dst`: Firecracker's `snapshot/create`, or
-    /// `runsc checkpoint` (`checkpoint.img` as the vmstate, `pages.img` as the memory).
+    /// `runsc checkpoint` (`checkpoint.img` as the vmstate, `pages.img` as the memory). The memory may lack
+    /// what it never had ([`Vm::unloaded`]).
     pub fn snapshot(&self, dst: &StagingDir, mem_mib: u32) -> Result<SnapshotFiles> {
         let t = Instant::now();
         let timeout = snapshot_timeout(mem_mib, dst.is_on_disk());
@@ -491,9 +500,11 @@ impl Vm {
                 mem,
                 pages_meta: Some(meta),
                 create_ms: ms(t.elapsed()),
+                never_loaded: 0,
             });
         }
         // It reads the whole memory, what the guest never asked for too.
+        self.uffd.as_ref().inspect(|u| u.dumping(&dst.vmstate()));
         let dump = || {
             self.while_served(|lost| {
                 // A dump to disk takes long enough that a kill or the daemon's shutdown must not wait for it.
@@ -512,22 +523,21 @@ impl Vm {
             mem: dst.mem(),
             pages_meta: None,
             create_ms: ms(t.elapsed()),
+            never_loaded: 0,
         })
     }
 
-    /// Runs `dump` to `dst`, slowed down to the disk where [`crate::room::dump_may_take`] says so. Not of a
-    /// server in 2 MiB pages: they aren't counted in its cgroup, and the kernel slows down by how far one is
-    /// past its limit in proportion to that. Next to nothing being in there, it all but stops.
+    /// What its dump has as zeros although it isn't: its snapshot's, as it was never loaded. It is to be
+    /// copied there, best once the VM is gone.
+    pub fn unloaded(&self) -> Option<Unloaded> {
+        self.uffd.as_ref().map(UffdServer::unloaded)
+    }
+
+    /// Runs `dump` to `dst`, slowed down to the disk while [`crate::room::dump_may_take`] says so.
     fn as_fast_as_the_disk<T>(&self, dst: &StagingDir, dump: impl FnOnce() -> T) -> T {
-        let may_take = || {
-            let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-            crate::room::dump_may_take(crate::instance::mem_available(&meminfo)?)
-        };
+        let may_take = || crate::room::dump_may_take(crate::instance::available()?);
         match &self.cgroup {
-            Some(cg) if dst.is_on_disk() && self.oom != Who::PooledServer => match may_take() {
-                Some(bytes) => cg.slowed_past(bytes, dump),
-                None => dump(),
-            },
+            Some(cg) if dst.is_on_disk() && may_be_slowed(self.oom) => cg.slowed(&may_take, dump),
             _ => dump(),
         }
     }

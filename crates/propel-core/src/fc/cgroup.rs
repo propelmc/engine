@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const BASE: &str = "propel/instances";
+/// How often the limit of who writes is set anew ([`InstanceCgroup::slowed`]): a disk takes some 10 MiB in this time.
+const RENEW: Duration = Duration::from_millis(50);
 /// The background disk tiers' cgroup, beside the instances' ([`IdleCgroup`]).
 pub const DISK: &str = "propel/disk";
 
@@ -110,10 +112,12 @@ impl InstanceCgroup {
         once_there_is_memory(|| std::fs::read_to_string(&events)).is_ok_and(|s| oom_kills(&s) > 0)
     }
 
-    /// Runs `write`, for which a process in it writes much to a disk, and lets it have about `more` bytes of
-    /// file pages at a time: past that it is slowed down to what the kernel gets back. Where the kernel
+    /// Runs `write`, for which a process in it writes much to a disk. While `may_take` says how many bytes of
+    /// file pages it may have at a time, it is slowed down past that to what the kernel gets back. That is
+    /// asked again and again: what the machine has left changes meanwhile, and so may what the process has of
+    /// its own, which nothing can take back. A limit below that would all but stop it. Where the kernel
     /// doesn't count, it just runs.
-    pub fn slowed_past<T>(&self, more: u64, write: impl FnOnce() -> T) -> T {
+    pub fn slowed<T>(&self, may_take: &(dyn Fn() -> Option<u64> + Sync), write: impl FnOnce() -> T) -> T {
         let high = self.path.join("memory.high");
         let read = |file| std::fs::read_to_string(self.path.join(file)).ok();
         // What is in its file pages already makes room for the new ones. The kernel goes on counting those of a
@@ -124,12 +128,30 @@ impl InstanceCgroup {
             let rest = count(&stat, "anon ") + count(&stat, "shmem ");
             Some(now.saturating_sub(file_pages(&stat)).max(rest))
         };
-        let set = kept().is_some_and(|b| std::fs::write(&high, (b + more).to_string()).is_ok());
-        let done = write();
-        if set {
-            let _ = std::fs::write(&high, "max");
-        }
-        done
+        let set = |limited: &mut bool| {
+            let limit = may_take().and_then(|more| Some(kept()? + more));
+            if limit.is_some() || *limited {
+                let to = limit.map_or("max".to_owned(), |l| l.to_string());
+                *limited = std::fs::write(&high, to).is_ok() && limit.is_some();
+            }
+        };
+        let mut limited = false;
+        set(&mut limited);
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let end = end;
+                while end.recv_timeout(RENEW) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    set(&mut limited);
+                }
+                if limited {
+                    let _ = std::fs::write(&high, "max");
+                }
+            });
+            // Dropped once it is written, whichever way.
+            let _ended = ended;
+            write()
+        })
     }
 
     /// Instance `id`'s cgroup under `root`, whether or not it exists.
@@ -272,16 +294,40 @@ mod tests {
         std::fs::remove_file(cg.path.join("memory.events")).unwrap();
         // A limit for as long as something is written, where it counts what is taken.
         let high = || std::fs::read_to_string(cg.path.join("memory.high")).ok();
-        assert_eq!(cg.slowed_past(50, high), None);
+        assert_eq!(cg.slowed(&|| Some(50), high), None);
         std::fs::write(cg.path.join("memory.current"), "1000\n").unwrap();
         let stat =
             |inactive| format!("anon 90\nfile 900\nshmem 700\ninactive_file {inactive}\nactive_file 50\n");
         let deleted = 800; // still counted
         for (inactive, limit) in [(150, "850"), (150 + deleted, "840")] {
             std::fs::write(cg.path.join("memory.stat"), stat(inactive)).unwrap();
-            assert_eq!(cg.slowed_past(50, high).unwrap(), limit);
+            assert_eq!(cg.slowed(&|| Some(50), high).unwrap(), limit);
         }
         assert_eq!(high().unwrap(), "max");
+        // It follows what may be taken, and what the process has, while it writes.
+        std::fs::remove_file(cg.path.join("memory.high")).unwrap();
+        let may = std::sync::Mutex::new(None);
+        let until = |limit: Option<&str>| {
+            let t = Instant::now();
+            while high().as_deref() != limit {
+                assert!(t.elapsed() < Duration::from_secs(20), "{limit:?}: {:?}", high());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        cg.slowed(&|| *may.lock().unwrap(), || {
+            std::thread::sleep(2 * RENEW);
+            assert_eq!(high(), None, "there is enough for all it may take");
+            *may.lock().unwrap() = Some(20);
+            until(Some("810"));
+            std::fs::write(cg.path.join("memory.current"), "3000\n").unwrap();
+            until(Some("2020"));
+            *may.lock().unwrap() = None;
+            until(Some("max"));
+            *may.lock().unwrap() = Some(70);
+            until(Some("2070"));
+        });
+        assert_eq!(high().unwrap(), "max");
+        std::fs::write(cg.path.join("memory.current"), "1000\n").unwrap();
         for f in ["memory.current", "memory.stat", "memory.high"] {
             std::fs::remove_file(cg.path.join(f)).unwrap();
         }

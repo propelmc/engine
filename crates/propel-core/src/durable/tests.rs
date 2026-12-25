@@ -102,6 +102,7 @@ fn hibernate_as(e: &Env, kept: Option<&HotKind>) -> Manifest {
         mem,
         pages_meta: None,
         create_ms: 1.0,
+        never_loaded: 0,
     };
     let report = crate::snapshots::commit_hibernate(
         &e.store,

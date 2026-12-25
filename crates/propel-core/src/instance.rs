@@ -1124,6 +1124,11 @@ pub fn with_eviction<T>(
     }
 }
 
+/// What this machine has available of memory now, in bytes (`None` on macOS).
+pub fn available() -> Option<u64> {
+    mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
 /// `MemAvailable` from `/proc/meminfo`, in bytes.
 pub fn mem_available(meminfo: &str) -> Option<u64> {
     crate::probe::meminfo_value(meminfo, "MemAvailable").map(|kb| kb << 10)

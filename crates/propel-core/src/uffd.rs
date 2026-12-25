@@ -58,6 +58,9 @@
 //! is given up before its next request. From the moment the guest waits for it, it is read as for any
 //! fault: to the end, which it is for the guest too if that fails.
 //!
+//! **The dump.** The last to read the guest's memory is Firecracker, all of it, and by then what is loaded
+//! helps nobody. What the guest never had is not loaded for it ([`unloaded`]).
+//!
 //! **Lifecycle.** One thread per instance and its helpers, which end once there is nothing left to load
 //! ahead (from an object store a few stay for the faults). [`linux::UffdServer`] stops and joins them on
 //! drop (a pipe wakes the `poll`), closing the uffd and the socket. A fatal error, a helper's too, is recorded for the instance's supervisor where it arises,
@@ -287,6 +290,8 @@ pub fn percentiles(mut s: Vec<u32>) -> (Option<f64>, Option<f64>) {
 pub mod ahead;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(unix)]
+pub mod unloaded;
 
 #[cfg(test)]
 mod tests {

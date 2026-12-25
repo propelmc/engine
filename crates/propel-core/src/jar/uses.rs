@@ -1,9 +1,11 @@
 //! Which other plugins a plugin's code asks for, whatever its `plugin.yml` says of them: whom it looks for by
-//! name, and whose classes it uses. A server doesn't mind either, so nobody may have noticed.
+//! name, and whose classes it uses, also by a name of theirs in a string, as `Class.forName` takes it. A
+//! server doesn't mind either, so nobody may have noticed.
 //!
 //! This reads the constants of its classes, not their code. So it is a guess: a class that calls
-//! `getPlugin("Vault")` for a command only, when all plugins run, counts as well, and a name that a class
-//! gets from another one doesn't. Nor does it see into jars within the jar.
+//! `getPlugin("Vault")` for a command only, when all plugins run, counts as well. A plugin's name counts only
+//! in a class that looks for one itself, as it may be any word: not the one in `new Hook("Vault")`, whose
+//! base class looks. Nor does this see a name put together as it runs, or into jars within the jar.
 //!
 //! The jar is anybody's, and the daemon reads it: what is kept of it has a limit ([`MAX_WORDS`]), and whoever
 //! waits for it may stop it. Of a jar that is too much there is what was found until then, and of one with
@@ -17,14 +19,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Which [`Uses`] this finds in a jar: another one, whenever that changes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// What a plugin's code asks for, and what there is of it for others.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Uses {
     /// The words in the classes that look for a plugin by its name, as [`plugin_key`]s.
     names: BTreeSet<String>,
-    /// The packages of the classes that its own use and the jar doesn't have.
+    /// The packages of the classes that its own use or have the names of, and the jar doesn't have.
     packages: BTreeSet<String>,
     /// Those of its own classes.
     own: BTreeSet<String>,
@@ -183,6 +185,9 @@ fn scan<R: Read + Seek>(
         };
         let others = constants.classes().filter(|c| !own.contains(*c));
         uses.packages.extend(others.filter_map(package_of));
+        let named = constants.strings().filter(|s| is_class_name(s));
+        let named = named.map(|s| s.replace('.', "/")).filter(|c| !own.contains(c));
+        uses.packages.extend(named.filter_map(|c| package_of(&c)));
         if constants.looks_for_plugins() {
             let names = constants.strings().filter(|s| is_name(s));
             uses.names.extend(names.map(plugin_key));
@@ -212,6 +217,18 @@ fn class_of(entry: &str) -> Option<&str> {
         Some((v, Some(len))) => Some(&v[v.len() - len..]),
         _ => Some(name),
     }
+}
+
+/// Whether `s` looks like the name of a class in a package, as code has it: `a.b.C`.
+fn is_class_name(s: &str) -> bool {
+    let is_word = |w: &str| {
+        !w.starts_with(|c: char| c.is_ascii_digit())
+            && !w.is_empty()
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || "_$".contains(c))
+    };
+    s.rsplit_once('.')
+        .is_some_and(|(_, class)| class.starts_with(|c: char| c.is_ascii_uppercase()))
+        && s.split('.').all(is_word)
 }
 
 /// Whether a plugin may be called so.
@@ -409,7 +426,17 @@ mod tests {
                 "me/sk/we/math/Vector",
                 "NoPackage",
             ],
-            &["Essentials"],
+            &[
+                "Essentials",
+                "com.acme.core.api.CoreApi$Hook",
+                "me.mine.Mine",
+                "me.gone.Old",
+                "Broken net.shop.Shop",
+                "net.shop.shop",
+                "net.9shop.Shop",
+                "net..shop.Shop",
+                "Shop",
+            ],
             &[],
         );
         let jar = zip(&[
@@ -431,6 +458,9 @@ mod tests {
             (plugin("WE", "me.sk.we.bukkit.Plugin", &[]), true),
             (plugin("Clip", "me.clip.Plugin", &[]), true),
             (plugin("Cl", "me.cl.Plugin", &[]), false),
+            // Only a string has it, for a class that may not be there.
+            (plugin("AcmeCore", "com.acme.core.Main", &[]), true),
+            (plugin("Shops", "net.shop.Main", &[]), false),
             (plugin("Towny", "a.b.Towny", &[]), false),
             (plugin("Essentials", "a.b.Ess", &[]), false),
             // One word is too little to go by, and none is nothing.

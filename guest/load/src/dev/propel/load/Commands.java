@@ -103,7 +103,7 @@ final class Commands {
         Map<String, List<String>> prefixed = prefixed();
         before.forEach((label, was) -> {
             String by = theirs.containsKey(label) ? taker(label, was, prefixed) : null;
-            if (by != null && !by.equals(was.getKey())) taken(label, was, by);
+            if (by != null) taken(label, was, by);
         });
     }
 
@@ -120,20 +120,29 @@ final class Commands {
 
     /**
      * Who has taken {@code label}, which {@code was} at before, or "" if nobody knows. Null: it is there still, or its
-     * plugin has it with a prefix, which shows that it wanted it.
+     * plugin has it with a prefix, which shows that it wanted it, or has put another one of its own there. All of
+     * Paper's lifecycle event are new after a {@code minecraft:reload}, for one.
      */
     private String taker(String label, Map.Entry<String, List<Object>> was, Map<String, List<String>> prefixed) {
         Map.Entry<String, List<Object>> now = theirs.get(label);
         if (isSame(now, was)) return null;
+        String owner = was.getKey();
         List<String> labels = prefixed.getOrDefault(name(label), List.of());
-        String sure = named(was);
-        boolean isSeen = labels.stream().map(theirs::get).anyMatch(l -> isSame(l, was) || l.getKey().equals(sure));
+        boolean isSeen = labels.stream()
+                .map(theirs::get)
+                .anyMatch(l -> isSame(l, was) || l.getKey().equals(owner) && isAllOf(owner, l.getValue()));
         if (label.indexOf(':') < 0 && isSeen) return null;
-        return now == null ? "" : labels.stream()
+        if (now == null) return "";
+        String by = labels.stream()
                 .filter(l -> isSame(theirs.get(l), now))
                 .map(l -> theirs.get(l).getKey())
                 .findFirst()
                 .orElse(now.getKey());
+        if (!by.equals(owner)) return by;
+        // That goes by the prefix, which another plugin can use too.
+        List<Object> added = added(now, Stream.of(was));
+        if (isAllOf(owner, added)) return null;
+        return byClass(added.stream()).filter(p -> !p.equals(owner)).findFirst().orElse("");
     }
 
     private void taken(String label, Map.Entry<String, List<Object>> was, String by) {
@@ -143,7 +152,7 @@ final class Commands {
     /** Who has the command {@code name}, of those that want it, with its {@code labels}. */
     private void who(String name, List<String> labels, Map<String, Map.Entry<String, List<Object>>> before) {
         Map.Entry<String, List<Object>> it = theirs.get(name);
-        Map<String, TreeSet<String>> by = new TreeMap<>();
+        TreeMap<String, TreeSet<String>> by = new TreeMap<>();
         String has = null;
         for (String label : labels) {
             Map.Entry<String, List<Object>> one = theirs.get(label);
@@ -152,17 +161,19 @@ final class Commands {
         }
         // One plugin may have two for the same name, of which the last one is there with the prefix.
         if (has == null && it != null && by.containsKey(named(it))) has = named(it);
+        List<Map.Entry<String, List<Object>>> known = new ArrayList<>(labels.stream().map(theirs::get).toList());
+        // Nobody else wants it, and nobody else has put anything there.
+        if (has == null && it != null && by.size() == 1 && isAllOf(by.firstKey(), added(it, known.stream()))) return;
         boolean isUnknown = it != null && has == null;
         boolean isGone = !all.containsKey(name);
         if (by.size() < 2 && !isUnknown && !isGone) return;
         if (isUnknown && before != null) {
             // Whoever has something there that none of them has with its prefix, else one that came to it now.
-            Stream<Object> added = it.getValue().stream()
-                    .filter(o -> labels.stream().noneMatch(l -> theirs.get(l).getValue().contains(o)));
+            if (before.containsKey(name)) known.add(before.get(name));
             Stream<String> changed = labels.stream()
                     .filter(l -> !isSame(theirs.get(l), before.get(l)))
                     .map(l -> theirs.get(l).getKey());
-            String late = Stream.concat(byClass(added), changed).findFirst().orElse("");
+            String late = Stream.concat(byClass(added(it, known.stream()).stream()), changed).findFirst().orElse("");
             String who = String.join(" and ", by.keySet());
             unlike.put("nothing tells whose the command /" + name + " is, which " + who + " registered", late);
             return;
@@ -212,6 +223,26 @@ final class Commands {
         return isAlone && first instanceof PluginIdentifiableCommand of && of.getPlugin() != null
                 ? of.getPlugin().getName()
                 : "";
+    }
+
+    /** What {@code now} does that none of the {@code others} do. */
+    private static List<Object> added(
+            Map.Entry<String, List<Object>> now, Stream<Map.Entry<String, List<Object>>> others) {
+        List<Object> known = others.flatMap(o -> o.getValue().stream()).toList();
+        return now.getValue().stream()
+                .filter(o -> known.stream().noneMatch(k -> k == o))
+                .toList();
+    }
+
+    /**
+     * Whether all {@code things} show that they are {@code plugin}'s, by their classes or as they name it. Where there
+     * are none, something is gone, and nothing says by whom.
+     */
+    private boolean isAllOf(String plugin, List<Object> things) {
+        return !things.isEmpty() && things.stream().allMatch(o -> byClass(Stream.of(o)).anyMatch(plugin::equals)
+                || o instanceof PluginIdentifiableCommand of
+                        && of.getPlugin() != null
+                        && of.getPlugin().getName().equals(plugin));
     }
 
     private boolean isPlugins(String label, List<Object> does) {

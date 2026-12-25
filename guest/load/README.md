@@ -53,9 +53,10 @@ starts one instead:
 - A plugin registers a service by a class that isn't from one of the late plugins, Vault's `Economy` for
   one, while plugins run that may have looked for it.
 - A plugin has taken a command from one from before that had it without a prefix, so nothing shows this any
-  more.
+  more. A plugin takes nothing from itself: after a `minecraft:reload` all commands of Paper's lifecycle event are
+  new ones, for example. But one with its prefix that neither is of its classes nor names it isn't its own.
 - Several plugins have registered a command, and nothing tells whose it is now, or somebody took it who hasn't
-  registered it.
+  registered it. If only one has, and all that is there is of its classes or names it, it is that one's.
 
 It lists the other commands that more than one plugin has (`shared`), whose each is, and how each of them came
 to it (`Commands`). One plugin gets such a command, and the others have it with their prefix alone
@@ -73,8 +74,9 @@ own name goes before an alias, and else the first one keeps it: the late ones co
 order of the directory has a part in it, and when a plugin registers its own. The commands of Paper's lifecycle
 event come last there and take the place of any other, and here only the late ones' do. The agent can't tell
 what a start would do, so it doesn't say. A build asks the servers that it starts too, and keeps what they
-answer: one with late plugins is as good if the same plugins get the same commands there. EssentialsX and
-WorldEdit share nine, and a start gives them to the same ones as a late load of EssentialsX does.
+answer: one with late plugins is as good if the same plugins get the same commands there, and if none is missing that
+a start said something of. EssentialsX and WorldEdit share nine, and a start gives them to the same ones as a late
+load of EssentialsX does.
 
 And it names the plugins from before that don't run (`off`): they didn't before either, but may at a start
 beside the late ones, for want of which they may have disabled themselves. A build starts the server then.

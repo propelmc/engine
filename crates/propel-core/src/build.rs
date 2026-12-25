@@ -367,6 +367,13 @@ struct Subject {
     _base: Option<crate::fsx::FileLock>,
 }
 
+impl Subject {
+    /// `e` of a step before the snapshot, with what the VM's console says of it ([`boot::explained`]).
+    fn explained(&self, e: PropelError) -> PropelError {
+        boot::explained(e, &self.vm.handle().dir)
+    }
+}
+
 /// A baked image's record (`images/sha256-<key>.json`): what a build needs without rehashing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageMeta {
@@ -906,8 +913,9 @@ impl Builder<'_> {
         // 3–10.
         let marks = layers.marks();
         let subject = self.boot(r, &image, eff, timings, progress)?;
-        self.warm(r, &subject, timings, progress)?;
-        self.prep(r, &subject, PREP_TIMEOUT, timings, progress)?;
+        let ready = self.warm(r, &subject, timings, progress);
+        let ready = ready.and_then(|()| self.prep(r, &subject, PREP_TIMEOUT, timings, progress));
+        ready.map_err(|e| subject.explained(e))?;
         self.see_how_they_ran(&mut layers, &subject, timings);
         let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
@@ -1557,7 +1565,6 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
         let h = subject.vm.handle();
-        let explained = |e| boot::explained(e, &h.dir);
         let t = Instant::now();
         for (i, w) in r.snapshot.warmup.iter().enumerate() {
             boot::stop_checkpoint("during the warmup")?;
@@ -1579,20 +1586,19 @@ impl Builder<'_> {
                 expect.as_ref(),
                 WARMUP_IDLE,
                 Duration::from_millis(w.timeout_ms),
-            )
-            .map_err(explained)?;
+            )?;
         }
         timings.insert("warmup".to_owned(), ms_since(t));
         if r.snapshot.warmup_join {
             boot::stop_checkpoint("before the warmup join")?;
-            let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
+            let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
             let host = warmup_join::Host {
                 vm: h,
                 ctl: &mut ctl,
                 recipe: r,
                 progress,
             };
-            warmup_join::before_snapshot(host, timings).map_err(explained)?;
+            warmup_join::before_snapshot(host, timings)?;
         }
         let still = subject.loaded.as_ref().map(Loaded::has_to_settle_for);
         let settle = Duration::from_millis(r.snapshot.settle_ms).max(still.unwrap_or_default());
@@ -1612,21 +1618,18 @@ impl Builder<'_> {
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
-        let h = subject.vm.handle();
-        let explained = |e| boot::explained(e, &h.dir);
-        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
+        let (mut ctl, _) = Control::connect(&subject.vm.handle().vsock(), CONTROL_TIMEOUT)?;
         if self.collects(r) {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
             let done = ctl.call::<PrepResult>(crate::vm::prep(self.hv.backend()), within);
-            let done = done.map_err(|e| match e {
+            let p = done.map_err(|e| match e {
                 PropelError::Timeout { .. } => {
                     PropelError::timeout("the server's garbage collection", t.elapsed())
                 }
                 e => e,
-            });
-            let p = done.map_err(explained)?;
+            })?;
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);

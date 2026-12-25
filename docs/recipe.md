@@ -872,6 +872,7 @@ or where the running server or its log show that it isn't:
 | `load_failed` | The plugins didn't load into the running server, one was off before the snapshot, or one logged as it loaded what `--fail-on-log` looks for. |
 | `refused` | The server refused to load them, for example as one that they need isn't there. |
 | `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. |
+| `short_of_memory` | The server had too little memory, or a full heap, once it got the plugins; `detail` says which. No plugin is held back for that, but it isn't tried again for a while. [How much a server needs](#how-much-memory). |
 | `plugin_off` | A plugin was off after the last start, as one that turns itself off for want of a setting. Only a start shows whether it still is, beside what changed. So every build is whole until it runs, another version of it comes, or it goes; `detail` names it. |
 | `failed_before` | A plugin didn't do when it was loaded into a running server before. It is in the base from then on; `detail` says what was seen. |
 | `base_failed` | The base couldn't be restored, its server didn't answer, or its start had logged what `--fail-on-log` looks for. Or one of its plugins was off once the late ones were loaded, or before the snapshot. |
@@ -897,7 +898,8 @@ at the latest. Until then the plugin is in the base, or there is none. The first
 only that version of it is held back. The second time in a row it is the plugin, whatever its version, and so
 it is at once if the server refused it, wasn't done with it in time or was told that it came too late. What
 works is forgotten again. So is everything about the server with `build --force`. Nothing is held against a
-plugin that a start didn't have running either, or when it was the host that had no room or failed.
+plugin that a start didn't have running either, or when the server had too little memory, or when it was the host
+that had no room or failed.
 
 What is different, and only told if it can be seen:
 

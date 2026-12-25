@@ -16,7 +16,7 @@ use propel_guest_init::testkit::{FakeVm, fake_vm, jvm, load_agent, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
@@ -115,9 +115,11 @@ struct FakeHv {
     works: Cell<usize>,
     /// The page that each clone's server asks for first.
     asks_first: Cell<Option<u64>>,
-    /// Whether the JVMs take commands, and how many garbage collections from now on need long.
+    /// Whether the JVMs take commands, and whether the next garbage collection needs long.
     collects: Cell<bool>,
-    slow_gcs: Arc<AtomicUsize>,
+    slow_gc: Arc<Mutex<bool>>,
+    /// What the guest says on the console of a VM that boots, and of a clone.
+    says: Cell<[&'static str; 2]>,
     /// How much of its memory a clone's server never asked for.
     never_asked_for: Cell<u64>,
     /// Whatever fails did because the kernel ended the VM for want of memory.
@@ -194,7 +196,8 @@ impl FakeHv {
             works: Cell::new(0),
             asks_first: Cell::new(None),
             collects: Cell::new(false),
-            slow_gcs: Arc::default(),
+            slow_gc: Arc::default(),
+            says: Cell::default(),
             never_asked_for: Cell::new(0),
             out_of_memory: Cell::new(false),
             behind: RefCell::new(None),
@@ -222,6 +225,19 @@ struct FakeRunning {
     loses_at_pause: bool,
     asked_first: Option<u64>,
     never_loaded: u64,
+}
+
+/// The guest of the VM in `dir` says these `lines` on its console.
+fn say(dir: &Path, lines: &str) {
+    let log = dir.join(crate::fc::config::SERIAL_LOG);
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    for l in lines.lines() {
+        write!(log, "propel-guest-init: {l}\r\n").unwrap();
+    }
 }
 
 impl Drop for FakeRunning {
@@ -336,12 +352,12 @@ impl Hypervisor for FakeHv {
         self.calls.lock().unwrap().boots.push(spec.clone());
         self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         if self.fail.get() == Fail::Boot {
-            return Err(PropelError::BootFailed {
-                message: "not ready in time".into(),
-                log_tail: vec![],
-            });
+            let d = tempfile::tempdir().unwrap();
+            say(d.path(), self.says.get()[0]);
+            return Err(boot::boot_failure("not ready in time".into(), d.path(), &[]));
         }
         let vm = self.start(spec);
+        say(&vm.handle.dir, self.says.get()[0]);
         let names = self.started_with(&spec.server_image);
         let unable = self.load_says.get().filter(|s| s.starts_with("unable"));
         let shared = self
@@ -365,6 +381,7 @@ impl Hypervisor for FakeHv {
             return Err(PropelError::restore_failed("snapshot/load: 400 boom"));
         }
         let mut vm = self.start_as(&spec.id, &spec.started, true);
+        say(&vm.handle.dir, self.says.get()[1]);
         vm.asked_first = self.asks_first.get();
         vm.never_loaded = self.never_asked_for.get();
         match self.fail.get() {
@@ -504,15 +521,10 @@ impl FakeHv {
         let server_dir = vm.dir.path().join("server");
         std::fs::create_dir_all(&server_dir).unwrap();
         if self.collects.get() {
-            let slow = self.slow_gcs.clone();
+            let slow = self.slow_gc.clone();
             jvm(vm.dir.path(), vm.guest.java.pid().unwrap(), move |_| {
-                let one_less = |n: usize| n.checked_sub(1);
-                if slow
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
-                    .is_ok()
-                {
-                    std::thread::sleep(Duration::from_secs(20));
-                }
+                let is_slow = std::mem::take(&mut *slow.lock().unwrap());
+                std::thread::sleep(Duration::from_secs(if is_slow { 20 } else { 0 }));
                 "0\nCommand executed successfully\n".into()
             });
         }

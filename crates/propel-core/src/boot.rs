@@ -273,6 +273,13 @@ fn lacked_before(serial: &[String]) -> Option<String> {
     ))
 }
 
+/// Whether the server lacked memory, says `e` that a step before its snapshot failed with: as the reason, or
+/// before it.
+pub fn lacked_memory(e: &PropelError) -> bool {
+    // Whichever it was, it comes with what to do about it.
+    e.to_string().contains(MORE_MEMORY)
+}
+
 /// The code that the server exited with, if its VM's console (`serial`) says so ([`guest::JVM_EXITED`]).
 fn exit_code(serial: &[String]) -> Option<i32> {
     since_up(serial, guest::JVM_EXITED)?.parse().ok()

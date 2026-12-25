@@ -778,6 +778,181 @@ fn a_warmup_that_fails_says_so() {
     assert!(events.iter().any(|m| m.starts_with(why)), "{events:?}");
 }
 
+/// The server had too little memory, or a full heap. A plugin that came late may be what fails then, but another one
+/// would as well, and a base with it in it would have no more room for the next.
+#[test]
+fn a_server_that_lacks_memory_blames_no_plugin() {
+    let failed = "failed\tA did not enable: no\n";
+    let hint = "set a larger `memory_mib` under [vm] in propel.toml";
+    let killed = "the server ran out of memory: it has 1024 MiB\nthe JVM exited with 137";
+    let unlike = "unlike\tA\tA makes land\n";
+    for (console, says, reason, detail) in [
+        (
+            killed,
+            Some(failed),
+            "short_of_memory",
+            "boot failed: the server ran out of memory: it has 1024 MiB; ",
+        ),
+        (
+            "the server is short of memory",
+            Some(failed),
+            "short_of_memory",
+            "(the server was short of memory before that; ",
+        ),
+        (
+            "the server logged that its Java heap (-Xmx480M) is full",
+            Some(failed),
+            "short_of_memory",
+            "(its Java heap (-Xmx480M) was full before that; ",
+        ),
+        // It got through that, or fails for a reason of its own.
+        (
+            "the server is short of memory\nthe server is up",
+            Some(failed),
+            "load_failed",
+            "A did not enable: no",
+        ),
+        (
+            "the server is short of memory",
+            Some(unlike),
+            "needs_start",
+            "A makes land",
+        ),
+        ("the server is short of memory", None, "", ""),
+    ] {
+        let (fx, _) = with_base(CloneFrom::Chunks);
+        fx.hv.load_says.set(says);
+        fx.hv.says.set(["", console]);
+        let (b, events) = build(&fx);
+        assert_eq!(
+            how(&b).reason.as_deref().unwrap_or_default(),
+            reason,
+            "{console}: {events:?}"
+        );
+        let said = how(&b).detail.unwrap_or_default();
+        assert!(said.contains(detail), "{said}");
+        if reason != "short_of_memory" {
+            continue;
+        }
+        assert!(
+            said.starts_with("a running server has too little memory for A: ") && said.contains(hint),
+            "{said}"
+        );
+        // It isn't tried again at once, and no other version of A or base is.
+        fx.hv.load_says.set(None);
+        fx.hv.says.set([""; 2]);
+        put(&fx, "a", 4);
+        let (b, _) = build(&fx);
+        assert_eq!(how(&b).reason.as_deref(), Some("base_not_made"));
+        let said = how(&b).detail.unwrap();
+        assert!(
+            said.starts_with("there is no base without A: ") && said.contains(hint),
+            "{said}"
+        );
+        assert!(wanted(&b).is_none());
+        fx.assert_clean();
+    }
+}
+
+/// Its JVM has other flags than one with more memory, and what is loaded into it runs in that JVM.
+#[test]
+fn a_base_of_a_small_server_is_a_small_one_of_this_runtime() {
+    let mut fx = three(CloneFrom::Chunks);
+    let small = format!("{THREE}[vm]\nmemory_mib = 1024\n");
+    let build = |fx: &Fx| try_build(fx, &small, &BuildOptions::default()).0.unwrap();
+    build(&fx);
+    put(&fx, "a", 2);
+    let whole = build(&fx);
+    let base = try_base(&fx, &wanted(&whole).unwrap()).unwrap().unwrap();
+    put(&fx, "a", 3);
+    let layered = build(&fx);
+    assert_eq!(how(&layered).base.as_ref(), Some(&base.id));
+    let flags = &whole.manifest.guest.java_args;
+    assert!(
+        flags.contains(&"-XX:+UseCompactObjectHeaders".into()),
+        "{flags:?}"
+    );
+    for m in [&base, &layered.manifest] {
+        assert_eq!((&m.guest.java_args, m.fingerprint.memory_mib), (flags, 1024));
+    }
+    assert_eq!(fx.calls().clones.last().unwrap().mem_mib, 1024);
+
+    // Another version of the runtime restores none of it, and makes its own.
+    fx.host.vmm.version = "9.9.9".into();
+    put(&fx, "a", 4);
+    let b = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
+    let anew = try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
+    put(&fx, "a", 5);
+    assert_eq!(how(&build(&fx)).base, Some(anew.id));
+}
+
+#[test]
+fn a_base_whose_server_lacks_memory_says_so_and_is_not_wanted_again() {
+    let short = "the server is short of memory";
+    let killed = "the server ran out of memory: it has 1024 MiB\nthe JVM exited with 137";
+    for (console, fail, why) in [
+        // It would get no further with more time either.
+        (
+            short,
+            Fail::Boot,
+            "not ready in time (the server was short of memory before that; ",
+        ),
+        // The JVM answers nobody in its `prep`.
+        (
+            killed,
+            Fail::None,
+            "the server ran out of memory: it has 1024 MiB; ",
+        ),
+    ] {
+        let fx = three(CloneFrom::Chunks);
+        let prep = THREE.replace("prep = false", "prep = true");
+        let build = || try_build(&fx, &prep, &BuildOptions::default()).0.unwrap();
+        fx.hv.collects.set(true);
+        build();
+        put(&fx, "a", 2);
+        let want = wanted(&build()).unwrap();
+        fx.hv.collects.set(false);
+        fx.hv.fail.set(fail);
+        fx.hv.says.set([console, ""]);
+        let e = try_base(&fx, &want).unwrap_err();
+        let said = e.to_string();
+        assert_eq!(e.code(), ErrorCode::BootFailed, "{said}");
+        assert!(
+            said.contains(why) && said.contains("`memory_mib` under [vm]"),
+            "{said}"
+        );
+        fx.assert_clean();
+
+        fx.hv.collects.set(true);
+        fx.hv.fail.set(Fail::None);
+        fx.hv.says.set([""; 2]);
+        put(&fx, "a", 3);
+        let b = build();
+        assert_eq!(how(&b).reason.as_deref(), Some("base_not_made"));
+        let detail = how(&b).detail.unwrap();
+        assert!(
+            detail.starts_with("there is no base without A: ") && detail.contains(why),
+            "{detail}"
+        );
+        assert!(wanted(&b).is_none());
+    }
+}
+
+/// The step that it was in only knows that nobody answers any more.
+#[test]
+fn a_late_plugin_whose_server_exits_is_told_with_the_code() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    fx.hv.says.set(["", "the JVM exited with 3"]);
+    let recipe = THREE
+        .replace("successfully created", "never said")
+        .replace("5s", "300ms");
+    let (r, events) = try_build(&fx, &recipe, &BuildOptions::default());
+    r.unwrap_err();
+    let why = "whole build: the warmup failed in a running server that had just got A: boot failed: the server exited with 3 before the snapshot: ";
+    assert!(events.iter().any(|m| m.starts_with(why)), "{events:?}");
+}
+
 /// Another recipe of the server has other plugins, and each has its base.
 #[test]
 fn two_recipes_in_turn_are_layered_both() {
@@ -1164,7 +1339,7 @@ fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
     let want = wanted(&b.unwrap()).unwrap();
     let there = snapshots_in(&fx);
 
-    fx.hv.slow_gcs.store(1, Ordering::SeqCst);
+    *fx.hv.slow_gc.lock().unwrap() = true;
     std::thread::scope(|s| {
         let (tell, preps) = std::sync::mpsc::channel();
         let work = Behind::here();
@@ -1194,7 +1369,7 @@ fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
     fx.assert_clean();
 
     // It says nothing of the server: the next build wants the same.
-    assert_eq!(fx.hv.slow_gcs.load(Ordering::SeqCst), 0);
+    assert!(!*fx.hv.slow_gc.lock().unwrap());
     assert!(try_base(&fx, &want).unwrap().is_some());
 }
 
@@ -1211,11 +1386,11 @@ fn a_restored_server_that_needs_long_for_its_prep_is_no_snapshot() {
     let base = try_base(&fx, &wanted(&build()).unwrap()).unwrap().unwrap();
 
     // The first one only.
-    fx.hv.slow_gcs.store(1, Ordering::SeqCst);
+    *fx.hv.slow_gc.lock().unwrap() = true;
     put(&fx, "a", 3);
     let began = Instant::now();
     let how_it_went = how(&build());
-    assert_eq!(fx.hv.slow_gcs.load(Ordering::SeqCst), 0);
+    assert!(!*fx.hv.slow_gc.lock().unwrap());
     assert!(began.elapsed() < Duration::from_secs(15));
     assert_eq!(how_it_went.reason.as_deref(), Some("snapshot_failed"));
     let detail = how_it_went.detail.unwrap();

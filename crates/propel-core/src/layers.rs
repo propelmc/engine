@@ -144,6 +144,7 @@ pub enum Reason {
     LoadFailed,
     Refused,
     WarmupFailed,
+    ShortOfMemory,
     PluginOff,
     FailedBefore,
     BaseFailed,
@@ -161,7 +162,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 23] = [
+    pub const ALL: [Reason; 24] = [
         Reason::FirstBuild,
         Reason::NoBase,
         Reason::BaseNotMade,
@@ -171,6 +172,7 @@ impl Reason {
         Reason::LoadFailed,
         Reason::Refused,
         Reason::WarmupFailed,
+        Reason::ShortOfMemory,
         Reason::PluginOff,
         Reason::FailedBefore,
         Reason::BaseFailed,
@@ -198,6 +200,7 @@ impl Reason {
             Reason::LoadFailed => "load_failed",
             Reason::Refused => "refused",
             Reason::WarmupFailed => "warmup_failed",
+            Reason::ShortOfMemory => "short_of_memory",
             Reason::PluginOff => "plugin_off",
             Reason::FailedBefore => "failed_before",
             Reason::BaseFailed => "base_failed",

@@ -306,6 +306,39 @@ impl Failure {
         Failure::new(Reason::WarmupFailed, Of::Late(Fault::Failed, None), error)
     }
 
+    /// The server lacked memory. It is nobody's plugin that did it, and another base of the recipe would have no
+    /// more.
+    fn memory(error: PropelError) -> Failure {
+        Failure::new(Reason::ShortOfMemory, Of::Recipe, error)
+    }
+
+    /// What the console of the `subject`'s VM says of it: that its server has ended, or lacked memory before.
+    fn explained(self, subject: &Subject) -> Failure {
+        let is_seen = matches!(
+            self.reason,
+            Reason::NeedsStart | Reason::NeedsBake | Reason::Refused | Reason::ServerType
+        );
+        if is_seen || self.is_in_the_log {
+            return self;
+        }
+        let was = self.error.code();
+        let error = match self.reason {
+            // It says itself that the server exited.
+            Reason::LoadFailed => boot::explained_exit(self.error, &subject.vm.handle().dir),
+            _ => subject.explained(self.error),
+        };
+        let has_late = subject.loaded.as_ref().is_some_and(|l| l.log_offset.is_some());
+        let has_ended = was != ErrorCode::BootFailed && error.code() == ErrorCode::BootFailed;
+        if boot::lacked_memory(&error) {
+            Failure::memory(error)
+        } else if has_ended && has_late {
+            // Of what the plugins did, whoever noticed.
+            Failure::warmup(error)
+        } else {
+            Failure { error, ..self }
+        }
+    }
+
     /// `what` was seen, which isn't an error of anybody's.
     fn seen(reason: Reason, of: Of, what: String) -> Failure {
         Failure::new(reason, of, PropelError::Internal(what))
@@ -363,6 +396,14 @@ impl Failure {
                 "the warmup failed in a running server that had just got {}: {error}",
                 late.join(", ")
             ),
+            (Reason::ShortOfMemory, _) => {
+                let more = if late.is_empty() {
+                    "more"
+                } else {
+                    &*late.join(", ")
+                };
+                format!("a running server has too little memory for {more}: {error}")
+            }
             (Reason::SnapshotFailed, _) => format!("no snapshot could be made of base {base}: {error}"),
             _ => format!("base {base} can't be used: {error}"),
         }
@@ -822,10 +863,14 @@ impl Builder<'_> {
         let done = boot::with_cancel(lost.clone(), || {
             self.bring_up_to_date(r, eff, server, layer, &mut subject, timings, progress)
         });
-        let marks = done.map_err(|why| subject.vm.memory_failure().map_or(why, Failure::base))?;
+        let marks = done.map_err(|why| match subject.vm.memory_failure() {
+            Some(e) => Failure::base(e),
+            None => why.explained(&subject),
+        })?;
         let taken = self.take(r, fp.clone(), subject, eff, marks, timings, progress);
         taken.map_err(|e| match e.code() {
             ErrorCode::GuestCrashed if lost.load(Ordering::SeqCst) => Failure::base(e),
+            _ if boot::lacked_memory(&e) => Failure::memory(e),
             _ => Failure::snapshot(e),
         })
     }
@@ -1160,12 +1205,15 @@ impl Builder<'_> {
             let (image, _) = self.image(r, true, &mut timings, progress)?;
             boot::stop_checkpoint("before the snapshot boot")?;
             let subject = self.boot(r, &image, &eff, &mut timings, progress)?;
-            self.warm(r, &subject, &mut timings, progress)?;
-            self.prep(r, &subject, BASE_PREP_WITHIN, &mut timings, progress)?;
-            let abort = || boot::stop_checkpoint("while its plugins were looked at");
-            let running = late_plugins::running(&subject.vm.handle().vsock(), abort).inspect_err(|e| {
-                unable = takes_none(e.clone()).ok();
-            })?;
+            let mut run = || {
+                self.warm(r, &subject, &mut timings, progress)?;
+                self.prep(r, &subject, BASE_PREP_WITHIN, &mut timings, progress)?;
+                let abort = || boot::stop_checkpoint("while its plugins were looked at");
+                late_plugins::running(&subject.vm.handle().vsock(), abort).inspect_err(|e| {
+                    unable = takes_none(e.clone()).ok();
+                })
+            };
+            let running = run().map_err(|e| subject.explained(e))?;
             let off = plugins.off(&running.plugins);
             if !off.is_empty() {
                 let names = plugins.names(&off).join(", ");
@@ -1205,11 +1253,11 @@ impl Builder<'_> {
         } else if let Some(why) = &unable {
             remember(&|record| record.takes_none(why, now))?;
         } else if is_unknown
-            // It gives way to all others: what took too long did because of them.
+            // It gives way to all others: what took too long did because of them, if it had the memory.
             || !(boot::stop_requested()
                 || is_the_hosts(&error)
                 || self.hv.out_of_memory()
-                || boot::took_too_long(&error))
+                || boot::took_too_long(&error) && !boot::lacked_memory(&error))
         {
             remember(&|record| record.broken(&hash, why, false, now))?;
         }

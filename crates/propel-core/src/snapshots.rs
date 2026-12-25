@@ -58,6 +58,22 @@ pub fn write_manifest(store: &Store, m: &Manifest) -> Result<()> {
     )
 }
 
+/// Makes `change` to the manifest of snapshot `id` as it is by then, and returns it: others write it too, for a tier of
+/// the snapshot's, and each reads and writes it under the tier lock. So this waits for that, unless a stop is asked for.
+pub fn amend(store: &Store, id: &str, change: impl FnOnce(&mut Manifest)) -> Result<Manifest> {
+    let lock = tier_lock_path(store, id);
+    let _alone = crate::fsx::lock_file_polled(
+        &lock,
+        crate::fsx::LockKind::Exclusive,
+        crate::boot::stop_requested,
+    )?
+    .ok_or_else(|| crate::boot::stopped("while waiting for a snapshot's tiers"))?;
+    let mut m = load(store, id)?;
+    change(&mut m);
+    write_manifest(store, &m)?;
+    Ok(m)
+}
+
 /// Makes a staging dir (vmstate, boot.log) durable, moves it to `snapshots/<id>/`, then writes the
 /// manifest: only now is the snapshot visible. A failed manifest write leaves nothing behind.
 pub fn commit(store: &Store, staging: &Path, m: &Manifest) -> Result<PathBuf> {

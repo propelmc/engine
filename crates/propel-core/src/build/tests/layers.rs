@@ -692,6 +692,25 @@ fn a_cached_snapshot_is_rebuilt_as_it_was_last_asked_for() {
     assert!(third.cached && third.manifest.id == first.manifest.id);
     let m = snapshots::load(&fx.store, &first.manifest.id).unwrap();
     assert!(layering(&m).is_none(), "nobody asks for it to be whole any more");
+
+    // Somebody writes to its manifest while the build has read it already: a push, or a restore's conversion.
+    let id = &first.manifest.id;
+    let alone = crate::fsx::lock_file(&snapshots::tier_lock_path(&fx.store, id)).unwrap();
+    let mut tiers = m;
+    let writer = {
+        let store = fx.store.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tiers.stats.insert("marker".into(), json!(1));
+            snapshots::write_manifest(&store, &tiers).unwrap();
+            drop(alone);
+        })
+    };
+    let again = try_build(&fx, &whole, &BuildOptions::default()).0.unwrap();
+    writer.join().unwrap();
+    assert!(again.cached && how(&again).is_disabled());
+    let m = snapshots::load(&fx.store, id).unwrap();
+    assert!(layering(&m).unwrap().is_disabled() && m.stats.contains_key("marker"));
 }
 
 /// It got into the running server. What went wrong is a line of the recipe's.

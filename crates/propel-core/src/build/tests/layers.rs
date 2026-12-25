@@ -995,6 +995,36 @@ fn a_vm_that_was_ended_for_want_of_memory_is_nobodys_fault() {
     try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
 }
 
+/// A base's memory is loaded into RAM that is all the VM's, so others are let in as beside a whole build.
+#[test]
+fn a_layered_build_holds_the_room_of_a_whole_one() {
+    use crate::instance::Reservation;
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    let held = |recipe: &str, used| {
+        fx.pool.fills.lock().unwrap().clear();
+        let (b, _) = try_build(&fx, recipe, &BuildOptions::default());
+        assert_eq!(how(&b.unwrap()).used, used);
+        let fills = fx.pool.fills.lock().unwrap();
+        // Of a whole one's rooms the first is the bake's.
+        let vms = fills[fills.len() - 2..].to_vec();
+        (fx.pool.rooms.borrow().last().unwrap().clone(), vms)
+    };
+    let layered = held(THREE, true);
+    let whole = THREE.replace("prep = false", "prep = false\nlayers = false");
+    assert_eq!(layered, held(&whole, false));
+    // Whole until the VM fills it, and again for the hot tier that takes it over.
+    let (room, vms) = layered;
+    let vm = Reservation::Ram {
+        bytes: room[0] << 20,
+        fc_pid: Some(1),
+    };
+    assert_eq!(vms, [Some(vm), None]);
+    assert!(
+        room.iter().all(|mib| *mib >= 2048) && room.len() == 2,
+        "with its dump's: {room:?}"
+    );
+}
+
 /// What a server's start loads is counted by it ([`crate::room::Loads`]).
 #[test]
 fn a_layered_snapshot_counts_its_own_memory_and_not_its_bases() {

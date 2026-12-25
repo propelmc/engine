@@ -723,6 +723,10 @@ pub fn cold_boot(
         &mut tell(&mut held.admission, &mut record, recorder),
     )?;
     p.started(spec, held.vm.insert(vm))?;
+    let timeout = started.allow(timeout);
+    if let Some(f) = &held.forwarder {
+        f.starting(Instant::now() + timeout);
+    }
     Ok(Live::new(spec, held, record, recorder, &started, timeout, None))
 }
 

@@ -80,14 +80,20 @@ impl HostVms {
     }
 
     /// Boots in the first slot nobody holds.
-    fn boot_any(&self, s: &VmSpec, mode: GuestMode, gvisor: Option<GvisorBoot>) -> Result<Instance> {
+    fn boot_any(
+        &self,
+        s: &VmSpec,
+        mode: GuestMode,
+        gvisor: Option<GvisorBoot>,
+        note: &mut dyn FnMut(String),
+    ) -> Result<Instance> {
         self.in_any_slot(&s.id, |slot| {
-            Instance::boot(&self.spec_with(s, mode, slot, gvisor.clone()))
+            Instance::boot(&self.spec_with(s, mode, slot, gvisor.clone()), note)
         })
     }
 
     /// What `start` makes of the first slot nobody holds, for the VM `id`.
-    fn in_any_slot<T>(&self, id: &str, start: impl Fn(u16) -> Result<T>) -> Result<T> {
+    fn in_any_slot<T>(&self, id: &str, mut start: impl FnMut(u16) -> Result<T>) -> Result<T> {
         for slot in 0..MAX_SLOTS {
             match start(slot) {
                 Err(PropelError::InUse { kind, .. }) if kind == crate::net::slots::SLOT_KIND => continue,
@@ -229,6 +235,7 @@ impl HostVms {
         &self,
         rt: &crate::gvisor::Runtime,
         spec: &VmSpec,
+        note: &mut dyn FnMut(String),
         during: &mut dyn FnMut(&VmHandle) -> Result<()>,
     ) -> Result<BakeReport> {
         crate::gvisor::host::ensure_rootfs(rt)?;
@@ -255,7 +262,7 @@ impl HostVms {
             run_mib: launch.vm.run_mib,
             tmp_mib: launch.vm.tmp_mib,
         };
-        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g))?, during)?;
+        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g), note)?, during)?;
         if report.paper_exit_code == 0 {
             let mib = std::fs::metadata(img)
                 .map_err(|e| PropelError::io("stat", img, e))?
@@ -316,12 +323,12 @@ impl Hypervisor for HostVms {
         }
     }
 
-    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
+    fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>> {
         let g = match &self.gvisor {
             Some(rt) => Some(self.gvisor_run(rt, &spec.server_image)?),
             None => None,
         };
-        let inst = self.boot_any(spec, GuestMode::Run, g)?;
+        let inst = self.boot_any(spec, GuestMode::Run, g, note)?;
         let handle = handle(&inst);
         Ok(Box::new(inst.into_vm(handle, spec.mem_mib)))
     }
@@ -341,11 +348,16 @@ impl Hypervisor for HostVms {
         Ok(Box::new(vm))
     }
 
-    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
+    fn bake(
+        &self,
+        spec: &VmSpec,
+        note: &mut dyn FnMut(String),
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport> {
         if let Some(rt) = &self.gvisor {
-            return self.gvisor_bake(rt, spec, during);
+            return self.gvisor_bake(rt, spec, note, during);
         }
-        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None)?, during)
+        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None, note)?, during)
     }
 }
 

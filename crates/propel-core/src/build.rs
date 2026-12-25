@@ -1370,7 +1370,9 @@ impl Builder<'_> {
         let prejoin = matches!(plan.world, WorldPlan::Save { .. }) && r.snapshot.warmup_join;
         let mut prejoined = false;
         let report = {
-            let progress = &mut *progress;
+            // The bake says what slows it down through one, and the pre-join what it does through the other.
+            let progress = std::cell::RefCell::new(&mut *progress);
+            let mut note = |line| progress.borrow_mut()(BuildPhase::Bake, line);
             let prejoined = &mut prejoined;
             let mut during = |h: &crate::vm::VmHandle| -> Result<()> {
                 if !prejoin {
@@ -1382,7 +1384,7 @@ impl Builder<'_> {
                     vm: h,
                     ctl: &mut ctl,
                     recipe: r,
-                    progress,
+                    progress: &mut *progress.borrow_mut(),
                 })?;
                 Ok(())
             };
@@ -1401,6 +1403,7 @@ impl Builder<'_> {
                     fail_on_log: regex::RegexSet::empty(),
                     started: self.fills(room.first()),
                 },
+                &mut note,
                 &mut during,
             )?
         };
@@ -1502,7 +1505,7 @@ impl Builder<'_> {
         let mem_bytes = u64::from(r.vm.memory_mib) << 20;
         let (room, copy_room, staged) = self.admit_snapshot_vm(&op, mem_bytes, eff, progress)?;
         progress(BuildPhase::Boot, "booting the snapshot VM".into());
-        let vm = self.hv.boot(&VmSpec {
+        let spec = VmSpec {
             id: format!("{SNAPSHOT_VM}{}", store::op_suffix(&op)),
             server_image: image.path.clone(),
             vcpus: r.vm.vcpus,
@@ -1514,7 +1517,10 @@ impl Builder<'_> {
             ready_timeout: READY_TIMEOUT,
             fail_on_log: eff.fail_on_log.clone(),
             started: self.fills(room.as_ref()),
-        })?;
+        };
+        let vm = self
+            .hv
+            .boot(&spec, &mut |line| progress(BuildPhase::Boot, line))?;
         let h = vm.handle().clone();
         timings.insert("boot_to_ready".to_owned(), h.boot_ms);
         progress(

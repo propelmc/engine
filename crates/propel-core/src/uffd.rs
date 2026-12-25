@@ -36,7 +36,8 @@
 //! to answer. In memory registered with userfaultfd the kernel collapses neither a hole nor its
 //! shared zero page, hence the zeros as data: a touched all-zero chunk costs its 2 MiB, which the
 //! instance's reservation already holds. A chunk for which the kernel has no huge page at that
-//! moment is handed over on 4 KiB pages and tried again while the guest runs, until its memory is
+//! moment is handed over on 4 KiB pages and asked for again while the guest runs, whenever the host has
+//! more memory free in large pieces than at the last miss, until its memory is
 //! about to be written down (`crate::thp::Handover`), and so are all others once such attempts have
 //! taken 250 ms, on all threads together. 64 KiB blocks are never collapsed.
 //!

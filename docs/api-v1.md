@@ -1883,7 +1883,7 @@ wakes it finds it up, whatever was asked before.
 
 | field | type | default | |
 |---|---|---|---|
-| `timeout_ms` | integer | `30000` | the wait for the first SLP answer after a restore (a cold boot gets at least 300 s) |
+| `timeout_ms` | integer | `30000` | the wait for the first SLP answer after a restore (a cold boot gets at least 300 s, and more where the host's free memory is in small pieces) |
 | `clock_offset_ms` | integer | the instance's | the guest clock's offset from the host's once awake. The world resumes at host time plus this offset |
 
 The volume's `generation` is advanced (and `volume.json` committed) before the VM is forked. If
@@ -2202,7 +2202,7 @@ counters, refreshed while the instance runs.
 | `bytes_copied` | bytes served with `UFFDIO_COPY` |
 | `zero_blocks` | 64 KiB blocks served with `UFFDIO_ZEROPAGE`: all-zero in the snapshot, and in no chunk that was to become a huge page (one is copied whole) |
 | `huge_chunks` | optional: 2 MiB chunks of memory that are one huge page: a woken server's, and any instance's where KVM is nested under something other than Hyper-V |
-| `small_chunks` | optional: those that were to be and are on 4 KiB pages so far, because no huge page was free; they are tried again while the guest runs, for 5 minutes. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
+| `small_chunks` | optional: those that were to be and are on 4 KiB pages so far, because no huge page was free; they become some while the guest runs, for 5 minutes, as the host has large pieces of memory free. Neither there: huge pages weren't possible at all (before Linux 6.1, or for a restore that isn't served in chunks); the daemon's log says why |
 | `eexist` | faults whose block was already (partly) present |
 | `eagain` | faults deferred because the kernel answered `EAGAIN` |
 | `removes` | `UFFD_EVENT_REMOVE` events (none without a balloon device) |

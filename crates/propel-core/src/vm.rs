@@ -373,15 +373,21 @@ pub trait Hypervisor {
     fn backend(&self) -> propel_proto::api::BackendId {
         MICROVMS
     }
-    /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
-    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;
+    /// A run-mode boot, returned once ready (`Done (` + `spec.ready`). `note` hears, as it happens, what
+    /// makes it take longer than it should ([`crate::backing::Shortage::line`]).
+    fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>>;
     /// Restores a snapshot, returned once its server answers. It has the host's time then and random
     /// numbers of its own, and nobody told it who it is.
     fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>>;
     /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
-    /// kills the VM and fails the bake. The image is left for the caller to fsck.
-    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport>;
+    /// kills the VM and fails the bake. The image is left for the caller to fsck. `note`: as for a boot.
+    fn bake(
+        &self,
+        spec: &VmSpec,
+        note: &mut dyn FnMut(String),
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport>;
     /// Whether the kernel ended one of its VMs, which are all gone by now, for want of memory
     /// ([`crate::oom::Noted`]). Whatever failed with it did because of that.
     fn out_of_memory(&self) -> bool {

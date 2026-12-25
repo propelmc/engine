@@ -510,6 +510,32 @@ fn a_checkpoint_of_a_snapshot_only_in_the_store_gets_a_disk_tier() {
     assert!(m.artifacts.mem.tiers.remote.is_none());
 }
 
+/// Its late plugins are in its memory alone, and its server image is its base's. A host that pulled it has that
+/// image, and neither its memory nor the base.
+#[test]
+fn a_checkpoint_of_a_layered_snapshot_from_the_store_can_be_pushed_itself() {
+    use crate::remote::{image_of, mem::MemStore, pull, push, snapshot_prefix, testkit};
+    let (os, no) = (MemStore::new(), std::sync::atomic::AtomicBool::new(false));
+    let (_d, built) = testkit::store();
+    let cfg = testkit::cfg();
+    let m = testkit::commit_layered(&built);
+    push::push(&built, &cfg, &os, &m.id, &no).unwrap();
+
+    let (_d, here) = testkit::store();
+    let src = pull::Source {
+        store: cfg.store_id(),
+        prefix: snapshot_prefix(&cfg, &m.fingerprint_hash, &m.id),
+        public: false,
+        trusted: false,
+    };
+    let (parent, _) = pull::pull(&here, &os, &src, &m.id, false, &no).unwrap();
+    let m = manifest(&parent, captured(Path::new("/x"), BTreeMap::new())).unwrap();
+    assert!(crate::snapshots::disk_pending(&m) && crate::layers::is_layered(&m));
+    let image = image_of(&m).unwrap();
+    assert_eq!(Some(image), image_of(&parent));
+    assert_eq!(std::fs::read(&image.path).unwrap(), testkit::SERVER_DIR);
+}
+
 #[test]
 fn a_checkpoint_manifest_records_its_memory_plan() {
     let parent = crate::manifest::tests::sample();

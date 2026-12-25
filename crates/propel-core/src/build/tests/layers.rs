@@ -579,21 +579,38 @@ fn a_command_that_a_late_plugin_had_after_a_start_is_not_lost_unseen() {
     assert_eq!(went(&fx, None, 6), layered, "the last start said nothing of it");
     assert_eq!(went(&fx, None, 7), layered);
 
-    // One that B takes it from after each start.
+    // Nor where others have it still, which the load has no part in.
     went(&fx, both, 8);
-    let gone = Some(shares(Some(""), None));
-    assert_eq!(went(&fx, gone, 9), given("B"));
-    assert_eq!(went(&fx, gone, 10), given("none of them"), "nobody is to blame");
-    assert_eq!(went(&fx, gone, 11), given("none of them"));
-    // Nor is it held against A when that is over. What two in the base share the load has no part in.
     let others = Some(Shares {
         plugins: ["B", "C"],
         ..shares(Some("B"), None)
     });
-    assert_eq!(went(&fx, others, 12), given("none of them"));
-    assert_eq!(went(&fx, others, 13), layered);
+    assert_eq!(went(&fx, others, 9), given("B"));
+    assert_eq!(went(&fx, others, 10), layered, "A had no part in that");
     let l = how(&build(&fx).0);
     assert_eq!(l.base, Some(base.id));
+
+    // One that B takes it from after each start, as the one after the next build shows. No other version of A would
+    // come any further, so none is tried.
+    went(&fx, both, 11);
+    let gone = Some(shares(Some(""), None));
+    assert_eq!(went(&fx, gone, 12), given("B"));
+    for version in [13, 14] {
+        let (tries, reason, detail) = went(&fx, gone, version);
+        assert_eq!((tries, reason.as_str()), (0, "failed_before"), "{detail}");
+        assert!(
+            detail.contains("a start gives the command /x of A and B to B"),
+            "{detail}"
+        );
+    }
+    // It is in the next base, and builds are layered again.
+    put(&fx, "c", 2);
+    let want = wanted(&build(&fx).0).unwrap();
+    assert_eq!(want.without, ["C"]);
+    let with_a = try_base(&fx, &want).unwrap().unwrap();
+    put(&fx, "c", 3);
+    let l = how(&build(&fx).0);
+    assert_eq!((l.base, l.late), (Some(with_a.id), vec!["C".to_owned()]));
     fx.assert_clean();
 }
 
@@ -819,9 +836,18 @@ fn a_server_that_lacks_memory_blames_no_plugin() {
             "A makes land",
         ),
         ("the server is short of memory", None, "", ""),
+        // It got through that, and A went off later.
+        (
+            "the server is short of memory",
+            Some("later"),
+            "load_failed",
+            "A was off before the snapshot (the server was short of memory before that; ",
+        ),
     ] {
         let (fx, _) = with_base(CloneFrom::Chunks);
-        fx.hv.load_says.set(says);
+        let goes_off = says == Some("later");
+        fx.hv.off_late.set(goes_off.then_some("A"));
+        fx.hv.load_says.set(says.filter(|_| !goes_off));
         fx.hv.says.set(["", console]);
         let (b, events) = build(&fx);
         assert_eq!(

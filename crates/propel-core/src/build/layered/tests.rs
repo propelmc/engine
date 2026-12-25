@@ -41,6 +41,7 @@ fn a_late_plugin_runs_for_a_while_before_the_server_is_looked_at() {
         layering: Layering::default(),
         log_offset,
         enabled: Instant::now().checked_sub(ago).unwrap(),
+        has_lacked: false,
     };
     let just = loaded(Some(0), Duration::ZERO);
     let left = just.has_to_run_for();
@@ -53,6 +54,39 @@ fn a_late_plugin_runs_for_a_while_before_the_server_is_looked_at() {
     for l in [loaded(Some(0), RUNS_FOR), loaded(None, Duration::ZERO)] {
         assert_eq!(l.has_to_run_for(), Duration::ZERO);
     }
+}
+
+/// A server may lack memory while it gets the plugins, and get through it. What one of them does wrong later is its own.
+#[test]
+fn a_lack_of_memory_that_was_over_excuses_no_plugin() {
+    let d = tempfile::tempdir().unwrap();
+    let console = |said: &str| {
+        let log = d.path().join(crate::fc::config::SERIAL_LOG);
+        std::fs::write(log, format!("propel-guest-init: {said}\r\n")).unwrap();
+        boot::has_lacked(d.path())
+    };
+    let short = || console("the server is short of memory");
+    assert!(!console("the JVM exited with 7") && short());
+    let explained = |e| boot::explained(e, d.path());
+    let late = Of::Late(Fault::Failed, None);
+    let off = || explained(PropelError::Internal("A was off".into()));
+    assert!(late.is_for_memory(&off(), false), "in that very step");
+    assert!(!late.is_for_memory(&off(), true));
+    let halted = explained(PropelError::BootFailed {
+        message: "the server exited with 7".into(),
+        log_tail: vec![],
+    });
+    assert!(!late.is_for_memory(&halted, true), "{halted}");
+    // It may lack it still, and nobody is held to account for the host's.
+    let slow = explained(PropelError::timeout("the visit", Duration::ZERO));
+    assert!(late.is_for_memory(&slow, true), "{slow}");
+    assert!(Of::Host.is_for_memory(&off(), true));
+    // It ended for it.
+    console("the server ran out of memory: it has 1024 MiB");
+    assert!(late.is_for_memory(&off(), true));
+    // It never did.
+    console("the JVM exited with 7");
+    assert!(!late.is_for_memory(&off(), false));
 }
 
 /// The next version may be smaller, and that is all that was wrong.

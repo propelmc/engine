@@ -551,18 +551,25 @@ def odd(e, scratch, jars):
         e.spawn(p.name, p.name)
         e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
         e.run("kill", p.name)
-    # Rids, which is in the base, takes a command of its away in the first tick, and that was before Works came. Only
-    # a start shows it.
+    # Rids, which is in the base, takes a command of its and one of Drops' away in the first tick, and that was before
+    # they came. Only a start shows it: of /rob, nothing is left there but what the plugin.yml says.
     rid = {"was": "works: {", "now": "rid: {description: soon gone}\n  works: {"}
+    rob = {"was": 'api-version: "1.21"', "now": 'api-version: "1.21"\ncommands: {rob: {description: soon gone}}'}
     change("6.1")
     p.put("Works", "1", **rid)
+    p.put("Drops", "1", **rob)
     p.whole("disabled", "--no-layers")
     p.runs()
-    p.put("Works", "2", **rid)
-    p.whole("needs_start")
-    ok("a start gives the command /rid of Works to nobody" in p.said, "why it was whole", p.said)
+    # The start that follows says so again. So no other version of it is tried, and it is in the next base.
+    for name, command, late in (("Works", "rid", (*changing, "Drops")), ("Drops", "rob", changing)):
+        p.put(name, "2", **(rid if name == "Works" else rob))
+        p.whole("needs_start")
+        ok(f"a start gives the command /{command} of {name} to nobody" in p.said, "why it was whole", p.said)
+        p.runs()
+        p.await_base(*late)
+    change("6.2")
+    p.layered(*changing)
     p.runs()
-    p.remove("Works")
 
     # One that puts its command where only Minecraft looks: alone it does no harm.
     p.put("Grafts")

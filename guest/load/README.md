@@ -54,9 +54,11 @@ starts one instead:
   one, while plugins run that may have looked for it.
 - A plugin has taken a command from one from before that had it without a prefix, so nothing shows this any
   more. A plugin takes nothing from itself: after a `minecraft:reload` all commands of Paper's lifecycle event are
-  new ones, for example. But one with its prefix that neither is of its classes nor names it isn't its own.
+  new ones, for example. But one with its prefix that neither names it nor is of its classes isn't its own.
 - Several plugins have registered a command, and nothing tells whose it is now, or somebody took it who hasn't
-  registered it. If only one has, and all that is there is of its classes or names it, it is that one's.
+  registered it. If only one has, and all that is there names it or is of its classes, it is that one's.
+
+What a command says of its plugin goes before its class there: one that names another plugin is that one's.
 
 It lists the other commands that more than one plugin has (`shared`), whose each is, and how each of them came
 to it (`Commands`). One plugin gets such a command, and the others have it with their prefix alone
@@ -65,6 +67,9 @@ command is there without as well. The class of a command only tells whose it is 
 register one of another plugin's class. And Bukkit's map doesn't show all: a plugin may put a command into the
 server's own dispatcher (Brigadier) past it, which players and the console then get, so this looks at what the
 dispatcher runs. After a load the list has only what the load touched. The rest is as a start left it.
+
+A command that somebody took away is in the list as nobody's: if it is still there with its prefix, or if its plugin
+runs and has it in the `plugin.yml`. Of one that a plugin registered by its code alone nothing is left then.
 
 Of two late plugins one may take what the other has put there with no prefix. That is gone once all are there, so
 this looks after each of them that it enables.

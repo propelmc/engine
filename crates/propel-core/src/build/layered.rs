@@ -150,6 +150,8 @@ pub(super) struct Loaded {
     pub(super) log_offset: Option<u64>,
     /// When the last of them had been enabled.
     enabled: Instant,
+    /// The server lacked memory before that, and got through it.
+    has_lacked: bool,
 }
 
 /// How long a server runs with a late plugin at least, before it is looked at and becomes a snapshot: as long
@@ -254,6 +256,20 @@ enum Of {
     /// Nobody's, if the server that starts now shares that command as well. Else it is as [`Of::Late`] of this
     /// version: the next build would see no more than this one.
     Unseen(Box<(Shared, Option<String>)>),
+    /// Nobody's, if the server that starts now says no more of that command of the late plugin that is named: its new
+    /// version doesn't have it. Else it is as [`Of::Late`] of that one, whatever its version: something in the base
+    /// takes the command after each start, and every build would come this far in vain.
+    Missed(Box<(Shared, String)>),
+}
+
+impl Of {
+    /// Whether a lack of memory is behind `e`, which would be this one's doing. `had_lacked`: the server got through
+    /// one with the plugins in it, before the step that failed. What a plugin fails with after that is its own, unless
+    /// that step only took long.
+    fn is_for_memory(&self, e: &PropelError, had_lacked: bool) -> bool {
+        let is_over = had_lacked && matches!(self, Of::Late(..));
+        boot::lacked_memory(e) && (!is_over || boot::ended_for_memory(e) || boot::took_too_long(e))
+    }
 }
 
 /// Whether `e` says nothing of a server or its plugins: the host had no room, a disk failed, or KVM did.
@@ -329,13 +345,17 @@ impl Failure {
         };
         let has_late = subject.loaded.as_ref().is_some_and(|l| l.log_offset.is_some());
         let has_ended = was != ErrorCode::BootFailed && error.code() == ErrorCode::BootFailed;
-        if boot::lacked_memory(&error) {
-            Failure::memory(error)
-        } else if has_ended && has_late {
+        let had_lacked = subject.loaded.as_ref().is_some_and(|l| l.has_lacked);
+        let why = if has_ended && has_late {
             // Of what the plugins did, whoever noticed.
             Failure::warmup(error)
         } else {
             Failure { error, ..self }
+        };
+        if why.of.is_for_memory(&why.error, had_lacked) {
+            Failure::memory(why.error)
+        } else {
+            why
         }
     }
 
@@ -758,6 +778,14 @@ impl Builder<'_> {
                             record.failed(&plugins, late, whose, &error, Fault::Failed, false, off, now);
                         }
                     }
+                    Of::Missed(it) => {
+                        let (Shared { command, .. }, whose) = &**it;
+                        let is_it = |s: &Shared| s.command == *command && s.of.contains_key(whose);
+                        if let Some(ran) = ran.filter(|r| r.shared.iter().any(is_it)) {
+                            let (late, whose, off) = (&layer.late, Some(&**whose), Some(&ran.off));
+                            record.failed(&plugins, late, whose, error, Fault::Unfit, false, off, now);
+                        }
+                    }
                 }
             } else if let Ok(layer) = &layers.how {
                 record.loaded(&layer.late);
@@ -907,10 +935,12 @@ impl Builder<'_> {
             },
             log_offset: None,
             enabled: Instant::now(),
+            has_lacked: false,
         };
         // None are late if the recipe only lost some.
         if !layer.late.is_empty() {
             self.load(&vsock, server, layer, &mut loaded, timings, progress)?;
+            loaded.has_lacked = boot::has_lacked(&subject.vm.handle().dir);
         }
         let from = loaded.log_offset;
         if let Some(from) = from.filter(|_| !patterns.is_empty()) {
@@ -1344,21 +1374,22 @@ fn look_at_commands(
 
 /// Whether `l`, which came last before the snapshot, has all that the last start of these plugins said of the late
 /// ones' commands: what they registered is in it. If not, one in the base was done before they came, as one that
-/// removes commands in its first tick. Or their versions don't have it any more, and then the start that follows says
-/// so too. Nothing here tells the two apart, so nobody is to blame.
+/// removes commands in its first tick. Or their versions don't have it any more. Nothing here tells the two apart, but
+/// the start that follows does.
 fn look_for_commands(
     l: &late_plugins::Loaded,
     server: &Server,
     layer: &Layer,
 ) -> std::result::Result<(), Failure> {
-    let is_missed = |s: &&Shared| {
-        let is_theirs = s.of.keys().any(|name| layer.late.contains(&plugin_key(name)));
-        is_theirs && !l.shared.iter().any(|o| o.command == s.command)
+    let missed = |s: &Shared| {
+        let late = s.of.keys().find(|name| layer.late.contains(&plugin_key(name)))?;
+        let is_there = l.shared.iter().any(|o| o.command == s.command);
+        (!is_there).then(|| (s.clone(), late.clone()))
     };
     let shared = server.record.shared(&server.plugins);
-    shared.iter().find(is_missed).map_or(Ok(()), |s| {
-        let what = format!("{}, and nothing shows that here", given(s, &s.has));
-        Err(Failure::seen(Reason::NeedsStart, Of::Host, what))
+    shared.iter().find_map(missed).map_or(Ok(()), |it| {
+        let what = format!("{}, and nothing shows that here", given(&it.0, &it.0.has));
+        Err(Failure::seen(Reason::NeedsStart, Of::Missed(Box::new(it)), what))
     })
 }
 

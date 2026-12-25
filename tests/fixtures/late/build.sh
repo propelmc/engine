@@ -59,5 +59,6 @@ plugin Works 'commands:
   works: {description: says whether its work is done}'
 plugin Borrows 'depend: [Lends]'
 plugin Begs 'depend: [Lends]'
+plugin Grabs 'depend: [Lends]'
 for name in Lends Grafts Rids Quits Starts Plants Offers Drops Hunts Misses Breaks Halts Hangs Fills; do plugin "$name"; done
 echo "built $(cd "$out" && echo *.jar) in $out"

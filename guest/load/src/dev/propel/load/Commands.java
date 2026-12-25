@@ -34,7 +34,7 @@ final class Commands {
     private final Map<String, Plugin> plugins = new HashMap<>();
     /** The labels that a plugin asked for as other names of a command, in Paper's lifecycle event. */
     private final Set<String> otherNames = new HashSet<>();
-    /** Those of plugins, by label: whose each is, and what it does. */
+    /** Those of plugins, by label: whose each is, and what it does: nothing if it is {@linkplain #gone}. */
     private final Map<String, Map.Entry<String, List<Object>>> theirs = new TreeMap<>();
 
     private final StringBuilder shared = new StringBuilder();
@@ -58,6 +58,21 @@ final class Commands {
             List<Object> does = does(c, registered.getChild(label), run.getChild(label));
             if (isPlugins(label, does)) theirs.put(label, Map.entry(whose(label, does), does));
         });
+        plugins.values().stream().filter(Plugin::isEnabled).forEach(this::gone);
+    }
+
+    /**
+     * What {@code p} declares in its {@code plugin.yml} and has neither by its name nor with the prefix, as somebody
+     * has taken both away: nothing else shows that it wanted it.
+     */
+    private void gone(Plugin p) {
+        for (String declared : p.getDescription().getCommands().keySet()) {
+            String name = declared.toLowerCase(Locale.ROOT);
+            String label = p.getName().toLowerCase(Locale.ROOT) + ':' + name;
+            // Bukkit takes none with a colon.
+            boolean isGone = name.indexOf(':') < 0 && !all.containsKey(name) && !all.containsKey(label);
+            if (isGone) theirs.put(label, Map.entry(p.getName(), List.of()));
+        }
     }
 
     /** What {@link #compare} needs to know of them later, in classes that every request has. */
@@ -102,7 +117,8 @@ final class Commands {
     void takenSince(Map<String, Map.Entry<String, List<Object>>> before) {
         Map<String, List<String>> prefixed = prefixed();
         before.forEach((label, was) -> {
-            String by = theirs.containsKey(label) ? taker(label, was, prefixed) : null;
+            boolean isThere = theirs.containsKey(label) && all.containsKey(label);
+            String by = isThere ? taker(label, was, prefixed) : null;
             if (by != null) taken(label, was, by);
         });
     }
@@ -119,13 +135,13 @@ final class Commands {
     }
 
     /**
-     * Who has taken {@code label}, which {@code was} at before, or "" if nobody knows. Null: it is there still, or its
-     * plugin has it with a prefix, which shows that it wanted it, or has put another one of its own there. All of
-     * Paper's lifecycle event are new after a {@code minecraft:reload}, for one.
+     * Who has taken {@code label}, which {@code was} at before, or "" if nobody knows. Null: it is there still or was
+     * gone before, or its plugin has it with a prefix, which shows that it wanted it, or has put another one of its own
+     * there. All of Paper's lifecycle event are new after a {@code minecraft:reload}, for one.
      */
     private String taker(String label, Map.Entry<String, List<Object>> was, Map<String, List<String>> prefixed) {
         Map.Entry<String, List<Object>> now = theirs.get(label);
-        if (isSame(now, was)) return null;
+        if (isSame(now, was) || was.getValue().isEmpty()) return null;
         String owner = was.getKey();
         List<String> labels = prefixed.getOrDefault(name(label), List.of());
         boolean isSeen = labels.stream()
@@ -142,7 +158,7 @@ final class Commands {
         // That goes by the prefix, which another plugin can use too.
         List<Object> added = added(now, Stream.of(was));
         if (isAllOf(owner, added)) return null;
-        return byClass(added.stream()).filter(p -> !p.equals(owner)).findFirst().orElse("");
+        return shown(added.stream()).filter(p -> !p.equals(owner)).findFirst().orElse("");
     }
 
     private void taken(String label, Map.Entry<String, List<Object>> was, String by) {
@@ -173,7 +189,7 @@ final class Commands {
             Stream<String> changed = labels.stream()
                     .filter(l -> !isSame(theirs.get(l), before.get(l)))
                     .map(l -> theirs.get(l).getKey());
-            String late = Stream.concat(byClass(added(it, known.stream()).stream()), changed).findFirst().orElse("");
+            String late = Stream.concat(shown(added(it, known.stream()).stream()), changed).findFirst().orElse("");
             String who = String.join(" and ", by.keySet());
             unlike.put("nothing tells whose the command /" + name + " is, which " + who + " registered", late);
             return;
@@ -188,6 +204,7 @@ final class Commands {
      */
     private String how(String label) {
         Command c = all.get(label);
+        if (c == null) return "declared";
         boolean isAlias = !name(c.getLabel()).equals(name(label));
         String by = "registered";
         if (paper.isNode(c)) {
@@ -235,14 +252,11 @@ final class Commands {
     }
 
     /**
-     * Whether all {@code things} show that they are {@code plugin}'s, by their classes or as they name it. Where there
-     * are none, something is gone, and nothing says by whom.
+     * Whether all {@code things} show that they are {@code plugin}'s. Where there are none, something is gone, and
+     * nothing says by whom.
      */
     private boolean isAllOf(String plugin, List<Object> things) {
-        return !things.isEmpty() && things.stream().allMatch(o -> byClass(Stream.of(o)).anyMatch(plugin::equals)
-                || o instanceof PluginIdentifiableCommand of
-                        && of.getPlugin() != null
-                        && of.getPlugin().getName().equals(plugin));
+        return !things.isEmpty() && things.stream().allMatch(o -> shown(Stream.of(o)).anyMatch(plugin::equals));
     }
 
     private boolean isPlugins(String label, List<Object> does) {
@@ -258,14 +272,16 @@ final class Commands {
         if (p == null && all.get(label) instanceof PluginIdentifiableCommand of) p = of.getPlugin();
         if (p != null) return p.getName();
         int colon = label.indexOf(':');
-        return byClass(does.stream()).findFirst().orElse(colon < 0 ? "" : label.substring(0, colon));
+        return shown(does.stream()).findFirst().orElse(colon < 0 ? "" : label.substring(0, colon));
     }
 
-    /** The plugins that the classes of {@code things} are of. */
-    private Stream<String> byClass(Stream<Object> things) {
-        return things.flatMap(o -> plugins.values().stream()
-                .filter(p -> p.getClass().getClassLoader() == o.getClass().getClassLoader())
-                .map(Plugin::getName));
+    /** The plugins that {@code things} show they are of: the one that each names, else that of its class. */
+    private Stream<String> shown(Stream<Object> things) {
+        return things.flatMap(o -> o instanceof PluginIdentifiableCommand of && of.getPlugin() != null
+                ? Stream.of(of.getPlugin().getName())
+                : plugins.values().stream()
+                        .filter(p -> p.getClass().getClassLoader() == o.getClass().getClassLoader())
+                        .map(Plugin::getName));
     }
 
     /**

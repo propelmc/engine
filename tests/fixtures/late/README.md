@@ -18,8 +18,10 @@ real plugins:
 - `Takes` has `First`'s in its `plugin.yml`, and registers one like `Second`'s itself.
 - `Lends` has a class of commands, `/lent`, and `Borrows` and `Begs` each register one of it: its class says
   that it is `Lends`'s.
+- `Grabs` puts a command in the place of `Lends`' `/named`, of the same class. The command itself says whose it is.
 - `Grafts` puts a `/lent` into the server's own dispatcher, past Bukkit's map of the commands.
-- `Rids` takes away the command `/rid` in its server's first tick, whoever has it.
+- `Rids` takes away the commands `/rid` and `/rob` in its server's first tick, whoever has them: the second one with
+  each prefix too.
 - `Works` has a task aside for as many seconds as its version says, and `/works` says whether that is done.
 - `Both` is a Paper plugin as well as Bukkit's, and nothing else.
 - `Plants` adds something to new land, and listens to the chunks that load.

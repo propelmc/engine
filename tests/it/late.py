@@ -125,9 +125,10 @@ def fails(e, name, jars, why, log, timeout_ms=60000):
 
 def own(e, server, base, plugins):
     """The fixture's plugins find in a running server what a start gives them."""
-    first, second, takes, plants, offers, drops, hunts, misses, breaks, halts, hangs = (
+    first, second, takes, lends, grabs, plants, offers, drops, hunts, misses, breaks, halts, hangs = (
         {"sha256": upload(e, open(os.path.join(plugins, f"{name}.jar"), "rb").read()), "file_name": f"{name}.jar"}
-        for name in ("First", "Second", "Takes", "Plants", "Offers", "Drops", "Hunts", "Misses", "Breaks", "Halts", "Hangs")
+        for name in ("First", "Second", "Takes", "Lends", "Grabs", "Plants", "Offers", "Drops", "Hunts", "Misses", "Breaks",
+                     "Halts", "Hangs")
     )
     e.spawn(base, "own")
     names, ms = loaded(e, "own", [second, first], problems=["[Second] no database, going on without"])
@@ -169,6 +170,10 @@ def own(e, server, base, plugins):
     says(e, "own", "brig red", "not First's brig")
     loaded(e, "own", [first], problems=[shares % ("First", "First", "brig")])
     says(e, "own", "brig red", "brig red")
+    e.run("reset", "own")
+    # What a command says of itself goes before its class, which is that of the one that had it.
+    loaded(e, "own", [lends])
+    loaded(e, "own", [grabs], problems=["nothing tells whose the command /named is, which Lends registered"])
     e.run("reset", "own")
     fails(e, "own", [breaks], "no commands today", "no commands today")
     fails(e, "own", [first, hangs], "after 1.5s", "Enabling Hangs", timeout_ms=1500)

@@ -280,6 +280,16 @@ pub fn lacked_memory(e: &PropelError) -> bool {
     e.to_string().contains(MORE_MEMORY)
 }
 
+/// Whether `e` says that the server ended for lack of memory, and not only that it had lacked some.
+pub fn ended_for_memory(e: &PropelError) -> bool {
+    matches!(e, PropelError::BootFailed { message, .. } if message.starts_with(guest::OUT_OF_MEMORY))
+}
+
+/// Whether the server of the VM in `dir`, which runs, has lacked memory by now.
+pub fn has_lacked(dir: &Path) -> bool {
+    lacked_before(&tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES)).is_some()
+}
+
 /// The code that the server exited with, if its VM's console (`serial`) says so ([`guest::JVM_EXITED`]).
 fn exit_code(serial: &[String]) -> Option<i32> {
     since_up(serial, guest::JVM_EXITED)?.parse().ok()

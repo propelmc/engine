@@ -3,10 +3,10 @@
 //! [`crate::checkpoint::admit`]).
 //!
 //! In RAM (tmpfs) a dump takes as much again as the guest's memory for the seconds it exists. On
-//! the store's disk it takes none: its page cache is the kernel's to write back and drop. RAM is
-//! much faster, so it is tried first, idle hot tiers evicted for it; short of it even so, the
-//! disk is used rather than the request refused. A 2 GiB build then needs its VM's RAM and no
-//! second copy of it.
+//! the store's disk it takes none: its page cache is the kernel's to write back and drop, and where
+//! little is left the dump is slowed down to that ([`crate::room::dump_may_take`]). RAM is much
+//! faster, so it is tried first, idle hot tiers evicted for it; short of it even so, the disk is used
+//! rather than the request refused. A 2 GiB build then needs its VM's RAM and no second copy of it.
 
 use crate::fsx::RemoveOnDrop;
 use crate::instance::{RamUse, VMSTATE_ROOM};

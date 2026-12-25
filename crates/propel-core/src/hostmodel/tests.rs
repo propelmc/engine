@@ -41,7 +41,13 @@ fn host_for(seed: u64) -> (Model, Rng) {
         _ => MemoryBacking::File4k,
     };
     let mem = if rng.chance(75) { 2 * GIB } else { GIB };
-    (Model::new(ram, os, baseline, backing, mem), rng)
+    let room = match rng.chance(60) {
+        true => RoomPolicy::Expected,
+        false => RoomPolicy::Full,
+    };
+    let m = Model::new(ram, os, baseline, backing, mem).counting(room);
+    m.host.holes.set(rng.below(mem * 2 / 3));
+    (m, rng)
 }
 
 fn chaos_shard(shard: u64) {
@@ -49,16 +55,18 @@ fn chaos_shard(shard: u64) {
     if seeds.is_empty() {
         return;
     }
-    let mut totals = [0usize; 3];
+    let (mut totals, mut ended) = ([0usize; 3], 0);
     for seed in seeds {
         let (mut m, mut rng) = host_for(seed);
         m.log.push(format!(
-            "seed {seed}: {} MiB RAM, {} MiB OS, baseline {} pages, {:?}, {} MiB guests",
+            "seed {seed}: {} MiB RAM, {} MiB OS, baseline {} pages, {:?}, {} MiB guests, room {}, {} MiB of holes",
             m.host.ram / MIB,
             m.host.os / MIB,
             m.host.baseline,
             m.backing,
-            m.mem / MIB
+            m.mem / MIB,
+            m.room,
+            m.host.holes.get() / MIB
         ));
         m.check("start");
         for _ in 0..steps {
@@ -68,6 +76,7 @@ fn chaos_shard(shard: u64) {
                 Outcome::Skipped => totals[2] += 1,
             }
         }
+        ended += m.ended;
         m.teardown();
     }
     // The default run did something: work was done and refused. A chosen seed or step count is
@@ -79,7 +88,7 @@ fn chaos_shard(shard: u64) {
         );
     }
     crate::logln!(
-        "chaos shard {shard}: {} done, {} refused, {} skipped",
+        "chaos shard {shard}: {} done, {} refused, {} skipped, {ended} servers ended by the kernel",
         totals[0],
         totals[1],
         totals[2]
@@ -546,6 +555,7 @@ fn a_refused_checkpoint_gives_the_parents_tier_back() {
             Race {
                 frees: hog,
                 spawn_parent: true,
+                prep: false,
                 refuse: true,
             },
         )
@@ -555,4 +565,155 @@ fn a_refused_checkpoint_gives_the_parents_tier_back() {
     assert!(m.holders[0].maps.is_none() && m.holders[0].unlinked == 1024);
     m.check("both instances");
     m.teardown();
+}
+
+/// Servers of one 2 GiB snapshot on a host of 16 GiB, until one is refused.
+fn full_house(backing: MemoryBacking, room: RoomPolicy) -> Model {
+    let mut m = Model::new(16 * GIB, 410 * MIB, 0, backing, 2 * GIB).counting(room);
+    m.host.holes.set(930 * MIB);
+    let id = m.build(true).unwrap();
+    while m.spawn(&id).is_ok() {
+        m.check("a spawn");
+    }
+    m
+}
+
+impl Model {
+    /// Every server takes `step` more, one after the other, for as long as it lives; `look` after each.
+    fn all_take(&mut self, step: u64, look: &mut dyn FnMut(&Model)) {
+        for id in self.ids() {
+            if let Some(i) = self.ids().iter().position(|now| *now == id) {
+                self.fault_holder(i, step);
+                look(self);
+            }
+        }
+    }
+
+    fn ids(&self) -> Vec<String> {
+        let of = |h: &Holder| h.instance.as_ref().map(|(id, _, _)| id.clone());
+        self.holders.iter().filter_map(of).collect()
+    }
+
+    fn taken(&self) -> Vec<u64> {
+        self.holders.iter().map(|h| h.consumed).collect()
+    }
+}
+
+/// How many servers of 2 GiB fit, and that each of them can take what it was counted with.
+#[test]
+fn more_servers_fit_than_whole_ones_and_each_gets_its_room_to_grow() {
+    for (backing, room, fit) in [
+        (MemoryBacking::File4k, RoomPolicy::Full, 6),
+        // With their first two, all holes of their hot file are promised.
+        (MemoryBacking::File4k, RoomPolicy::Expected, 26),
+        // Each loads 819 MiB as it starts.
+        (MemoryBacking::Uffd4k, RoomPolicy::Expected, 10),
+        // In 2 MiB pages they count whole either way.
+        (MemoryBacking::Hugetlb2m, RoomPolicy::Full, 6),
+        (MemoryBacking::Hugetlb2m, RoomPolicy::Expected, 6),
+    ] {
+        let mut m = full_house(backing, room);
+        assert_eq!(m.instances(), fit, "{backing} {room}");
+        let counted = m.reservation().need();
+        let all = match room {
+            RoomPolicy::Full => 2 * GIB,
+            RoomPolicy::Expected => counted.0 * PAGE_BYTES + counted.1,
+        };
+        // Beside its own memory each uses what is empty in the hot file, and none where another one did.
+        for i in 0..fit {
+            m.fill_holes(i, room::to_grow(2 * GIB));
+            m.check("a server fills holes");
+        }
+        for _ in 0..all / (32 * MIB) {
+            m.all_take(32 * MIB, &mut |m| m.check("all grow"));
+        }
+        assert_eq!((m.instances(), m.ended), (fit, 0), "{backing} {room}");
+        assert_eq!(m.beyond.get(), 0, "nobody took more than they were counted with");
+        m.teardown();
+    }
+}
+
+/// All servers grow at once, up to their limit. Counted whole, that is what they were promised. Counted as
+/// expected, the machine runs out: the daemon has said so before the kernel ends one, starts nothing
+/// more, and whoever is left has all of its memory in the end.
+#[test]
+fn when_all_servers_grow_to_their_limit_at_once_the_warning_comes_first() {
+    let mut m = full_house(MemoryBacking::File4k, RoomPolicy::Full);
+    while m.taken().iter().any(|&t| t < 2 * GIB) {
+        m.all_take(16 * MIB, &mut |m| m.check("all grow"));
+    }
+    assert_eq!((m.instances(), m.ended), (6, 0));
+    m.teardown();
+
+    let mut m = full_house(MemoryBacking::File4k, RoomPolicy::Expected);
+    let started = m.instances();
+    let snapshot = m.snapshots()[0].id.clone();
+    let mut watch = room::Watch::default();
+    let mut told_at = None;
+    while m.taken().iter().any(|&t| t < 2 * GIB) {
+        m.all_take(16 * MIB, &mut |m| {
+            m.check("all grow");
+            if watch.look(m.host.available()) == Some(room::Turn::Short) {
+                told_at = told_at.or(Some(m.ended));
+            }
+        });
+        if m.host.available() < room::OVER_FROM {
+            let e = m.spawn(&snapshot).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{e}");
+        }
+    }
+    assert_eq!(told_at, Some(0), "said before anyone was ended");
+    assert_eq!(m.instances() + m.ended, started, "no one else is gone");
+    // As many as there is memory for: nobody was ended for nothing.
+    let whole = (m.host.ram - m.host.os - (2048 - 930) * MIB) / (2 * GIB);
+    assert_eq!(m.instances() as u64, whole);
+    m.teardown();
+}
+
+/// A reset on a machine that is out of memory: the server starts over, in less than it had.
+#[test]
+fn a_reset_is_never_refused_however_short_the_memory() {
+    let mut m = full_house(MemoryBacking::File4k, RoomPolicy::Expected);
+    let n = m.instances();
+    // Each has taken all of its memory by the end of this at the latest.
+    for i in (0..n).cycle().take(128 * n) {
+        if m.host.available() > 100 * MIB {
+            m.fault_holder(i, 16 * MIB);
+        }
+    }
+    assert!(m.host.available() <= 100 * MIB, "{n} servers don't fill the host");
+    let snapshot = m.snapshots()[0].id.clone();
+    assert!(m.spawn(&snapshot).is_err());
+    m.reset(0, Some(true)).unwrap();
+    m.check("a reset");
+    assert_eq!((m.instances(), m.ended), (n, 0));
+    m.teardown();
+}
+
+/// The kernel ends a build's VM before a server, however big that is, then the biggest server; never one
+/// in 2 MiB pages, whose end gives back nothing that is missing.
+#[test]
+fn a_build_goes_before_the_biggest_server() {
+    let mut m =
+        Model::new(16 * GIB, 410 * MIB, 0, MemoryBacking::File4k, 8 * GIB).counting(RoomPolicy::Expected);
+    m.host.holes.set(7 * GIB);
+    let id = m.build(true).unwrap();
+    m.spawn(&id).unwrap();
+    m.spawn(&id).unwrap();
+    m.fault_holder(0, 100 * MIB);
+    m.fault_holder(1, 8 * GIB);
+    assert_eq!(m.victim(), Some(1));
+    let vm = m.hold(Reservation::Ram {
+        bytes: GIB,
+        fc_pid: None,
+    });
+    m.vm_faults(vm, 300 * MIB);
+    assert_eq!(m.victim(), Some(2), "the build");
+    m.host.anon.set(m.host.anon.get() - 300 * MIB);
+    m.end_hold(vm);
+    m.holders[1].res = Reservation::Hugepages {
+        pages: 4096,
+        fc_pid: None,
+    };
+    assert_eq!(m.victim(), Some(0));
 }

@@ -344,9 +344,7 @@ fn hugetlb(is_root: bool, (need, floor): (u64, u64), run_dir: Option<&Path>) -> 
         let promised = run_dir.map_or(0, |r| {
             crate::instance::host::outstanding_here(&crate::store::instances_dir(r), &[]).1
         });
-        let avail = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|m| crate::instance::mem_available(&m));
+        let avail = crate::instance::available();
         if promised > 0
             && let Some(avail) = avail
             && !crate::hugepool::grow_leaves_ram(avail, requested.saturating_sub(baseline), promised)

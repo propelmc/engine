@@ -330,6 +330,51 @@ fn hot_files_row(share: std::io::Result<crate::snapshots::hot::Share>) -> Option
     })
 }
 
+/// What it means that the kernel doesn't count each server's memory by itself ([`MemoryInfo::uncounted`]).
+///
+/// [`MemoryInfo::uncounted`]: propel_proto::api::MemoryInfo::uncounted
+pub const UNCOUNTED: &str = "the kernel doesn't count each server's memory by itself here: one that it ends \
+     for want of memory is told as a crash, and saving one isn't slowed down when little is left";
+
+/// What else can happen in a container.
+const UNSPARED: &str = "In a container without CAP_SYS_RESOURCE it may also end the daemon, and all servers with \
+     it (the daemon's log says so as it starts)";
+
+/// How the daemon whose health is `h` counts its servers' memory, and whether there is any left. `None`
+/// from one that predates `--room`.
+pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
+    use propel_proto::api::{BackendId, RoomPolicy};
+    let m = h.memory.as_ref()?;
+    let how = match (m.room, h.memory_backing.mode) {
+        _ if h.backend == BackendId::Gvisor => "a server needs all of its memory free to start",
+        _ if h.backend == BackendId::Hvf => "on a Mac no server is refused for want of memory",
+        (RoomPolicy::Full, _) => "a server needs all of its memory free to start (--room full)",
+        (RoomPolicy::Expected, backing::MemoryBacking::Hugetlb2m) => {
+            "a server needs all of its memory free to start, in 2 MiB pages; one that wakes, what it had and a \
+             quarter (at least 256 MiB) to grow (--room expected)"
+        }
+        (RoomPolicy::Expected, _) => {
+            "a server needs what its start loads and a quarter of its memory (at least 256 MiB) to grow (--room \
+             expected)"
+        }
+    };
+    let row = |status, summary: String| check("room", "Room for servers", status, summary);
+    let mut promised = format!("{} MiB promised to what runs, not yet used", m.promised_mib);
+    if let Some(why) = &m.uncounted {
+        promised.push_str(&format!("; {UNCOUNTED} ({why}). {UNSPARED}"));
+    }
+    Some(match m.available_mib {
+        Some(left) if m.short => row(
+            Status::Warn,
+            format!("nearly out of memory: {left} MiB available"),
+        )
+        .detail(format!("{how}; {promised}"))
+        .fix("stop a server (`propel-engine kill <name>`), or the kernel may end one"),
+        Some(left) => row(Status::Pass, how.into()).detail(format!("{left} MiB available, {promised}")),
+        None => row(Status::Pass, how.into()),
+    })
+}
+
 fn hugepages_check(f: &HostFacts, input: &BackingInput) -> Check {
     let h = &f.hugetlb;
     // A shortfall fails the check only where nothing else can back guest memory.

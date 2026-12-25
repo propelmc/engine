@@ -2,6 +2,7 @@
 //! module for the protocol.
 
 use super::ahead::{Ahead, FAULTS_ONLY, IDLE, Next};
+use super::unloaded::Unloaded;
 use super::{
     BLOCK, Event, HUGE, MAX_SAMPLES, MSG_BYTES, Region, UFFDIO_COPY, UFFDIO_COPY_MODE_DONTWAKE,
     UFFDIO_UNREGISTER, UFFDIO_WAKE, UFFDIO_ZEROPAGE, block_size, decode, micros, parse_regions, percentiles,
@@ -18,7 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,15 @@ struct Counters {
 }
 
 impl Counters {
+    /// How often a range was removed from the guest's address space, and how often that was about to happen:
+    /// a block may have been placed in part then.
+    fn changes(&self) -> (u64, u64) {
+        (
+            self.removes.load(Ordering::Relaxed),
+            self.eagain.load(Ordering::Relaxed),
+        )
+    }
+
     /// One of `small` is a huge page now.
     fn became_huge(&self) {
         self.huge.fetch_add(1, Ordering::Relaxed);
@@ -65,8 +75,11 @@ impl Counters {
 struct Shared {
     source: Arc<dyn PageSource>,
     counters: Counters,
-    /// Set once the guest's memory is about to be written down: no more huge pages.
+    /// Set once the guest's memory is about to be written down: no more huge pages, and nothing is loaded
+    /// ahead any more.
     saving: Arc<AtomicBool>,
+    /// Its dump, once that begins.
+    dump: OnceLock<Dump>,
     /// What is loaded before the guest asks for it; `None`: nothing.
     ahead: Option<Ahead>,
     /// Set once Firecracker's handshake arrived and checked out.
@@ -81,6 +94,35 @@ struct Shared {
     bell: OwnedFd,
 }
 
+/// The dump of a guest's memory ([`UffdServer::dumping`]).
+#[derive(Debug)]
+struct Dump {
+    vmstate: PathBuf,
+    /// Whether it is the only one left that reads the memory.
+    alone: AtomicBool,
+    /// The blocks it was given zeros for, as offsets and lengths in the memory.
+    zeros: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Dump {
+    /// Whether it alone reads the memory from now on. Before it begins, Firecracker still does what its
+    /// devices have under way, which needs the real contents: a disk writes some of them to the world.
+    /// It writes the state down once that is over, and the memory only then (v1.18 `create_snapshot`, all
+    /// on one thread).
+    fn is_alone(&self) -> bool {
+        if !self.alone.load(Ordering::Relaxed) {
+            let written = std::fs::metadata(&self.vmstate).is_ok_and(|m| m.len() > 0);
+            self.alone.store(written, Ordering::Relaxed);
+            return written;
+        }
+        true
+    }
+
+    fn zeros(&self) -> MutexGuard<'_, Vec<(u64, u64)>> {
+        self.zeros.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl Shared {
     /// It, and the other end of its bell.
     fn new(source: Arc<dyn PageSource>, first: Option<First>) -> io::Result<(Shared, OwnedFd)> {
@@ -90,6 +132,7 @@ impl Shared {
             source,
             counters: Counters::default(),
             saving: Arc::default(),
+            dump: OnceLock::new(),
             ahead: first.map(|known| Ahead::new(known, next, faults)),
             connected: AtomicBool::new(false),
             peer_pid: AtomicU64::new(0),
@@ -232,6 +275,11 @@ impl UffdServer {
         self.shared.source.settled();
     }
 
+    /// Whether its memory comes over a network ([`PageSource::over_network`]).
+    pub fn over_network(&self) -> bool {
+        self.shared.source.over_network()
+    }
+
     /// What it asked for first ([`UffdServer::settle`]).
     pub fn first(&self) -> Option<First> {
         self.shared.ahead.as_ref()?.learned()
@@ -264,9 +312,36 @@ impl UffdServer {
         }
     }
 
-    /// No more blocks become huge pages: the guest's memory is about to be written down.
-    pub fn end_huge_pages(&self) {
+    /// The guest was paused, for good: its memory is about to be written down. No more blocks become huge
+    /// pages or are loaded ahead.
+    pub fn saving(&self) {
         self.shared.saving.store(true, Ordering::Relaxed);
+    }
+
+    /// Firecracker is about to write the paused guest's state to `vmstate`, a new file, and then its memory.
+    /// That gets zeros for what the guest never had, which are to be replaced in the dump
+    /// ([`UffdServer::unloaded`]).
+    pub fn dumping(&self, vmstate: &Path) {
+        let (removes, eagain) = self.shared.counters.changes();
+        if removes + eagain > 0 {
+            crate::logln!(
+                "uffd: {}: this guest's address space changed ({removes} range(s) removed, {eagain} time(s) EAGAIN): its dump loads all that it never asked for",
+                self.path.display()
+            );
+        }
+        if !vmstate.exists() {
+            let _ = self.shared.dump.set(Dump {
+                vmstate: vmstate.to_path_buf(),
+                alone: AtomicBool::new(false),
+                zeros: Mutex::default(),
+            });
+        }
+    }
+
+    /// What the dump lacks, once it is over.
+    pub fn unloaded(&self) -> Unloaded {
+        let zeros = self.shared.dump.get().map(|d| d.zeros().clone());
+        Unloaded::new(self.shared.source.clone(), zeros.unwrap_or_default())
     }
 
     /// Demand faults so far, and chunks loaded before any (cheap: no percentiles).
@@ -742,6 +817,9 @@ impl<'a> Server<'a> {
     /// couldn't be read, or isn't to be any more, and is left for when the guest asks. If the guest does so
     /// meanwhile, it is read as for any of its faults: to the end, which it is for the guest if that fails.
     fn load(&self, page: u64, buf: &mut Vec<u8>, k: usize) -> std::result::Result<Served, Trouble> {
+        if self.shared.saving.load(Ordering::Relaxed) {
+            return Ok(Served::Elsewhere);
+        }
         let source = &self.shared.source;
         let block = source.block_size();
         let found = page.checked_mul(block).and_then(|off| {
@@ -798,13 +876,17 @@ impl<'a> Server<'a> {
     ) -> std::result::Result<Served, Trouble> {
         let r = self.regions[i];
         let (dst, len, off) = r.block_for(addr, self.sizes[i]);
+        if let Some(dump) = self.only_the_dump_reads() {
+            return self.zeros_for(dump, i, at, (dst, len, off));
+        }
+        let saving = self.shared.saving.load(Ordering::Relaxed);
         // A whole 2 MiB block becomes one huge page before the guest sees it: all of it placed as
         // data (zeros too), nobody woken, collapsed, then everyone woken. One that can't be is tried again
-        // while the guest runs.
+        // while the guest runs. Not for a guest that won't run any more: there zeros take nothing.
         let huge = self
             .huge
             .as_ref()
-            .filter(|_| len == HUGE && dst.is_multiple_of(HUGE));
+            .filter(|_| len == HUGE && dst.is_multiple_of(HUGE) && !saving);
         let source = &self.shared.source;
         let wanted = || {
             let of_use = helper.is_none_or(|k| {
@@ -843,6 +925,42 @@ impl<'a> Server<'a> {
         Ok(Served::Yes)
     }
 
+    /// The dump, if it alone still reads the guest's memory. (Not of a guest whose address space changed.)
+    fn only_the_dump_reads(&self) -> Option<&Dump> {
+        let (removes, eagain) = self.shared.counters.changes();
+        let dump = self.shared.dump.get();
+        dump.filter(|d| removes + eagain == 0 && d.is_alone())
+    }
+
+    /// Gives `dump` zeros for block `at` of region `i`, which nobody asked for before: `len` bytes at `dst`,
+    /// from `off` on in the memory.
+    fn zeros_for(
+        &self,
+        dump: &Dump,
+        i: usize,
+        at: usize,
+        (dst, len, off): (u64, u64, u64),
+    ) -> std::result::Result<Served, Trouble> {
+        let r = &self.regions[i];
+        if self.shared.source.stored(off) {
+            dump.zeros().push((off, len));
+        }
+        let placed = fill_run(
+            &self.uffd,
+            &self.shared.counters,
+            r,
+            dst,
+            Place::Zeros(len),
+            &mut false,
+        )?;
+        if placed == Served::Yes {
+            self.blocks[i][at].store(HERE, Ordering::SeqCst);
+            let _ = self.uffd.range_op(UFFDIO_WAKE, dst, len);
+            self.arrived(i, at);
+        }
+        Ok(placed)
+    }
+
     /// Fills `len` bytes at `dst` with the source's from `off` on, which `read` gets unless they are mapped
     /// (`false`: it gave up); `held`: as data, zeros too, and waking nobody.
     #[allow(clippy::too_many_arguments)]
@@ -875,19 +993,12 @@ impl<'a> Server<'a> {
         for (at, n, zero) in parts {
             let run = &data[at..at + n];
             let how = match (zero, held) {
-                (true, _) => Place::Zeros,
-                (false, true) => Place::Held,
-                (false, false) => Place::Data,
+                (true, _) => Place::Zeros(n as u64),
+                (false, true) => Place::Held(run),
+                (false, false) => Place::Data(run),
             };
-            match fill_run(
-                &self.uffd,
-                &self.shared.counters,
-                r,
-                dst + at as u64,
-                run,
-                how,
-                &mut existed,
-            )? {
+            let dst = dst + at as u64;
+            match fill_run(&self.uffd, &self.shared.counters, r, dst, how, &mut existed)? {
                 Served::Yes => {}
                 other => return Ok(other),
             }
@@ -928,16 +1039,25 @@ impl<'a> Server<'a> {
 
 /// How [`fill_run`] places a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// The run's bytes; whoever waits for them runs on at once.
-    Data,
-    /// The run's bytes, waking nobody: the caller does.
-    Held,
-    /// All zeros: the kernel's zero page.
-    Zeros,
+enum Place<'a> {
+    /// These bytes; whoever waits for them runs on at once.
+    Data(&'a [u8]),
+    /// These bytes, waking nobody: the caller does.
+    Held(&'a [u8]),
+    /// So many zeros: the kernel's zero page.
+    Zeros(u64),
 }
 
-/// Places one run of a block (`data`, as `how` says) at `dst` in region `r`: one ioctl
+impl Place<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Place::Data(d) | Place::Held(d) => d.len() as u64,
+            Place::Zeros(n) => *n,
+        }
+    }
+}
+
+/// Places one run of a block, as `how` says, at `dst` in region `r`: one ioctl
 /// for the whole run, resumed past a page already present (`EEXIST`), page by page once part of
 /// it turns out unregistered.
 fn fill_run(
@@ -945,23 +1065,22 @@ fn fill_run(
     counters: &Counters,
     r: &Region,
     dst: u64,
-    data: &[u8],
-    how: Place,
+    how: Place<'_>,
     existed: &mut bool,
 ) -> std::result::Result<Served, String> {
-    let zero = how == Place::Zeros;
-    let end = dst + data.len() as u64;
+    let zero = matches!(how, Place::Zeros(_));
+    let end = dst + how.len();
     let mut at = dst;
     // How much one ioctl covers: the rest of the run, or a page once part of it turned out
     // unregistered.
-    let mut step = data.len() as u64;
+    let mut step = how.len();
     while at < end {
         let off = (at - dst) as usize;
         let n = step.min(end - at);
-        let res = if zero {
-            uffd.zero(at, n)?
-        } else {
-            uffd.copy(at, &data[off..off + n as usize], how == Place::Held)?
+        let res = match how {
+            Place::Zeros(_) => uffd.zero(at, n)?,
+            Place::Data(d) => uffd.copy(at, &d[off..off + n as usize], false)?,
+            Place::Held(d) => uffd.copy(at, &d[off..off + n as usize], true)?,
         };
         match res {
             Fill::Done => {
@@ -1619,6 +1738,112 @@ mod tests {
         assert_eq!(asked, if huge { 4 } else { 0 }, "{st:?}");
         assert!(st.demand_faults >= 5, "{st:?}");
         assert_eq!(srv.failed(), None);
+    }
+
+    /// Firecracker dumps a guest that had chunk 0, and changed it. Its disk still reads something before the
+    /// state is written down, and gets it. After that nothing is loaded: the dump has zeros, and is whole once
+    /// they are replaced.
+    fn dumped(past: usize) {
+        let (img, src) = chunked_image();
+        let Some(vm) = FakeVm::at(past, img.len()) else {
+            return;
+        };
+        let (d, src) = (tempfile::tempdir().unwrap(), Arc::new(src));
+        let sock = d.path().join("uffd.sock");
+        let srv = UffdServer::start(&sock, src.clone(), None, Duration::from_secs(10)).unwrap();
+        let _keep = vm.handshake(&sock);
+        let mut whole = img;
+        assert_eq!(vm.slice()[7], whole[7]);
+        // SAFETY: a byte of the test's own mapping, which nothing else has a reference to now.
+        unsafe { vm.base.byte_add(7).write_volatile(0xEE) };
+        whole[7] = 0xEE;
+
+        let vmstate = d.path().join("vmstate");
+        srv.saving();
+        srv.dumping(&vmstate);
+        std::fs::write(&vmstate, b"").unwrap();
+        let disk = 2 * CHUNK + BLOCK as usize;
+        assert_eq!(vm.slice()[disk], whole[disk], "before the state is there");
+        std::fs::write(&vmstate, b"the state").unwrap();
+        let before = src.reads.lock().unwrap().len();
+        let mem = d.path().join("mem");
+        // (Read here: these faults are user mode's only.)
+        // Read here first: the handler gets no fault that the kernel itself runs into, as in a `write`.
+        let dump = vm.slice().to_vec();
+        std::fs::write(&mem, dump).unwrap();
+        assert_eq!(
+            src.reads.lock().unwrap().len(),
+            before,
+            "nothing is loaded for a dump"
+        );
+        assert!(std::fs::read(&mem).unwrap()[3 * CHUNK..].iter().all(|&b| b == 0));
+        let (unloaded, stats) = (srv.unloaded(), srv.stats(None));
+        assert_eq!(
+            stats.huge_chunks + stats.small_chunks,
+            u64::from(past == 0),
+            "{stats:?}"
+        );
+        assert_eq!(srv.failed(), None);
+        drop(srv);
+        // Chunk 1 is zeros as it is.
+        assert_eq!(unloaded.bytes(), (CHUNK + (192 << 10)) as u64);
+        unloaded.copy_into(&mem, false).unwrap();
+        assert!(std::fs::read(&mem).unwrap() == whole);
+    }
+
+    #[test]
+    fn a_dump_loads_nothing() {
+        dumped(4096);
+    }
+
+    #[test]
+    fn a_dump_of_huge_pages_loads_nothing() {
+        match crate::thp::Huge::of(std::process::id()) {
+            Ok(_) => dumped(0),
+            Err(why) => crate::logln!("skipped: {why}"),
+        }
+    }
+
+    /// Where it can't be told who reads, or whether a block was placed in part, a dump gets what is there.
+    #[test]
+    fn a_dump_is_given_zeros_only_where_nobody_else_sees_them() {
+        let (_, src) = chunked_image();
+        let Some(vm) = FakeVm::new(5 * CHUNK) else { return };
+        let d = tempfile::tempdir().unwrap();
+        let vmstate = d.path().join("vmstate");
+        let alone = |state: &str, count: fn(&Counters)| {
+            let _ = std::fs::remove_file(&vmstate);
+            let first = Some(First::unknown(CHUNK as u64));
+            let shared = Arc::new(shared(Arc::new(chunked_image().1), first));
+            let srv = UffdServer {
+                shared: shared.clone(),
+                thread: None,
+                path: d.path().join("none.sock"),
+            };
+            if state == "old" {
+                std::fs::write(&vmstate, b"another's").unwrap();
+            }
+            srv.dumping(&vmstate);
+            if state == "written" {
+                std::fs::write(&vmstate, b"the state").unwrap();
+            }
+            count(&shared.counters);
+            vm.server(&shared).only_the_dump_reads().is_some()
+        };
+        assert!(alone("written", |_| {}));
+        assert!(!alone("", |_| {}), "devices may still read");
+        assert!(!alone("old", |_| {}), "whose state that is nobody knows");
+        assert!(!alone("written", |c| {
+            c.eagain.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert!(!alone("written", |c| {
+            c.removes.fetch_add(1, Ordering::Relaxed);
+        }));
+        // Ahead of a guest that won't run any more nothing is loaded either.
+        let shared = shared(Arc::new(src), Some(First::unknown(CHUNK as u64)));
+        shared.saving.store(true, Ordering::Relaxed);
+        let served = vm.server(&shared).load(0, &mut Vec::new(), 0);
+        assert_eq!(served, Ok(Served::Elsewhere));
     }
 
     /// An image of `n` chunks, each full of its number and one; `network`: as if it came over one.

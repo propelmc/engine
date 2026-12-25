@@ -166,7 +166,8 @@ Small pages cost some speed though: measured on a Ryzen 5 7600, about 3 % per ti
 reset and 30 ms per first join. For a few servers that are busy all the time, on a machine with memory to spare,
 `propel-engine serve --memory-backing hugetlb` is the better choice.
 
-An instance is admitted for its whole memory in each of them. The daemon can start with another backing than
+How much memory has to be free for a server is told under [How servers are counted](#how-servers-are-counted).
+The daemon can start with another backing than
 the last one had, or an upgrade can choose another: the snapshots in RAM that its servers can't map are
 dropped, their pages handed back, and the next restore re-warms each from its disk tier. One that has no disk
 tier yet goes when that is written; a memory-only one is moved when it is next restored.
@@ -391,7 +392,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `name_conflict` | 409 | 2 `*` | no | `{name}` |
 | `snapshot_stale` | 409 | 6 | no | `{snapshot_id, mismatch: [field], reasons: [IneligibleReason]}` |
 | `unsupported_snapshot` | 409 `*` | 6 | no | same as `snapshot_stale` |
-| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump, where `resource` begins with `space for a memory dump in ` and names the directory; on a Mac it is never RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)` |
+| `capacity_exhausted` | 503 | 7 | yes | `{resource, unit, need, available, retry_after_s}`; `unit` is what `need` and `available` count: `pages` (2 MiB hugepages, those the pool could still grow by included), `MiB` (RAM, or the disk space of a memory dump, where `resource` begins with `space for a memory dump in ` and names the directory; on a Mac it is never RAM), `slots` or `instances` (queued requests). A request refused while queued behind another that is short (its `wait_capacity_ms` ran out, or it had none) reports that one's shortfall, in its unit; `instances` (`need` 1, `available` 0) when the one ahead was only admitting. The message says `pages` in MiB. A RAM `resource` says what the need is made of: `build RAM (2064 MiB for it + 512 MiB kept free for the host)`, with `N MiB promised to other VMs and copies, not yet used,` before the last part when other VMs or staging copies have room promised that they don't use yet; so does an instance's over `pages`: `memory (2048 MiB for this server + 882 MiB promised to running ones, not yet used)`. A server that counts with [less than its memory](#how-servers-are-counted) says with what: `4 KiB guest RAM (512 MiB for it + 6656 MiB promised to other VMs and copies, not yet used, + 512 MiB kept free for the host; a server of 2048 MiB counts with 512 MiB to grow)`, and `420 MiB of it for what is still empty in its snapshot's memory` where that is part of it |
 | `env_unsupported` | 501 | 8 | no | `{remedy}` when there is one |
 | `not_implemented` | 501 | 8 `*` | no | `{feature, available_in}` |
 | `boot_failed` | 500 `*` | 9 | no | `{log_tail: [string]}` when there is a log tail |
@@ -481,7 +482,7 @@ On gVisor:
   in-memory overlay; `runsc checkpoint --compression=none` writes the snapshot,
   `runsc restore --background=false` restores it;
 - `memory_backing` is `"memfd"`: each sandbox's memory is its own, nothing is shared between
-  instances. Admission reserves the snapshot's `memory_mib` per instance against
+  instances. Admission reserves, whatever [`--room`](#how-servers-are-counted) says, the snapshot's `memory_mib` per instance against
   `MemAvailable` − 512 MiB, less what live sandboxes were promised and their own cgroup's
   `anon` + `shmem` doesn't hold yet (Health's `hugepages` stays at 0); a hot tier written on
   tmpfs (a rehydrate from the disk tier) is admitted the same way first;
@@ -1285,7 +1286,8 @@ chunk asked for later came in time and no other is late, it isn't the link, and 
 | before the VM is forked (the lease, the index, `mem.chunks` missing) | `503 remote_fetch_failed` (`remote_store_failed` for the lease); nothing started, an `asleep` instance stays asleep, its volume's generation unmoved |
 | after the fork, a durable instance | the VM is killed, the instance is `stopped` with `remote_fetch_failed`; its generation moved on, so the snapshot is never retried and the next `wake` cold-boots the volume |
 | after the fork, an ephemeral instance | the VM is killed with `remote_fetch_failed` and `details.chunk`: a spawn still waiting for ready fails with it (the instance listed `failed`); a ready instance is `crashed` |
-| while a server is put to sleep or snapped, which asks for all of its memory | that ends at once with `503 remote_fetch_failed`, whatever step it was at: nothing is committed, and what was saved before stays. The VM is killed: a durable instance is `stopped` as above, with the world as it was last saved (all of it from `flush` on), an ephemeral one `failed` (`crashed` if it came before the pause) |
+| while a server is put to sleep or snapped, before the pause | that ends at once with `503 remote_fetch_failed`, whatever step it was at: nothing is committed, and what was saved before stays. The VM is killed: a durable instance is `stopped` as above, with the world as it was last saved (all of it from `flush` on), an ephemeral one `crashed` |
+| after the pause, once the VM is gone and what the server never asked for is fetched into its new snapshot | the store is asked again until nothing came for 60 s; the 2 s per request hold, the 10 s of stalls don't. Then the same, but an ephemeral instance is `failed` |
 | the store unreachable at a hibernate's push | the local disk tier stays authoritative; the push is retried in the background (1 s → 60 s) and holds `--idle-exit` off (and `propel-engine vm stop` / an upgrade on Windows); a daemon restarted meanwhile resumes it with `--remote-push-hibernate` |
 
 #### `POST /v1/snapshots/{id}/push`
@@ -1525,7 +1527,7 @@ is the volume; hibernate it instead).
 | `name` | string | `<snapshot name>-snap-<n>` | the new snapshot's name; the auto name takes the lowest free `n` and counts on from a checkpoint's base (`lobby-snap-1` → `lobby-snap-2`); `snap-<n>` for an unnamed snapshot. A build never takes a checkpoint as its cached snapshot, whatever its name |
 | `spawn` | integer | `0` | forks: `0..=64` more instances restored from the new snapshot, named `<name>-<n>`, with the instance's metadata |
 | `timeout_ms` | integer | `30000` | bounds each wait of its own: for capacity, for the players to leave, then for the successor's and each fork's SLP. Not writing the memory out, which takes as long as [its plan](#a-checkpoints-memory) does |
-| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink. A server that doesn't finish it in 158 s is `503 server_busy`, before anyone is touched |
+| `prep` | bool | `false` | prep the guest (GC, drop caches) before the drain, as a build does: may shrink the disk tier (hardly with a snapshot built with `snapshot.prep = false`, whose kernel runs without `init_on_free=1`), adds 1–2 s to the request, never to the blink. Left out where the machine has no room for all of the server's memory, which it goes through. A server that doesn't finish it in 158 s is `503 server_busy`, before anyone is touched |
 | `restore_successor` | bool | `true` | `false`: no instance carries on. The old one ends with its snapshot, its players are disconnected and its slot is free; `spawn` forks start all the same |
 
 **Pipeline.** Everything is admitted **before anyone is touched**: a capacity turn ahead of the queue (what the
@@ -1818,7 +1820,7 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 | `timeout_ms` | integer | `120000` | the client's budget: what `prep` gets of it (at least 30 s, at most 158 s) and, after that, how long new connections wait (at least 30 s); the daemon finishes a started hibernate even when the client leaves |
 | `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
 
-**Phases**, in order: `prep` (GC and dropped caches; a server too busy to finish it in time stays up,
+**Phases**, in order: `prep` (GC and dropped caches, left out where the machine has no room for all of the server's memory; a server too busy to finish it in time stays up,
 `503 server_busy`), `drain` (only with players to kick), `flush` (new connections wait from here, and
 the state is `hibernating`; the guest saves every world
 — the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
@@ -2360,6 +2362,7 @@ matched.
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
 | `memory_backing` | `{mode, reason}` | the [backing](#what-memory-is-made-of) every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | the pool of 2 MiB pages, which only `hugetlb-2m` takes from. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
+| `memory` | `{room, available_mib?, promised_mib, short, uncounted?}`, optional | the host's memory and [how servers are counted](#how-servers-are-counted) against it. `room`: `expected` \| `full` (`--room`; always `full` on gVisor). `available_mib`: what the kernel says can still be used, absent on a Mac. `promised_mib`: of that, promised to what runs and not taken yet. `short`: it was below 256 MiB, and hasn't been at 512 since: stop a server, or the kernel may end one. `uncounted`: why the kernel doesn't count each server's memory by itself here, where it doesn't (a container, mostly). Absent from a daemon that predates it |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |
 | `instances` | integer | live instances |
 | `prepares_in_flight` | integer | builds running, `rebuild_stale` rebuilds included |
@@ -2376,7 +2379,77 @@ matched.
 
 The optional fields are always sent by the v0.1 daemon (`features` only when non-empty). They
 are optional only so that older clients and daemons stay compatible. The captured example below
-predates `features` and `busy`.
+predates `features`, `busy` and `memory`.
+
+### How servers are counted
+
+A server starts if there is room for it: 512 MiB of the host's memory stay free, and whatever runs can
+still take what it was promised. How much that is for a server depends on what its memory is made of
+(`memory_backing`) and on `propel-engine serve --room`:
+
+| a server | `expected` (the default) | `full` |
+|---|---|---|
+| in ordinary memory (`file-4k`, `uffd-4k`, every wake) | what its start loads + its room to grow: a quarter of its `memory_mib`, at least 256 MiB, never more than what it lacks | all of its `memory_mib` |
+| in 2 MiB pages (`hugetlb-2m`), or a gVisor sandbox (`memfd`) | all of it | all of it |
+
+- **What a start loads:** nothing where it maps its snapshot's memory, the data of its stored memory for a
+  wake, all of its memory for the first boot of a volume.
+- **Once it runs:** what a server has taken is no longer promised to it, as it isn't available any more
+  either. When it answers, only its room to grow is left (and what still has to come from an object store),
+  until it ends.
+- **The snapshot's memory that servers share** (`file-4k`) has places that are still empty, and a server that
+  uses one fills it for all. Each server on it is promised a quarter of the snapshot's memory (at least 256 MiB)
+  of them, together never more than there are.
+
+**Who gains from `expected`:**
+
+| the host | new servers | woken servers |
+|---|---|---|
+| bare metal (`file-4k`) | yes | yes |
+| a VM, so WSL 2 and most rented servers (`hugetlb-2m`) | no: they count whole | yes |
+| a Mac | nothing is refused for lack of memory: it compresses and swaps | the same |
+
+On bare metal, 7 or 8 servers of 2 GiB start one right after the other on a machine of 7 GiB, instead of 2 (IT-26).
+It is fewer once the first have run for some minutes, as an idle server then has about 250 MiB of its own. Of woken
+ones, 5 start with 8 GiB available instead of 3. The daemon runs 8 at a time unless `--max-instances` allows more:
+that is a limit of its own, also when there is memory for more.
+
+**When servers use more than that.** With `expected` more of them run than could use all of their memory at
+once. All that were promised room can take it at the same time. If they go on from there:
+
+- Below 512 MiB available nothing new starts. Below 256 MiB `memory.short` is set, `ls` says so, and so does
+  the daemon's log: stop a server.
+- Stopping and resetting a server need no memory. Nor does hibernating one: it works with as little as
+  100 MiB left, and gives the server's memory back.
+- If nothing is left, the Linux kernel ends a program: a build first, then the biggest server or another
+  program that uses much more, never the daemon (except in some containers, see below). Such a server ends as
+  `guest_crashed` with the message `the machine ran out of memory (the kernel ended its VM)`.
+
+**Many busy servers at once**, as tests in CI, use much more than idle ones. Where they need all of their memory,
+one may now be ended that would have waited for room before. Count them whole then, `--room full`, or let fewer
+run, `--max-instances N`. For the installed service that goes into a file beside its unit, which upgrades leave
+alone:
+
+```sh
+systemctl cat propel.service | grep ^ExecStart    # the line to repeat, with the flag at its end
+sudo systemctl edit propel.service
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/lib/propel/propel-engine serve --room full
+```
+
+`sudo systemctl restart propel.service` then takes it up (it ends the servers that run, their volumes saved).
+
+**In a container** whose main cgroup holds the daemon itself, the kernel doesn't count each server's memory by
+itself. A server that it ends for want of memory is then told as any other crash, and hibernating with little
+memory left can end the server before it is saved. The daemon's log says so when it starts, `propel-engine doctor` and
+`memory.uncounted` too.
+
+In a container that may not lower its own out-of-memory score (`CAP_SYS_RESOURCE`), the kernel may end the daemon, and
+all servers with it. The daemon's log says so when it starts.
 
 **`reconcile`** (all integers):
 

@@ -190,6 +190,7 @@ impl PausedVm for FakePaused {
                 mem: dst.mem(),
                 pages_meta,
                 create_ms: 12.0,
+                never_loaded: 0,
             },
             Exited {
                 code: None,

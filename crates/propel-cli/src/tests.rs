@@ -304,6 +304,14 @@ fn serve_plans_its_listeners_and_host_summary() {
         crate::serve::max_instances(&args(&["--slots", "32", "--max-instances", "20"])),
         20
     );
+    // How servers are counted: with what they are expected to need, or all.
+    use propel_proto::api::RoomPolicy;
+    assert_eq!(crate::serve::room(&args(&[])), RoomPolicy::Expected);
+    assert_eq!(
+        crate::serve::room(&args(&["--room", "expected"])),
+        RoomPolicy::Expected
+    );
+    assert_eq!(crate::serve::room(&args(&["--room", "full"])), RoomPolicy::Full);
     // The object store: none unless --remote-url; credentials and region from the environment.
     let none = |_: &str| None;
     assert!(crate::serve::remote_config(&args(&[]), &none).unwrap().is_none());

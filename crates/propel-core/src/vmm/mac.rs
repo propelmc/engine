@@ -235,6 +235,11 @@ impl Vm {
         self.host.ended().is_none()
     }
 
+    /// Whether it was ended for want of memory: macOS doesn't say.
+    pub fn out_of_memory(&self) -> bool {
+        false
+    }
+
     /// `None` while it runs, else how it ended.
     pub fn exited(&mut self) -> Option<ExitStatus> {
         self.host.ended()
@@ -258,6 +263,11 @@ impl Vm {
 
     /// Nothing to learn, as [`Vm::first`].
     pub fn settle(&self) {}
+
+    /// No: it is all in a file.
+    pub fn loads_over_network(&self) -> bool {
+        false
+    }
 
     /// None: a wake maps its whole memory file.
     pub fn first(&self) -> Option<crate::first::First> {
@@ -296,7 +306,13 @@ impl Vm {
             mem: dst.mem(),
             pages_meta: None,
             create_ms: ms(t.elapsed()),
+            never_loaded: 0,
         })
+    }
+
+    /// Nothing: its dump is whole.
+    pub fn unloaded(&self) -> Option<crate::uffd::unloaded::Unloaded> {
+        None
     }
 
     /// SIGKILLs and reaps it; how it ended.

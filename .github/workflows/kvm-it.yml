@@ -166,7 +166,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it27 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it26 it27 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1715,7 +1715,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it24 ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it24 ') || contains(format(' {0} ', inputs.only), ' it26 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1765,7 +1765,12 @@ jobs:
         run: tests/it/run.sh build work/it
 
       - name: IT-24 servers share their snapshot's memory (file-4k), as on bare metal
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it24 ') }}
         run: tests/it/run.sh it24
+
+      - name: IT-26 more servers than fit whole on a machine of 7 GiB; what the kernel ends when it is full
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it26 ') }}
+        run: tests/it/run.sh it26
 
       - name: nothing left
         run: tests/it/run.sh leftovers
@@ -1779,7 +1784,7 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 400 --no-pager
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 20 "$IT"/it24-*.err
+          tail -n 20 "$IT"/it24-*.err "$IT"/it26-*.err
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
           sudo ls -la /run/propel/hugetlbfs /run/propel/shm /run/propel/shm/hot
           mount | grep /run/propel
@@ -1798,7 +1803,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### shared memory IT (IT-24) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo "### shared memory ITs (IT-24, IT-26) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             tests/it/run.sh summary
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

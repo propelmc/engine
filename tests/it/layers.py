@@ -171,14 +171,19 @@ class Project:
         how, took = self.build(*args)
         ok(how["used"] and sorted(how["late"]) == sorted(late), f"not {late} loaded late", how)
         ok(how["base"] in (b["id"] for b in self.bases()), "its base isn't there", how)
-        stats = self.e.json("snapshots", "inspect", self.built[-1])["stats"]
-        print(f"{self.name}: {stats.get('never_loaded_bytes', 0) >> 20} MiB as they were in the base, never loaded", flush=True)
+        if sys.platform != "darwin":  # no Mac's VM tells
+            never = self.stats().get("never_loaded_bytes", 0) >> 20
+            print(f"{self.name}: {never} MiB as they were in the base, never loaded", flush=True)
         return took
 
     def whole(self, reason, *args):
         how, took = self.build(*args)
         ok(not how["used"] and how["reason"] == reason, f"not whole for {reason}", how)
         return took
+
+    def stats(self):
+        """Those of the last build."""
+        return self.e.json("snapshots", "inspect", self.built[-1])["stats"]
 
     def bases(self):
         """Those of this server."""
@@ -543,14 +548,18 @@ def odd(e, scratch, jars):
     p.layered(*changing)
     p.runs()
 
-    # One that has work aside when all others are done: it is waited for, if not for as long as it likes.
-    for secs, problems in (("5", []), ("30", ["Works still had work running when the snapshot was made"])):
+    # One that has work aside when all others are done: it is waited for, if not for as long as it likes, and the next
+    # version not at all.
+    waited, at_work = {}, ["Works had work running when the snapshot was made"]
+    for secs, problems in (("5", []), ("30", at_work), ("31", at_work)):
         p.put("Works", secs)
         p.layered(*changing, "Works")
+        waited[secs] = p.stats()["settle_ms"]
         ok(p.how.get("problems", []) == problems, "what may be otherwise", p.how)
         e.spawn(p.name, p.name)
         e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
         e.run("kill", p.name)
+    ok(waited["31"] < waited["30"] / 2, "work without an end was waited for once more", waited)
     # Rids, which is in the base, takes a command of its and one of Drops' away in the first tick, and that was before
     # they came. Only a start shows it: of /rob, nothing is left there but what the plugin.yml says.
     rid = {"was": "works: {", "now": "rid: {description: soon gone}\n  works: {"}
@@ -588,14 +597,18 @@ def odd(e, scratch, jars):
         ok(lent(p) == has_it, f"a start gave /lent to {has_it}, and not to", lent(p))
     else:
         ok(f"a start gives the command /lent of Begs and Borrows to {has_it}" in p.said, "why it was whole", p.said)
-    p.remove("Begs")  # which is the one of the two that is held back now
+    p.remove("Begs")
     # With the first one again: the other one takes the place of its command, or gets something added to its own.
     p.put("Grafts")
     p.whole("needs_start")
     either = "Borrows took the command /lent from Grafts|nothing tells whose the command /lent is, which Borrows registered"
     ok(re.search(either, p.said), "why it was whole", p.said)
+    # That was between the two. At once, as the next base would have the one that is held back.
+    p.remove("Grafts")
+    change("8")
+    p.layered(*changing, "Lends", "Borrows")
     p.runs()
-    for name in ("Borrows", "Lends", "Grafts"):
+    for name in ("Borrows", "Lends"):
         p.remove(name)
 
     # A Paper plugin, whatever it has besides.

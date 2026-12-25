@@ -850,8 +850,10 @@ gVisor.
 - **Everything that comes after a start comes after the plugins too**, as in any build: the warmup commands,
   the warmup join with its ticks and its save, `settle`. At least three seconds lie between the last plugin's
   `onEnable` and the snapshot. If one of them still has work running aside then (`runTaskAsynchronously` and the
-  like), the build waits for it, up to ten seconds after they were loaded, and names the plugin if that wasn't
-  enough. It doesn't see threads that a plugin starts itself, nor the tasks of Paper's own `getAsyncScheduler()`.
+  like), the build waits for it, up to ten seconds after they were loaded. If that wasn't enough, the next builds
+  don't wait for that plugin, as a build that starts the server waits for none, until an hour has passed (then two,
+  and so on, as below). Whichever is at work when the snapshot is made is named. It doesn't see threads that a
+  plugin starts itself, nor the tasks of Paper's own `getAsyncScheduler()`.
   `--fail-on-log` looks at what a start logs until it is ready: the lines of the base's start, and those of the
   plugins as they load.
 - **With warmup commands the base is from before them**, taken as soon as its server was ready: they may be
@@ -902,11 +904,12 @@ errors that they logged, an order that came too late.
 **What didn't work is tried again**, after an hour, then after two if it still doesn't, and so on, once a day
 at the latest. Until then the plugin is in the base, or there is none. The first time that a plugin fails,
 only that version of it is held back. The second time in a row it is the plugin, whatever its version, and so
-it is at once if the server refused it, wasn't done with it in time or was told that it came too late. What
-works is forgotten again. So is everything about the server with `build --force`. Nothing is held against a
-plugin that a start didn't have running either, or when it was the host that had no room or failed. Nor is it when
-the server ended for lack of memory, or lacked it in the step that failed. But if it got the plugins in spite of
-that, what goes wrong later is theirs, unless it only took too long.
+it is at once if the server refused it, wasn't done with it in time or was told that it came too late. If that
+was between it and another plugin, as with [a command that both have](#commands-that-two-plugins-have), it is
+over once the other one is gone or has changed. What works is forgotten again. So is everything about the server
+with `build --force`. Nothing is held against a plugin that a start didn't have running either, or when it was the
+host that had no room or failed. Nor is it when the server ended for lack of memory, or lacked it in the step that
+failed. But if it got the plugins in spite of that, what goes wrong later is theirs, unless it only took too long.
 
 What is different, and only told if it can be seen:
 
@@ -961,8 +964,8 @@ which a late one shares a command is whole (`needs_start`). Propel remembers whi
 builds are layered as long as a late load gives the same ones the same. EssentialsX and WorldEdit share nine
 commands, for example, and get the same ones either way.
 
-If it goes another way, the late plugin belongs into the base, and builds are layered again once there is one with
-it. The build stays whole, too, if a late plugin takes a command that nobody can tell the owner of, as after one that
+If it goes another way, the late plugin belongs into the base, as long as the other one is there, and builds are
+layered again once there is one with it. The build stays whole, too, if a late plugin takes a command that nobody can tell the owner of, as after one that
 adds it to Minecraft's own dispatcher. And it does if the last start knew of something about a late plugin's command
 that doesn't show now: a plugin in the base may take commands away in the server's first tick, and that is over when
 the late one comes. If the start that follows says the same again, the late plugin belongs into the base, too.

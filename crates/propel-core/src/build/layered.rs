@@ -4,12 +4,12 @@
 //! - **The snapshot is the one that a whole build would have made, or the build goes whole and says why.**
 //!   So the late plugins go through all that they would there: the recipe's warmup, a player's visit, the
 //!   ticks and the save after it, and the settle ([`Builder::warm`]). Those that have work running then are waited
-//!   for ([`Builder::await_work`]). After that the server is looked at. The agent in it says what it saw
-//!   ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a bake would have given it, is in the
-//!   log ([`misses_network`]); and no plugin may be off. Nor may one in a base ([`Builder::make_base`]). Which are
-//!   off after a start, and which of them gets a command that others have too ([`look_at_commands`],
-//!   [`look_for_commands`]), each whole build asks its server ([`Builder::see_how_they_ran`]), and only a whole
-//!   one: a server that was made of another says nothing of starts.
+//!   for ([`Builder::await_work`]), unless a build before did so in vain. After that the server is looked at. The
+//!   agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a bake would
+//!   have given it, is in the log ([`misses_network`]); and no plugin may be off. Nor may one in a base
+//!   ([`Builder::make_base`]). Which are off after a start, and which of them gets a command that others have too
+//!   ([`look_at_commands`], [`look_for_commands`]), each whole build asks its server
+//!   ([`Builder::see_how_they_ran`]), and only a whole one: a server that was made of another says nothing of starts.
 //! - What `--fail-on-log` looks for it looks for in the lines that a start has before it is ready: those of the
 //!   base's start, and those of the late plugins' loading.
 //! - **No build is lost to this, and none is slower for its want of a base.** Whatever goes wrong here,
@@ -152,6 +152,8 @@ pub(super) struct Loaded {
     enabled: Instant,
     /// The server lacked memory before that, and got through it.
     has_lacked: bool,
+    /// The plugins, by their keys, whose work was waited for in vain ([`Builder::await_work`]).
+    in_vain: BTreeSet<String>,
 }
 
 /// How long a server runs with a late plugin at least, before it is looked at and becomes a snapshot: as long
@@ -253,6 +255,8 @@ enum Of {
     Server,
     /// That of the late plugins, or of the one that is named.
     Late(Fault, Option<String>),
+    /// The same, whichever version it is, but only beside the others that are named: the two want the same.
+    Between(Box<(Option<String>, Vec<String>)>),
     /// Nobody's, if the server that starts now shares that command as well. Else it is as [`Of::Late`] of this
     /// version: the next build would see no more than this one.
     Unseen(Box<(Shared, Option<String>)>),
@@ -754,6 +758,12 @@ impl Builder<'_> {
             record.look_for(looks_for(eff));
             if let Some(Failed { layer, why }) = &layers.failed {
                 let (error, in_the_log) = (&why.error.bare_message(), why.is_in_the_log);
+                let off = ran.map(|r| &r.off);
+                let blame =
+                    |record: &mut Record, whose: Option<&str>, beside: &[String], what: &str, fault| {
+                        let late = &layer.late;
+                        record.failed(&plugins, late, whose, beside, what, fault, in_the_log, off, now);
+                    };
                 match &why.of {
                     Of::Room | Of::Host => {}
                     Of::Base => record.broken(&layer.base.id, error, in_the_log, now),
@@ -761,29 +771,24 @@ impl Builder<'_> {
                         record.broken(&layer.base.recipe_hash.to_string(), error, in_the_log, now);
                     }
                     Of::Server => record.takes_none(error, now),
-                    Of::Late(fault, whose) => {
-                        let (late, whose) = (&layer.late, whose.as_deref());
-                        let off = ran.map(|r| &r.off);
-                        record.failed(&plugins, late, whose, error, *fault, in_the_log, off, now);
-                    }
+                    Of::Late(fault, whose) => blame(record, whose.as_deref(), &[], error, *fault),
+                    Of::Between(it) => blame(record, it.0.as_deref(), &it.1, error, Fault::Unfit),
                     Of::Unseen(it) => {
                         let (shared, whose) = &**it;
-                        if let Some(ran) = ran.filter(|r| r.gave(shared).is_none()) {
-                            let (late, whose, off) = (&layer.late, whose.as_deref(), Some(&ran.off));
+                        if ran.is_some_and(|r| r.gave(shared).is_none()) {
                             let error = format!(
                                 "no start has the command /{} of {} as a running server has it then",
                                 shared.command,
                                 all_of(shared)
                             );
-                            record.failed(&plugins, late, whose, &error, Fault::Failed, false, off, now);
+                            blame(record, whose.as_deref(), &names(shared), &error, Fault::Failed);
                         }
                     }
                     Of::Missed(it) => {
-                        let (Shared { command, .. }, whose) = &**it;
-                        let is_it = |s: &Shared| s.command == *command && s.of.contains_key(whose);
-                        if let Some(ran) = ran.filter(|r| r.shared.iter().any(is_it)) {
-                            let (late, whose, off) = (&layer.late, Some(&**whose), Some(&ran.off));
-                            record.failed(&plugins, late, whose, error, Fault::Unfit, false, off, now);
+                        let (shared, whose) = &**it;
+                        let is_it = |s: &Shared| s.command == shared.command && s.of.contains_key(whose);
+                        if ran.is_some_and(|r| r.shared.iter().any(is_it)) {
+                            blame(record, Some(whose), &names(shared), error, Fault::Unfit);
                         }
                     }
                 }
@@ -936,6 +941,7 @@ impl Builder<'_> {
             log_offset: None,
             enabled: Instant::now(),
             has_lacked: false,
+            in_vain: BTreeSet::new(),
         };
         // None are late if the recipe only lost some.
         if !layer.late.is_empty() {
@@ -959,7 +965,7 @@ impl Builder<'_> {
         };
         self.warm(r, subject, timings, progress).map_err(of_plugins)?;
         if let Some(loaded) = subject.loaded.as_mut().filter(|_| from.is_some()) {
-            self.await_work(layer, &vsock, loaded, timings, progress)
+            self.await_work(server, layer, &vsock, loaded, timings, progress)
                 .map_err(Failure::snapshot)?;
         }
         self.prep(r, subject, PREP_WITHIN, timings, progress)
@@ -974,39 +980,42 @@ impl Builder<'_> {
         if let Some(from) = from {
             look_at_log(r, server, layer, &vsock, from)?;
         }
-        self.look_at_plugins(server, layer, &vsock)?;
+        let at_work = self.look_at_plugins(server, layer, &vsock)?;
         timings.insert("checks".to_owned(), ms_since(t));
+        if let Some(loaded) = &mut subject.loaded {
+            self.note_work(server, layer, &at_work, loaded, progress);
+        }
         let layering = subject.loaded.as_ref().map(|l| &l.layering);
         Ok(layering.map_or_else(Map::new, |l| mark(layers::LAYERING, json!(l))))
     }
 
     /// Waits until no late plugin in the server at `vsock` has work running, which a snapshot would cut in two: each
     /// server made of that would have a dead connection, or half a file. One that never ends is waited for as long as
-    /// [`WORKS_FOR`] says, and `loaded` then tells of it.
+    /// [`WORKS_FOR`] says, and by the next builds not at all ([`Record::is_endless`]): a whole build waits for none.
     fn await_work(
         &self,
+        server: &Server,
         layer: &Layer,
         vsock: &Path,
         loaded: &mut Loaded,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
-        let (t, mut is_said) = (Instant::now(), false);
+        let (t, now, mut is_said) = (Instant::now(), Timestamp::now(), false);
         let abort = || boot::stop_checkpoint("while its plugins were at work");
         loop {
-            let mut busy = late_plugins::running(vsock, abort)?.busy;
-            busy.retain(|p| layer.late.contains(&plugin_key(p)));
-            if busy.is_empty() {
+            let running = late_plugins::running(vsock, abort)?;
+            let mut at_work = late_at_work(&running, layer);
+            at_work.retain(|p| !server.record.is_endless(&plugin_key(p), now));
+            if at_work.is_empty() {
                 break;
             }
-            let who = busy.join(", ");
             if loaded.enabled.elapsed() >= WORKS_FOR {
-                let what = format!("{who} still had work running when the snapshot was made");
-                progress(BuildPhase::Settle, format!("late plugins: {what}"));
-                loaded.layering.problems.push(what);
+                loaded.in_vain = at_work.iter().map(|p| plugin_key(p)).collect();
                 break;
             }
             if !std::mem::replace(&mut is_said, true) {
+                let who = at_work.join(", ");
                 progress(
                     BuildPhase::Settle,
                     format!("waiting for {who}: it has work running"),
@@ -1018,25 +1027,67 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Says in `loaded` which late plugins, by name, are `at_work` now that the snapshot is made, be it that nobody
+    /// waited for it any longer or that it has begun since. Remembers whose work has no end.
+    fn note_work(
+        &self,
+        server: &Server,
+        layer: &Layer,
+        at_work: &[String],
+        loaded: &mut Loaded,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) {
+        if !at_work.is_empty() {
+            let what = format!(
+                "{} had work running when the snapshot was made",
+                at_work.join(", ")
+            );
+            progress(BuildPhase::Settle, format!("late plugins: {what}"));
+            loaded.layering.problems.push(what);
+        }
+        let now = Timestamp::now();
+        let at_work: BTreeSet<_> = at_work.iter().map(|p| plugin_key(p)).collect();
+        let is_news = |k: &&String| {
+            if at_work.contains(*k) {
+                loaded.in_vain.contains(*k)
+            } else {
+                server.record.is_endless(k, now)
+            }
+        };
+        let news: Vec<_> = layer.late.iter().filter(is_news).collect();
+        if news.is_empty() {
+            return;
+        }
+        let noted = layers::remember(self.store, &server.key, &self.host.assets_hash, |record| {
+            for k in news {
+                record.work_ends(k, !at_work.contains(k), now);
+            }
+        });
+        if let Err(e) = noted {
+            crate::logln!("layers: {e}");
+        }
+    }
+
     /// Whether all plugins run in the server at `vsock`, which has been through all, and the commands that they
     /// share are whose they are after a start. All run in a base, and after a start as far as the last one
-    /// showed ([`Record::refusal`]).
+    /// showed ([`Record::refusal`]). The names of the late ones that have work running.
     fn look_at_plugins(
         &self,
         server: &Server,
         layer: &Layer,
         vsock: &Path,
-    ) -> std::result::Result<(), Failure> {
+    ) -> std::result::Result<Vec<String>, Failure> {
         let plugins = &server.plugins;
         if plugins.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let abort = || boot::stop_checkpoint("while its plugins were looked at");
         let running = late_plugins::running(vsock, abort).map_err(Failure::snapshot)?;
         let off = plugins.off(&running.plugins);
         if off.is_empty() {
             look_at_commands(&running, server, layer)?;
-            return look_for_commands(&running, server, layer);
+            look_for_commands(&running, server, layer)?;
+            return Ok(late_at_work(&running, layer));
         }
         let what = format!("{} was off before the snapshot", plugins.names(&off).join(", "));
         let late = plugins.names(&off.intersection(&layer.late).cloned().collect());
@@ -1330,14 +1381,19 @@ fn takes_none(e: PropelError) -> std::result::Result<String, PropelError> {
     }
 }
 
+/// The late plugins that have work running, by name, as `l` says.
+fn late_at_work(l: &late_plugins::Loaded, layer: &Layer) -> Vec<String> {
+    let is_late = |p: &&String| layer.late.contains(&plugin_key(p));
+    l.busy.iter().filter(is_late).cloned().collect()
+}
+
 /// The plugins that want it.
+fn names(shared: &Shared) -> Vec<String> {
+    shared.of.keys().cloned().collect()
+}
+
 fn all_of(shared: &Shared) -> String {
-    shared
-        .of
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(" and ")
+    names(shared).join(" and ")
 }
 
 /// Whether a start of `server` gives the commands that more than one plugin wants to the same ones, as far as `l`,
@@ -1350,7 +1406,7 @@ fn look_at_commands(
 ) -> std::result::Result<(), Failure> {
     if let Some(u) = l.unlike.first() {
         let whose = Some(u.plugin.clone()).filter(|p| !p.is_empty());
-        let of = Of::Late(Fault::Unfit, whose);
+        let of = Of::Between(Box::new((whose, u.beside.clone())));
         return Err(Failure::seen(Reason::NeedsStart, of, u.what.clone()));
     }
     for s in &l.shared {
@@ -1359,7 +1415,7 @@ fn look_at_commands(
         let all = all_of(s);
         let (of, what) = match server.record.gave(&server.plugins, s) {
             Some(to) if to == s.has => continue,
-            Some(to) => (Of::Late(Fault::Unfit, late), given(s, to)),
+            Some(to) => (Of::Between(Box::new((late, names(s)))), given(s, to)),
             // The next one does, and this build needs one now.
             None => {
                 let which = if s.of.len() > 1 { "which of" } else { "whether" };

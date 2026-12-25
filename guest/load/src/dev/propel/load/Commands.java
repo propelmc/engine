@@ -38,7 +38,7 @@ final class Commands {
     private final Map<String, Map.Entry<String, List<Object>>> theirs = new TreeMap<>();
 
     private final StringBuilder shared = new StringBuilder();
-    private final Map<String, String> unlike = new LinkedHashMap<>();
+    private final Map<String, List<String>> unlike = new LinkedHashMap<>();
 
     Commands(Internals paper) throws Exception {
         this.paper = paper;
@@ -85,8 +85,8 @@ final class Commands {
         return shared.toString();
     }
 
-    /** What no start can be compared with ({@link Answer#unlike}): what, and which plugin does it, or "". */
-    Map<String, String> unlike() {
+    /** What no start can be compared with ({@link Answer#unlike}): what, and whose it is. */
+    Map<String, List<String>> unlike() {
         return unlike;
     }
 
@@ -162,7 +162,8 @@ final class Commands {
     }
 
     private void taken(String label, Map.Entry<String, List<Object>> was, String by) {
-        unlike.put((by.isEmpty() ? "somebody" : by) + " took the command /" + label + " from " + was.getKey(), by);
+        String what = (by.isEmpty() ? "somebody" : by) + " took the command /" + label + " from " + was.getKey();
+        unlike.put(what, List.of(by, was.getKey()));
     }
 
     /** Who has the command {@code name}, of those that want it, with its {@code labels}. */
@@ -191,7 +192,10 @@ final class Commands {
                     .map(l -> theirs.get(l).getKey());
             String late = Stream.concat(shown(added(it, known.stream()).stream()), changed).findFirst().orElse("");
             String who = String.join(" and ", by.keySet());
-            unlike.put("nothing tells whose the command /" + name + " is, which " + who + " registered", late);
+            Stream<String> others = by.keySet().stream().filter(p -> !p.equals(late));
+            unlike.put(
+                    "nothing tells whose the command /" + name + " is, which " + who + " registered",
+                    Stream.concat(Stream.of(late), others).toList());
             return;
         }
         shared.append(Answer.shared(name, isUnknown ? Answer.UNKNOWN : has == null ? "" : has, by));

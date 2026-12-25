@@ -16,7 +16,7 @@ use propel_guest_init::testkit::{FakeVm, fake_vm, jvm, load_agent, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
@@ -113,8 +113,9 @@ struct FakeHv {
     off_late: Cell<Option<&'static str>>,
     /// A command that two plugins have.
     shares: Cell<Option<Shares>>,
-    /// How often a clone's load agent says that plugin A has work running before it is done.
-    works: Cell<usize>,
+    /// Of the times that a clone's load agent is asked how the plugins run: from which on plugin A has work running,
+    /// and from which on no more.
+    works: Cell<(usize, usize)>,
     /// The page that each clone's server asks for first.
     asks_first: Cell<Option<u64>>,
     /// Whether the JVMs take commands, and whether the next garbage collection needs long.
@@ -196,7 +197,7 @@ impl FakeHv {
             off: Cell::new(None),
             off_late: Cell::new(None),
             shares: Cell::new(None),
-            works: Cell::new(0),
+            works: Cell::new((0, 0)),
             asks_first: Cell::new(None),
             collects: Cell::new(false),
             slow_gc: Arc::default(),
@@ -400,7 +401,7 @@ impl Hypervisor for FakeHv {
         let running = Mutex::new(self.started_with(&spec.drives[1].path));
         let off = [self.off.get(), self.off_late.get()].map(Option::unwrap_or_default);
         let shares = self.shares.get();
-        let works = Mutex::new(0..self.works.get());
+        let (works, asked) = (self.works.get(), AtomicUsize::new(0));
         let shared = move |names: &[String]| {
             shares
                 .and_then(|s| Some(s.said(names, s.late?)))
@@ -409,7 +410,8 @@ impl Hypervisor for FakeHv {
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             let mut running = running.lock().unwrap();
             if !dir.join("plugins").exists() {
-                let busy = works.lock().unwrap().next().map_or("", |_| "busy\tA\nbusy\tB\n");
+                let is_busy = (works.0..works.1).contains(&asked.fetch_add(1, Ordering::SeqCst));
+                let busy = if is_busy { "busy\tA\nbusy\tB\n" } else { "" };
                 return loaded(&running) + &shared(&running) + busy + "ok\n";
             }
             if let Some(lost) = &lost {

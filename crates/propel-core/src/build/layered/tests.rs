@@ -42,6 +42,7 @@ fn a_late_plugin_runs_for_a_while_before_the_server_is_looked_at() {
         log_offset,
         enabled: Instant::now().checked_sub(ago).unwrap(),
         has_lacked: false,
+        in_vain: BTreeSet::new(),
     };
     let just = loaded(Some(0), Duration::ZERO);
     let left = just.has_to_run_for();

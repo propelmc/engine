@@ -384,6 +384,7 @@ fn plain_unlike(u: &Unlike) -> Unlike {
     Unlike {
         plugin: plain(&u.plugin),
         what: plain(&u.what),
+        beside: u.beside.iter().map(|p| plain(p)).collect(),
     }
 }
 

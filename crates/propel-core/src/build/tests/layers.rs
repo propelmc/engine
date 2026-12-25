@@ -524,6 +524,10 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
             (0, "failed_before"),
             "whichever version it is"
         );
+        // Another version of B may leave it alone.
+        put(&fx, "b", 2);
+        let (_, reason, _) = went(&fx, None, 7);
+        assert_eq!(reason, "no_base");
         fx.assert_clean();
     }
 
@@ -614,30 +618,45 @@ fn a_command_that_a_late_plugin_had_after_a_start_is_not_lost_unseen() {
     fx.assert_clean();
 }
 
-/// A snapshot of it at work would have half of what it does. One that is never done is said to be.
+/// A snapshot of it at work would have half of what it does. One that is never done is said to be, and is waited for
+/// once.
 #[test]
 fn a_late_plugin_that_is_at_work_is_waited_for() {
-    let build_with = |works| {
-        let (fx, _) = with_base(CloneFrom::Chunks);
-        fx.hv.works.set(works);
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    let mut version = 3;
+    let mut build_with = |from, until| {
+        fx.hv.works.set((from, until));
+        put(&fx, "a", version);
+        version += 1;
         let (b, events) = build(&fx);
-        let l = how(&b);
+        let mut l = how(&b);
         assert!(l.used, "{l:?}");
-        let waits = events
-            .iter()
-            .filter(|m| m.contains("it has work running"))
-            .count();
-        (l.problems, waits, b.manifest.stats["settle_ms"].as_f64().unwrap())
+        assert_eq!(l.problems.remove(0), "[A] no database");
+        let waits = |m: &&String| m.contains("waiting for A: it has work running");
+        let ms = b.manifest.stats["settle_ms"].as_f64().unwrap();
+        (l.problems.join(", "), events.iter().filter(waits).count(), ms)
     };
-    let (problems, waits, _) = build_with(0);
-    assert_eq!((problems.len(), waits), (1, 0));
+    let is_said = "A had work running when the snapshot was made";
+    let (said, waits, _) = build_with(0, 0);
+    assert_eq!((said.as_str(), waits), ("", 0));
     // B is in the base, and was at work after its own start as well.
-    let (problems, waits, ms) = build_with(5);
-    assert_eq!((problems.len(), waits), (1, 1));
+    let (said, waits, ms) = build_with(0, 5);
+    assert_eq!((said.as_str(), waits), ("", 1));
     assert!(ms > 50.0, "it wasn't waited for: {ms}");
-    let (problems, waits, _) = build_with(usize::MAX);
-    let is_said = "A still had work running when the snapshot was made";
-    assert_eq!((problems.last().unwrap().as_str(), waits), (is_said, 1));
+    // It begins once nobody waits any more, which says nothing of how long it takes.
+    let (said, waits, _) = build_with(1, usize::MAX);
+    assert_eq!((said.as_str(), waits), (is_said, 0));
+
+    let (said, waits, _) = build_with(0, usize::MAX);
+    assert_eq!((said.as_str(), waits), (is_said, 1));
+    // The next version isn't waited for. But it has an end there, so the one after that is.
+    let (said, waits, _) = build_with(0, usize::MAX);
+    assert_eq!((said.as_str(), waits), (is_said, 0));
+    let (said, waits, _) = build_with(0, 1);
+    assert_eq!((said.as_str(), waits), ("", 0));
+    let (said, waits, _) = build_with(0, 5);
+    assert_eq!((said.as_str(), waits), ("", 1));
+    fx.assert_clean();
 }
 
 /// With no visit nothing else takes the time that a late plugin gets.

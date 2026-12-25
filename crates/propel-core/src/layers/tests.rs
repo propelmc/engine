@@ -375,6 +375,7 @@ fn what_failed_is_tried_again_and_again_but_less_and_less() {
             now,
             &keys(&["a"]),
             None,
+            &[],
             "it threw",
             fault,
             false,
@@ -411,6 +412,7 @@ fn the_first_time_is_about_a_version_and_the_second_about_the_plugin() {
             now,
             &keys(&["a"]),
             Some("A"),
+            &[],
             "no",
             fault,
             false,
@@ -434,6 +436,64 @@ fn the_first_time_is_about_a_version_and_the_second_about_the_plugin() {
     assert!(!is_layered(&record, &two, HOUR - 1) && is_layered(&record, &two, HOUR));
 }
 
+/// Two that want the same command: what one of them didn't do says nothing of it without the other one.
+#[test]
+fn what_is_between_two_plugins_is_over_with_one_of_them() {
+    let j = Jars::default();
+    let bases = [
+        j.base("base0", &["B 1", "C 1"]),
+        j.base("base1", &["B 2", "C 1"]),
+        j.base("base2", &["C 1"]),
+    ];
+    let failed = |record: &mut Record, lines: &[&str], beside: &[&str], t| {
+        let beside: Vec<_> = beside.iter().map(|&n| n.to_owned()).collect();
+        let (now, a) = (j.plugins(lines), keys(&["a"]));
+        let why = "A took the command /x from B";
+        record.failed(
+            &now,
+            &a,
+            Some("A"),
+            &beside,
+            why,
+            Fault::Unfit,
+            false,
+            None,
+            at(t),
+        );
+    };
+    let how = |record: &Record, lines: &[&str], t| how(&j.plugins(lines), record, &bases, t);
+    let held = "failed_before: A isn't loaded into a running server for now. The last time: A took the command /x from B";
+
+    let mut record = j.after(&[&["A 1", "B 1", "C 1"]]);
+    failed(&mut record, &["A 2", "B 1", "C 1"], &["A", "B"], 0);
+    assert_eq!(how(&record, &["A 3", "B 1", "C 1"], 1), held);
+    assert_eq!(how(&record, &["A 3", "C 1"], 1), "base2+A");
+    assert_eq!(how(&record, &["A 2", "B 2", "C 1"], 1), "base1+A");
+    assert_eq!(how(&record, &["A 2", "B 1", "C 1"], 1), held, "as it was");
+    // The next version of B does the same: that is the first time beside this one.
+    failed(&mut record, &["A 2", "B 2", "C 1"], &["A", "B"], 1);
+    assert_eq!(how(&record, &["A 3", "B 2", "C 1"], HOUR), held);
+    assert_eq!(how(&record, &["A 3", "B 2", "C 1"], HOUR + 1), "base1+A");
+    // Nobody else has a part in it.
+    failed(&mut record, &["A 2", "B 2", "C 1"], &["A"], 2 * HOUR);
+    assert_eq!(how(&record, &["A 3", "C 1"], 2 * HOUR + 1), held);
+}
+
+#[test]
+fn work_without_an_end_is_waited_for_again_after_a_while() {
+    let mut record = Record::default();
+    record.work_ends("a", false, at(0));
+    assert!(record.is_endless("a", at(HOUR - 1)) && !record.is_endless("a", at(HOUR)));
+    assert!(!record.is_endless("b", at(0)));
+    record.work_ends("a", false, at(HOUR));
+    assert!(record.is_endless("a", at(3 * HOUR - 1)) && !record.is_endless("a", at(3 * HOUR)));
+    // That it is loaded late has nothing to do with it.
+    record.loaded(&keys(&["a"]));
+    assert!(record.is_endless("a", at(HOUR)));
+    record.work_ends("a", true, at(HOUR));
+    assert!(record.trouble.is_empty());
+}
+
 /// Whether it still is after the next start, beside another version of whatever else there is, only that shows.
 #[test]
 fn as_long_as_a_plugin_is_off_after_a_start_every_build_is_whole() {
@@ -443,7 +503,17 @@ fn as_long_as_a_plugin_is_off_after_a_start_every_build_is_whole() {
     let mut record = j.after(&[&["A 1", "B 1"]]);
     let a = keys(&["a"]);
     // It didn't do in a base, and then the whole build showed that it had nothing to do with that.
-    record.failed(&now, &a, None, "it threw", Fault::Failed, false, Some(&a), at(0));
+    record.failed(
+        &now,
+        &a,
+        None,
+        &[],
+        "it threw",
+        Fault::Failed,
+        false,
+        Some(&a),
+        at(0),
+    );
     record.built(&now, Some(&off(&["a"])), at(0));
     assert!(record.trouble.is_empty());
     let c = choose(&now, &record, &bases, at(1));
@@ -564,6 +634,7 @@ fn what_one_build_looks_for_in_the_log_holds_back_no_other() {
         &now,
         &a,
         None,
+        &[],
         "the server logged: SEVERE",
         Fault::Failed,
         true,
@@ -575,7 +646,7 @@ fn what_one_build_looks_for_in_the_log_holds_back_no_other() {
     }
     assert!(said(&record, its).starts_with("failed_before: A isn't loaded"));
     // Nor does it end what has nothing to do with it.
-    record.failed(&now, &a, None, "it threw", Fault::Failed, false, None, at(0));
+    record.failed(&now, &a, None, &[], "it threw", Fault::Failed, false, None, at(0));
     record.look_for(others);
     record.loaded(&a);
     assert_eq!(said(&record, None), "base0+A");
@@ -593,6 +664,7 @@ fn trouble_from_a_time_to_come_is_over() {
         &now,
         &keys(&["a"]),
         None,
+        &[],
         "no",
         Fault::Failed,
         false,
@@ -606,6 +678,7 @@ fn trouble_from_a_time_to_come_is_over() {
         &now,
         &keys(&["a"]),
         None,
+        &[],
         "no",
         Fault::Failed,
         false,
@@ -715,6 +788,7 @@ fn a_base_that_doesnt_do_is_left_alone_for_a_while() {
         &now,
         &keys(&["a"]),
         None,
+        &[],
         "no",
         Fault::Unfit,
         false,
@@ -869,6 +943,7 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
         &with_s,
         &late,
         Some("B"),
+        &[],
         "too late",
         fault,
         false,
@@ -888,7 +963,7 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
     // Nothing had changed: it may have been any of them.
     record.built(&next, Some(&off(&[])), at(0));
     let late = choice.how.unwrap().late;
-    record.failed(&next, &late, None, "no", fault, false, Some(&none), at(1));
+    record.failed(&next, &late, None, &[], "no", fault, false, Some(&none), at(1));
     assert_eq!(blamed(&record), ["late a", "late s"]);
     // Two came, and the server says which one it was.
     let two = j.plugins(&["A 3", "B 1", "S 1", "T 1", "U 1"]);
@@ -897,6 +972,7 @@ fn whoever_changed_is_to_blame_and_belongs_in_the_next_base() {
         &two,
         &keys(&["t", "u"]),
         Some("U"),
+        &[],
         "no",
         fault,
         false,

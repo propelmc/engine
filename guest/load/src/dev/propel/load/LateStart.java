@@ -65,7 +65,7 @@ final class LateStart {
     /** The request's plugins, in the order they were enabled in. */
     private final List<Plugin> loaded = new ArrayList<>();
     /** What a start would have made another server of, and which of the request's plugins does it, or "". */
-    private final Map<String, String> unlike = new LinkedHashMap<>();
+    private final Map<String, List<String>> unlike = new LinkedHashMap<>();
     private String shared = "";
 
     LateStart(Internals paper, Staged request, Errors errors) {
@@ -149,12 +149,12 @@ final class LateStart {
         String name = p.getName();
         String land = ", and the land around the spawn is there already";
         if (paper.generation.stream().flatMap(LateStart::handlers).anyMatch(l -> l.getPlugin() == p)) {
-            unlike.put(name + " takes part in how land is generated" + land, name);
+            unlike.put(name + " takes part in how land is generated" + land, List.of(name));
         }
         populators.forEach((world, before) -> {
             for (BlockPopulator b : world.getPopulators()) {
                 if (b.getClass().getClassLoader() == own && !before.contains(b)) {
-                    unlike.put(name + " adds something to new land in " + world.getName() + land, name);
+                    unlike.put(name + " adds something to new land in " + world.getName() + land, List.of(name));
                 }
             }
         });
@@ -163,7 +163,7 @@ final class LateStart {
                 // Whoever uses a class of its own needs it, and so is there after it.
                 if (late().stream().noneMatch(l -> l.getClass().getClassLoader() == r.getService().getClassLoader())) {
                     String service = r.getService().getSimpleName();
-                    unlike.put(name + " offers " + service + " to plugins that have looked for it already", name);
+                    unlike.put(name + " offers " + service + " to plugins that have looked for it already", List.of(name));
                 }
             }
         }
@@ -194,7 +194,7 @@ final class LateStart {
     }
 
     /** See {@link Answer#unlike}: what, and whose. Known once {@link #check} is over. */
-    Map<String, String> unlike() {
+    Map<String, List<String>> unlike() {
         return unlike;
     }
 

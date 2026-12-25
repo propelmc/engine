@@ -703,6 +703,8 @@ struct Pool {
     taken_over: RefCell<Vec<Option<u64>>>,
     /// How many more hot files are refused for room.
     refuse_hot: Cell<u32>,
+    /// The host has the memory, but can make no 2 MiB pages of it.
+    in_pieces: Cell<bool>,
     /// What each room was told fills it, as it was told.
     fills: Arc<Mutex<Vec<Option<crate::instance::Reservation>>>>,
     released: RefCell<Vec<HotKind>>,
@@ -739,6 +741,7 @@ impl Pool {
             created: RefCell::default(),
             taken_over: RefCell::default(),
             refuse_hot: Cell::new(0),
+            in_pieces: Cell::new(false),
             fills: Arc::default(),
             released: RefCell::default(),
             rooms: RefCell::default(),
@@ -779,6 +782,12 @@ impl HotEnv for Pool {
         over: &mut Option<snapshots::hot::Hold>,
     ) -> Result<snapshots::hot::HotFile> {
         self.mounted()?;
+        if self.in_pieces.get() && *kind == HotKind::Hugetlbfs {
+            return Err(no_room(
+                "memory (the host could make only 40 of 576 2 MiB pages)",
+                512,
+            ));
+        }
         if let Some(n) = self.refuse_hot.get().checked_sub(1) {
             self.refuse_hot.set(n);
             return Err(no_room("2 MiB hugepages", 512));
@@ -853,6 +862,7 @@ struct Fx {
     images: FakeImages,
     pool: Pool,
     hot_kind: HotKind,
+    backing: crate::backing::BackingDecision,
     /// Builds defer the disk tier (the daemon's builder).
     defer: std::cell::Cell<bool>,
     /// The commit's staging goes once the hot tier was filled: the commit fails.
@@ -914,6 +924,7 @@ impl Fx {
             images: FakeImages::default(),
             pool,
             hot_kind: HotKind::Tmpfs,
+            backing: crate::backing::BackingDecision::only(propel_proto::api::MemoryBacking::File4k, ""),
             defer: std::cell::Cell::new(false),
             break_commit: std::cell::Cell::new(false),
             seen: Arc::default(),
@@ -950,6 +961,7 @@ impl Fx {
             rootfs: &self.rootfs,
             host: &self.host,
             hot_kind: self.hot_kind.clone(),
+            backing: &self.backing,
             hot_env: &self.pool,
             admission: admission.map(|a| a as &dyn Admission),
             defer_disk_tier: self.defer.get(),
@@ -3023,6 +3035,68 @@ fn a_booted_build_waits_for_its_hot_tiers_room() {
     let (r, _) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
     assert_eq!(r.unwrap_err().code(), ErrorCode::CapacityExhausted);
     assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The host has the memory for the hot tier, but in pieces: waiting brings nothing. Where servers have something
+/// to fall back to, the snapshot is on that, and the build says so; else it is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_whose_2_mib_pages_cant_be_made_is_in_small_ones() {
+    use crate::backing::BackingDecision;
+    use crate::daemon::gate::{BuildAdmission, Gate, deadline};
+    use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+    let build = |fallback, refuse_hot| {
+        let (mut fx, recipe) = hugetlb_fx();
+        fx.backing = BackingDecision {
+            fallback,
+            way_out: fallback.is_none().then(|| "ask for less".into()),
+            ..BackingDecision::only(Hugetlb2m, "")
+        };
+        fx.pool.in_pieces.set(true);
+        fx.pool.refuse_hot.set(refuse_hot);
+        *fx.admission.borrow_mut() = Some(BuildAdmission {
+            gate: Gate::new(),
+            // One that has nothing to fall back to is refused without a wait.
+            deadline: fallback.and_then(|_| deadline(1)),
+        });
+        let (r, events) = fx.build_with(online(), &recipe, None, &BuildOptions::default());
+        assert_eq!(fx.pool.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+        (fx, r, events)
+    };
+    let hot_line = |events: &[(BuildPhase, String)], what: &str| {
+        let mut lines = events.iter().filter(|(p, _)| *p == BuildPhase::Hot);
+        lines.any(|(_, m)| m.contains(what))
+    };
+    let (fx, r, events) = build(Some(Uffd4k), 0);
+    let m = snapshots::load(&fx.store, &r.unwrap().manifest.id).unwrap();
+    let hot = m.artifacts.mem.tiers.hot.as_ref().unwrap();
+    assert_eq!(hot.kind, HotKind::Tmpfs);
+    assert_eq!(Path::new(&hot.path), fx.store.hot_path(&HotKind::Tmpfs, &m.id));
+    assert_eq!(std::fs::read(&hot.path).unwrap(), fx.hv.mem);
+    assert!(!fx.store.hot_path(&HotKind::Hugetlbfs, &m.id).exists());
+    assert!(
+        hot_line(&events, "the host could make only 40 of 576 2 MiB pages"),
+        "{events:?}"
+    );
+    assert!(hot_line(&events, crate::backing::IN_SMALL_PAGES), "{events:?}");
+    assert!(!hot_line(&events, "waiting for room"), "{events:?}");
+    // It took over its VM's room all the same.
+    assert_eq!(*fx.pool.taken_over.borrow(), [Some(1040)]);
+    assert_eq!(m.artifacts.mem.tiers.disk.unwrap().state, DiskTierState::Ready);
+
+    // Where the small ones have no room at first, it waits for that.
+    let (_fx, r, events) = build(Some(Uffd4k), 1);
+    r.unwrap();
+    assert!(hot_line(&events, "waiting for room"), "{events:?}");
+
+    let (fx, r, _) = build(None, 0);
+    let e = r.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::CapacityExhausted);
+    assert!(
+        e.to_string().contains("40 of 576 2 MiB pages; ask for less"),
+        "{e}"
+    );
+    fx.assert_clean();
 }
 
 #[test]

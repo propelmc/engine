@@ -61,6 +61,7 @@ pub const COPY_THREADS: usize = 8;
 /// cleanup guard to remove.
 #[derive(Debug)]
 pub struct HotFile {
+    kind: HotKind,
     path: PathBuf,
     len: u64,
     inner: Inner,
@@ -256,6 +257,7 @@ impl HotFile {
             }
         };
         Ok(HotFile {
+            kind: kind.clone(),
             path: path.to_path_buf(),
             len,
             inner,
@@ -297,6 +299,7 @@ impl HotFile {
             }
         };
         Ok(HotFile {
+            kind: kind.clone(),
             path: path.to_path_buf(),
             len,
             inner,
@@ -860,6 +863,7 @@ pub fn fs_space(_: &Path) -> Option<FsSpace> {
 /// What installing a hot tier did.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HotInstall {
+    pub kind: HotKind,
     pub path: PathBuf,
     pub bytes: u64,
     pub nonzero_bytes: u64,
@@ -1105,7 +1109,8 @@ pub fn id_of(path: &Path) -> String {
 }
 
 /// [`install`] for a build, which no player waits for: a copied dump's file is made by `create(bytes, vm)`
-/// (it waits for room), taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
+/// (it waits for room), taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]). That may
+/// be one of another kind than `kind`, elsewhere than at `dst`: what is returned says where the tier is.
 pub fn install_with(
     env: &dyn HotEnv,
     kind: &HotKind,
@@ -1151,7 +1156,7 @@ fn install_as(
 ) -> Result<HotInstall> {
     let t = Instant::now();
     let mut alloc_ms = 0.0;
-    let (bytes, nonzero_bytes) = match (kind, dump) {
+    let ((bytes, nonzero_bytes), kind, path) = match (kind, dump) {
         (HotKind::Tmpfs | HotKind::Disk, Dump::InPlace { path: mem, .. }) => {
             drop(vm);
             env.check(kind)?;
@@ -1171,7 +1176,7 @@ fn install_as(
             }
             env.settle(kind, dst, &id_of(dst), waits);
             guard.disarm();
-            counted
+            (counted, kind.clone(), dst.to_path_buf())
         }
         _ => {
             let len = std::fs::metadata(dump.path())
@@ -1180,15 +1185,19 @@ fn install_as(
             let guard = Unfinished::new(dst);
             let ta = Instant::now();
             let hot = create(len, &mut vm)?;
-            alloc_ms = crate::boot::ms(ta.elapsed());
-            let counted = fill(hot, dump)?;
-            env.settle(kind, dst, &id_of(dst), waits);
             guard.disarm();
-            counted
+            alloc_ms = crate::boot::ms(ta.elapsed());
+            let (kind, path) = (hot.kind.clone(), hot.path.clone());
+            let guard = Unfinished::new(&path);
+            let counted = fill(hot, dump)?;
+            env.settle(&kind, &path, &id_of(&path), waits);
+            guard.disarm();
+            (counted, kind, path)
         }
     };
     Ok(HotInstall {
-        path: dst.to_path_buf(),
+        kind,
+        path,
         bytes,
         nonzero_bytes,
         ms: crate::boot::ms(t.elapsed()),

@@ -412,12 +412,14 @@ pub fn warm_line(shown: &str, r: &WarmReport, s: Style, verbose: bool) -> String
         String::new()
     };
     let what = if r.rehydrated { "warmed" } else { "already hot" };
+    let small = r.hot_reason.as_ref().map(|why| ui::in_small_pages(why, s));
     format!(
-        "{} {}  {what}  {} chunks verified · {}{at}{warm}",
+        "{} {}  {what}  {} chunks verified · {}{at}{warm}{}",
         s.ok("✓"),
         s.strong(shown),
         r.verified_chunks,
-        r.hot.kind
+        r.hot.kind,
+        small.map(|l| format!("\n{l}")).unwrap_or_default()
     )
 }
 

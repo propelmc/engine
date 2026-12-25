@@ -1845,7 +1845,7 @@ fn hot_tiers_of_the_other_kind_go_once_the_disk_has_them() {
 
     // To file-4k: no server maps one on hugetlbfs.
     let env = Counting::default();
-    evict_other_kinds(s, &HotKind::Tmpfs, &env);
+    let left = evict_other_kinds(s, &HotKind::Tmpfs, None, &env);
     assert_eq!(hot(&huge), None, "it is warmed from the disk tier, on tmpfs");
     assert!(!files[0].exists());
     assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs], "its pages go back");
@@ -1856,16 +1856,20 @@ fn hot_tiers_of_the_other_kind_go_once_the_disk_has_them() {
     );
     assert_eq!(hot(&only), Some(HotKind::Hugetlbfs), "all there is of it");
     assert_eq!(hot(&small), Some(HotKind::Tmpfs), "the kind servers map");
+    assert_eq!(left, [pending.id.clone(), only.id.clone()].into());
 
-    // Once it is written, that one goes too.
-    let mut written = fx.with_disk(Some("pending"), 2, 2);
-    on_hugetlbfs(&fx, &mut written);
-    evict_other_kinds(s, &HotKind::Tmpfs, &env);
-    assert_eq!(hot(&written), None);
-    assert!(files[2].exists());
+    // Once it is written, that one goes too, but none that this daemon made there meanwhile.
+    write_disk_tier(s, &mut pending, &files[1]).unwrap();
+    let mut own = fx.with_disk(Some("own"), 6, 6);
+    on_hugetlbfs(&fx, &mut own);
+    let left = evict_other_kinds(s, &HotKind::Tmpfs, Some(&left), &env);
+    assert_eq!(hot(&pending), None);
+    assert!(!files[1].exists() && files[2].exists());
+    assert_eq!(hot(&own), Some(HotKind::Hugetlbfs));
+    assert_eq!(left, [only.id.clone()].into());
 
     // And back to hugetlb.
-    evict_other_kinds(s, &HotKind::Hugetlbfs, &env);
+    evict_other_kinds(s, &HotKind::Hugetlbfs, None, &env);
     assert_eq!(hot(&small), None);
     assert_eq!(hot(&only), Some(HotKind::Hugetlbfs));
 }

@@ -794,6 +794,9 @@ pub struct WarmReport {
     /// `false` when the hot tier was already present (then `warm` only verified).
     pub rehydrated: bool,
     pub hot: HotTier,
+    /// Why it was put into small pages, where the daemon's servers are in 2 MiB ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_reason: Option<String>,
     /// Disk-tier chunks read and verified (0 without a disk tier).
     pub verified_chunks: u64,
     pub timings_ms: BTreeMap<String, f64>,
@@ -838,6 +841,7 @@ pub fn warm(
             id: m.id.clone(),
             rehydrated: false,
             hot: m.artifacts.mem.tiers.hot.clone().expect("present"),
+            hot_reason: None,
             verified_chunks: verified,
             timings_ms: timings,
         });
@@ -892,6 +896,7 @@ pub fn warm(
         id: m.id.clone(),
         rehydrated: true,
         hot,
+        hot_reason: None,
         verified_chunks: verified,
         timings_ms: timings,
     })
@@ -1475,16 +1480,37 @@ pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dy
 /// restore warms them onto `kind` from the disk tier. One whose disk tier isn't written yet stays until
 /// it is (call it again then); a memory-only one until a restore moves it there ([`convert_hot`]), as
 /// that file is all there is of its memory. The caller holds the store lock (shared).
-pub fn evict_other_kinds(store: &Store, kind: &HotKind, env: &dyn HotEnv) {
+///
+/// Returns the snapshots of those that stay. Given again as `of`, they are the only ones looked at: this
+/// daemon may have put others there itself ([`BackingDecision::fallback`]).
+///
+/// [`BackingDecision::fallback`]: crate::backing::BackingDecision::fallback
+pub fn evict_other_kinds(
+    store: &Store,
+    kind: &HotKind,
+    of: Option<&BTreeSet<String>>,
+    env: &dyn HotEnv,
+) -> BTreeSet<String> {
+    let mut stay = BTreeSet::new();
     for other in HotKind::ALL.iter().filter(|k| *k != kind && k.takes_ram()) {
+        let there = || -> BTreeSet<String> {
+            let files = children(&store.hot_dir(other));
+            let ids = files.iter().filter(|p| !is_temp(p)).map(|p| hot::id_of(p));
+            ids.filter(|id| of.is_none_or(|of| of.contains(id))).collect()
+        };
+        let ids = there();
         // Without one, no manifest is read.
-        if children(&store.hot_dir(other)).is_empty() {
+        if ids.is_empty() {
             continue;
         }
         for t in evictable_as(store, Some(other), env) {
-            evict_idle(store, &t.id, format_args!("servers restore from {kind} now"), env);
+            if ids.contains(&t.id) {
+                evict_idle(store, &t.id, format_args!("servers restore from {kind} now"), env);
+            }
         }
+        stay.extend(there());
     }
+    stay
 }
 
 /// What becomes of `m`'s hot tier now that a client no longer needs it: `evict` tries to drop it

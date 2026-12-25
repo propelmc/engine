@@ -99,11 +99,7 @@ pub fn decide(ctx: &Ctx, a: &ServeArgs) -> Result<Decided> {
             BackendArg::Gvisor => propel_core::gvisor::FORCED,
             _ => propel_core::gvisor::SUMMARY,
         };
-        let d = BackingDecision {
-            mode: propel_proto::api::MemoryBacking::Memfd,
-            reason: reason.to_owned(),
-            warnings: Vec::new(),
-        };
+        let d = BackingDecision::only(propel_proto::api::MemoryBacking::Memfd, reason);
         return Ok(Decided {
             facts: quick,
             backing: d,
@@ -179,7 +175,7 @@ fn drop_unmapped(ctx: &Ctx, _: &DaemonLock) -> u64 {
     let store = ctx.store();
     let env = evicting(&store);
     if let Ok(_store) = store.try_lock_shared() {
-        propel_core::snapshots::evict_other_kinds(&store, &HotKind::Hugetlbfs, &env);
+        propel_core::snapshots::evict_other_kinds(&store, &HotKind::Hugetlbfs, None, &env);
     }
     propel_core::hugepool::files_pages(&store.hot_dir(&HotKind::Tmpfs))
 }
@@ -382,11 +378,10 @@ fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: 
     let backend = BackendId::Hvf;
     Ok(Plan {
         backend,
-        decision: BackingDecision {
-            mode: propel_proto::api::MemoryBacking::File4k,
-            reason: "clones map their snapshot's memory file, copy on write".into(),
-            warnings: Vec::new(),
-        },
+        decision: BackingDecision::only(
+            propel_proto::api::MemoryBacking::File4k,
+            "clones map their snapshot's memory file, copy on write",
+        ),
         uffd: false,
         huge_blocks: false,
         summary: HostSummary {

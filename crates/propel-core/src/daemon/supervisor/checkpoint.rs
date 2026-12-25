@@ -210,6 +210,33 @@ struct Host<'a> {
     /// The checkpoint's op and its instance.
     op: &'a str,
     id: &'a str,
+    /// The last refusal over 2 MiB pages that couldn't be made though the memory is there.
+    in_pieces: Option<PropelError>,
+}
+
+impl Host<'_> {
+    /// `r`, its refusal kept in [`Host::in_pieces`] if it is one of those.
+    fn noting<T>(&mut self, r: Result<T>) -> Result<T> {
+        r.inspect_err(|e| {
+            if crate::hugepool::in_pieces(e).is_some() {
+                self.in_pieces = Some(e.clone());
+            }
+        })
+    }
+
+    /// What `last` refused, once every plan was.
+    fn refusal(&mut self, last: PropelError) -> PropelError {
+        refusal(last, self.in_pieces.take())
+    }
+}
+
+/// Why a checkpoint of whose plans the last was refused by `last` got none: the last one may have been short of
+/// something else than 2 MiB pages, which another had the memory for, but `in_pieces`. In small ones it may fit.
+fn refusal(last: PropelError, in_pieces: Option<PropelError>) -> PropelError {
+    match in_pieces {
+        Some(e) if last.code() == propel_proto::ErrorCode::CapacityExhausted => e,
+        _ => last,
+    }
 }
 
 impl PlanHost for Host<'_> {
@@ -223,7 +250,7 @@ impl PlanHost for Host<'_> {
     }
     fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<Placeholder>> {
         let what = instance::RamUse::CheckpointStaging;
-        check_room(self.inner.run(), pages, ram, what, holds)
+        self.noting(check_room(self.inner.run(), pages, ram, what, holds))
     }
     fn evict(&mut self, except: &[&str], short: &PropelError) -> bool {
         self.inner.evict_idle_hot(except, short)
@@ -231,7 +258,7 @@ impl PlanHost for Host<'_> {
     fn fresh_hot(&mut self, c: &PlanCtx<'_>) -> Result<Option<HotFile>> {
         let env = self.inner.hot_env();
         if *c.kind == HotKind::Hugetlbfs {
-            env.create(c.kind, c.hot_path, c.mem, &mut None).map(Some)
+            self.noting(env.create(c.kind, c.hot_path, c.mem, &mut None).map(Some))
         } else {
             env.check(c.kind).map(|()| None)
         }
@@ -497,31 +524,42 @@ impl Inner {
                 retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
             });
         }
-        let kind = self.cfg.backing.hot_kind();
-        let hot_path = store.hot_path(&kind, &id);
-        // How much of its memory isn't zero is known once it is dumped.
-        let backing = self.cfg.backing.mode;
-        let loads = Loads::of_restore(backing, 0);
-        let fork = room::of_server(self.cfg.room, backing, mem_mib, loads);
-        // The new hot file is theirs, its successor's and each fork's.
-        let fork = Claim::restoring(fork, backing, &hot_path);
-        let ctx = PlanCtx {
-            parent: &parent.id,
-            source: &l.id,
-            kind: &kind,
-            hot_path: &hot_path,
-            mem: mem_bytes,
-            fork: &fork,
-            forks: req.spawn,
-        };
         let mut host = Host {
             inner: self,
             turn: Some(turn),
             deadline,
             op: &op,
             id: &l.id,
+            in_pieces: None,
         };
-        let admitted = rules::admit(&mut host, &ctx)?;
+        let got = self.cfg.backing.first_or(self.cfg.backing.mode, &mut |backing| {
+            let kind = crate::backing::hot_kind(backing);
+            let hot_path = store.hot_path(&kind, &id);
+            // How much of its memory isn't zero is known once it is dumped.
+            let loads = Loads::of_restore(backing, 0);
+            let fork = room::of_server(self.cfg.room, backing, mem_mib, loads);
+            // The new hot file is theirs, its successor's and each fork's.
+            let fork = Claim::restoring(fork, backing, &hot_path);
+            let ctx = PlanCtx {
+                parent: &parent.id,
+                source: &l.id,
+                kind: &kind,
+                hot_path: &hot_path,
+                mem: mem_bytes,
+                fork: &fork,
+                forks: req.spawn,
+            };
+            let admitted = rules::admit(&mut host, &ctx).map_err(|e| host.refusal(e))?;
+            Ok((admitted, kind, hot_path, fork))
+        })?;
+        if let Some(why) = &got.instead {
+            crate::logln!(
+                "propel-engine serve: checkpoint {}: its snapshot is in 4 KiB pages ({}): {why}",
+                l.id,
+                got.on
+            );
+        }
+        let (admitted, kind, hot_path, fork) = got.it;
         let mem_plan = admitted.plan;
         let fork_rooms = admitted.fork_rooms;
         let (hot_file, taken) = match admitted.hot {
@@ -908,6 +946,23 @@ mod tests {
             record: None,
             live: true,
         }
+    }
+
+    #[test]
+    fn a_checkpoint_that_small_pages_would_help_is_refused_by_that() {
+        let short = |resource: &str| PropelError::CapacityExhausted {
+            unit: "pages".into(),
+            resource: resource.into(),
+            need: 2,
+            available: 1,
+            retry_after_s: 1,
+        };
+        let pieces = || Some(short("memory (the host could make only 1 of 2 2 MiB pages)"));
+        assert_eq!(refusal(short("RAM"), pieces()), pieces().unwrap());
+        assert_eq!(refusal(short("RAM"), None), short("RAM"));
+        // Any other end is told as it is.
+        let gone = || PropelError::internal("the server is gone");
+        assert_eq!(refusal(gone(), pieces()), gone());
     }
 
     #[test]

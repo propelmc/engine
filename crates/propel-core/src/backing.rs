@@ -1,5 +1,6 @@
 //! Memory-backing decision (spec §6.2): decided once at daemon start from the host probe, then
-//! fixed for the daemon's lifetime. Pure, so every row of the decision table is a unit test.
+//! fixed for the daemon's lifetime, but for the snapshots and servers that the host can't make enough 2 MiB
+//! pages for later ([`BackingDecision::first_or`]). Pure, so every row of the decision table is a unit test.
 //!
 //! ```text
 //! auto: bare metal, tmpfs files can be in 2 MiB pages, no static pool → file-4k
@@ -310,6 +311,26 @@ pub struct BackingDecision {
     /// One sentence: why this mode (`Health.memory_backing.reason`).
     pub reason: String,
     pub warnings: Vec<String>,
+    /// What a snapshot or a server gets instead where the 2 MiB pool can't grow for it although the memory
+    /// is there ([`BackingDecision::first_or`]). `None`: it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<MemoryBacking>,
+    /// What to do about such a refusal, for whom it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way_out: Option<String>,
+}
+
+/// What it costs a server to be in small pages where the daemon has 2 MiB ones, which `auto` chooses in VMs
+/// and on old kernels (measured: docs/v0.1-spec.md §6.2).
+pub const IN_SMALL_PAGES: &str = "in a VM each start takes about 0.3 s longer then";
+
+/// Something that has its memory: on which backing, and if that isn't the one it was asked for on, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Got<T> {
+    pub it: T,
+    pub on: MemoryBacking,
+    /// The pool's refusal ([`crate::hugepool::in_pieces`]).
+    pub instead: Option<String>,
 }
 
 /// The hot-tier filesystem a restore with `mode` needs: Firecracker maps the file for
@@ -324,12 +345,78 @@ pub fn hot_need(mode: MemoryBacking) -> Option<crate::manifest::HotKind> {
 }
 
 impl BackingDecision {
-    /// The hot tier snapshots are kept on under this backing: hugetlbfs for 2 MiB hugepages, a
-    /// plain file otherwise.
+    /// `mode` for the reason `reason`, with nothing else to fall back to.
+    pub fn only(mode: MemoryBacking, reason: impl Into<String>) -> BackingDecision {
+        BackingDecision {
+            mode,
+            reason: reason.into(),
+            warnings: Vec::new(),
+            fallback: None,
+            way_out: None,
+        }
+    }
+
+    /// The backing that a restore is tried on first: this one, but for a snapshot whose hot tier (`hot`, if there
+    /// is one) was made in small pages for want of others. To have that in 2 MiB pages it is copied, which takes
+    /// its memory once more: not while it is `in_use`.
+    pub fn first(&self, hot: Option<&crate::manifest::HotKind>, in_use: &dyn Fn() -> bool) -> MemoryBacking {
+        match self.fallback {
+            Some(other) if hot.is_some_and(|h| *h != self.hot_kind()) && in_use() => other,
+            _ => self.mode,
+        }
+    }
+
+    /// What `take` gets on `first`, or where the 2 MiB pool can't grow for that although the memory is
+    /// there, on the [fallback](BackingDecision::fallback). Every other refusal stays one, a real lack of
+    /// memory first of all: that is waited out, or told, as without a fallback. So is what the fallback is
+    /// refused for.
+    ///
+    /// It is for one snapshot, or for one server: the next is tried on `first` again.
+    pub fn first_or<T>(
+        &self,
+        first: MemoryBacking,
+        take: &mut dyn FnMut(MemoryBacking) -> crate::Result<T>,
+    ) -> crate::Result<Got<T>> {
+        let e = match take(first) {
+            Err(e) => e,
+            Ok(it) => {
+                return Ok(Got {
+                    it,
+                    on: first,
+                    instead: None,
+                });
+            }
+        };
+        let Some(why) = crate::hugepool::in_pieces(&e) else {
+            return Err(e);
+        };
+        match self.fallback.filter(|on| *on != first) {
+            Some(on) => Ok(Got {
+                it: take(on)?,
+                on,
+                instead: Some(why),
+            }),
+            None => Err(match &self.way_out {
+                Some(way_out) => e.noting(way_out),
+                None => e,
+            }),
+        }
+    }
+
+    /// The hot tier snapshots are kept on under this backing ([`hot_kind`]).
     pub fn hot_kind(&self) -> crate::manifest::HotKind {
-        hot_need(self.mode).unwrap_or(crate::manifest::HotKind::file())
+        hot_kind(self.mode)
     }
 }
+
+/// The hot tier a snapshot is kept on for restores with `mode`: hugetlbfs for 2 MiB hugepages, a plain
+/// file otherwise.
+pub fn hot_kind(mode: MemoryBacking) -> crate::manifest::HotKind {
+    hot_need(mode).unwrap_or(crate::manifest::HotKind::file())
+}
+
+/// For whoever asked for hugetlb-2m where `auto` has something to fall back to.
+const WITH_AUTO: &str = "with --memory-backing auto the daemon uses 4 KiB pages then";
 
 const STALL: &str = "4 KiB copy-on-write memory turns into remote TLB flushes there (10–44 s stalls)";
 
@@ -434,8 +521,12 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             mode,
             reason,
             warnings,
+            fallback: None,
+            way_out: None,
         })
     };
+    // A pool set aside for Propel never grows: what it lacks isn't in pieces, but taken.
+    let falls_back = i.uffd != UffdUse::Unavailable && !i.static_pool && !hugetlb_required(i.env);
     let uffd_pages = match i.huge_blocks() {
         true => "userfaultfd with 2 MiB pages as far as the host has them",
         false => "userfaultfd with 4 KiB pages",
@@ -460,7 +551,12 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
                 None => reason,
             };
             let why = match verdict {
-                HugetlbVerdict::Ok(reason) => return ok(MemoryBacking::Hugetlb2m, noting(reason), vec![]),
+                HugetlbVerdict::Ok(reason) => {
+                    return ok(MemoryBacking::Hugetlb2m, noting(reason), vec![]).map(|d| BackingDecision {
+                        fallback: falls_back.then_some(MemoryBacking::Uffd4k),
+                        ..d
+                    });
+                }
                 HugetlbVerdict::Unavailable(why) | HugetlbVerdict::Short { reason: why, .. } => why,
             };
             if hugetlb_required(i.env) {
@@ -484,7 +580,12 @@ pub fn decide(req: BackingRequest, i: &BackingInput) -> Result<BackingDecision, 
             }
         }
         BackingRequest::Hugetlb => match verdict {
-            HugetlbVerdict::Ok(reason) => ok(MemoryBacking::Hugetlb2m, reason, vec![]),
+            HugetlbVerdict::Ok(reason) => {
+                ok(MemoryBacking::Hugetlb2m, reason, vec![]).map(|d| BackingDecision {
+                    way_out: falls_back.then(|| WITH_AUTO.to_owned()),
+                    ..d
+                })
+            }
             HugetlbVerdict::Short { free, .. } => Err(PropelError::CapacityExhausted {
                 unit: "pages".into(),
                 resource: "hugepages".into(),

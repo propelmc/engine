@@ -41,6 +41,7 @@ pub(super) fn spec() -> SpawnSpec {
         vmstate: "/v".into(),
         hot: "/h".into(),
         memory_backing: MemoryBacking::Uffd4k,
+        backing_reason: None,
         mem_mib: 2048,
         loads: Loads::Bytes(830 << 20),
         ports: vec![25565, 8100],

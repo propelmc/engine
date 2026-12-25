@@ -172,6 +172,22 @@ fn exhaustive_decision_table() {
                         ..input(env, tlb, pool, uffd)
                     };
                     let got = decide(req, &i);
+                    // Another backing is there to fall back to, and the pool can grow in the first place.
+                    if let Ok(d) = &got {
+                        let has_another = d.mode == MemoryBacking::Hugetlb2m
+                            && uffd
+                            && !static_pool
+                            && env != AppleVzNested;
+                        let auto = req == BackingRequest::Auto;
+                        assert_eq!(
+                            (d.fallback, d.way_out.is_some()),
+                            (
+                                (has_another && auto).then_some(MemoryBacking::Uffd4k),
+                                has_another && !auto
+                            ),
+                            "{env} static={static_pool} uffd={uffd} {req:?}"
+                        );
+                    }
                     let hugetlb_ok = matches!(pool, Pool::Unmeasured | Pool::Enough);
                     let ctx = format!(
                         "{env} tlb={tlb} huge={tmpfs_huge},{collapses} static={static_pool} {pool:?} uffd={uffd} {req:?}: {got:?}"
@@ -597,11 +613,7 @@ fn each_backing_names_the_hot_tier_it_needs() {
     assert_eq!(hot_need(MemoryBacking::Hugetlb2m), Some(HotKind::Hugetlbfs));
     assert_eq!(hot_need(MemoryBacking::File4k), Some(HotKind::file()));
     assert_eq!(hot_need(MemoryBacking::Uffd4k), None, "the handler reads either");
-    let d = |mode| BackingDecision {
-        mode,
-        reason: String::new(),
-        warnings: vec![],
-    };
+    let d = |mode| BackingDecision::only(mode, "");
     assert_eq!(d(MemoryBacking::Hugetlb2m).hot_kind(), HotKind::Hugetlbfs);
     assert_eq!(d(MemoryBacking::Uffd4k).hot_kind(), HotKind::file());
     assert_eq!(d(MemoryBacking::File4k).hot_kind(), HotKind::file());
@@ -731,4 +743,114 @@ fn a_start_gets_twice_the_time_that_the_host_costs_it() {
     let worst = Shortage::worst(8 << 30);
     assert_eq!(worst.longer(), 4096 * Duration::from_millis(21));
     assert_eq!(worst.allow(allowed).as_secs(), 300 + 172);
+}
+
+fn refused(resource: &str) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: resource.into(),
+        need: 1024,
+        available: 100,
+        retry_after_s: 5,
+    }
+}
+
+#[test]
+fn only_a_pool_that_cant_grow_though_the_memory_is_there_is_done_without() {
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let of = |fallback, way_out: Option<&str>| BackingDecision {
+        fallback,
+        way_out: way_out.map(str::to_owned),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    let in_pieces = || refused("memory (the host could make only 100 of 1088 2 MiB pages; 2048 MiB for it)");
+    let take = |d: &BackingDecision, first, e: &dyn Fn(MemoryBacking) -> Option<PropelError>| {
+        let mut asked = Vec::new();
+        let got = d.first_or(first, &mut |on| {
+            asked.push(on);
+            e(on).map_or(Ok(on), Err)
+        });
+        (got, asked)
+    };
+    let got = |on, instead: Option<&str>| {
+        Ok(Got {
+            it: on,
+            on,
+            instead: instead.map(str::to_owned),
+        })
+    };
+    let auto = of(Some(Uffd4k), None);
+    assert_eq!(
+        take(&auto, Hugetlb2m, &|_| None),
+        (got(Hugetlb2m, None), vec![Hugetlb2m])
+    );
+    let pool = |on| (on == Hugetlb2m).then(in_pieces);
+    assert_eq!(
+        take(&auto, Hugetlb2m, &pool),
+        (
+            got(Uffd4k, Some("the host could make only 100 of 1088 2 MiB pages")),
+            vec![Hugetlb2m, Uffd4k]
+        )
+    );
+    // A host without the memory: that is waited out, or told, and nothing else is tried.
+    let short = |_| Some(refused("memory (2 MiB pages; 1024 MiB available)"));
+    let (r, asked) = take(&auto, Hugetlb2m, &short);
+    assert_eq!(
+        (r.unwrap_err(), asked),
+        (short(Hugetlb2m).unwrap(), vec![Hugetlb2m])
+    );
+    // Nor has it that for small pages: then this is what is told.
+    let (r, _) = take(&auto, Hugetlb2m, &|on| {
+        Some(match on {
+            Hugetlb2m => in_pieces(),
+            _ => refused("RAM for a server"),
+        })
+    });
+    assert_eq!(r.unwrap_err(), refused("RAM for a server"));
+    // What is in small pages already has nothing to fall back to.
+    assert_eq!(take(&auto, Uffd4k, &|_| Some(in_pieces())).1, [Uffd4k]);
+
+    // Whoever asked for 2 MiB pages gets them or a refusal, which says what to do.
+    let asked_for = of(None, Some("another way"));
+    let (r, asked) = take(&asked_for, Hugetlb2m, &pool);
+    let e = r.unwrap_err();
+    assert_eq!(
+        (e.code().as_str(), asked),
+        ("capacity_exhausted", vec![Hugetlb2m])
+    );
+    assert!(
+        e.to_string()
+            .contains("2 MiB pages; 2048 MiB for it; another way"),
+        "{e}"
+    );
+    let (r, _) = take(&asked_for, Hugetlb2m, &short);
+    assert_eq!(r.unwrap_err(), short(Hugetlb2m).unwrap());
+    // Where there is no other way either, it is the refusal as it was.
+    assert_eq!(
+        take(&of(None, None), Hugetlb2m, &pool).0.unwrap_err(),
+        in_pieces()
+    );
+}
+
+#[test]
+fn a_snapshot_stays_in_small_pages_only_while_it_is_used() {
+    use crate::manifest::HotKind;
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let auto = BackingDecision {
+        fallback: Some(Uffd4k),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    let (small, big) = (HotKind::file(), HotKind::Hugetlbfs);
+    for (hot, in_use, want) in [
+        (Some(&small), true, Uffd4k),
+        (Some(&small), false, Hugetlb2m),
+        (Some(&big), true, Hugetlb2m),
+        // Evicted: it is made anew, on whatever there is.
+        (None, true, Hugetlb2m),
+    ] {
+        assert_eq!(auto.first(hot, &|| in_use), want, "{hot:?} {in_use}");
+    }
+    // Left by another daemon, where servers have to be in 2 MiB pages.
+    let only = BackingDecision::only(Hugetlb2m, "");
+    assert_eq!(only.first(Some(&small), &|| true), Hugetlb2m);
 }

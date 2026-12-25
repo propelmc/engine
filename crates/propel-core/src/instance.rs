@@ -140,6 +140,9 @@ pub struct SpawnSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
     pub memory_backing: MemoryBacking,
+    /// Why that isn't the daemon's ([`propel_proto::api::Instance::memory_backing_reason`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_reason: Option<String>,
     pub mem_mib: u32,
     /// What its start takes of its memory right away.
     #[serde(default)]
@@ -540,6 +543,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             slot: spec.slot.map(u32::from),
             backend: spec.backend(),
             memory_backing: spec.memory_backing,
+            memory_backing_reason: spec.backing_reason.clone(),
             ports: Vec::new(),
             clock: None,
             timings_ms: propel_proto::api::Timings {
@@ -1322,6 +1326,7 @@ pub(crate) mod testing {
                 slot: Some(3),
                 backend: Default::default(),
                 memory_backing: MemoryBacking::Hugetlb2m,
+                memory_backing_reason: None,
                 ports: vec![],
                 clock: None,
                 timings_ms: Timings::default(),

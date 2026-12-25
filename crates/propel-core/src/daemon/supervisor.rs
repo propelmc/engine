@@ -362,6 +362,9 @@ impl std::fmt::Debug for Supervisor {
 struct Plan {
     m: Manifest,
     hot: Option<HotReady>,
+    /// How its servers get their memory, and if that isn't the daemon's way, why.
+    backing: MemoryBacking,
+    instead: Option<String>,
     /// How long it waited for the hot tier's room.
     queued: Duration,
     /// Woken when the pin goes: a blocked head may need the tier's room.
@@ -531,6 +534,7 @@ impl Supervisor {
             );
         }
         crate::hugepool::set_static(cfg.static_hugepages);
+        crate::hugepool::set_does_without(cfg.backing.fallback.is_some());
         let hot_kind = cfg.backing.hot_kind();
         // On macOS servers map a file on disk, which needs none of what one in RAM does.
         let maps_tmpfs = cfg.backing.mode == MemoryBacking::File4k && hot_kind == HotKind::Tmpfs;
@@ -558,14 +562,21 @@ impl Supervisor {
             lingering: false,
         };
         // What servers of this daemon can't map goes, and its 2 MiB pages with it: nothing runs yet, so
-        // nothing maps it. The UFFD handler reads either kind.
+        // nothing maps it. The UFFD handler reads either kind. What has to stay for now goes later, but not
+        // what this daemon puts there itself, for servers that fall back to small pages.
         let only = crate::backing::hot_need(cfg.backing.mode).filter(HotKind::takes_ram);
         let env = hot_env.clone();
-        let evict_others = move || {
+        let mut left = None;
+        let mut evict_others = move || {
             if let Some(kind) = &only
                 && let Ok(_store) = env.store.try_lock_shared()
             {
-                snapshots::evict_other_kinds(&env.store, kind, &env);
+                left = Some(snapshots::evict_other_kinds(
+                    &env.store,
+                    kind,
+                    left.as_ref(),
+                    &env,
+                ));
             }
         };
         evict_others();
@@ -766,6 +777,9 @@ fn cache_room(kind: &HotKind, store: &Store) -> Option<(Limits, Memory)> {
 /// The remedy of what only the Firecracker backend offers.
 const ON_FIRECRACKER: &str = "run the daemon on a host with KVM (the Firecracker backend)";
 
+/// Why a server is in small pages whose snapshot is ([`Inner::first_backing`]).
+const ITS_SNAPSHOT: &str = "the host could make too few 2 MiB pages for its snapshot";
+
 /// A push or pull running inside its request, counted by `busy` until it returns: a restart,
 /// an upgrade or an uninstall would cut it off.
 struct Transfer<'a>(&'a AtomicUsize);
@@ -854,7 +868,8 @@ impl Inner {
             // Not waited for: an `rm`/`prune`/`warm` holding the store stops the pre-warm anyway.
             let _store = store.try_lock_shared()?;
             let m = snapshots::load(store, id)?;
-            let kind = self.hot_want(&m).unwrap_or_else(|| self.cfg.backing.hot_kind());
+            let backing = self.cfg.backing.mode;
+            let kind = Self::hot_want(&m, backing).unwrap_or_else(|| self.cfg.backing.hot_kind());
             if self.cfg.gvisor.is_some() && kind != HotKind::Tmpfs {
                 return Ok(None);
             }
@@ -875,7 +890,7 @@ impl Inner {
                 return Ok(None);
             }
             // Comfortably: the hot tier and an instance of it, taking nothing anyone holds.
-            self.precheck(&m, Some(&kind), 1)?;
+            self.precheck(&m, Some(&kind), 1, backing)?;
             let env = SystemHot {
                 evict: false,
                 ..self.hot_env()
@@ -1212,14 +1227,27 @@ impl Inner {
         Ok(())
     }
 
-    /// The hot tier a restore needs for the daemon's backing: the backing's own filesystem, or
-    /// (uffd, which reads either) whichever is there — rehydrated onto the decision's.
-    fn hot_want(&self, m: &Manifest) -> Option<HotKind> {
-        match crate::backing::hot_need(self.cfg.backing.mode) {
+    /// The hot tier a restore on `backing` needs: the backing's own filesystem, or
+    /// (uffd, which reads either) whichever is there — rehydrated onto the backing's.
+    fn hot_want(m: &Manifest, backing: MemoryBacking) -> Option<HotKind> {
+        match crate::backing::hot_need(backing) {
             Some(k) => Some(k),
             None if snapshots::hot_state(m) == snapshots::HotState::Present => None,
-            None => Some(self.cfg.backing.hot_kind()),
+            None => Some(crate::backing::hot_kind(backing)),
         }
+    }
+
+    /// The backing a restore of `m` is tried on first ([`BackingDecision::first`]). `count` 0: one whose room is
+    /// held already (a reset's successor, a checkpoint's), and whose players wait.
+    ///
+    /// [`BackingDecision::first`]: crate::backing::BackingDecision::first
+    fn first_backing(&self, m: &Manifest, count: u32) -> MemoryBacking {
+        let hot = m.artifacts.mem.tiers.hot.as_ref();
+        let hot = hot.filter(|_| snapshots::hot_state(m) == snapshots::HotState::Present);
+        self.cfg.backing.first(hot.map(|h| &h.kind), &|| {
+            let of_it = |l: &Listed| l.record.as_ref().is_some_and(|r| r.instance.snapshot == m.id);
+            count == 0 || self.listed().iter().any(|l| l.live && of_it(l))
+        })
     }
 
     /// Resolves, checks (rebuilding a stale one with `rebuild_stale`) and warms snapshot `arg`.
@@ -1256,6 +1284,8 @@ impl Inner {
             return Ok(Plan {
                 m,
                 hot: None,
+                backing: self.cfg.backing.mode,
+                instead: None,
                 queued: Duration::ZERO,
                 gate: self.gate.clone(),
                 gvisor: None,
@@ -1265,14 +1295,20 @@ impl Inner {
         }
         let asked = Instant::now();
         let mut began = asked;
+        let first = self.first_backing(&m, count);
         let hot = retry_capacity(deadline, || {
             began = Instant::now();
-            self.pin(&mut m, count)
+            (self.cfg.backing).first_or(first, &mut |backing| self.pin(&mut m, count, backing))
         })?;
         let gvisor = self.gvisor_restore(&m)?;
         Ok(Plan {
             m,
-            hot: Some(hot),
+            backing: hot.on,
+            instead: match first == self.cfg.backing.mode {
+                true => hot.instead,
+                false => Some(ITS_SNAPSHOT.to_owned()),
+            },
+            hot: Some(hot.it),
             queued: began - asked,
             gate: self.gate.clone(),
             gvisor,
@@ -1285,12 +1321,13 @@ impl Inner {
     /// the VM has mapped it: re-warmed if it was evicted while the spawn queued, room checked
     /// first for it and the instance (not the instance when `held` is room held for it). `None`
     /// for a restore that maps none (paged from the object store or a volume's chunks).
-    fn pin_for(&self, spec: &SpawnSpec, held: bool) -> Result<Option<HotReady>> {
+    fn pin_for(&self, spec: &mut SpawnSpec, held: bool) -> Result<Option<HotReady>> {
         if !spec.maps_hot() {
             return Ok(None);
         }
         let mut m = snapshots::load(&self.cfg.store, &spec.snapshot)?;
-        let hot = self.pin(&mut m, u32::from(!held))?;
+        let hot = self.pin(&mut m, u32::from(!held), spec.memory_backing)?;
+        spec.loads = Loads::of_restore(spec.memory_backing, m.artifacts.mem.nonzero_bytes);
         if let Some(ms) = hot.warm_ms {
             crate::logln!(
                 "propel-engine serve: {}: re-warmed the hot tier of {} in {ms:.0} ms (evicted while it queued)",
@@ -1306,8 +1343,8 @@ impl Inner {
     /// hot file's own admission is the check), so a refused spawn never spends seconds
     /// rehydrating a hot tier for instances that can't run. Short of room, idle hot tiers but
     /// `m`'s are evicted.
-    fn pin(&self, m: &mut Manifest, count: u32) -> Result<HotReady> {
-        let want = self.hot_want(m);
+    fn pin(&self, m: &mut Manifest, count: u32, backing: MemoryBacking) -> Result<HotReady> {
+        let want = Self::hot_want(m, backing);
         let id = m.id.clone();
         snapshots::pin_hot(
             &self.cfg.store,
@@ -1316,7 +1353,7 @@ impl Inner {
             &self.hot_env(),
             |m| match count {
                 0 => Ok(()),
-                n => self.precheck(m, want.as_ref(), n),
+                n => self.precheck(m, want.as_ref(), n, backing),
             },
             |e| self.evict_idle_hot(&[id.as_str()], e),
         )
@@ -1325,7 +1362,13 @@ impl Inner {
     /// Whether `count` instances of `m` fit beside the hot tier their restore makes first
     /// (warmed as `want`, or the backing's kind): checked, the pool grown for both, nothing
     /// reserved.
-    fn precheck(&self, m: &Manifest, want: Option<&HotKind>, count: u32) -> Result<()> {
+    fn precheck(
+        &self,
+        m: &Manifest,
+        want: Option<&HotKind>,
+        count: u32,
+        backing: MemoryBacking,
+    ) -> Result<()> {
         let mem = m.artifacts.mem.bytes;
         let kind = want.cloned().unwrap_or_else(HotKind::file);
         let (hot_pages, hot_ram) = snapshots::hot::hot_room(&kind, mem);
@@ -1333,7 +1376,6 @@ impl Inner {
             Some(_) => m.fingerprint.memory_mib,
             None => u32::try_from(mem >> 20).unwrap_or(u32::MAX),
         };
-        let backing = self.cfg.backing.mode;
         let loads = Loads::of_restore(backing, m.artifacts.mem.nonzero_bytes);
         let each = room::of_server(self.cfg.room, backing, mem_mib, loads);
         let (pages, ram) = crate::checkpoint::room(each, count, hot_ram);
@@ -1433,6 +1475,7 @@ impl Inner {
             rootfs: &self.cfg.assets.rootfs,
             host: &self.cfg.host,
             hot_kind: self.cfg.backing.hot_kind(),
+            backing: &self.cfg.backing,
             hot_env: env,
             admission: admission.map(|a| a as &dyn crate::build::Admission),
             defer_disk_tier: true,
@@ -1631,7 +1674,7 @@ impl Inner {
             image_dir: self.cfg.store.shm().join(crate::gvisor::IMAGES_DIR).join(&id),
             ..g
         });
-        let (backing, loads) = room::of_restore(self.cfg.backing.mode, p.hot.is_some(), m);
+        let (backing, loads) = room::of_restore(p.backing, p.hot.is_some(), m);
         SpawnSpec {
             id,
             name,
@@ -1642,6 +1685,7 @@ impl Inner {
             vmstate: self.cfg.store.snapshot_dir(&m.id).join(crate::store::VMSTATE),
             hot: p.hot.as_ref().map(|h| h.path.clone()).unwrap_or_default(),
             memory_backing: backing,
+            backing_reason: p.instead.clone(),
             // gVisor's memory file is its pages, not the guest's memory.
             mem_mib: match &gvisor {
                 Some(_) => m.fingerprint.memory_mib,
@@ -1764,10 +1808,11 @@ impl Inner {
 
     /// The gate turn, then the hot tier pinned ([`Inner::pin_for`], held until the VM has mapped
     /// it), a slot from the pool and the capacity reservation (taking over `held`, the room of
-    /// the instance it replaces). A refusal lets the pin go while it waits for a release.
+    /// the instance it replaces). A refusal lets the pin go while it waits for a release. Where the 2 MiB
+    /// pool can't grow for it, `spec` is on small pages from then on.
     fn admit(
         &self,
-        spec: &SpawnSpec,
+        spec: &mut SpawnSpec,
         dir: &Path,
         turn: Option<Turn>,
         held: &mut Option<Placeholder>,
@@ -1783,25 +1828,33 @@ impl Inner {
             None => self.gate.turn(deadline, order)?,
         };
         let mut began = t;
+        let first = spec.memory_backing;
         let (mut p, hot) = turn.admit(|| {
             began = Instant::now();
-            let hot = self.pin_for(spec, held.is_some())?;
-            let lease = self.pool.lease(&LeaseRequest {
-                want: spec.slot,
-                id: &spec.id,
-                egress: spec.egress,
-                keep: spec.keep_slot,
-                ports: spec.ports.len(),
+            let got = self.cfg.backing.first_or(first, &mut |on| {
+                spec.memory_backing = on;
+                let hot = self.pin_for(spec, held.is_some())?;
+                let lease = self.pool.lease(&LeaseRequest {
+                    want: spec.slot,
+                    id: &spec.id,
+                    egress: spec.egress,
+                    keep: spec.keep_slot,
+                    ports: spec.ports.len(),
+                })?;
+                let a = instance::with_eviction(
+                    || admit_over(self.run(), dir, &spec.id, spec.claim(self.cfg.room), held),
+                    |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
+                )?;
+                let (slot, forwarder, release) = lease.into_parts();
+                Ok((
+                    Prepared::new(slot, forwarder, release, a, self.groups.clone()),
+                    hot,
+                ))
             })?;
-            let a = instance::with_eviction(
-                || admit_over(self.run(), dir, &spec.id, spec.claim(self.cfg.room), held),
-                |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
-            )?;
-            let (slot, forwarder, release) = lease.into_parts();
-            Ok((
-                Prepared::new(slot, forwarder, release, a, self.groups.clone()),
-                hot,
-            ))
+            if got.instead.is_some() {
+                spec.backing_reason = got.instead;
+            }
+            Ok(got.it)
         })?;
         p.admit_ms = crate::boot::ms(t.elapsed());
         p.queued_ms = crate::boot::ms(began - t);
@@ -1828,6 +1881,15 @@ impl Inner {
         let (p, hot) = self.admit(spec, dir, turn, held, deadline)?;
         let mut r = recorder.get();
         r.queued = false;
+        r.instance.memory_backing = spec.memory_backing;
+        r.instance.memory_backing_reason.clone_from(&spec.backing_reason);
+        if let Some(why) = &spec.backing_reason {
+            crate::logln!(
+                "propel-engine serve: {}: it is in 4 KiB pages ({}): {why}",
+                spec.id,
+                spec.memory_backing
+            );
+        }
         if let Some(h) = &hot {
             spec.hot.clone_from(&h.path);
             if let Some(ms) = h.warm_ms {
@@ -2180,6 +2242,7 @@ impl Inner {
             memory_backing: MemoryBackingInfo {
                 mode: self.cfg.backing.mode,
                 reason: self.cfg.backing.reason.clone(),
+                instead: (self.cfg.backing.fallback).filter(|_| crate::hugepool::cannot_grow(&pool)),
             },
             memory: Some(memory::info(
                 (self.cfg.room, self.cfg.backend),
@@ -2595,14 +2658,27 @@ impl Backend for Supervisor {
         inner.yield_prewarm(None);
         let _l = inner.lock_alone()?;
         let mut m = snapshots::find(&c.store, arg, Some(&c.host), jiff::Timestamp::now())?;
-        let r = snapshots::warm(
-            &c.store,
-            &mut m,
-            &c.backing.hot_kind(),
-            &inner.hot_env(),
-            snapshots::Verify::Full,
-            &AtomicBool::new(false),
-        )?;
+        let r = (c.backing).first_or(c.backing.mode, &mut |on| {
+            snapshots::warm(
+                &c.store,
+                &mut m,
+                &crate::backing::hot_kind(on),
+                &inner.hot_env(),
+                snapshots::Verify::Full,
+                &AtomicBool::new(false),
+            )
+        })?;
+        if let Some(why) = &r.instead {
+            crate::logln!(
+                "propel-engine serve: warm {}: it is in 4 KiB pages ({}): {why}",
+                m.id,
+                r.on
+            );
+        }
+        let r = snapshots::WarmReport {
+            hot_reason: r.instead,
+            ..r.it
+        };
         // Wanted again, whoever gave it up before or meanwhile.
         guard(&inner.unwanted).remove(&m.id);
         serde_json::to_value(r).map_err(PropelError::internal)

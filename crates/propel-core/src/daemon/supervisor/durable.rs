@@ -546,6 +546,7 @@ impl Inner {
             vmstate,
             hot: hot.unwrap_or_default(),
             memory_backing: backing,
+            backing_reason: None,
             mem_mib: u32::try_from(mem >> 20).unwrap_or(u32::MAX),
             loads: path.loads(),
             ports: durable::ports(&b.vol),
@@ -766,10 +767,10 @@ impl Inner {
             // Its previous slot (and so its address) when free, else any. A hot file its
             // hibernate kept is pinned until the VM has mapped it.
             let restoring = matches!(path, WakePath::Restore(..));
-            let admitted = match self.admit(&spec, &dir, None, &mut None, b.deadline) {
+            let admitted = match self.admit(&mut spec, &dir, None, &mut None, b.deadline) {
                 Err(e) if spec.slot.is_some() && e.code() == propel_proto::ErrorCode::InUse => {
                     spec.slot = None;
-                    self.admit(&spec, &dir, None, &mut None, b.deadline)
+                    self.admit(&mut spec, &dir, None, &mut None, b.deadline)
                 }
                 admitted => admitted,
             };
@@ -1495,6 +1496,7 @@ impl Inner {
             vmstate: PathBuf::new(),
             hot: PathBuf::new(),
             memory_backing: MemoryBacking::File4k,
+            backing_reason: None,
             mem_mib: 0,
             loads: Default::default(),
             ports: Vec::new(),

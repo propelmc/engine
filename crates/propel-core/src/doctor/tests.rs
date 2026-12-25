@@ -211,6 +211,19 @@ fn how_servers_are_counted_and_how_much_is_left() {
 }
 
 #[test]
+fn a_pool_that_cant_grow_is_shown_as_long_as_it_cant() {
+    use crate::daemon::Backend;
+    let mut h = crate::daemon::fake::FakeBackend::new().health();
+    assert!(pool_check(&h).is_none());
+    h.memory_backing.instead = Some(propel_proto::api::MemoryBacking::Uffd4k);
+    let c = pool_check(&h).unwrap();
+    assert_eq!((c.id.as_str(), c.status), ("huge_page_pool", Status::Warn));
+    assert!(c.summary.contains("in 4 KiB pages (uffd-4k)"), "{}", c.summary);
+    assert!(c.summary.ends_with(backing::IN_SMALL_PAGES), "{}", c.summary);
+    assert!(c.fix.unwrap().contains("--hugepages static"));
+}
+
+#[test]
 fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
     use crate::snapshots::hot::Share;
     let row = |huge, blocks| hot_files_row(Ok(Share { huge, blocks }));

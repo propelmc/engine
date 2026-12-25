@@ -717,3 +717,62 @@ fn a_build_goes_before_the_biggest_server() {
     };
     assert_eq!(m.victim(), Some(0));
 }
+
+/// Free memory in small pieces, with the daemon's own admissions: what can't have 2 MiB pages is counted as what
+/// it is on instead, and only as long as that is so. A host without the memory refuses it, as ever.
+#[test]
+fn servers_go_to_small_pages_only_while_the_pool_cant_grow() {
+    use crate::backing::BackingDecision;
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let auto = BackingDecision {
+        fallback: Some(Uffd4k),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    let loads = Loads::Bytes(800 * MIB);
+    let admit = |h: &Host| {
+        auto.first_or(Hugetlb2m, &mut |on| {
+            let res = room::of_server(RoomPolicy::Expected, on, 2048, loads);
+            crate::instance::admit_on(h, &|| (0, 0), res, 0).map(|()| res)
+        })
+    };
+    let hot = |h: &Host| {
+        auto.first_or(Hugetlb2m, &mut |on| {
+            crate::snapshots::hot::admit_hot(h, &|| (0, 0), &crate::backing::hot_kind(on), 2 * GIB)
+        })
+    };
+    let host = |available| Host::new(&store, available + GIB, GIB, 0);
+
+    let h = host(8 * GIB);
+    h.frag.set(300);
+    let got = admit(&h).unwrap();
+    assert_eq!(got.on, Uffd4k);
+    assert!(
+        got.instead
+            .unwrap()
+            .starts_with("the host could make only 300 of ")
+    );
+    assert!(matches!(got.it, Reservation::Server { .. }), "{:?}", got.it);
+    assert_eq!(hot(&h).unwrap().on, Uffd4k);
+    assert_eq!((h.pool(), h.grown()), (0, 0), "nothing is left of the try");
+    // The next one that finds the pieces is in 2 MiB pages again.
+    h.frag.set(u64::MAX);
+    assert_eq!(
+        (admit(&h).unwrap().on, hot(&h).unwrap().on),
+        (Hugetlb2m, Hugetlb2m)
+    );
+
+    // Room for what a server is expected to use, not for all of it: small pages are counted by the first.
+    let h = host(2 * GIB);
+    let e = admit(&h).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::CapacityExhausted);
+    assert_eq!(
+        crate::hugepool::in_pieces(&e),
+        None,
+        "short of memory, not in pieces: {e}"
+    );
+    let small = room::of_server(RoomPolicy::Expected, Uffd4k, 2048, loads);
+    crate::instance::admit_on(&h, &|| (0, 0), small, 0).unwrap();
+    assert!(hot(&host(GIB)).is_err());
+}

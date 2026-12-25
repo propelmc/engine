@@ -167,6 +167,22 @@ Small pages cost some speed though: measured on a Ryzen 5 7600, about 3 % per ti
 reset and 30 ms per first join. For a few servers that are busy all the time, on a machine with memory to spare,
 `propel-engine serve --memory-backing hugetlb` is the better choice.
 
+With `hugetlb-2m` chosen by `auto`, some servers may be on `uffd-4k` all the same: where the host has the memory,
+but only in pieces smaller than 2 MiB. That is common on one that has run for long. The snapshot or server that the
+pool can't grow for is in small pages then. In a VM, a start or reset in those takes 0.2 to 0.3 s longer, and a tick
+up to a tenth. Whoever asks for `--memory-backing hugetlb`, or sets pages aside with `--hugepages static`, gets 2 MiB
+pages or `capacity_exhausted`.
+
+- **How to see it:** the output of the build, the start or `snapshots warm` says so (`in 4 KiB pages, which is
+  slower: the host could make only 1776 of 2112 2 MiB pages`), and the daemon's log too. `propel-engine ls -v` lists
+  what each server is on; over the API that is its `memory_backing`, with the reason in `memory_backing_reason`.
+  As long as the pool can't grow, `propel-engine doctor` warns (`2 MiB pages`) and Health has a
+  `memory_backing.instead`.
+- **What brings it back:** a running server stays on what it is on, resets included. Each new one is tried in 2 MiB
+  pages again, unless others of its snapshot run on small ones. So once the host has large pieces again, stop the
+  snapshot's servers and start them anew. If it doesn't get any, as `doctor` goes on warning, reboot it. For good, set
+  the pages aside as the host boots: `hugepages=<number>` on the kernel's command line, and `--hugepages static`.
+
 How much memory has to be free for a server is told under [How servers are counted](#how-servers-are-counted).
 The daemon can start with another backing than
 the last one had, or an upgrade can choose another: the snapshots in RAM that its servers can't map are
@@ -1199,6 +1215,7 @@ a use.
 | `id` | string | |
 | `rehydrated` | bool | `false` when the hot tier was already present, so `warm` only verified |
 | `hot` | `{kind, path}` | `kind` is `hugetlbfs`, `tmpfs` or `disk` |
+| `hot_reason` | string, optional | why it was put into 4 KiB pages where the daemon's servers have 2 MiB ones: the host has the memory, but [can't make enough of them](#what-memory-is-made-of) |
 | `verified_chunks` | integer | disk-tier chunks read and verified (0 without a disk tier) |
 | `timings_ms` | object | `verify`, plus `verify_chunks` (already hot) or `warm` (rehydrated) |
 
@@ -2072,7 +2089,8 @@ group's links down (its members keep running) and returns the Network as it was.
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the daemon's [backend](#backends). Open vocabulary |
-| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | [decided once](#what-memory-is-made-of), at daemon start (`memfd`: the [gVisor backend](#backends)) |
+| `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | [decided once](#what-memory-is-made-of), at daemon start, but for what `memory_backing_reason` tells (`memfd`: the [gVisor backend](#backends)) |
+| `memory_backing_reason` | string, optional | why `memory_backing` isn't the daemon's: the host has the memory, but can't make enough 2 MiB pages of it (`the host could make only 1776 of 2112 2 MiB pages`), or couldn't for the instance's snapshot. Absent for a volume-backed one, whose wakes have [a way of their own](#post-v1instancesidwake) |
 | `ports` | `[Port]` | empty until the restore's clock step |
 | `clock` | object, optional | present after the clock step |
 | `timings_ms` | object | each field optional |
@@ -2389,7 +2407,7 @@ matched.
 | `api` | integer | `1` |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the [backend](#backends) every VM runs on, decided at startup. Open vocabulary |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
-| `memory_backing` | `{mode, reason}` | the [backing](#what-memory-is-made-of) every restore uses, decided at startup. `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
+| `memory_backing` | `{mode, reason, instead?}` | the [backing](#what-memory-is-made-of) restores use, decided at startup. `instead` is what new servers and snapshots get at the moment, as the host has the memory but can't make enough 2 MiB pages of it (absent when it can). `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | the pool of 2 MiB pages, which only `hugetlb-2m` takes from. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `memory` | `{room, available_mib?, promised_mib, short, uncounted?}`, optional | the host's memory and [how servers are counted](#how-servers-are-counted) against it. `room`: `expected` \| `full` (`--room`; always `full` on gVisor). `available_mib`: what the kernel says can still be used, absent on a Mac. `promised_mib`: of that, promised to what runs and not taken yet. `short`: it was below 256 MiB, and hasn't been at 512 since: stop a server, or the kernel may end one. `uncounted`: why the kernel doesn't count each server's memory by itself here, where it doesn't (a container, mostly). Absent from a daemon that predates it |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |

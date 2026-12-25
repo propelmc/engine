@@ -242,6 +242,10 @@ pub struct HostSummary {
 pub struct MemoryBackingInfo {
     pub mode: MemoryBacking,
     pub reason: String,
+    /// What snapshots and servers get at the moment rather than `mode`: the 2 MiB pool couldn't grow for the
+    /// last one that needed it to, and still can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<MemoryBacking>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1534,6 +1538,11 @@ pub struct Instance {
     #[serde(default)]
     pub backend: BackendId,
     pub memory_backing: MemoryBacking,
+    /// Why that isn't the daemon's (`Health.memory_backing.mode`): the 2 MiB pool couldn't grow for it, or
+    /// for its snapshot. Absent when it is, and for a volume-backed instance, whose wakes have a way of
+    /// their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_backing_reason: Option<String>,
     pub ports: Vec<InstancePort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<ClockInfo>,

@@ -463,6 +463,13 @@ def layers(e, scratch, jars):
     p.runs()
     p.await_base("Mine", "Second")  # Second changed lately too
 
+    # One that ends the server, however it is started: both say so, with its code, and nothing is built.
+    p.put("Halts")
+    said = e.run("build", p.dir, "--name", p.name, code=9, timeout=900).stderr
+    for when in ("as it loaded them", "before it was ready"):
+        ok(f"the server exited with 7 {when}" in said, "a server's end isn't told", when, said[-3000:])
+    p.remove("Halts")
+
     p.put("Mine", "11")
     p.whole("disabled", "--no-layers")
     p.runs()

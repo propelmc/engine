@@ -6,6 +6,7 @@
 //! What is around it is the same everywhere: the slot and its forwarder, the admission, and
 //! everything that is said to the guest ([`crate::boot::host`], [`crate::instance::host`]).
 
+use crate::backing::Shortage;
 use crate::boot::{boot_failure, known_failure, stop_message, stop_requested};
 use crate::net::slots::Slot;
 use crate::{PropelError, Result};
@@ -72,33 +73,10 @@ impl Started {
             shortage: None,
         }
     }
-}
 
-/// What it costs the start of a guest that too little of the host's free memory is in pieces of 2 MiB.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Shortage {
-    /// How long the guest waited while the host made room.
-    pub held: Duration,
-    /// How much longer its start takes for what is still in small pieces.
-    pub missing: Duration,
-}
-
-impl Shortage {
-    /// What nobody notices isn't said.
-    const SAID_FROM: Duration = Duration::from_secs(2);
-
-    /// How much longer the start takes in all.
-    pub fn longer(&self) -> Duration {
-        self.held + self.missing
-    }
-
-    /// That it does, for whoever waits for the server. Not how much: one host takes half of [`Shortage::longer`],
-    /// another three times as long.
-    pub fn line(&self) -> Option<&'static str> {
-        (self.longer() >= Shortage::SAID_FROM).then_some(
-            "this start takes longer than usual: the host has enough free memory, but only in small pieces, and a \
-             server starts slower on those",
-        )
+    /// How long its server may take to answer that gets `allowed` on any other host ([`Shortage::allow`]).
+    pub fn allow(&self, allowed: Duration) -> Duration {
+        self.shortage.unwrap_or_default().allow(allowed)
     }
 }
 
@@ -265,15 +243,15 @@ mod tests {
     }
 
     #[test]
-    fn a_start_says_that_it_is_slower_only_if_somebody_would_notice() {
-        let cost = |held, missing| Shortage {
-            held: Duration::from_millis(held),
-            missing: Duration::from_millis(missing),
-        };
-        assert_eq!(Shortage::default().line(), None);
-        assert_eq!(cost(900, 1050).line(), None);
-        let line = cost(1100, 8400).line().unwrap();
-        assert!(line.contains("longer than usual"), "{line}");
+    fn a_server_gets_longer_to_answer_where_its_host_is_short_of_large_pages() {
+        let s = Duration::from_secs;
+        let mut started = Started::at_once(Instant::now());
+        assert_eq!(started.allow(s(60)), s(60));
+        started.shortage = Some(Shortage {
+            held: s(1),
+            missing: s(8),
+        });
+        assert_eq!(started.allow(s(60)), s(78));
     }
 
     #[test]

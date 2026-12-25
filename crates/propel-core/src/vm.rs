@@ -333,7 +333,7 @@ pub trait Hypervisor {
         MICROVMS
     }
     /// A run-mode boot, returned once ready (`Done (` + `spec.ready`). `note` hears, as it happens, what
-    /// makes it take longer than it should ([`crate::vmm::Shortage::line`]).
+    /// makes it take longer than it should ([`crate::backing::Shortage::line`]).
     fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>>;
     /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails

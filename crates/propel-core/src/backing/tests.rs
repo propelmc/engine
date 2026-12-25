@@ -705,3 +705,30 @@ fn the_decision_says_what_pages_nested_guests_get() {
         ["starts can take minutes: KVM is nested and of the kernel; get another"]
     );
 }
+
+#[test]
+fn a_start_says_that_it_is_slower_only_if_somebody_would_notice() {
+    let cost = |held, missing| Shortage {
+        held: Duration::from_millis(held),
+        missing: Duration::from_millis(missing),
+    };
+    assert_eq!(Shortage::default().line(), None);
+    assert_eq!(cost(900, 1050).line(), None);
+    let line = cost(1100, 8400).line().unwrap();
+    assert!(line.contains("longer than usual"), "{line}");
+}
+
+#[test]
+fn a_start_gets_twice_the_time_that_the_host_costs_it() {
+    let (allowed, s) = (Duration::from_secs(300), Duration::from_secs);
+    assert_eq!(Shortage::default().allow(allowed), allowed);
+    let cost = Shortage {
+        held: s(3),
+        missing: s(8),
+    };
+    assert_eq!(cost.allow(allowed), s(322));
+    // All of 8 GiB in small pieces.
+    let worst = Shortage::worst(8 << 30);
+    assert_eq!(worst.longer(), 4096 * Duration::from_millis(21));
+    assert_eq!(worst.allow(allowed).as_secs(), 300 + 172);
+}

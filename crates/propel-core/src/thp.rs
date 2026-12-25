@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 mod one_cpu;
 mod pieces;
 
-use crate::vmm::Shortage;
+use crate::backing::Shortage;
 use one_cpu::OneCpu;
 use pieces::Room;
 
@@ -278,8 +278,7 @@ const UP_POLL: Duration = Duration::from_millis(20);
 pub struct Worth(Duration);
 
 impl Worth {
-    /// 512 first touches of 42 µs each, which is what they take on one CPU where KVM is nested.
-    const SLOW: Worth = Worth(Duration::from_millis(21));
+    const SLOW: Worth = Worth(crate::backing::SMALL_BLOCK);
     /// Where they don't trap, or not for long: 1.2 ms under Hyper-V, and what the guest gains later.
     const FAST: Worth = Worth(Duration::from_millis(2));
 
@@ -300,6 +299,30 @@ impl Worth {
     /// Whether `blocks` that became huge pages were worth the time it took.
     fn pays(self, blocks: usize, took: Duration) -> bool {
         self.all(blocks) >= took
+    }
+}
+
+/// How a guest boots for the pages that the host has for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Boot {
+    /// Its kernel doesn't clear all of its memory as it starts.
+    pub fast: bool,
+    pub worth: Worth,
+    /// Firecracker answers within this time that it runs: it may be held until then.
+    pub answers_within: Duration,
+}
+
+impl Boot {
+    /// A guest of `bytes` that may boot `fast`, on a host whose small pages are `slow`
+    /// ([`crate::backing::small_pages_slow`]) and that has too few large pieces for it (`scarce`).
+    pub fn of(fast: bool, bytes: u64, slow: bool, scarce: bool) -> Boot {
+        let worth = Worth::of(slow);
+        Boot {
+            // On small pages, it is up and running sooner if its kernel touches all of its memory first.
+            fast: fast && !(slow && scarce),
+            worth,
+            answers_within: crate::vmm::API_TIMEOUT + worth.hold_max(bytes),
+        }
     }
 }
 
@@ -421,6 +444,20 @@ impl Drop for Pages {
     }
 }
 
+#[cfg(test)]
+impl Pages {
+    /// Those of a guest whose boot missed `blocks`. The other end hears of each block that is to become a huge
+    /// page.
+    pub(crate) fn missing(blocks: Vec<u64>) -> (Pages, Receiver<u64>) {
+        let (tell, told) = channel();
+        let pages = Pages::start(Arc::default(), move |orders| {
+            orders.more.into_iter().for_each(|at| tell.send(at).unwrap());
+        });
+        pages.shortage.set((Shortage::default(), blocks)).unwrap();
+        (pages, told)
+    }
+}
+
 /// What a [`Pages`]' thread hears from it: more blocks, and that it is over.
 struct Orders {
     more: Receiver<u64>,
@@ -457,10 +494,9 @@ impl Orders {
     }
 }
 
-/// Has the process of `huge` stand still while its `blocks` become huge pages: until all are, or a round
-/// ([`HOLD_ROUND`]) brought less than it took. `told` hears what that cost and which are missing, and it goes
-/// on; on one CPU until it is `up`, if some are and small pages are slow. `false`: it is over before that. The
-/// log calls the guest `id`.
+/// Has the process of `huge` stand still while its `blocks` become huge pages ([`make_room`]). `told` hears what
+/// that cost and which are missing, and it goes on; on one CPU until it is `up`, if some are and small pages are
+/// slow. `false`: it is over before that. The log calls the guest `id`.
 fn while_held(
     id: &str,
     huge: &Huge,
@@ -472,53 +508,30 @@ fn while_held(
 ) -> bool {
     let held = huge.hold();
     let t = Instant::now();
-    let mut left = VecDeque::from(blocks);
-    // The misses since a block last became one, when this round began, and how many were left then.
-    let (mut missed, mut round, mut had) = (0, t, left.len());
-    while let Some(&at) = left.front() {
-        if orders.over() {
-            return false;
-        }
-        if round.elapsed() >= HOLD_ROUND {
-            if !worth.pays(had - left.len(), round.elapsed()) {
-                break;
-            }
-            (round, had) = (Instant::now(), left.len());
-        }
+    let made = make_room(blocks, orders, worth, &mut |at| {
         huge.touch(at);
-        left.pop_front();
-        if huge.collapse(at) {
-            missed = 0;
-            continue;
-        }
-        left.push_back(at);
-        missed += 1;
-        if missed >= left.len() {
-            missed = 0;
-            std::thread::sleep(RETRY);
-        }
-    }
-    let cost = Shortage {
-        held: t.elapsed(),
-        missing: worth.all(left.len()),
+        huge.collapse(at)
+    });
+    let Some((cost, left)) = made else {
+        return false;
     };
     let one_cpu = (worth == Worth::SLOW && !left.is_empty())
-        .then(|| OneCpu::of(huge))
+        .then(|| OneCpu::of(id, huge))
         .flatten();
-    if cost.held >= HELD_LONG || !left.is_empty() {
+    let (took, missing) = (t.elapsed(), left.len());
+    let _ = told.set((cost, left));
+    drop(held);
+    if took >= HELD_LONG || missing > 0 {
         crate::logln!(
-            "{id}: the guest was held for {:.1} s while the host made room for its memory in 2 MiB pages, {} \
-             blocks of which are missing{}",
-            cost.held.as_secs_f64(),
-            left.len(),
+            "{id}: the guest was held for {:.1} s while the host made room for its memory in 2 MiB pages, \
+             {missing} blocks of which are missing{}",
+            took.as_secs_f64(),
             match one_cpu {
                 Some(_) => ": its kernel starts on one CPU",
                 None => "",
             }
         );
     }
-    let _ = told.set((cost, left.into()));
-    drop(held);
     if one_cpu.is_some() {
         // It is worth nothing any more once the kernel should long be up.
         let until = Instant::now() + 2 * cost.missing + MAPPED_WITHIN;
@@ -529,6 +542,50 @@ fn while_held(
         }
     }
     true
+}
+
+/// Has `collapse` make huge pages of `blocks`, over and over: until all are, or a round ([`HOLD_ROUND`]) brought
+/// less than it took. What that cost, and which are missing; `None`: it is over.
+fn make_room(
+    blocks: Vec<u64>,
+    orders: &Orders,
+    worth: Worth,
+    collapse: &mut dyn FnMut(u64) -> bool,
+) -> Option<(Shortage, Vec<u64>)> {
+    let mut left = VecDeque::from(blocks);
+    // The misses since a block last became one, when this round began, and how many were left then.
+    let (mut missed, mut round, mut had) = (0, Instant::now(), left.len());
+    // Until then it took no longer than a guest of this size does anywhere.
+    let mut first_miss = None;
+    while let Some(&at) = left.front() {
+        if orders.over() {
+            return None;
+        }
+        if round.elapsed() >= HOLD_ROUND {
+            if !worth.pays(had - left.len(), round.elapsed()) {
+                break;
+            }
+            (round, had) = (Instant::now(), left.len());
+        }
+        left.pop_front();
+        let t = Instant::now();
+        if collapse(at) {
+            missed = 0;
+            continue;
+        }
+        first_miss.get_or_insert(t);
+        left.push_back(at);
+        missed += 1;
+        if missed >= left.len() {
+            missed = 0;
+            std::thread::sleep(RETRY);
+        }
+    }
+    let cost = Shortage {
+        held: first_miss.map_or(Duration::ZERO, |t| t.elapsed()),
+        missing: worth.all(left.len()),
+    };
+    Some((cost, left.into()))
 }
 
 /// Has the kernel make huge pages of the blocks that come through `orders`, one after the other, as long as it
@@ -1082,6 +1139,68 @@ mod tests {
         assert!(fast.pays(500, second) && !fast.pays(499, second));
         // The kernel says how much is free, and it is more than nothing.
         assert!(!scarce(HUGE - 1) && scarce(u64::MAX));
+    }
+
+    #[test]
+    fn a_guest_boots_for_the_pages_it_gets() {
+        const BYTES: u64 = 4 << 30;
+        let s = Duration::from_secs_f64;
+        let of = |fast, slow, scarce| Boot::of(fast, BYTES, slow, scarce);
+        // Nothing but nested KVM makes one that may boot fast clear its memory first, and only if some of it will
+        // be in small pages.
+        for (slow, scarce, fast) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            assert_eq!(of(true, slow, scarce).fast, fast, "{slow} {scarce}");
+            assert!(!of(false, slow, scarce).fast, "it has to: {slow} {scarce}");
+        }
+        assert_eq!(
+            (of(true, true, true).worth, of(true, false, true).worth),
+            (Worth::SLOW, Worth::FAST)
+        );
+        // Firecracker can't answer while it is held.
+        assert_eq!(of(true, true, true).answers_within, s(10.0 + 2048.0 * 0.021));
+        assert_eq!(of(true, false, true).answers_within, s(10.0 + 2048.0 * 0.002));
+    }
+
+    /// Room that is there takes its time, too: it says nothing of the host until a block misses.
+    #[test]
+    fn only_what_misses_costs_a_guest_anything() {
+        let (_more, blocks_to_come) = channel();
+        let orders = Orders {
+            more: blocks_to_come,
+            over: Arc::default(),
+        };
+        let all = |n: u64| (1..=n).map(|b| b * HUGE).collect::<Vec<_>>();
+        let each = Duration::from_millis(5);
+        let (cost, left) = make_room(all(40), &orders, Worth::SLOW, &mut |_| {
+            std::thread::sleep(each);
+            true
+        })
+        .unwrap();
+        assert_eq!((cost, left), (Shortage::default(), Vec::new()));
+
+        // One finds no room, at first.
+        let t = Instant::now();
+        let mut tries = 0;
+        let (cost, left) = make_room(all(40), &orders, Worth::SLOW, &mut |_| {
+            std::thread::sleep(each);
+            tries += 1;
+            tries != 31
+        })
+        .unwrap();
+        let took = t.elapsed();
+        assert_eq!((left, cost.missing, tries), (Vec::new(), Duration::ZERO, 41));
+        assert!(
+            cost.held >= 11 * each && cost.held <= took - 30 * each,
+            "{cost:?} of {took:?}"
+        );
+
+        orders.over.store(true, Ordering::Relaxed);
+        assert!(make_room(all(1), &orders, Worth::SLOW, &mut |_| true).is_none());
     }
 
     #[test]

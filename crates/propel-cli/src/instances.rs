@@ -14,6 +14,7 @@ use crate::client::{Client, Target, seg};
 use crate::logfilter::NoiseFilter;
 use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Out, emit_json, hinted, line};
+use propel_core::durable::COLD_BOOT_READY;
 use propel_core::duration::HumanDuration;
 use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
@@ -406,8 +407,16 @@ pub fn known_players(path: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// What a volume adds to a spawn's wait: creating it (a copy of the world), then a cold boot.
-pub const VOLUME_BUDGET: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// What a volume adds to a spawn's wait, before the cold boot: creating it (a copy of the world).
+pub const VOLUME_BUDGET: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// How long a cold boot may take whose server gets `ready` to answer: longer on a host whose free memory is in
+/// small pieces, here as long as one of 8 GiB can get. Nothing here says how much memory it has.
+fn cold_boot_budget(ready: Duration) -> Duration {
+    let worst = propel_core::backing::Shortage::worst(8 << 30);
+    // It is held first, then its time to answer begins.
+    worst.longer() + worst.allow(ready)
+}
 
 /// How long a stale snapshot's rebuild (`--rebuild-stale`) may add to a spawn: a bake and a
 /// snapshot, downloads included.
@@ -425,7 +434,7 @@ pub fn spawn_budget(r: &CreateInstanceRequest) -> std::time::Duration {
         d = d.saturating_add(REBUILD_BUDGET);
     }
     if r.volume.is_some() {
-        d = d.saturating_add(VOLUME_BUDGET);
+        d = d.saturating_add(VOLUME_BUDGET + cold_boot_budget(COLD_BOOT_READY));
     }
     d
 }
@@ -1330,7 +1339,7 @@ pub fn hibernate(
 
 /// How long a wake may take: its ready timeout, or a cold boot of the world.
 pub fn wake_budget(r: &WakeRequest) -> Duration {
-    Duration::from_millis(r.timeout_ms).max(propel_core::durable::COLD_BOOT_READY) + Duration::from_secs(60)
+    cold_boot_budget(Duration::from_millis(r.timeout_ms).max(COLD_BOOT_READY)) + Duration::from_secs(60)
 }
 
 pub fn wake(c: &Client, a: &WakeArgs, o: Out, out: &mut dyn Write) -> Result<()> {

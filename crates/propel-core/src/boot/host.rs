@@ -264,12 +264,10 @@ impl Instance {
         let vm = held.vm.insert(vm);
         let t_start = started.at;
 
-        let shortage = started.shortage.unwrap_or_default();
-        if let Some(line) = shortage.line() {
+        if let Some(line) = started.shortage.and_then(|s| s.line()) {
             note(line.to_owned());
         }
-        // What the host costs it isn't the server's fault. It may cost twice that on a busy one.
-        let deadline = t_start + spec.ready_timeout + 2 * shortage.longer();
+        let deadline = t_start + started.allow(spec.ready_timeout);
         if let Some(f) = &held.forwarder {
             f.starting(deadline);
         }

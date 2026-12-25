@@ -1869,7 +1869,7 @@ wakes it finds it up, whatever was asked before.
 
 | field | type | default | |
 |---|---|---|---|
-| `timeout_ms` | integer | `30000` | the wait for the first SLP answer after a restore (a cold boot gets at least 300 s) |
+| `timeout_ms` | integer | `30000` | the wait for the first SLP answer after a restore (a cold boot gets at least 300 s, and more where the host's free memory is in small pieces) |
 | `clock_offset_ms` | integer | the instance's | the guest clock's offset from the host's once awake. The world resumes at host time plus this offset |
 
 The volume's `generation` is advanced (and `volume.json` committed) before the VM is forked. If

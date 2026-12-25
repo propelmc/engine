@@ -19,7 +19,7 @@ use crate::net::slots::Slot;
 use crate::oom::Who;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
 use crate::snapshots::hot::Mapped;
-use crate::thp::{Pages, Worth};
+use crate::thp::{Boot, Pages};
 use crate::uffd::linux::UffdServer;
 use crate::uffd::unloaded::Unloaded;
 use crate::vm::{SnapshotFiles, StagingDir};
@@ -68,6 +68,11 @@ pub struct Vm {
     cgroup: Option<InstanceCgroup>,
     spawner: Option<Spawner>,
     oom: Who,
+}
+
+/// Says whether the kernel of the guest behind the vsock at `uds` is up: its init listens then.
+fn kernel_is_up(uds: PathBuf) -> impl Fn() -> bool {
+    move || crate::vsock::connect(&uds, CONTROL_PORT, Duration::ZERO).is_ok()
 }
 
 /// Whether the dump of a VM that is `who` to the kernel may be slowed down ([`Vm::as_fast_as_the_disk`]).
@@ -210,11 +215,14 @@ impl Vm {
             })
         };
         let memory = u64::from(cfg.mem_mib) << 20;
-        let slow = crate::backing::small_pages_slow(crate::probe::env());
-        // On small pages, a guest is up and running sooner if its kernel touches all of its memory first.
-        let fast_boot = cfg.fast_boot && !(slow && crate::thp::scarce(memory));
+        let boot = Boot::of(
+            cfg.fast_boot,
+            memory,
+            crate::backing::small_pages_slow(crate::probe::env()),
+            crate::thp::scarce(memory),
+        );
         let calls = BootConfig {
-            fast_boot,
+            fast_boot: boot.fast,
             ..cfg.clone()
         }
         .calls();
@@ -222,12 +230,9 @@ impl Vm {
         let t = Instant::now();
         configure.iter().try_for_each(|c| put(&vm, &api, c))?;
         let configure = t.elapsed();
-        let worth = Worth::of(slow);
-        let guest = p.dir.join(config::VSOCK_UDS);
-        // Its guest init listens once the kernel is up.
-        let up = move || crate::vsock::connect(&guest, CONTROL_PORT, Duration::ZERO).is_ok();
-        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, worth, up));
-        let api = vm.api(API_TIMEOUT + worth.hold_max(memory));
+        let up = kernel_is_up(p.dir.join(config::VSOCK_UDS));
+        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, boot.worth, up));
+        let api = vm.api(boot.answers_within);
         let at = Instant::now();
         put(&vm, &api, start)?;
         let run = at.elapsed();
@@ -796,6 +801,45 @@ mod tests {
         );
         let (code, why) = say(vm.explain(PropelError::Internal("connection reset".into())));
         assert!(code == GuestCrashed && why.contains(crate::oom::ENDED), "{why}");
+    }
+
+    #[test]
+    fn a_booted_server_that_stays_gets_the_large_pages_it_missed() {
+        let (_d, vm) = dumping(|_| true);
+        let mut vm = Arc::into_inner(vm).unwrap();
+        vm.settle();
+        let (pages, told) = Pages::missing(vec![1 << 21, 2 << 21]);
+        vm.memory = Some(pages);
+        assert!(
+            told.recv_timeout(Duration::from_millis(50)).is_err(),
+            "not before"
+        );
+        vm.settle();
+        let next = || told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((next(), next()), (1 << 21, 2 << 21));
+    }
+
+    #[test]
+    fn a_kernel_is_up_once_guest_init_answers() {
+        use std::io::{Read, Write};
+        let d = tempfile::tempdir().unwrap();
+        let uds = d.path().join(config::VSOCK_UDS);
+        let up = kernel_is_up(uds.clone());
+        assert!(!up(), "Firecracker doesn't run yet");
+        let l = std::os::unix::net::UnixListener::bind(&uds).unwrap();
+        std::thread::spawn(move || {
+            // Nobody listens in the guest at first: Firecracker closes the connection.
+            for (n, mut s) in l.incoming().flatten().enumerate() {
+                let mut asks = [0; 64];
+                let len = s.read(&mut asks).unwrap();
+                assert_eq!(asks[..len], *format!("CONNECT {CONTROL_PORT}\n").as_bytes());
+                if n > 0 {
+                    s.write_all(b"OK 1073741824\n").unwrap();
+                }
+            }
+        });
+        assert!(!up());
+        assert!(up());
     }
 
     /// The store is gone, and with it a page that only the dump asks for.

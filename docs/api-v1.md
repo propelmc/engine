@@ -2407,9 +2407,10 @@ still take what it was promised. How much that is for a server depends on what i
 | a VM, so WSL 2 and most rented servers (`hugetlb-2m`) | no: they count whole | yes |
 | a Mac | nothing is refused for lack of memory: it compresses and swaps | the same |
 
-On bare metal, 7 idle servers of 2 GiB start on a machine of 7 GiB instead of 2 (IT-26). Of woken ones, 5 start with
-8 GiB available instead of 3. The daemon runs 8 at a time unless `--max-instances` allows more: that is a limit of
-its own, also when there is memory for more.
+On bare metal, 7 or 8 servers of 2 GiB start one right after the other on a machine of 7 GiB, instead of 2 (IT-26).
+It is fewer once the first have run for some minutes, as an idle server then has about 250 MiB of its own. Of woken
+ones, 5 start with 8 GiB available instead of 3. The daemon runs 8 at a time unless `--max-instances` allows more:
+that is a limit of its own, also when there is memory for more.
 
 **When servers use more than that.** With `expected` more of them run than could use all of their memory at
 once. All that were promised room can take it at the same time. If they go on from there:
@@ -2419,8 +2420,8 @@ once. All that were promised room can take it at the same time. If they go on fr
 - Stopping and resetting a server need no memory. Nor does hibernating one: it works with as little as
   100 MiB left, and gives the server's memory back.
 - If nothing is left, the Linux kernel ends a program: a build first, then the biggest server or another
-  program that uses much more, never the daemon. Such a server ends as `guest_crashed` with the message
-  `the machine ran out of memory (the kernel ended its VM)`.
+  program that uses much more, never the daemon (except in some containers, see below). Such a server ends as
+  `guest_crashed` with the message `the machine ran out of memory (the kernel ended its VM)`.
 
 **Many busy servers at once**, as tests in CI, use much more than idle ones. Where they need all of their memory,
 one may now be ended that would have waited for room before. Count them whole then, `--room full`, or let fewer
@@ -2444,6 +2445,9 @@ ExecStart=/usr/local/lib/propel/propel-engine serve --room full
 itself. A server that it ends for want of memory is then told as any other crash, and hibernating with little
 memory left can end the server before it is saved. The daemon's log says so when it starts, `propel-engine doctor` and
 `memory.uncounted` too.
+
+In a container that may not lower its own out-of-memory score (`CAP_SYS_RESOURCE`), the kernel may end the daemon, and
+all servers with it. The daemon's log says so when it starts.
 
 **`reconcile`** (all integers):
 

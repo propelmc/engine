@@ -192,7 +192,8 @@ fn how_servers_are_counted_and_how_much_is_left() {
         assert!(
             detail.contains("1024 MiB promised")
                 && detail.contains("told as a crash")
-                && detail.ends_with("(/a/cgroup has processes in it)"),
+                && detail
+                    .contains("(/a/cgroup has processes in it). In a container without CAP_SYS_RESOURCE"),
             "{detail}"
         );
     }

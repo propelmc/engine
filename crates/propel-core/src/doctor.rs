@@ -336,6 +336,10 @@ fn hot_files_row(share: std::io::Result<crate::snapshots::hot::Share>) -> Option
 pub const UNCOUNTED: &str = "the kernel doesn't count each server's memory by itself here: one that it ends \
      for want of memory is told as a crash, and saving one isn't slowed down when little is left";
 
+/// What else can happen in a container.
+const UNSPARED: &str = "In a container without CAP_SYS_RESOURCE it may also end the daemon, and all servers with \
+     it (the daemon's log says so as it starts)";
+
 /// How the daemon whose health is `h` counts its servers' memory, and whether there is any left. `None`
 /// from one that predates `--room`.
 pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
@@ -357,7 +361,7 @@ pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
     let row = |status, summary: String| check("room", "Room for servers", status, summary);
     let mut promised = format!("{} MiB promised to what runs, not yet used", m.promised_mib);
     if let Some(why) = &m.uncounted {
-        promised.push_str(&format!("; {UNCOUNTED} ({why})"));
+        promised.push_str(&format!("; {UNCOUNTED} ({why}). {UNSPARED}"));
     }
     Some(match m.available_mib {
         Some(left) if m.short => row(

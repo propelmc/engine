@@ -29,8 +29,8 @@
 //!
 //! *In ordinary memory* (`uffd-4k`, `file-4k`), checked against `MemAvailable`: what
 //! [`crate::room`] says, by default some room to grow and not the whole `mem_mib`. What a `file-4k` hot
-//! file itself may still take is promised beside its servers, once for all of them
-//! ([`crate::snapshots::hot::promised_to_mapped`]).
+//! file itself may still take, as its servers use what is empty there, is promised besides
+//! ([`promised_to_holes`]).
 
 use crate::manifest::ImageRole;
 use crate::{PropelError, Result};
@@ -207,6 +207,15 @@ impl SpawnSpec {
     /// What it holds against the host's capacity, servers counted as `room` says.
     pub fn reservation(&self, room: propel_proto::api::RoomPolicy) -> Reservation {
         crate::room::of_server(room, self.memory_backing, self.mem_mib, self.loads)
+    }
+
+    /// [`SpawnSpec::reservation`], and the hot file its server maps in RAM and fills with it.
+    pub fn claim(&self, room: propel_proto::api::RoomPolicy) -> Claim {
+        let res = self.reservation(room);
+        match self.maps_hot() {
+            true => Claim::restoring(res, self.memory_backing, &self.hot),
+            false => res.into(),
+        }
     }
 
     /// Whether its restore maps its snapshot's hot file (`hot`): not one paged from the object
@@ -772,6 +781,88 @@ pub enum Reservation {
     Sandbox { bytes: u64, pid: Option<u32> },
 }
 
+/// What is held for a live instance, or for one to come (`reserved.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    #[serde(flatten)]
+    pub res: Reservation,
+    /// The hot file that takes RAM besides, as its holes are filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot: Option<HotUse>,
+}
+
+/// Who fills the holes of a hot file in RAM (its name in that directory), and which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotUse {
+    /// A server that maps it: those where it uses its memory ([`crate::room::of_holes`]).
+    Maps(String),
+    /// It is being written: any of them, until that is over.
+    Fills(String),
+}
+
+impl HotUse {
+    pub(crate) fn file(&self) -> &str {
+        match self {
+            HotUse::Maps(name) | HotUse::Fills(name) => name,
+        }
+    }
+}
+
+impl From<Reservation> for Claim {
+    fn from(res: Reservation) -> Claim {
+        Claim { res, hot: None }
+    }
+}
+
+impl Claim {
+    /// What a server on `backing` holds that restores from the hot file at `path`: with `file-4k` it maps it.
+    pub fn restoring(res: Reservation, backing: MemoryBacking, path: &Path) -> Claim {
+        let name = path.file_name().filter(|_| backing == MemoryBacking::File4k);
+        Claim {
+            res,
+            hot: name.map(|n| HotUse::Maps(n.to_string_lossy().into_owned())),
+        }
+    }
+
+    /// Hot file `name`, being written: what it lacks, and nothing else.
+    pub fn filling(name: &str) -> Claim {
+        Claim {
+            res: Reservation::Ram {
+                bytes: 0,
+                fc_pid: None,
+            },
+            hot: Some(HotUse::Fills(name.to_owned())),
+        }
+    }
+}
+
+/// What the holes of the hot files that `held` uses are promised. `file` gives a file's length and its holes
+/// (`None`: it isn't in RAM, or not there yet).
+pub fn promised_to_holes(held: &[Claim], file: &dyn Fn(&str) -> Option<(u64, u64)>) -> u64 {
+    let uses = || held.iter().filter_map(|h| Some((&h.res, h.hot.as_ref()?)));
+    let files: std::collections::BTreeSet<&str> = uses().map(|(_, u)| u.file()).collect();
+    let promised = |name: &str| {
+        let (len, holes) = file(name)?;
+        if uses().any(|(_, u)| matches!(u, HotUse::Fills(n) if n == name)) {
+            return Some(holes);
+        }
+        let on_it = uses().filter(|(_, u)| u.file() == name).map(|(res, _)| res);
+        Some(crate::room::of_holes(len, holes, on_it))
+    };
+    files.into_iter().filter_map(promised).sum()
+}
+
+/// What `new` is promised of the holes of the hot file it maps, beside those in `held`.
+pub fn share_of_holes(held: &[Claim], new: &Claim, file: &dyn Fn(&str) -> Option<(u64, u64)>) -> u64 {
+    if new.hot.is_none() {
+        return 0;
+    }
+    let before = promised_to_holes(held, file);
+    let with: Vec<Claim> = held.iter().chain([new]).cloned().collect();
+    promised_to_holes(&with, file).saturating_sub(before)
+}
+
 impl Reservation {
     /// What it is promised with `used` taken (2 MiB pages of it, or bytes): `(2 MiB pages, RAM bytes)`.
     pub fn left(&self, used: u64) -> (u64, u64) {
@@ -796,20 +887,32 @@ impl Reservation {
         pages == 0 && ram <= self.need().1
     }
 
-    /// Refusal `e`, saying why it asks for less than the server's memory, where it does.
-    pub fn explains(&self, e: PropelError) -> PropelError {
-        match self.why_less() {
+    /// Refusal `e`, saying what a server asks for, which isn't simply its memory: `holes` bytes of its
+    /// hot file are for it too ([`share_of_holes`]).
+    pub fn explains(&self, e: PropelError, holes: u64) -> PropelError {
+        let mib = |b: u64| b.div_ceil(1 << 20);
+        let e = match self.why() {
             Some(why) => e.noting(why),
             None => e,
+        };
+        match mib(holes) {
+            0 => e,
+            n => e.noting(format_args!(
+                "{n} MiB of it for what is still empty in its snapshot's memory"
+            )),
         }
     }
 
-    fn why_less(&self) -> Option<String> {
+    fn why(&self) -> Option<String> {
         let Reservation::Server { bytes, loads, .. } = *self else {
             return None;
         };
         let mib = |b: u64| b.div_ceil(1 << 20);
         let grow = crate::room::to_grow(bytes);
+        if loads == bytes {
+            // A cold boot does, and a restore may of which nobody knows what isn't zero.
+            return Some(format!("its start may take all of its {} MiB", mib(bytes)));
+        }
         if loads + grow >= bytes {
             return None;
         }
@@ -927,8 +1030,11 @@ pub fn anon_bytes(status: &str) -> u64 {
 
 /// What live instances are promised and haven't taken, per resource: `(hugepages, ram bytes)`.
 /// `consumed` reads what a reservation's process has taken so far (0 when unknown).
-pub fn outstanding(live: &[Reservation], consumed: &dyn Fn(&Reservation) -> u64) -> (u64, u64) {
-    live.iter().fold((0, 0), |(p, b), r| {
+pub fn outstanding<'a>(
+    live: impl IntoIterator<Item = &'a Reservation>,
+    consumed: &dyn Fn(&Reservation) -> u64,
+) -> (u64, u64) {
+    live.into_iter().fold((0, 0), |(p, b), r| {
         let (pages, bytes) = r.left(consumed(r));
         (p + pages, b + bytes)
     })
@@ -1039,13 +1145,15 @@ pub fn admit_ram(
 /// Admits reservation `res` on `sys` beside what live instances still hold (`live()`: their
 /// unconsumed `(pages, bytes)`, read afresh at each check, since they keep faulting): a 2 MiB
 /// pool grown for its worst case (never past what 4 KiB guests were promised in RAM), or RAM
-/// checked against `MemAvailable` ([`admit_ram`]) — else `capacity_exhausted`. The daemon's
+/// checked against `MemAvailable` ([`admit_ram`]), `holes` bytes of its hot file with it
+/// ([`share_of_holes`]) — else `capacity_exhausted`. The daemon's
 /// [`host::admit`] runs it under the hot-tier lock; the host model (`hostmodel`, a test) runs it
 /// against a simulated host.
 pub fn admit_on(
     sys: &dyn crate::hugepool::PoolSys,
     live: &dyn Fn() -> (u64, u64),
     res: Reservation,
+    holes: u64,
 ) -> Result<()> {
     match res {
         Reservation::Hugepages { pages: need, .. } => {
@@ -1076,7 +1184,8 @@ pub fn admit_on(
         Reservation::Ram { .. } | Reservation::Server { .. } | Reservation::Sandbox { .. } => {
             let (pages, bytes) = live();
             let what = RamUse::of(&res).unwrap_or(RamUse::Guest4k);
-            admit_ram(sys, pages, bytes, res.need().1, what).map_err(|e| res.explains(e))
+            let need = res.need().1 + holes;
+            admit_ram(sys, pages, bytes, need, what).map_err(|e| res.explains(e, holes))
         }
     }
 }

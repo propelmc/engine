@@ -292,11 +292,12 @@ fn a_refusal_says_why_a_server_counts_with_less_than_its_memory() {
         grown: 0.into(),
         writes: Default::default(),
     };
-    let refused = |r: Reservation| {
-        admit_on(&sys, &|| (0, 1000 * MIB + 1), r)
+    let with = |r: Reservation, holes| {
+        admit_on(&sys, &|| (0, 1000 * MIB + 1), r, holes)
             .unwrap_err()
             .to_string()
     };
+    let refused = |r| with(r, 0);
     assert_eq!(
         refused(server(0, None)),
         "capacity exhausted: 4 KiB guest RAM (512 MiB for it + 1001 MiB promised to other VMs and copies, \
@@ -312,6 +313,22 @@ fn a_refusal_says_why_a_server_counts_with_less_than_its_memory() {
             && e.contains("needs 2855 MiB"),
         "{e}"
     );
+    // Its hot file's part is its own, not something promised to others.
+    let e = with(server(0, None), 420 * MIB);
+    assert!(
+        e.contains("(932 MiB for it + 1001 MiB promised to other VMs")
+            && e.contains(
+                "; a server of 2048 MiB counts with 512 MiB to grow; 420 MiB of it for what is still empty in \
+                 its snapshot's memory)"
+            )
+            && e.contains("needs 2445 MiB"),
+        "{e}"
+    );
+    let e = refused(server(2048, None));
+    assert!(
+        e.contains("(2048 MiB for it + ") && e.contains("; its start may take all of its 2048 MiB)"),
+        "{e}"
+    );
     // Whole after all: nothing to explain.
     for r in [server(1536, None), whole(MemoryBacking::File4k, 2048)] {
         let e = refused(r);
@@ -320,6 +337,52 @@ fn a_refusal_says_why_a_server_counts_with_less_than_its_memory() {
             "{e}"
         );
     }
+}
+
+/// Each server on a hot file may fill other holes of it than the rest; while it is written, anything may.
+#[test]
+fn the_holes_of_a_hot_file_are_promised_to_each_server_on_it() {
+    let file = |name: &str| match name {
+        "a.mem" => Some((2048 * MIB, 1200 * MIB)),
+        "b.mem" => Some((2048 * MIB, 100 * MIB)),
+        _ => None,
+    };
+    let on = |name: &str| {
+        let path = Path::new("/run/x").join(name);
+        Claim::restoring(server(0, None), MemoryBacking::File4k, &path)
+    };
+    let promised = |held: &[Claim]| promised_to_holes(held, &file) / MIB;
+    let share = |held: &[Claim], new: &Claim| share_of_holes(held, new, &file) / MIB;
+    let (a, b, woken) = (on("a.mem"), on("b.mem"), Claim::from(server(830, None)));
+    assert_eq!(promised(&[]), 0);
+    assert_eq!(promised(&[a.clone()]), 512);
+    assert_eq!(
+        promised(&[a.clone(), b.clone(), woken.clone(), a.clone()]),
+        1024 + 100
+    );
+    assert_eq!(promised(&vec![a.clone(); 3]), 1200, "no more than there are");
+    // What one more takes on.
+    assert_eq!(share(&[], &a), 512);
+    assert_eq!(share(&[a.clone(), b.clone()], &a), 512);
+    assert_eq!(share(&[a.clone(), a.clone()], &a), 176);
+    assert_eq!(share(&vec![a.clone(); 3], &a), 0);
+    assert_eq!(share(&vec![a.clone(); 3], &b), 100);
+    assert_eq!(share(&[a.clone()], &woken), 0, "it maps none");
+    // A file that isn't there yet, or not in RAM.
+    assert_eq!((promised(&[on("c.mem")]), share(&[], &on("c.mem"))), (0, 0));
+    // One being written: all it lacks, whoever waits for it.
+    let filling = Claim::filling("a.mem");
+    assert_eq!(filling.res.need(), (0, 0));
+    assert_eq!(promised(&[filling.clone()]), 1200);
+    assert_eq!(promised(&[a.clone(), filling]), 1200);
+    // Counted whole, one server may fill all of it.
+    let whole = whole(MemoryBacking::File4k, 2048);
+    let whole = Claim::restoring(whole, MemoryBacking::File4k, Path::new("a.mem"));
+    assert_eq!(promised(&[whole.clone()]), 1200);
+    assert_eq!(share(&[], &whole), 1200);
+    // Another backing's servers don't map it.
+    let uffd = Claim::restoring(server(830, None), MemoryBacking::Uffd4k, Path::new("a.mem"));
+    assert_eq!(uffd, woken);
 }
 
 /// Firecracker's guest memory on a hugetlbfs hot file after a restore, in the kernel's

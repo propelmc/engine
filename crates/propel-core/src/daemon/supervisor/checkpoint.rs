@@ -31,7 +31,7 @@ use crate::boot::{stop_checkpoint, stop_requested, with_cancel};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::host::{Live as Vm, Placeholder, check_room};
-use crate::instance::{self, Listed, Reservation, SpawnSpec};
+use crate::instance::{self, Claim, Listed, SpawnSpec};
 use crate::manifest::HotKind;
 use crate::room::{self, Loads};
 use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
@@ -206,7 +206,7 @@ impl PlanHost for Host<'_> {
     fn store(&self) -> &crate::store::Store {
         &self.inner.cfg.store
     }
-    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<Placeholder>> {
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<Placeholder>> {
         let what = instance::RamUse::CheckpointStaging;
         check_room(self.inner.run(), pages, ram, what, holds)
     }
@@ -484,15 +484,18 @@ impl Inner {
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
         // How much of its memory isn't zero is known once it is dumped.
-        let loads = Loads::of_restore(self.cfg.backing.mode, 0);
-        let fork = room::of_server(self.cfg.room, self.cfg.backing.mode, mem_mib, loads);
+        let backing = self.cfg.backing.mode;
+        let loads = Loads::of_restore(backing, 0);
+        let fork = room::of_server(self.cfg.room, backing, mem_mib, loads);
+        // The new hot file is theirs, its successor's and each fork's.
+        let fork = Claim::restoring(fork, backing, &hot_path);
         let ctx = PlanCtx {
             parent: &parent.id,
             source: &l.id,
             kind: &kind,
             hot_path: &hot_path,
             mem: mem_bytes,
-            fork,
+            fork: &fork,
             forks: req.spawn,
         };
         let mut host = Host {
@@ -590,7 +593,7 @@ impl Inner {
         // The instance's own room, held for its successor from before the pause: what its VM's
         // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
         let room = carry_on
-            .then(|| crate::instance::host::hold_room(self.run(), fork))
+            .then(|| crate::instance::host::hold_room(self.run(), fork.clone()))
             .and_then(|r| {
                 r.inspect_err(|e| crate::logln!("propel-engine serve: {succ_id}: its room isn't held: {e}"))
                     .ok()

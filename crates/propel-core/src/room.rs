@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | room to grow ([`to_grow`]) | a quarter of its memory, at least 256 MiB, at most what is left up to its limit | what is left up to its limit |
 //! | what its start is known to load ([`Loads`]) | until it has it or its server answers (over a network: until it has it) | (within its limit) |
-//! | the holes of a hot file ([`of_holes`]) | as much as one server's room to grow | all of them |
+//! | the holes of a hot file ([`of_holes`]) | for each server on it, as much as its room to grow | all of them |
 //!
 //! So more servers fit than their limits add up to, and all of them together can outgrow the host. What
 //! holds is: *all that were counted at the last admission can take what they were counted with, all at
@@ -99,15 +99,17 @@ pub fn of_server(room: RoomPolicy, backing: MemoryBacking, mem_mib: u32, loads: 
     }
 }
 
-/// What the `holes` of a hot file of `len` bytes that servers map are promised. A server that reads or
-/// writes in one takes RAM for the file beside its own (the kernel fills the file first, 2 MiB at a
-/// time), so they need a promise. But they are where the snapshot's memory was zero, which few servers
-/// ever touch: a little of the file fills in, once for all of its servers.
-pub fn of_holes(room: RoomPolicy, len: u64, holes: u64) -> u64 {
-    match room {
-        RoomPolicy::Full => holes,
-        RoomPolicy::Expected => holes.min(to_grow(len)),
-    }
+/// What the `holes` of a hot file of `len` bytes are promised, that the servers holding `servers` map. A
+/// server that reads or writes in one takes RAM for the file beside its own (the kernel fills the file
+/// first, 2 MiB at a time), and what one filled is there for all. So each may fill as much of the file as it
+/// may grow by itself, all of them in different places, and no more than there is. Without a server nobody
+/// fills any.
+pub fn of_holes<'a>(len: u64, holes: u64, servers: impl IntoIterator<Item = &'a Reservation>) -> u64 {
+    let may_fill = |r: &Reservation| match r {
+        Reservation::Server { .. } => to_grow(len),
+        _ => len,
+    };
+    holes.min(servers.into_iter().map(may_fill).sum())
 }
 
 /// How much of `available` a dump to a disk may take for what waits for that disk, before it is slowed down
@@ -260,12 +262,21 @@ mod tests {
     }
 
     #[test]
-    fn the_holes_of_a_hot_file_are_promised_in_part() {
-        let of = |room, holes| of_holes(room, 2 * GIB, holes);
-        assert_eq!(of(RoomPolicy::Full, 932 * MIB), 932 * MIB);
-        assert_eq!(of(RoomPolicy::Expected, 932 * MIB), 512 * MIB);
-        assert_eq!(of(RoomPolicy::Expected, 100 * MIB), 100 * MIB);
-        assert_eq!(of(RoomPolicy::Expected, 0), 0);
+    fn each_server_on_a_hot_file_may_fill_holes_of_its_own() {
+        let of = |room, holes, servers| {
+            let one = of_server(room, MemoryBacking::File4k, 2048, Loads::Nothing);
+            of_holes(2 * GIB, holes, &vec![one; servers])
+        };
+        use RoomPolicy::*;
+        assert_eq!(of(Expected, 932 * MIB, 1), 512 * MIB);
+        assert_eq!(of(Expected, 932 * MIB, 2), 932 * MIB, "no more than there are");
+        assert_eq!(of(Expected, 1500 * MIB, 2), 1024 * MIB);
+        assert_eq!(of(Expected, 100 * MIB, 1), 100 * MIB);
+        assert_eq!(of(Full, 932 * MIB, 1), 932 * MIB);
+        assert_eq!(of(Full, 932 * MIB, 3), 932 * MIB, "they fill once");
+        for room in [Expected, Full] {
+            assert_eq!(of(room, 932 * MIB, 0), 0, "nobody is there to fill any");
+        }
     }
 
     #[test]

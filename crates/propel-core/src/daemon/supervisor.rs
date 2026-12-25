@@ -524,7 +524,7 @@ impl Supervisor {
         let hot_kind = cfg.backing.hot_kind();
         // On macOS servers map a file on disk, which needs none of what one in RAM does.
         let maps_tmpfs = cfg.backing.mode == MemoryBacking::File4k && hot_kind == HotKind::Tmpfs;
-        snapshots::hot::set_mapped(maps_tmpfs.then_some(cfg.room));
+        snapshots::hot::set_mapped(maps_tmpfs);
         cfg.vmm = crate::vmm::settle(&cfg.vmm, &cfg.store.run)?;
         #[cfg(target_os = "macos")]
         leave_out_of_backups(&cfg.store);
@@ -1283,9 +1283,16 @@ impl Inner {
         let what = instance::RamUse::of(&each).unwrap_or(instance::RamUse::TmpfsHot);
         crate::instance::host::check_room(self.run(), hot_pages + pages, ram, what, &[])
             .map(drop)
-            .map_err(|e| match hot_ram >> 20 {
-                0 => each.explains(e),
-                hot => each.explains(e.noting(format_args!("{hot} MiB of it for the snapshot's memory"))),
+            .map_err(|e| {
+                let e = match hot_ram >> 20 {
+                    0 => e,
+                    hot => e.noting(format_args!("{hot} MiB of it for the snapshot's memory")),
+                };
+                let e = match count {
+                    1 => e,
+                    n => e.noting(format_args!("for {n} servers")),
+                };
+                each.explains(e, 0)
             })
     }
 
@@ -1682,7 +1689,7 @@ impl Inner {
                 ports: spec.ports.len(),
             })?;
             let a = instance::with_eviction(
-                || admit_over(self.run(), dir, &spec.id, spec.reservation(self.cfg.room), held),
+                || admit_over(self.run(), dir, &spec.id, spec.claim(self.cfg.room), held),
                 |e| self.evict_idle_hot(&[spec.snapshot.as_str()], e),
             )?;
             let (slot, forwarder, release) = lease.into_parts();
@@ -1906,7 +1913,7 @@ impl Inner {
     /// successor `spec` before the old VM goes: a build, a warm or a spawn admitted meanwhile
     /// can't take what the kill frees. `None` (nothing held) if it can't be recorded.
     fn hold_for_successor(&self, spec: &SpawnSpec) -> Option<Placeholder> {
-        crate::instance::host::hold_room(self.run(), spec.reservation(self.cfg.room))
+        crate::instance::host::hold_room(self.run(), spec.claim(self.cfg.room))
             .inspect_err(|e| crate::logln!("propel-engine serve: {}: its room isn't held: {e}", spec.id))
             .ok()
     }
@@ -1925,7 +1932,7 @@ impl Inner {
         // Nothing can go yet, but idle hot tiers whose disk tier is still being written (paused
         // by restores, or starved in its idle cgroup) can once it is: Propel's own cache never
         // refuses a request, so they are finished now.
-        let pending = snapshots::evictable_once_written(store, except, short);
+        let pending = snapshots::evictable_once_written(store, except, &self.hot_env(), short);
         if pending.is_empty() {
             return false;
         }

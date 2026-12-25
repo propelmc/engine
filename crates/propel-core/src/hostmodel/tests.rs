@@ -603,7 +603,8 @@ impl Model {
 fn more_servers_fit_than_whole_ones_and_each_gets_its_room_to_grow() {
     for (backing, room, fit) in [
         (MemoryBacking::File4k, RoomPolicy::Full, 6),
-        (MemoryBacking::File4k, RoomPolicy::Expected, 27),
+        // With their first two, all holes of their hot file are promised.
+        (MemoryBacking::File4k, RoomPolicy::Expected, 26),
         // Each loads 819 MiB as it starts.
         (MemoryBacking::Uffd4k, RoomPolicy::Expected, 10),
         // In 2 MiB pages they count whole either way.
@@ -617,10 +618,16 @@ fn more_servers_fit_than_whole_ones_and_each_gets_its_room_to_grow() {
             RoomPolicy::Full => 2 * GIB,
             RoomPolicy::Expected => counted.0 * PAGE_BYTES + counted.1,
         };
+        // Beside its own memory each uses what is empty in the hot file, and none where another one did.
+        for i in 0..fit {
+            m.fill_holes(i, room::to_grow(2 * GIB));
+            m.check("a server fills holes");
+        }
         for _ in 0..all / (32 * MIB) {
             m.all_take(32 * MIB, &mut |m| m.check("all grow"));
         }
         assert_eq!((m.instances(), m.ended), (fit, 0), "{backing} {room}");
+        assert_eq!(m.beyond.get(), 0, "nobody took more than they were counted with");
         m.teardown();
     }
 }

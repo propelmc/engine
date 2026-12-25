@@ -252,7 +252,7 @@ pub struct ImagePlan {
     pub world: WorldPlan,
     /// The image's bake key, or for a base what its record has it by.
     pub key: Digest,
-    /// It is a base's, which is named by its content ([`Store::content_key`]).
+    /// It is a base's, which is named by its content ([`Store::base_image`]).
     pub of_base: bool,
 }
 
@@ -959,7 +959,7 @@ impl Builder<'_> {
     /// §5.4 steps 2–3: the server image, from the bake cache or made now ([`ImagePlan`]). A
     /// per-key lock makes concurrent builds of one recipe make it once: the second waits, then
     /// finds it cached. `of_base`: it goes to other stores with what is made of it, so it is another
-    /// recipe's image there, and is never taken for one ([`Store::content_key`]).
+    /// recipe's image there, and is never taken for one ([`Store::base_image`]).
     fn image(
         &self,
         r: &ResolvedRecipe,
@@ -1145,10 +1145,10 @@ impl Builder<'_> {
     }
 
     fn image_path(&self, plan: &ImagePlan, image: &ImageMeta) -> PathBuf {
-        self.store.image(&match plan.of_base {
-            true => Store::content_key(&image.sha256),
-            false => plan.key,
-        })
+        match plan.of_base {
+            true => self.store.base_image(&image.sha256),
+            false => self.store.image(&plan.key),
+        }
     }
 
     /// Room for a build VM's `parts` ([`HotEnv::room`]) through [`Builder::admission`]: a wait

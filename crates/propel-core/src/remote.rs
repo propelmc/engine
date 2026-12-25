@@ -37,6 +37,7 @@ pub mod sigv4;
 pub(crate) mod testkit;
 
 use crate::digest::Sha256Hex;
+use crate::store::Store;
 use crate::{PropelError, Result};
 use jiff::Timestamp;
 use std::io::{Read, Write};
@@ -379,15 +380,13 @@ const IS_A_BASE: &str = "it is a base that builds made for themselves, which onl
 /// The server image of a snapshot that brings it along ([`image_of`]).
 pub const SERVER_IMAGE: &str = "server.ext4";
 
-/// The server image that goes with `m` when it is pushed and pulled: one that is named by its content
-/// ([`crate::store::Store::content_key`]), as a base's is, which every snapshot has that was made of it
-/// ([`crate::layers`]). Any other is the recipe's own, which a host that restores the snapshot is given as
+/// The server image that goes with `m` when it is pushed and pulled: a base's, by its name
+/// ([`crate::store::Store::base_image`]), which every snapshot has that was made of it ([`crate::layers`]). Any other is the recipe's own, which a host that restores the snapshot is given as
 /// before.
 pub fn image_of(m: &crate::manifest::Manifest) -> Option<&crate::manifest::ImageRef> {
     let image = m.artifacts.server_image()?;
-    let name = std::path::Path::new(&image.path).file_name()?.to_str()?;
-    let key = crate::store::Store::image_key(name).filter(|_| name.ends_with(".ext4"));
-    (key == Some(crate::store::Store::content_key(&image.sha256))).then_some(image)
+    let bases = Store::new(Path::new(""), Path::new("")).base_image(&image.sha256);
+    (Path::new(&image.path).file_name() == bases.file_name()).then_some(image)
 }
 
 /// A snapshot's key prefix: `<prefix>/snapshots/sha256-<fingerprint hash>/<id>`.

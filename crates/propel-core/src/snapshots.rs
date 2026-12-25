@@ -2576,7 +2576,7 @@ fn prune_as(
     }
     if gc {
         // Every image a surviving snapshot names, whatever its role.
-        let live_images: HashSet<crate::digest::Digest> = survivors
+        let live_images: HashSet<String> = survivors
             .iter()
             .flat_map(|m| m.artifacts.images.iter())
             .map(|i| Path::new(&i.path))

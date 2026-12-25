@@ -354,7 +354,7 @@ fn download_chunks(
 /// The server image that goes with `m` ([`super::image_of`]) and where it belongs, if it isn't there.
 fn missing_image<'a>(store: &Store, m: &'a Manifest) -> Option<(&'a ImageRef, PathBuf)> {
     let image = super::image_of(m)?;
-    let path = store.image(&Store::content_key(&image.sha256));
+    let path = store.base_image(&image.sha256);
     (!path.exists()).then_some((image, path))
 }
 
@@ -410,7 +410,7 @@ fn untrusted_from(local: &Manifest, src: &RemoteTier) -> bool {
 }
 
 /// Rewrites `m`'s image paths to where this store keeps them: a server image under `images/`
-/// by its file name (which must be a bake key's), the rootfs at the installed path of the
+/// by its file name (which must be one's, [`Store::is_image`]), the rootfs at the installed path of the
 /// snapshot's `assets_hash`. Any other image is `unsupported_snapshot`.
 pub fn confine_images(store: &Store, m: &mut Manifest) -> Result<()> {
     let assets = crate::assets::AssetStore::new(&store.home);
@@ -429,7 +429,7 @@ pub fn confine_images(store: &Store, m: &mut Manifest) -> Result<()> {
             crate::manifest::ImageRole::Server => Path::new(&img.path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .filter(|n| n.ends_with(".ext4") && Store::image_key(n).is_some())
+                .filter(|n| Store::is_image(n))
                 .map(|n| store.images_dir().join(n))
                 .ok_or_else(|| unsupported(i, &img.path))?,
             crate::manifest::ImageRole::Rootfs => assets.rootfs(&m.fingerprint.assets_hash),

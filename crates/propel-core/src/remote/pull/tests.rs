@@ -594,9 +594,9 @@ fn a_layered_snapshot_brings_its_server_image() {
 
     // One that is here isn't written over: others may use it, and a restore checks it.
     let (_d, has_one) = testkit::store();
-    let key = Store::content_key(&Sha256Hex::of(testkit::SERVER_DIR));
+    let bases = has_one.base_image(&Sha256Hex::of(testkit::SERVER_DIR));
     std::fs::create_dir_all(has_one.images_dir()).unwrap();
-    std::fs::write(has_one.image(&key), "mine").unwrap();
+    std::fs::write(bases, "mine").unwrap();
     let (got, r) = pull(&has_one, &os, &src, ID, false, &no()).unwrap();
     assert!(!r.downloaded.contains(&"server.ext4".to_owned()), "{r:?}");
     assert_eq!(image(&has_one, &got).unwrap(), b"mine");
@@ -675,7 +675,7 @@ fn a_base_stays_where_it_was_made() {
 fn no_snapshot_brings_an_image_for_the_builds_of_this_host() {
     let (_d, other) = testkit::store();
     let bake_key = crate::digest::Digest([7; 32]);
-    let m = testkit::commit_with(&other, &bake_key);
+    let m = testkit::commit_with(&other, &other.image(&bake_key));
     assert!(
         crate::layers::is_layered(&m),
         "it says that it has one of its own"

@@ -3,8 +3,7 @@
 //!
 //! ```text
 //! $PROPEL_HOME/images/sha256-<bake key>.ext4    0444 baked server layers (+ .json: bytes, sha256)
-//!             images/sha256-<content key>.ext4  the same for a base, by what is in it
-//!                                               ([`Store::content_key`])
+//!             images/base-<sha256>.ext4         the same for a base ([`Store::base_image`])
 //!             images/.tmp-<op>.ext4             bake scratch
 //!             blobs/sha256/<hex>                inputs: paper and plugin jars, files, world tars
 //!             blobs/sha512/<hex>                the sha256 of the blob with this sha512 (an index)
@@ -111,6 +110,7 @@ pub const RECIPE_JSON: &str = "recipe.json";
 pub const LOCK_JSON: &str = "lock.json";
 pub const OP_ID_PREFIX: &str = "op_";
 const IMAGE_TMP_PREFIX: &str = ".tmp-";
+const BASE_IMAGE_PREFIX: &str = "base-";
 
 /// `$PROPEL_HOME/store.lock` ([`Store::lock_file`]).
 const STORE_LOCK: &str = "store.lock";
@@ -289,22 +289,32 @@ impl Store {
     pub fn image_meta(&self, key: &Digest) -> PathBuf {
         self.images_dir().join(format!("{}.json", key.file_stem()))
     }
-    /// What an image that other stores get is named by, instead of its bake key: its content. A layered
-    /// snapshot brings its base's along, and whoever makes a snapshot says what its image is called. Under a
-    /// bake key it would be taken for this store's own of that recipe; this is never one, as what those are
-    /// the digests of is JSON.
-    pub fn content_key(sha256: &Sha256Hex) -> Digest {
-        Digest::of(format!("image {sha256}").as_bytes())
+    /// A base's server image, named by its content. Every snapshot has it that was made of the base, and brings it
+    /// along to other stores: under a bake key it would be taken for theirs of that recipe. And it lacks the plugins
+    /// that came late, of which Propel up to 0.3.1 knows nothing: that finds no image by such a name, and so makes no
+    /// volume of it.
+    pub fn base_image(&self, sha256: &Sha256Hex) -> PathBuf {
+        self.images_dir()
+            .join(format!("{BASE_IMAGE_PREFIX}{sha256}.ext4"))
     }
     pub fn image_tmp(&self, op: &str) -> PathBuf {
         self.images_dir().join(format!("{IMAGE_TMP_PREFIX}{op}.ext4"))
     }
-    /// The bake key an `images/` file ([`Store::image`] or [`Store::image_meta`]) is named by.
-    pub fn image_key(name: &str) -> Option<Digest> {
-        let stem = name
-            .strip_suffix(".ext4")
-            .or_else(|| name.strip_suffix(".json"))?;
-        Digest::from_file_stem(stem)
+    /// What an `images/` file ([`Store::image`], [`Store::image_meta`] or [`Store::base_image`]) is named by: its
+    /// name without the extension.
+    pub fn image_key(name: &str) -> Option<String> {
+        let image = name.strip_suffix(".ext4");
+        let stem = image.or_else(|| name.strip_suffix(".json"))?;
+        let is_bases = || {
+            let sha256 = image?.strip_prefix(BASE_IMAGE_PREFIX)?;
+            sha256.parse::<Sha256Hex>().ok()
+        };
+        let is_one = Digest::from_file_stem(stem).is_some() || is_bases().is_some();
+        is_one.then(|| stem.to_owned())
+    }
+    /// Whether that is a server image, and not what is remembered of one.
+    pub fn is_image(name: &str) -> bool {
+        name.ends_with(".ext4") && Store::image_key(name).is_some()
     }
     /// Whether an `images/` file is bake scratch ([`Store::image_tmp`]).
     pub fn is_image_tmp(name: &str) -> bool {

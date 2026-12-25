@@ -94,14 +94,14 @@ pub fn commit_as(s: &Store, id: &str) -> Manifest {
 
 /// [`commit`], as a build makes it of a base: its server image is named by its content.
 pub fn commit_layered(s: &Store) -> Manifest {
-    commit_with(s, &Store::content_key(&Sha256Hex::of(SERVER_DIR)))
+    commit_with(s, &s.base_image(&Sha256Hex::of(SERVER_DIR)))
 }
 
 /// What is in [`commit_layered`]'s server image.
 pub const SERVER_DIR: &[u8] = b"a server directory";
 
-/// [`commit_layered`], but that its server image is called `key`.
-pub fn commit_with(s: &Store, key: &crate::digest::Digest) -> Manifest {
+/// [`commit_layered`], but that its server image is at `path`.
+pub fn commit_with(s: &Store, path: &std::path::Path) -> Manifest {
     let mut m = commit(s);
     let image = m
         .artifacts
@@ -109,7 +109,7 @@ pub fn commit_with(s: &Store, key: &crate::digest::Digest) -> Manifest {
         .iter_mut()
         .find(|i| i.role == ImageRole::Server)
         .unwrap();
-    image.path = s.image(key).to_string_lossy().into_owned();
+    image.path = path.to_string_lossy().into_owned();
     std::fs::create_dir_all(s.images_dir()).unwrap();
     std::fs::write(&image.path, SERVER_DIR).unwrap();
     (image.bytes, image.sha256) = (SERVER_DIR.len() as u64, Sha256Hex::of(SERVER_DIR));

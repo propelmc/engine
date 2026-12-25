@@ -212,7 +212,7 @@ taken_mib() {
 # memory since. On a machine with MIB left it is saved all the same: that takes no more memory, and not much longer.
 # Then it wakes with all it had, what it never asked for too, which only its next sleep and wake show.
 saved_with() {
-  local f=$2 id own ooms ms t
+  local f=$2 id own ooms ms t room
   id=$(id_of "$f")
   restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id didn't wake from its snapshot"; }
   own=$(anon_mib "$f")
@@ -227,9 +227,10 @@ saved_with() {
   [ "$ms" -le 60000 ] || die "IT-26: with $1 MiB left it took $ms ms to save $id"
   # The garbage collection before would go through all of its memory, for which there is no room.
   [ "$(log_says "$t" "$id: saved without a garbage collection")" = 1 ] || die "IT-26: with $1 MiB left $id wasn't saved as it is"
-  log "IT-26: with $1 MiB left, a woken server that had $own MiB was saved in $ms ms"
-  jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson left "$1" --argjson own "$own" --argjson ms "$ms" \
-    '{it: "it26", runner: $runner, hibernate_with_mib_left: $left, own_mib: $own, hibernate_ms: $ms}' >> "$IT/results.jsonl"
+  room=$(health | jq -r .memory.room)
+  log "IT-26: with $1 MiB left, a woken server that had $own MiB was saved in $ms ms (--room $room)"
+  jq -nc --arg runner "${RUNNER_LABEL:-local}" --arg room "$room" --argjson left "$1" --argjson own "$own" --argjson ms "$ms" \
+    '{it: "it26", runner: $runner, room: $room, hibernate_with_mib_left: $left, own_mib: $own, hibernate_ms: $ms}' >> "$IT/results.jsonl"
   machine_back
   wake_into "$f" "$id" --timeout "$IT26_WAIT"
   restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id came back by a cold boot"; }
@@ -277,6 +278,15 @@ whole_house_sleeps() {
     [ "$(markers "$id")" = "world$n" ] || die "IT-26: $id lost its marker"
     log "IT-26: world $n: saved in $(jq '.timings_ms.hibernate | round' "$f.h") ms with three others"
   done
+  # A server that is counted whole is saved with as little left. (The probe's result is the test's own.)
+  f=$IT/it26-w1.json
+  id=$(id_of "$f")
+  hibernate_into "$f.h" "$id" --timeout "$IT26_WAIT"
+  sp kill --all > /dev/null
+  DAEMON_ENV="PROPEL_FAKE_PROBE=$IT/it26-probe.json" daemon_flags --slots 16 --max-instances 16 --room full
+  wake_into "$f" "$id" --timeout "$IT26_WAIT"
+  saved_with 100 "$f" whole
+  [ "$(markers "$id")" = "world1 whole" ] || die "IT-26: with --room full $id lost a marker: $(markers "$id")"
   sp kill --all > /dev/null
   for n in 1 2 3 4 5; do sp volumes rm --force "it26-world$n" > /dev/null 2>&1 || true; done
 }
@@ -366,7 +376,7 @@ only_one() {
 }
 
 cmd_it26() {
-  local probe=$IT/it26-probe.json whole many least ooms f id t pid i vol=it26-world left taken
+  local probe=$IT/it26-probe.json whole many least ooms f id t pid i vol=it26-world left taken sum
   local -a up=() growing=() ended=()
   daemon_flags
   trap '(machine_back) 2> /dev/null; sp kill --all > /dev/null 2>&1; for i in "" 1 2 3 4 5; do sp volumes rm --force "it26-world$i" > /dev/null 2>&1; done; machine_down; true' EXIT
@@ -425,6 +435,7 @@ cmd_it26() {
   spawn_into "$IT/it26-w.json" "$SNAP" --volume "$vol" --name it26 --timeout "$IT26_WAIT" || die "IT-26: spawn --volume"
   id=$(id_of "$IT/it26-w.json")
   marker "$id" kept
+  sum=$(noise "$id" 200)
   t=$(date +%s)
   machine_leaves 100
   memory_is true
@@ -471,6 +482,8 @@ cmd_it26() {
   saved_with 100 "$IT/it26-w.json" with100
   saved_with 600 "$IT/it26-w.json" with600
   [ "$(markers "$id")" = "kept with100 with600" ] || die "IT-26: the world lost a marker: $(markers "$id")"
+  # No dump has read this since it was written.
+  [ "$(noise_sum "$id")" = "$sum" ] || die "IT-26: the world lost memory that it hadn't asked for in two of its lives"
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
 

@@ -18,9 +18,11 @@
 #                      populated, and lazy's median at most 0.9 of dtr's (0.70 on the CI runners).
 #   run.sh it19b       failures: a corrupt chunk after ready → crashed (remote_fetch_failed, its
 #                      chunk named, fetched twice); on a volume → stopped, the next wake cold-boots
-#                      the world; a store outage mid-session → the same, and one while a server is
-#                      snapped (with and without `--prep`) or put to sleep → that fails with it within
-#                      20 s, what was saved before still there; a missing chunk file or index → refused before the fork
+#                      the world; a store outage mid-session → the same, and one before a server is
+#                      snapped (`--prep`) or put to sleep → that fails with it within 20 s, what was
+#                      saved before still there; a server that is saved over a link of 100 Mbit, from a
+#                      store that goes away for 5 s once its VM is gone → saved, with memory that it
+#                      never asked for since its restore; a missing chunk file or index → refused before the fork
 #                      (asleep, generation kept); the lease while an instance pages from the store,
 #                      gone after; remote GC keeps leased and committed snapshots and removes expired
 #                      and superseded ones.
@@ -187,9 +189,9 @@ remote_quiet() {
   die "$1 still asks the store for memory"
 }
 
-# `without_store TAG OUT_PREFIX CMD…`: the store goes away, and CMD, which saves a server's whole memory, must
-# fail with remote_fetch_failed as soon as that is known, not once its patience with the guest or with
-# the dump ends (a minute and more). The VM goes with it.
+# `without_store TAG OUT_PREFIX CMD…`: the store goes away, and CMD, which saves a server after a garbage
+# collection, must fail with remote_fetch_failed as soon as that is known, not once its patience with the guest
+# ends (a minute and more). The VM goes with it.
 without_store() {
   local tag=$1 out=$2 t0 took _
   shift 2
@@ -410,7 +412,7 @@ cmd_it19a() {
 }
 
 cmd_it19b() {
-  local vol=it19b-world sid hid f e id h s1 s2 s3 s4 w out idx off chunk gen fake mpath fdir r pr what
+  local vol=it19b-world sid hid f e id h s1 s2 s3 s4 w out idx off chunk gen fake mpath fdir r pr what sum pid t0
   objstore_up
   remote_daemon
   trap 'it19_down it19b-world' EXIT
@@ -436,24 +438,57 @@ cmd_it19b() {
   health | jq -e '.remote.leases == 0' > /dev/null || die "IT-19b: health still counts a lease"
   log "IT-19b (5): lease leases/$sid/$hid while the lazy instance lived, removed with it"
 
-  # (7) The store goes away while a server is snapped whose memory is still partly there: the dump asks for
-  # all of it, and a GC before it for much. The snapshot it runs from is as good as before: (1) spawns from it.
-  for what in snap 'snap --prep'; do
-    f=$IT/it19b-snapped.json
-    spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
-    id=$(id_of "$f")
-    remote_quiet "$id"
-    # shellcheck disable=SC2086 # a command and its flag
-    without_store "IT-19b (7) $what" "$IT/it19b-snap" sudo "$P" --json $what "$id"
-    # `failed` if the dump missed a chunk. Before the pause it is a ready server that lost its memory:
-    # `crashed`, listed a moment after the answer.
-    for _ in $(seq 1 50); do
-      inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null && break
-      sleep 0.1
-    done
-    inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null \
-      || { inst_json "$id" >&2; die "IT-19b (7) $what: the snapped instance isn't listed with its error"; }
+  # (7) A server is snapped whose memory is still partly in the store. The dump leaves out what it never asked
+  # for, and that comes once its VM is gone. There is no way back then, so neither a slow link nor a store that
+  # goes away for a while may end it. And it is all there: the successor has what its parent never touched.
+  f=$IT/it19b-snapped.json
+  h=$IT/it19b-snap.json
+  spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
+  sum=$(noise "$(id_of "$f")" 64)
+  sp --json snap "$(id_of "$f")" > "$h" || die "IT-19b (7): snap"
+  sp kill "$(jq -r .instance.id "$h")" > /dev/null
+  s1=$(jq -r .snapshot.id "$h")
+  disk_ready "$s1"
+  drop_local "$s1"
+  spawn_into "$f" "$s1" || die "IT-19b (7): a lazy spawn of a snapped server failed"
+  jq -e '.memory_backing == "uffd-4k"' "$f" > /dev/null || { jq . "$f" >&2; die "IT-19b (7): the lazy spawn isn't a uffd restore"; }
+  id=$(id_of "$f")
+  remote_quiet "$id"
+  s3_shape delay 1.5ms rate 100mbit limit 100000
+  t0=$(mono_ms)
+  sp --json snap "$id" > "$h" 2> "$h.err" &
+  pid=$!
+  for _ in $(seq 1 300); do
+    [ "$(fc_n)" != 0 ] || break
+    sleep 0.1
   done
+  s3ctl 'set?outage=reset' > /dev/null
+  sleep 5
+  kill -0 "$pid" 2> /dev/null || { cat "$h.err" >&2; die "IT-19b (7) snap: over without the store, which has some of its memory"; }
+  s3ctl 'set?outage=off' > /dev/null
+  wait "$pid" || { cat "$h.err" >&2; die "IT-19b (7) snap: failed, and its server is lost"; }
+  s3_shape "${S3_SHAPE[@]}"
+  id=$(jq -r .instance.id "$h")
+  [ "$(noise_sum "$id")" = "$sum" ] || die "IT-19b (7) snap: the successor lost memory that its parent never asked for"
+  log "IT-19b (7) snap: made in $(($(mono_ms) - t0)) ms over 100 Mbit, without the store for 5 s of it"
+  sp kill "$id" > /dev/null
+  sp snapshots rm --force "$(jq -r .snapshot.id "$h")" > /dev/null
+  sp snapshots rm --force "$s1" > /dev/null
+
+  # The store goes away before the garbage collection of `--prep`, which asks for much of it. The snapshot that
+  # the server runs from is as good as before: (1) spawns from it.
+  spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
+  id=$(id_of "$f")
+  remote_quiet "$id"
+  without_store "IT-19b (7) snap --prep" "$IT/it19b-snap" sudo "$P" --json snap --prep "$id"
+  # `failed` if the dump missed a chunk. Before the pause it is a ready server that lost its memory: `crashed`,
+  # listed a moment after the answer.
+  for _ in $(seq 1 50); do
+    inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null && break
+    sleep 0.1
+  done
+  inst_json "$id" | jq -e '(.state == "failed" or .state == "crashed") and .error.code == "remote_fetch_failed"' > /dev/null \
+    || { inst_json "$id" >&2; die "IT-19b (7) snap --prep: the snapped instance isn't listed with its error"; }
 
   # (1) Every chunk corrupt after ready: the first fault's frame is fetched twice (the retry from
   # the origin), then the instance crashes with remote_fetch_failed naming that chunk.

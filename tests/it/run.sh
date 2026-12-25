@@ -1478,6 +1478,14 @@ mounted_rw() {
 marker() { sp exec "$1" --shell -- sh -c "echo $2 >> /srv/server/propel-it-marker.txt" > /dev/null || die "$1: marker $2"; }
 markers() { sp exec "$1" --shell -- cat /srv/server/propel-it-marker.txt | paste -sd' '; }
 
+# `noise ID MIB`: puts MIB of random bytes into the server's memory and prints their sum, which `noise_sum ID`
+# works out anew: what the server doesn't ask for in between shows whether its snapshots have all of it.
+noise() {
+  sp exec "$1" --shell --timeout 60s -- sh -c "head -c $2M /dev/urandom > /run/noise" > /dev/null || die "$1: $2 MiB of noise"
+  noise_sum "$1"
+}
+noise_sum() { sp exec "$1" --shell --timeout 60s -- sha256sum /run/noise | grep -oE '^[0-9a-f]{64}' || die "$1: the sum of its noise"; }
+
 # No watchdog or Timer storm on the instance in FILE since its wake: the timers over WINDOW s
 # and the log since the wake. Every caller's wake restores from the disk tier, so the timers may
 # show one catch-up pair (`timers_ok … catchup`).

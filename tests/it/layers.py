@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds that load what changed into a running server instead of starting it anew (`build::layered`).
 
-  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [shared]
+  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [shared | PART …]
 
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
@@ -16,6 +16,7 @@ server of each lists what is registered there: plugins, tasks, channels, handler
 services, recipes, and the files in plugins/. What two starts have in common a layered one has to have too
 (`compare`, which also says what may vary, and what nobody compares).
 
+With PARTs only these run: `layers`, the first server, `odd`, `two`, `small` or `real`, in the order from above.
 The last line is JSON: how long the builds took, in seconds, and how much was compared.
 
 `shared` is a part of IT-24 (shared.sh), for a daemon whose servers share memory: two at once of a layered
@@ -692,12 +693,13 @@ def shared(e, scratch, jars):
     return p.built[-1]
 
 
-def every(e, scratch, jars):
-    took = {"small": layers(e, scratch, jars)}
-    odd(e, scratch, jars)
-    two(e, scratch, jars)
-    took["1_gib"] = small(e, scratch, jars)
-    return {**took, "real": real(e, scratch, jars)}
+# By name, in the order in which they are run.
+PARTS = {part.__name__: part for part in (layers, odd, two, small, real)}
+
+
+def every(e, scratch, jars, parts=PARTS):
+    """Those of the `parts` that measure something, with what they did."""
+    return {name: took for name in parts if (took := PARTS[name](e, scratch, jars))}
 
 
 def main():
@@ -705,7 +707,8 @@ def main():
     if sys.argv[4:] == ["shared"]:
         print(json.dumps({"it": "layers", "snapshot": shared(e, sys.argv[2], sys.argv[3])}))
     else:
-        print(json.dumps({"it": "layers", "build_s": every(e, sys.argv[2], sys.argv[3])}))
+        parts = sys.argv[4:] or PARTS
+        print(json.dumps({"it": "layers", "build_s": every(e, sys.argv[2], sys.argv[3], parts)}))
 
 
 if __name__ == "__main__":

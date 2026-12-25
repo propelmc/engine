@@ -266,7 +266,7 @@ impl Instance {
 
         let shortage = started.shortage.unwrap_or_default();
         if let Some(line) = shortage.line() {
-            note(line);
+            note(line.to_owned());
         }
         // What the host costs it isn't the server's fault. It may cost twice that on a busy one.
         let deadline = t_start + spec.ready_timeout + 2 * shortage.longer();

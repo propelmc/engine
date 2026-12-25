@@ -92,15 +92,13 @@ impl Shortage {
         self.held + self.missing
     }
 
-    /// That, for whoever waits for the server.
-    pub fn line(&self) -> Option<String> {
-        (self.longer() >= Shortage::SAID_FROM).then(|| {
-            format!(
-                "this start takes about {:.0} s longer than usual: the host has enough free memory, but in small \
-                 pieces, which a server starts slower on",
-                self.longer().as_secs_f64()
-            )
-        })
+    /// That it does, for whoever waits for the server. Not how much: one host takes half of [`Shortage::longer`],
+    /// another three times as long.
+    pub fn line(&self) -> Option<&'static str> {
+        (self.longer() >= Shortage::SAID_FROM).then_some(
+            "this start takes longer than usual: the host has enough free memory, but only in small pieces, and a \
+             server starts slower on those",
+        )
     }
 }
 
@@ -275,7 +273,7 @@ mod tests {
         assert_eq!(Shortage::default().line(), None);
         assert_eq!(cost(900, 1050).line(), None);
         let line = cost(1100, 8400).line().unwrap();
-        assert!(line.contains("about 10 s longer than usual"), "{line}");
+        assert!(line.contains("longer than usual"), "{line}");
     }
 
     #[test]

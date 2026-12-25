@@ -30,6 +30,7 @@ real plugins:
 - `Breaks` throws as Paper asks it for its commands.
 - `Halts` ends the JVM as it is enabled.
 - `Hangs` never finishes enabling.
+- `Fills` takes all of the heap, unless it is enabled as the server starts.
 
 `build.sh <patched-paper-dir> <out-dir>` compiles them against Paper's own libraries. Each jar
 has only its own plugin's classes, as Propel reads in them whom a plugin asks for.

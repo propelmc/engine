@@ -8,8 +8,8 @@ the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/bu
 built over and over, as somebody would who works on a plugin: a new version of it, another config, one
 that others need, one that another's code asks for, one less. Another one has plugins that a running server
 may not do right by: each time it has to have what a start gives, however it was built. A third is built
-from two recipes in turn, whose snapshots run a command first. Then one with four plugins from Modrinth, of
-which one changes as well.
+from two recipes in turn, whose snapshots run a command first, and a fourth has 1 GiB. Then one with four plugins
+from Modrinth, of which one changes as well.
 
 Of the first server and the last one, the same content is built layered and twice whole, and a plugin of a
 server of each lists what is registered there: plugins, tasks, channels, handlers, commands, permissions,
@@ -72,6 +72,10 @@ warmup = [{ line = "mine" }]
 """
 # After a reload all of Paper's lifecycle commands are new ones, those of the base's plugins too.
 RELOAD = WARMUP.replace("[{", '[{ line = "minecraft:reload" }, {')
+SMALL = """
+[vm]
+memory_mib = 1024
+"""
 CONFIG = """
 [[files]]
 src = "mine.yml"
@@ -621,6 +625,40 @@ def two(e, scratch, jars):
     b.clear()
 
 
+def small(e, scratch, jars):
+    """A server of 1 GiB, which has little to spare. What is loaded into it leaves it as much as a start does. One that
+    takes all of its heap then is nobody's fault: the build goes on whole, and no other is made of such a base."""
+    p, took = Project(e, scratch, jars, "layers-small-it", more=SMALL), {}
+
+    def left():
+        """MiB, in a server of the last snapshot."""
+        e.spawn(p.name, p.name)
+        free = e.shell(p.name, "awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo")
+        e.run("kill", p.name)
+        return int(free)
+
+    for name in ("First", "Second", "Mine"):
+        p.put(name)
+    p.whole("first_build")
+    p.put("Mine", "2")
+    took["whole"], took["whole_mib_left"] = p.whole("no_base"), left()
+    p.await_base("Mine")
+    p.put("Mine", "3")
+    took["layered"], took["layered_mib_left"] = p.layered("Mine"), left()
+    ok(took["layered_mib_left"] >= 60, "little is left", took)
+    p.runs()
+
+    p.put("Fills")
+    p.whole("short_of_memory")
+    says = "a running server has too little memory for Fills, Mine: "
+    ok(says in p.said and "`memory_mib` under [vm]" in p.said, "it isn't said", p.said)
+    p.runs()
+    p.put("Mine", "4")
+    p.whole("base_not_made")
+    p.clear()
+    return took
+
+
 def shared(e, scratch, jars):
     """Two servers at once of one layered snapshot, on one file in RAM (`file-4k`); its id."""
     p = Project(e, scratch, jars, "layers-shared-it")
@@ -658,6 +696,7 @@ def every(e, scratch, jars):
     took = {"small": layers(e, scratch, jars)}
     odd(e, scratch, jars)
     two(e, scratch, jars)
+    took["1_gib"] = small(e, scratch, jars)
     return {**took, "real": real(e, scratch, jars)}
 
 

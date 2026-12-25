@@ -72,6 +72,8 @@ pub struct Race {
     pub frees: u64,
     /// A restore of the parent snapshot starts after its admission.
     pub spawn_parent: bool,
+    /// The server tidies up first (`prep`).
+    pub prep: bool,
     /// It is refused before the pause (players stay online).
     pub refuse: bool,
 }
@@ -1312,6 +1314,9 @@ impl Model {
         }
         self.check("checkpoint: admitted and staged");
         self.host.anon.set(self.host.anon.get() - race.frees);
+        if race.prep {
+            self.tidy(i);
+        }
         if race.spawn_parent {
             // A restore of the parent meanwhile: it maps the parent's file, or re-warms it from
             // its disk tier when it was handed over (never the checkpoint's).
@@ -1393,18 +1398,34 @@ impl Model {
         self.check("checkpoint: refused before the pause");
     }
 
+    /// Instance `i` tidies up before it is saved, if there is room for that: it may touch all of its memory, and
+    /// fill every hole of its hot file.
+    fn tidy(&mut self, i: usize) {
+        let (res, used, all) = {
+            let h = &self.holders[i];
+            (h.res, h.consumed, h.size())
+        };
+        let claims = self.claims();
+        let holes = crate::instance::holes_of(&claims, &claims[i], &|name| self.file(name));
+        let Ok(rest) = crate::instance::all_of_on(&self.host, &|| self.live(), &res, used, holes) else {
+            return;
+        };
+        if rest > 0 {
+            // It was let in on them, beside everybody else.
+            self.counted();
+            self.holders[i].credit.set(all - used);
+            self.holders[i].holes_credit.set(holes.all);
+            self.check("may tidy up");
+        }
+        self.fill_holes(i, holes.all);
+        assert!(self.fault_holder(i, all - used), "it was ended as it tidied up");
+        self.check("tidied up");
+    }
+
     /// `propel-engine hibernate` of a 4 KiB instance: where its memory is staged admitted before the
     /// pause.
     pub fn hibernate(&mut self, i: usize) -> Result<()> {
-        // It tidies up first, which may touch all of its memory, if there is room for that.
-        let (res, used) = (self.holders[i].res, self.holders[i].consumed);
-        if crate::instance::all_of_on(&self.host, &|| self.live(), &res, used, 0).is_ok() {
-            self.counted();
-            self.holders[i].credit.set(self.mem - used);
-            self.check("hibernate: may tidy up");
-            assert!(self.fault_holder(i, self.mem - used));
-            self.check("hibernate: tidied up");
-        }
+        self.tidy(i);
         let a = self.admit_dump(DumpOf::Hibernate { disk: true })?;
         if a.staged == DumpStaging::Ram {
             let copy = self.hold(a.copy.expect("a copy in RAM is held"));
@@ -1593,6 +1614,7 @@ impl Model {
                     let race = Race {
                         frees: 0,
                         spawn_parent: rng.chance(20),
+                        prep: rng.chance(30),
                         refuse: rng.chance(15),
                     };
                     let r = self.checkpoint_racing(i, forks, race);

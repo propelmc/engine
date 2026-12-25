@@ -272,6 +272,10 @@ pub fn check_room(
 
 /// Holds room for all of its memory that the live server `id` doesn't have yet, so that it may touch any of
 /// it until the answer is dropped, or says that there isn't as much ([`super::all_of_on`]).
+///
+/// It is dropped once the server's garbage collection is done, or was waited for in vain. In that case the
+/// guest goes on with it, and may still load what somebody else is promised by then. That takes a collection
+/// of more than half a minute, and the server stays up: it is only counted with less than it takes.
 pub fn hold_all_of(run_dir: &Path, id: &str) -> Result<Placeholder> {
     let _l = hot_lock(run_dir)?;
     let root = instances_dir(run_dir);
@@ -279,13 +283,7 @@ pub fn hold_all_of(run_dir: &Path, id: &str) -> Result<Placeholder> {
         kind: "instance".into(),
         id: id.to_owned(),
     })?;
-    let holes = match &claim.hot {
-        Some(hot) => {
-            let promised = super::promised_to_holes(&live(&root, &[]), &hot_file(&root));
-            hot_file(&root)(hot.file()).map_or(0, |(_, holes)| holes.saturating_sub(promised))
-        }
-        None => 0,
-    };
+    let holes = super::holes_of(&live(&root, &[]), &claim, &hot_file(&root));
     let pool = crate::hugepool::Pool::host(run_dir);
     let promised = || outstanding_here(&root, &[]);
     let rest = super::all_of_on(&pool, &promised, &claim.res, consumed(&claim.res), holes)?;
@@ -1101,6 +1099,91 @@ mod tests {
         // A plain admission takes nothing over.
         let a = admit(run.path(), &dir, &id, res.into()).unwrap();
         assert_eq!(a.reservation(), res);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// A hot file of `len` bytes for the daemon at `run`, all of it holes.
+    fn put_hot(run: &Path, name: &str, len: u64) {
+        let dir = crate::store::Store::new(Path::new(""), run).shm_hot_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create(dir.join(name))
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    /// The admission of a server of 16 MiB that maps hot file `name`, with what its spawn says of it.
+    fn admit_on_file(run: &Path, name: &str) -> Result<(String, crate::fsx::FileLock, Admission)> {
+        let spec = SpawnSpec {
+            id: super::super::instance_id(),
+            hot: Path::new("/x").join(name),
+            memory_backing: MemoryBacking::File4k,
+            mem_mib: 16,
+            loads: Default::default(),
+            ..crate::instance::tests::spec()
+        };
+        let dir = instances_dir(run).join(&spec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = hold_lock(&dir).unwrap();
+        let claim = spec.claim(propel_proto::api::RoomPolicy::Expected);
+        Ok((spec.id.clone(), lock, admit(run, &dir, &spec.id, claim)?))
+    }
+
+    /// A server is let in with its share of the holes of the hot file that it maps, and is promised them from
+    /// then on.
+    #[test]
+    fn a_server_is_admitted_with_the_holes_of_its_hot_file() {
+        let run = tempfile::tempdir().unwrap();
+        let (run, root) = (run.path(), instances_dir(run.path()));
+        put_hot(run, "a.mem", 300 * MIB);
+        let one = admit_on_file(run, "a.mem").unwrap();
+        assert_eq!(outstanding_here(&root, &[]), (0, (16 + 256) * MIB));
+        let two = admit_on_file(run, "a.mem").unwrap();
+        assert_eq!(
+            outstanding_here(&root, &[]),
+            (0, (32 + 300) * MIB),
+            "no more than there are"
+        );
+        drop((one, two));
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
+        // A quarter of these is more than any host has. (On a Mac nothing is refused.)
+        put_hot(run, "vast.mem", 1 << 42);
+        let e = admit_on_file(run, "vast.mem").err().map(|e| e.code());
+        let refused = cfg!(target_os = "linux").then_some(propel_proto::ErrorCode::CapacityExhausted);
+        assert_eq!(e, refused);
+        assert_eq!(outstanding_here(&root, &[]), (0, 0));
+        // One whose file isn't there yet has none.
+        admit_on_file(run, "gone.mem").unwrap();
+    }
+
+    /// What is held for a server to touch all of its memory has the holes of its own hot file with it that
+    /// nobody is promised, whatever is promised of others.
+    #[test]
+    fn all_of_a_servers_memory_has_the_holes_of_its_own_hot_file_with_it() {
+        let run = tempfile::tempdir().unwrap();
+        let (run, root) = (run.path(), instances_dir(run.path()));
+        for name in ["a.mem", "b.mem"] {
+            put_hot(run, name, 300 * MIB);
+        }
+        let a = admit_on_file(run, "a.mem").unwrap();
+        let held = |id: &str| {
+            let before = outstanding_here(&root, &[]).1;
+            let held = hold_all_of(run, id).unwrap();
+            let more = outstanding_here(&root, &[]).1 - before;
+            drop(held);
+            assert_eq!(outstanding_here(&root, &[]).1, before);
+            more / MIB
+        };
+        assert_eq!(held(&a.0), 300 - 256);
+        let _b = admit_on_file(run, "b.mem").unwrap();
+        assert_eq!(held(&a.0), 300 - 256);
+        let _a = admit_on_file(run, "a.mem").unwrap();
+        assert_eq!(held(&a.0), 0);
+        assert!(matches!(
+            hold_all_of(run, "ins_01JAAAAAAAAAAAAAAAAAAAAAAA"),
+            Err(PropelError::NotFound { .. })
+        ));
     }
 
     /// RAM that was held isn't checked again, so what starts over on a host short of memory starts; more

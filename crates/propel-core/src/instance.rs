@@ -853,6 +853,26 @@ pub fn promised_to_holes(held: &[Claim], file: &dyn Fn(&str) -> Option<(u64, u64
     files.into_iter().filter_map(promised).sum()
 }
 
+/// The holes that a hot file still has, and how much of them is promised to those on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Holes {
+    pub all: u64,
+    pub promised: u64,
+}
+
+/// The [`Holes`] of the hot file that `server` maps, one of those in `held`: of that file alone, whatever
+/// others they map.
+pub fn holes_of(held: &[Claim], server: &Claim, file: &dyn Fn(&str) -> Option<(u64, u64)>) -> Holes {
+    let Some(hot) = &server.hot else {
+        return Holes::default();
+    };
+    let its = |name: &str| file(name).filter(|_| name == hot.file());
+    Holes {
+        all: its(hot.file()).map_or(0, |(_, holes)| holes),
+        promised: promised_to_holes(held, &its),
+    }
+}
+
 /// What `new` is promised of the holes of the hot file it maps, beside those in `held`.
 pub fn share_of_holes(held: &[Claim], new: &Claim, file: &dyn Fn(&str) -> Option<(u64, u64)>) -> u64 {
     if new.hot.is_none() {
@@ -1221,20 +1241,34 @@ pub fn room_on(
 }
 
 /// Checks on `sys` that the live server that holds `res`, with `used` bytes taken, may touch all of its memory
-/// and fill `holes` bytes of its hot file: that what it isn't promised of that fits too, beside what every live
+/// and fill the `holes` of its hot file: that what it isn't promised of that fits too, beside what every live
 /// one is (`live()`, as in [`admit_on`], this one's with it). Returns how much that is, to be held meanwhile.
+///
+/// One that has all of it already (a world after its first boot) takes nothing. One that is counted whole was
+/// promised all of it as it started, so nobody else loses by it. But it has to be there still: other programs
+/// may have it by now, and the kernel would end the server that is about to be saved.
 pub fn all_of_on(
     sys: &dyn crate::hugepool::PoolSys,
     live: &dyn Fn() -> (u64, u64),
     res: &Reservation,
     used: u64,
-    holes: u64,
+    holes: Holes,
 ) -> Result<u64> {
     let (Reservation::Server { bytes, .. } | Reservation::Ram { bytes, .. }) = *res else {
         // It has had all of it since its start.
         return Ok(0);
     };
-    let rest = bytes.saturating_sub(used).saturating_sub(res.left(used).1) + holes;
+    let lacks = bytes.saturating_sub(used);
+    let takes = lacks + holes.all;
+    if takes == 0 {
+        return Ok(0);
+    }
+    let rest = lacks.saturating_sub(res.left(used).1) + holes.all.saturating_sub(holes.promised);
+    let whole = matches!(res, Reservation::Ram { .. }) && rest == 0;
+    let there = || sys.mem_available().unwrap_or(0);
+    if whole && there() >= takes + crate::room::SHORT_BELOW {
+        return Ok(0);
+    }
     let (pages, promised) = live();
     admit_ram(sys, pages, promised, rest, RamUse::Guest4k)?;
     Ok(rest)

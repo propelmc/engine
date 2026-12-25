@@ -555,6 +555,7 @@ fn a_refused_checkpoint_gives_the_parents_tier_back() {
             Race {
                 frees: hog,
                 spawn_parent: true,
+                prep: false,
                 refuse: true,
             },
         )

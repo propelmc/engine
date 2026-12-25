@@ -112,6 +112,10 @@ pub fn of_server(room: RoomPolicy, backing: MemoryBacking, mem_mib: u32, loads: 
 /// first, 2 MiB at a time), and what one filled is there for all. So each may fill as much of the file as it
 /// may grow by itself, all of them in different places, and no more than there is. Without a server nobody
 /// fills any.
+///
+/// That a server fills no more than it grows is an assumption: one that writes a little in very many places
+/// fills 2 MiB for each, and can go past it. It matters where a file has one to three big servers on it: with
+/// more, all of its holes are promised.
 pub fn of_holes<'a>(len: u64, holes: u64, servers: impl IntoIterator<Item = &'a Reservation>) -> u64 {
     let may_fill = |r: &Reservation| match r {
         Reservation::Server { .. } => to_grow(len),

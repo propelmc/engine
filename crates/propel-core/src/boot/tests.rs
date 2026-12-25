@@ -6,6 +6,7 @@ fn launch() -> LaunchConfig {
     LaunchConfig::new(crate::resolved::jvm_args(
         Default::default(),
         propel_proto::api::BackendId::Firecracker,
+        2048,
         2,
         1024,
         &["-Dx=1".into()],

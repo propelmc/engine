@@ -232,6 +232,7 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
     let mut launch = LaunchConfig::new(propel_core::resolved::jvm_args(
         GuestServer::Paper,
         BackendId::Firecracker,
+        a.memory_mib,
         a.vcpus,
         heap,
         &a.java_args,

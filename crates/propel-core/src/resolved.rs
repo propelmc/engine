@@ -298,22 +298,30 @@ pub struct ResolvedRecipe {
     pub snapshot: ResolvedSnapshot,
 }
 
-/// Propel's fixed JVM flags for a `server` on `backend`, in a VM of `vcpus` CPUs, followed by the recipe's
-/// (spec §4.2). Everywhere the JVM stays in the pages it has: each one that it touches after its snapshot is
-/// the server's own from then on. On macOS, where a server only costs the memory it uses, in pages of 16 KiB,
-/// it also starts with a small heap and gives back what it no longer needs. (With 2 MiB pages, or behind
-/// gVisor, that saves nothing: a heap of one size is quicker there. A Firecracker snapshot runs on any
-/// backing, so it has that heap on `file-4k` too.)
+/// A Minecraft server with less memory than this gives back what it no longer needs. Beside its heap the JVM
+/// takes some 350 MiB, and the first start of a Paper 1.21 needs most of a heap of 512 MiB for a few seconds
+/// (it rewrites its own jar for old plugins): with 1 GiB there is no room for both at once.
+pub const SMALL_MIB: u32 = 1536;
+
+/// Propel's fixed JVM flags for a `server` on `backend`, in a VM with `memory_mib` of memory and `vcpus` CPUs,
+/// followed by the recipe's (spec §4.2). Everywhere the JVM stays in the pages it has: each one that it touches
+/// after its snapshot is the server's own from then on. On macOS, where a server only costs the memory it uses,
+/// in pages of 16 KiB, it also starts with a small heap and gives back what it no longer needs; so it does
+/// everywhere in a small VM ([`SMALL_MIB`]). (Else, with 2 MiB pages or behind gVisor, that saves nothing: a
+/// heap of one size is quicker there. A Firecracker snapshot runs on any backing, so it has that heap on
+/// `file-4k` too.)
 pub fn jvm_args(
     server: GuestServer,
     backend: BackendId,
+    memory_mib: u32,
     vcpus: u32,
     heap_mib: u32,
     extra: &[String],
 ) -> Vec<String> {
     let mib = |mib| crate::recipe::MemSize { mib };
     let heap = mib(heap_mib);
-    let lean = backend == BackendId::Hvf;
+    let small = memory_mib < SMALL_MIB && server != GuestServer::Velocity;
+    let lean = backend == BackendId::Hvf || small;
     let start = if lean { mib(heap_mib.min(192)) } else { heap };
     let mut args = vec![
         format!("-Xms{start}"),
@@ -600,6 +608,7 @@ impl ResolvedRecipe {
                 args: jvm_args(
                     kind.guest(),
                     backend,
+                    recipe.vm.memory_mib,
                     recipe.vm.vcpus,
                     heap_mib,
                     &recipe.java.args,

@@ -265,6 +265,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
     let extra = jvm_args(
         GuestServer::Fabric,
         BackendId::Firecracker,
+        3072,
         2,
         1536,
         &["-Da=b".into()],
@@ -280,7 +281,7 @@ fn derives_the_exact_jvm_args_and_defaults() {
         (GuestServer::Vanilla, false),
         (GuestServer::Velocity, false),
     ] {
-        let args = jvm_args(server, BackendId::Firecracker, 2, 1024, &[]);
+        let args = jvm_args(server, BackendId::Firecracker, 2048, 2, 1024, &[]);
         let agent = |name: &str| args.iter().any(|a| a.contains(name));
         assert!(agent("propel-guard-agent") && agent("propel-renew-agent"));
         assert_eq!(agent("propel-load-agent"), has, "{server:?}");
@@ -292,7 +293,7 @@ fn a_server_gets_a_chunk_worker_for_each_cpu_but_one() {
     for (vcpus, workers) in [(1, 3), (4, 3), (6, 5)] {
         let want = format!("-DPaper.WorkerThreadCount={workers}");
         for backend in [BackendId::Firecracker, BackendId::Hvf] {
-            assert!(jvm_args(GuestServer::Paper, backend, vcpus, 1024, &[]).contains(&want));
+            assert!(jvm_args(GuestServer::Paper, backend, 2048, vcpus, 1024, &[]).contains(&want));
         }
     }
 }
@@ -300,7 +301,14 @@ fn a_server_gets_a_chunk_worker_for_each_cpu_but_one() {
 #[test]
 fn up_to_4_cpus_the_jvm_compiles_with_2_threads() {
     let on = |vcpus, extra: &[String]| {
-        let args = jvm_args(GuestServer::Paper, BackendId::Firecracker, vcpus, 1024, extra);
+        let args = jvm_args(
+            GuestServer::Paper,
+            BackendId::Firecracker,
+            2048,
+            vcpus,
+            1024,
+            extra,
+        );
         let mine = args.into_iter().filter(|a| a.starts_with("-XX:CICompilerCount="));
         mine.collect::<Vec<_>>()
     };
@@ -318,10 +326,9 @@ fn up_to_4_cpus_the_jvm_compiles_with_2_threads() {
 
 #[test]
 fn a_server_on_macos_starts_small_and_gives_back() {
-    let on = |backend, heap| jvm_args(GuestServer::Paper, backend, 2, heap, &["-Da=b".into()]);
+    let on = |backend, heap| jvm_args(GuestServer::Paper, backend, 2 * heap, 2, heap, &["-Da=b".into()]);
     assert_eq!(on(BackendId::Gvisor, 1024), on(BackendId::Firecracker, 1024));
     for (heap, start, new) in [
-        (128, "-Xms128M", "-XX:MaxNewSize=128M"),
         (1024, "-Xms192M", "-XX:MaxNewSize=128M"),
         (8192, "-Xms192M", "-XX:MaxNewSize=1G"),
     ] {
@@ -334,12 +341,29 @@ fn a_server_on_macos_starts_small_and_gives_back() {
         // The recipe's come last: they win.
         assert_eq!(a.last().unwrap(), "-Da=b");
     }
+    let tiny = jvm_args(GuestServer::Paper, BackendId::Hvf, 512, 2, 128, &[]);
+    assert_eq!(tiny[..2], ["-Xms128M", "-Xmx128M"]);
     let text = spec_example();
     let recipe = Recipe::from_toml(&text, None).unwrap();
     let mac = ResolvedRecipe::new_on(BackendId::Hvf, &recipe, &resolution()).unwrap();
     let linux = resolved(&text);
     assert_eq!(mac.java.heap_mib, linux.java.heap_mib);
     assert_ne!(mac.recipe_hash(), linux.recipe_hash(), "another snapshot");
+}
+
+#[test]
+fn a_small_server_gives_back_everywhere() {
+    let on = |server, backend, memory| jvm_args(server, backend, memory, 4, memory / 2, &[]);
+    let (fc, mac) = (BackendId::Firecracker, BackendId::Hvf);
+    for (memory, small) in [(1024, true), (1280, true), (1536, false), (2048, false)] {
+        for server in [GuestServer::Paper, GuestServer::Fabric] {
+            let same = on(server, fc, memory) == on(server, mac, memory);
+            assert_eq!(same, small, "{memory} {server:?}");
+        }
+    }
+    assert_eq!(on(GuestServer::Paper, fc, 1024)[..2], ["-Xms192M", "-Xmx512M"]);
+    let proxy = on(GuestServer::Velocity, fc, 1024);
+    assert_eq!(proxy[..2], ["-Xms512M", "-Xmx512M"], "a proxy has room enough");
 }
 
 #[test]

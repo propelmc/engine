@@ -73,7 +73,7 @@ const CGROUP_FS: &str = "/sys/fs/cgroup";
 /// The guest's interface in it.
 pub const INNER_LINK: &str = "eth0";
 /// The guest init's capabilities: files of any owner (`forget_player`, the JVM's dirs), the
-/// control port below 1024, `jcmd`'s attach (`SYS_PTRACE`), signals to its children.
+/// control port below 1024, a `jcmd` run in the guest (`SYS_PTRACE`), signals to its children.
 pub const CAPABILITIES: [&str; 9] = [
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",

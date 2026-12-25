@@ -190,6 +190,7 @@ fn load(
     let ended = || stop.load(Ordering::SeqCst);
     let loaded = late_plugins::load(
         &l.dir.join(crate::fc::config::VSOCK_UDS),
+        late_plugins::Server::InUse,
         &files,
         Duration::from_millis(req.timeout_ms),
         || match ended() {

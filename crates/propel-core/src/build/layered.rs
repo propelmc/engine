@@ -1080,7 +1080,14 @@ impl Builder<'_> {
 
         let t = Instant::now();
         let abort = || boot::stop_checkpoint("while plugins were loaded");
-        let got = late_plugins::load(vsock, &files, PLUGINS_TIMEOUT, abort).map_err(Failure::not_loaded)?;
+        let got = late_plugins::load(
+            vsock,
+            late_plugins::Server::InABuild,
+            &files,
+            PLUGINS_TIMEOUT,
+            abort,
+        );
+        let got = got.map_err(Failure::not_loaded)?;
         loaded.enabled = Instant::now();
         timings.insert("load_plugins".to_owned(), ms_since(t));
 

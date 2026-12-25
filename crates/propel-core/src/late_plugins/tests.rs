@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+const IN_USE: super::Server = super::Server::InUse;
 
 fn go_on() -> Result<()> {
     Ok(())
@@ -64,7 +65,7 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
         file(d.path(), "plugins/A/empty", b""),
     ];
     let before = vm.guest.logs.end();
-    let l = load(&vm.uds, &files, TIMEOUT, go_on).unwrap();
+    let l = load(&vm.uds, IN_USE, &files, TIMEOUT, go_on).unwrap();
     assert_eq!(
         l.plugins,
         [LoadedPlugin {
@@ -108,13 +109,13 @@ fn a_refusal_is_the_plugins_doing_and_leaves_the_server_as_it_was() {
     load_agent(&vm.guest.paths.load_socket, |_| {
         "refused\tA needs B, which isn't there\tA\n".into()
     });
-    let e = load(&vm.uds, &[jar], TIMEOUT, go_on).unwrap_err();
+    let e = load(&vm.uds, IN_USE, &[jar], TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (false, true, ErrorCode::InvalidArgument));
     assert_eq!(e.plugin.as_deref(), Some("A"));
     assert!(e.error.to_string().contains("A needs B, which isn't there"));
     // By the host alone.
     let yml = file(d.path(), "plugins/A/config.yml", b"");
-    let e = load(Path::new("/nonexistent"), &[yml], TIMEOUT, go_on).unwrap_err();
+    let e = load(Path::new("/nonexistent"), IN_USE, &[yml], TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (false, true, ErrorCode::InvalidArgument));
     assert!(e.is_refusal() && e.error.to_string().contains("no plugin"));
 }
@@ -124,7 +125,7 @@ fn what_changes_nothing_and_isnt_the_plugins_doing() {
     let vm = vm();
     let d = tempfile::tempdir().unwrap();
     let mut jar = [file(d.path(), "plugins/A.jar", b"jar")];
-    let run = |jar: &[PluginFile]| load(&vm.uds, jar, TIMEOUT, go_on).unwrap_err();
+    let run = |jar: &[PluginFile]| load(&vm.uds, IN_USE, jar, TIMEOUT, go_on).unwrap_err();
     // A server without the agent.
     let e = run(&jar);
     assert_eq!(facts(&e), (false, false, ErrorCode::EnvUnsupported));
@@ -149,7 +150,7 @@ fn what_changes_nothing_and_isnt_the_plugins_doing() {
     assert_eq!(facts(&run(&jar)), (false, false, ErrorCode::Internal));
     // Nobody at all.
     jar[0].bytes = 3;
-    let e = load(&d.path().join("v.sock"), &jar, TIMEOUT, go_on).unwrap_err();
+    let e = load(&d.path().join("v.sock"), IN_USE, &jar, TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (false, false, ErrorCode::Timeout));
 }
 
@@ -167,7 +168,7 @@ fn a_failure_carries_what_the_server_logged() {
         propel_guest_init::testkit::wait_for_line(&logs, "> line 99");
         "failed\tA did not enable: java.lang.IllegalStateException: x\tA\n".into()
     });
-    let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
+    let e = load(&vm.uds, IN_USE, &jar, TIMEOUT, go_on).unwrap_err();
     assert_eq!(e.plugin.as_deref(), Some("A"));
     assert_eq!(facts(&e), (true, true, ErrorCode::PluginLoadFailed));
     // Whatever made it fail may be over by the next time.
@@ -198,14 +199,14 @@ fn a_server_that_hangs_or_ends_is_changed() {
         String::new()
     });
     // Too slow is not for good.
-    let e = load(&vm.uds, &jar, Duration::from_millis(300), go_on).unwrap_err();
+    let e = load(&vm.uds, IN_USE, &jar, Duration::from_millis(300), go_on).unwrap_err();
     assert_eq!(facts(&e), (true, false, ErrorCode::PluginLoadFailed));
     assert!(e.error.to_string().contains("after 300ms"), "{e:?}");
-    let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
+    let e = load(&vm.uds, IN_USE, &jar, TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (true, true, ErrorCode::PluginLoadFailed));
     assert!(e.error.to_string().contains("exited with 0"), "{e:?}");
     // Nothing runs any more: there is nothing to change.
-    let e = load(&vm.uds, &jar, TIMEOUT, go_on).unwrap_err();
+    let e = load(&vm.uds, IN_USE, &jar, TIMEOUT, go_on).unwrap_err();
     assert_eq!(facts(&e), (false, false, ErrorCode::GuestCrashed));
 }
 
@@ -216,7 +217,10 @@ fn an_abort_ends_the_wait() {
     let jar = [file(d.path(), "plugins/A.jar", b"jar")];
     let cancelled = || PropelError::Internal("cancelled".into());
     // Before there is a guest to ask.
-    let e = load(&d.path().join("v.sock"), &jar, TIMEOUT, || Err(cancelled())).unwrap_err();
+    let e = load(&d.path().join("v.sock"), IN_USE, &jar, TIMEOUT, || {
+        Err(cancelled())
+    })
+    .unwrap_err();
     assert_eq!((e.error, e.changed, e.theirs), (cancelled(), false, false));
 
     // While the server loads them.
@@ -233,7 +237,7 @@ fn an_abort_ends_the_wait() {
         true => Err(cancelled()),
         false => Ok(()),
     };
-    let e = load(&vm.uds, &jar, TIMEOUT, abort).unwrap_err();
+    let e = load(&vm.uds, IN_USE, &jar, TIMEOUT, abort).unwrap_err();
     assert!(t.elapsed() < Duration::from_secs(5));
     assert_eq!((e.error, e.changed, e.theirs), (cancelled(), true, false));
     drop(end);
@@ -289,7 +293,7 @@ fn what_a_guest_says_is_plain_text() {
         d.path(),
         &[r#"{"id":2,"event":"send","log_offset":5}"#, &loaded.to_string()],
     );
-    let l = load(&uds, &jar, TIMEOUT, go_on).unwrap();
+    let l = load(&uds, IN_USE, &jar, TIMEOUT, go_on).unwrap();
     let said = [
         &l.plugins[0].name,
         &l.plugins[0].version,
@@ -318,7 +322,7 @@ fn a_guest_that_answers_otherwise() {
     let jar = [file(d.path(), "plugins/A.jar", &[7; JAR])];
     let run = |answers: &[&str]| {
         let uds = scripted(d.path(), answers);
-        load(&uds, &jar, Duration::from_millis(600), go_on).unwrap_err()
+        load(&uds, IN_USE, &jar, Duration::from_millis(600), go_on).unwrap_err()
     };
     let e = run(&[
         r#"{"id":2,"ok":false,"error":{"code":"unsupported","message":"a running Folia server can't"}}"#,
@@ -410,5 +414,21 @@ fn a_request_is_checked_before_its_blobs() {
         let e = requested(&req(files)).unwrap_err();
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
         assert!(e.to_string().contains(why), "{e}");
+    }
+}
+
+/// Its guest ends it if it starves. One that somebody uses is never ended for that.
+#[test]
+fn only_a_builds_server_is_looked_after_as_one_that_starts() {
+    let vm = vm();
+    load_agent(&vm.guest.paths.load_socket, |_| "loaded\tA\t1.0\nok\n".into());
+    let d = tempfile::tempdir().unwrap();
+    let jar = [file(d.path(), "plugins/A.jar", b"jar")];
+    vm.guest.watch.end();
+    for (server, is_watched) in [(IN_USE, false), (super::Server::InABuild, true)] {
+        load(&vm.uds, server, &jar, TIMEOUT, go_on).unwrap();
+        assert_eq!(vm.guest.watch.end(), is_watched);
+        running(&vm.uds, go_on).unwrap();
+        assert!(!vm.guest.watch.end(), "it is only asked");
     }
 }

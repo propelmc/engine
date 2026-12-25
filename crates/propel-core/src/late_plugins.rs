@@ -62,6 +62,15 @@ pub struct PluginFile {
     pub bytes: u64,
 }
 
+/// Whose server gets plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    /// Somebody's who uses it.
+    InUse,
+    /// A build's, that becomes a snapshot: its guest looks after it as after one that starts.
+    InABuild,
+}
+
 /// The plugins run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
@@ -191,28 +200,38 @@ pub fn requested(req: &LoadPluginsRequest) -> Result<Vec<(String, Sha256Hex)>> {
 /// One call at a time per server.
 pub fn load(
     uds: &Path,
+    server: Server,
     files: &[PluginFile],
     timeout: Duration,
     abort: impl Fn() -> Result<()>,
 ) -> std::result::Result<Loaded, LoadError> {
-    let list = list(files)?;
-    ask(uds, files, list, timeout, &abort)
+    let op = Op::LoadPlugins {
+        files: list(files)?,
+        timeout_ms: duration_ms(timeout),
+        in_a_build: server == Server::InABuild,
+    };
+    ask(uds, files, op, timeout, &abort)
 }
 
 /// The plugins that the server of the VM whose vsock socket is `uds` runs, and the commands that they share.
 /// `abort` as for [`load`].
 pub fn running(uds: &Path, abort: impl Fn() -> Result<()>) -> Result<Loaded> {
-    ask(uds, &[], Vec::new(), ASK_TIMEOUT, &abort).map_err(|e| e.error)
+    let op = Op::LoadPlugins {
+        files: Vec::new(),
+        timeout_ms: duration_ms(ASK_TIMEOUT),
+        in_a_build: false,
+    };
+    ask(uds, &[], op, ASK_TIMEOUT, &abort).map_err(|e| e.error)
 }
 
 fn ask(
     uds: &Path,
     files: &[PluginFile],
-    list: Vec<plugins::PluginFile>,
+    op: Op,
     timeout: Duration,
     abort: &dyn Fn() -> Result<()>,
 ) -> std::result::Result<Loaded, LoadError> {
-    let (mut ctl, id, log_offset) = hand_over(uds, files, list, timeout, abort)?;
+    let (mut ctl, id, log_offset) = hand_over(uds, files, op, abort)?;
 
     // The server may have a part of them from here on, unless the guest says that it doesn't.
     let deadline = Instant::now() + timeout + REPLY_MARGIN;
@@ -273,13 +292,12 @@ fn ask(
     }
 }
 
-/// Gives the guest the files: the connection the reply will come on, the request's id, and where the
-/// server's log stands. Whatever goes wrong here changes nothing in the server.
+/// Gives the guest the files that `op` tells of: the connection the reply will come on, the request's id, and where
+/// the server's log stands. Whatever goes wrong here changes nothing in the server.
 fn hand_over(
     uds: &Path,
     files: &[PluginFile],
-    list: Vec<plugins::PluginFile>,
-    timeout: Duration,
+    op: Op,
     abort: &dyn Fn() -> Result<()>,
 ) -> std::result::Result<(Control, u64, u64), LoadError> {
     let deadline = Instant::now() + TAKE_TIMEOUT;
@@ -294,10 +312,6 @@ fn hand_over(
         abort,
     )?)?;
     ctl.hello(left())?;
-    let op = Op::LoadPlugins {
-        files: list,
-        timeout_ms: duration_ms(timeout),
-    };
     let id = ctl.request(op, left())?;
     let log_offset = match ctl.next_for(id, deadline, abort)?.ok_or_else(late)? {
         GuestFrame::Event {

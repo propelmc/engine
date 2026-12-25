@@ -150,10 +150,14 @@ pub enum Op {
     },
     /// Loads plugins into the server that runs ([`crate::plugins`]): the guest answers
     /// [`Event::Send`], the host then sends the bytes of `files`, and the guest its reply.
-    /// `timeout_ms` is the server's, from the last of these bytes on.
+    /// `timeout_ms` is the server's, from the last of these bytes on. `in_a_build`: nobody uses the server yet,
+    /// so until `prep` or `renew_random` it is looked after as one that starts, and ended if it has too little
+    /// memory.
     LoadPlugins {
         files: Vec<crate::plugins::PluginFile>,
         timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_a_build: bool,
     },
 }
 
@@ -757,8 +761,9 @@ mod tests {
                         sha256: "ab".repeat(32),
                     }],
                     timeout_ms: 60_000,
+                    in_a_build: true,
                 },
-                json!({"id":1,"op":"load_plugins","timeout_ms":60_000,
+                json!({"id":1,"op":"load_plugins","timeout_ms":60_000,"in_a_build":true,
                        "files":[{"dest":"plugins/A.jar","bytes":9,"sha256":"ab".repeat(32)}]}),
             ),
         ]

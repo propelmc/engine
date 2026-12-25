@@ -182,7 +182,8 @@ pub struct Guest {
     pub shutdown: Arc<Shutdown>,
     /// The metadata service's state: `mds_set` writes it, the HTTP server reads it.
     pub mds: Arc<crate::mds::Mds>,
-    /// Over once the server is up: `prep` and `renew_random` come before a snapshot, `mds_set` before use.
+    /// Over once the server is up: `prep` and `renew_random` come before a snapshot, `mds_set` before use. A
+    /// `load_plugins` in a build begins it again.
     pub watch: Arc<Watch>,
     /// Held while plugins are loaded, until the reply is out: one request at a time.
     pub loading: Mutex<()>,
@@ -777,6 +778,7 @@ impl Guest {
         id: u64,
         files: &[PluginFile],
         timeout: Duration,
+        in_a_build: bool,
         r: &mut impl Read,
         w: &mut UnixStream,
     ) -> io::Result<()> {
@@ -799,6 +801,9 @@ impl Guest {
         let log_offset = self.logs.end();
         let event = Event::Send { log_offset };
         send(w, &GuestFrame::Event { id, event }.encode())?;
+        if in_a_build {
+            self.watch.again(&self.logs);
+        }
         let result = staging.receive(r, files)?.and_then(|()| {
             crate::load::load(&self.paths.load_socket, staging.dir(), timeout, |wait| {
                 self.java.wait_exit(wait)
@@ -893,9 +898,13 @@ impl Guest {
                     self.follow(req.id, *from, &mut w)?;
                     continue;
                 }
-                Op::LoadPlugins { files, timeout_ms } => {
+                Op::LoadPlugins {
+                    files,
+                    timeout_ms,
+                    in_a_build,
+                } => {
                     let timeout = Duration::from_millis(*timeout_ms);
-                    self.load_plugins(req.id, files, timeout, &mut r, &mut w)?;
+                    self.load_plugins(req.id, files, timeout, *in_a_build, &mut r, &mut w)?;
                     continue;
                 }
                 _ => {}
@@ -1485,6 +1494,7 @@ mod tests {
                     .collect(),
             }],
             timeout_ms,
+            in_a_build: false,
         }
     }
 
@@ -1563,11 +1573,18 @@ mod tests {
             ("A", "1.0")
         );
         assert!(h.log.is_empty());
-        // With what the server logged since, and nothing older.
+        // With what the server logged since, and nothing older. One in use isn't looked after for it.
+        f.guest.watch.end();
         let n = not_loaded(h.load(one_plugin(b"bad", 5000), b"bad"));
+        assert!(!f.guest.watch.end());
         assert!(n.changed && n.theirs, "{n:?}");
         assert_eq!(h.log, ["> no database"]);
-        let n = not_loaded(h.load(one_plugin(b"else", 5000), b"else"));
+        let mut in_a_build = one_plugin(b"else", 5000);
+        if let Op::LoadPlugins { in_a_build, .. } = &mut in_a_build {
+            *in_a_build = true;
+        }
+        let n = not_loaded(h.load(in_a_build, b"else"));
+        assert!(f.guest.watch.end());
         assert!(!n.changed && n.theirs && h.log.is_empty(), "{n:?}");
         let n = not_loaded(h.load(one_plugin(b"slow", 50), b"slow"));
         assert!(n.changed && !n.theirs, "{n:?}");

@@ -1128,7 +1128,10 @@ fn a_connection_lives_as_long_as_its_backend_is_in_the_list() {
     let got = s.answer("its guest hears of the end", &told[0]).unwrap();
     assert!(b"half of".starts_with(&got));
     let mut rest = Vec::new();
-    one.read_to_end(&mut rest).unwrap();
+    // The end is a reset where the stack hadn't read all of `half of` yet. The guest's words come before it.
+    if let Err(e) = one.read_to_end(&mut rest) {
+        assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}");
+    }
     assert_eq!(rest, b"?", "so does the old backend");
     s.until("two connections", |s| s.flows.len() == 2);
     two.write_all(b"on").unwrap();

@@ -327,6 +327,13 @@ fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
     let e = explained(boot_failure("boom".into(), d.path(), &[]), d.path());
     assert_eq!(failed(e).0, format!("{gone}{short}"), "said once");
 
+    // The host's kernel ended the VM: the server's own lack isn't why, and more for it would be no help.
+    says(&["the server is short of memory", &noted, killed]);
+    let machine = format!("{} during boot", crate::oom::ENDED);
+    let e = boot_failure(machine.clone(), d.path(), &[]);
+    assert_eq!(explained(e.clone(), d.path()), e);
+    assert_eq!(failed(e).0, machine);
+
     // It came up all the same: nothing from before counts.
     let short = "the server is short of memory";
     says(&[&noted, short, &died, "the server is up", "flush: saved"]);

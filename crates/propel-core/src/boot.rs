@@ -294,7 +294,8 @@ pub fn explained_exit(e: PropelError, dir: &Path) -> PropelError {
 }
 
 fn explain(e: PropelError, dir: &Path, tell_exit: bool) -> PropelError {
-    if stop_requested() {
+    let known = matches!(&e, PropelError::BootFailed { message, .. } if of_the_machine(message));
+    if known || stop_requested() {
         return e;
     }
     let serial = dir.join(crate::fc::config::SERIAL_LOG);
@@ -351,8 +352,17 @@ pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> Prope
     failure(message, dir, paper_tail, reason)
 }
 
+/// Whether `message` says that the host's kernel ended the VM. It is then the machine that lacked memory, and
+/// nothing on the VM's console is about that: a larger `memory_mib` would make it worse.
+fn of_the_machine(message: &str) -> bool {
+    message.starts_with(crate::oom::ENDED)
+}
+
 /// Why a server ended whose VM's console is `serial`: `message`, unless that says better.
 pub fn reason(message: String, serial: &[String]) -> String {
+    if of_the_machine(&message) {
+        return message;
+    }
     let note = lacked_before(serial).filter(|note| !message.ends_with(note));
     out_of_memory(serial).unwrap_or_else(|| message + note.as_deref().unwrap_or_default())
 }

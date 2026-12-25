@@ -353,15 +353,24 @@ fn a_server_on_macos_starts_small_and_gives_back() {
 
 #[test]
 fn a_small_server_gives_back_everywhere() {
-    let on = |server, backend, memory| jvm_args(server, backend, memory, 4, memory / 2, &[]);
+    let on = |server, backend, memory| {
+        let heap = crate::recipe::default_heap_mib(server, memory);
+        jvm_args(server, backend, memory, 4, heap, &[])
+    };
     let (fc, mac) = (BackendId::Firecracker, BackendId::Hvf);
+    let compact = "-XX:+UseCompactObjectHeaders".to_owned();
     for (memory, small) in [(1024, true), (1280, true), (1536, false), (2048, false)] {
         for server in [GuestServer::Paper, GuestServer::Fabric] {
             let same = on(server, fc, memory) == on(server, mac, memory);
             assert_eq!(same, small, "{memory} {server:?}");
+            assert_eq!(
+                on(server, mac, memory).contains(&compact),
+                small,
+                "{memory} {server:?}"
+            );
         }
     }
-    assert_eq!(on(GuestServer::Paper, fc, 1024)[..2], ["-Xms192M", "-Xmx512M"]);
+    assert_eq!(on(GuestServer::Paper, fc, 1024)[..2], ["-Xms192M", "-Xmx480M"]);
     let proxy = on(GuestServer::Velocity, fc, 1024);
     assert_eq!(proxy[..2], ["-Xms512M", "-Xmx512M"], "a proxy has room enough");
 }

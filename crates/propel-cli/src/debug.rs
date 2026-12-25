@@ -209,7 +209,7 @@ fn boot_plan(a: &DebugBootArgs) -> Result<Server> {
     boot::check_java_args(&a.java_args)?;
     let heap = a
         .heap_mib
-        .unwrap_or_else(|| propel_core::recipe::default_heap_mib(a.memory_mib));
+        .unwrap_or_else(|| propel_core::recipe::default_heap_mib(GuestServer::Paper, a.memory_mib));
     if heap >= a.memory_mib {
         return Err(PropelError::InvalidArgument(format!(
             "--heap-mib {heap} must be smaller than --memory-mib {}",

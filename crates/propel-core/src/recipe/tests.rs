@@ -380,6 +380,15 @@ fn port_and_heap_limits() {
     let heap = merge(minimal(), "[java]\nheap = \"1536M\"\n");
     let r = Recipe::from_toml(&heap, None).unwrap();
     assert_eq!(r.heap_mib(), 1536);
+    for (memory, paper, velocity) in [
+        (1024, 480, 512),
+        (1280, 600, 640),
+        (1536, 768, 768),
+        (4096, 2048, 2048),
+    ] {
+        assert_eq!(default_heap_mib(GuestServer::Paper, memory), paper);
+        assert_eq!(default_heap_mib(GuestServer::Velocity, memory), velocity);
+    }
     assert_eq!(r.java.heap.unwrap().to_string(), "1536M");
     assert_eq!("2g".parse::<MemSize>().unwrap().to_string(), "2G");
     assert_eq!("512m".parse::<MemSize>().unwrap().mib, 512);

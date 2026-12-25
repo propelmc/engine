@@ -479,6 +479,7 @@ pub fn run() -> ! {
             // console is what the host's crash report tails, so the server's last lines go there,
             // once the pump has read them.
             logs.wait_closed();
+            heap_full();
             let mut console = io::stderr();
             for line in logs.tail(EXIT_TAIL_LINES) {
                 let _ = writeln!(console, "[server] {line}");

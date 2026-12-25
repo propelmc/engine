@@ -28,7 +28,11 @@ const SHORT: u64 = 50;
 pub const MIN_FREE_KIB: u32 = 8 << 10;
 const PAGE: u64 = 4096;
 /// How the JVM says that there is no room in its heap.
-const HEAP_FULL: &str = "java.lang.OutOfMemoryError: Java heap space";
+const HEAP_FULL: [&str; 2] = [
+    "java.lang.OutOfMemoryError: Java heap space",
+    // Not even enough for the error's own report.
+    "java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler",
+];
 
 /// Where the kernel says how it is, injectable for tests.
 #[derive(Debug, Clone)]
@@ -138,7 +142,7 @@ impl Watch {
             && let Ok((lines, next)) = logs.read(at, MAX_READ)
             && next > at
         {
-            let full = lines.iter().any(|l| l.text.contains(HEAP_FULL));
+            let full = lines.iter().any(|l| HEAP_FULL.iter().any(|f| l.text.contains(f)));
             *log = (!full).then_some(next);
             if full {
                 return true;
@@ -260,6 +264,10 @@ mod tests {
         assert!(!w.heap_filled(&logs), "said already");
         up.end();
         assert!(!up.heap_filled(&logs));
+        let bare = LogStore::create(&d.path().join("bare"), crate::logstore::ROTATE_AT).unwrap();
+        bare.line("Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread \"main\"")
+            .unwrap();
+        assert!(Watch::default().heap_filled(&bare), "too full to say more");
     }
 
     #[test]

@@ -298,16 +298,11 @@ pub struct ResolvedRecipe {
     pub snapshot: ResolvedSnapshot,
 }
 
-/// A Minecraft server with less memory than this gives back what it no longer needs. Beside its heap the JVM
-/// takes some 350 MiB, and the first start of a Paper 1.21 needs most of a heap of 512 MiB for a few seconds
-/// (it rewrites its own jar for old plugins): with 1 GiB there is no room for both at once.
-pub const SMALL_MIB: u32 = 1536;
-
 /// Propel's fixed JVM flags for a `server` on `backend`, in a VM with `memory_mib` of memory and `vcpus` CPUs,
 /// followed by the recipe's (spec §4.2). Everywhere the JVM stays in the pages it has: each one that it touches
 /// after its snapshot is the server's own from then on. On macOS, where a server only costs the memory it uses,
 /// in pages of 16 KiB, it also starts with a small heap and gives back what it no longer needs; so it does
-/// everywhere in a small VM ([`SMALL_MIB`]). (Else, with 2 MiB pages or behind gVisor, that saves nothing: a
+/// everywhere in a small VM ([`recipe::is_small`](crate::recipe::is_small)). (Else, with 2 MiB pages or behind gVisor, that saves nothing: a
 /// heap of one size is quicker there. A Firecracker snapshot runs on any backing, so it has that heap on
 /// `file-4k` too.)
 pub fn jvm_args(
@@ -320,7 +315,7 @@ pub fn jvm_args(
 ) -> Vec<String> {
     let mib = |mib| crate::recipe::MemSize { mib };
     let heap = mib(heap_mib);
-    let small = memory_mib < SMALL_MIB && server != GuestServer::Velocity;
+    let small = crate::recipe::is_small(server, memory_mib);
     let lean = backend == BackendId::Hvf || small;
     let start = if lean { mib(heap_mib.min(192)) } else { heap };
     let mut args = vec![
@@ -365,6 +360,11 @@ pub fn jvm_args(
             ]
             .map(str::to_owned),
         );
+    }
+    if small {
+        // Its objects take a tenth less room. The first start of a Paper 1.21, which rewrites its own jar for old
+        // plugins while it makes its world, needs more than 448 MiB of heap without this.
+        args.push("-XX:+UseCompactObjectHeaders".to_owned());
     }
     // A marking walks the whole heap, and what follows moves much of it. Only once it is nearly full, not
     // when G1 guesses that it might be.

@@ -52,8 +52,7 @@ use std::time::{Duration, Instant};
 /// How long the server gets to list nobody once its players were drained.
 const PLAYERS_GONE: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the request waits for its instance's report beyond what the report's own waits may
-/// take (the server listing nobody, the control socket, the snapshot).
+/// How long the request waits for its instance's thread to take it, beyond what a snapshot may take.
 const REPORT_MARGIN: Duration = Duration::from_secs(60);
 
 /// A checkpoint handed to an instance's thread.
@@ -122,6 +121,22 @@ impl Slot {
     /// The waiting job, if any (the thread's side, or a request that gave up).
     pub(super) fn take(&self) -> Option<Job> {
         guard(&self.0).job.take()
+    }
+
+    /// What the thread reports for the job that `rx` belongs to, if it takes it `within` that time. From then on
+    /// giving up would lose the server for nothing, and all that is waited for has an end of its own: the guest,
+    /// the dump, and for what the guest never had a store that gives nothing more.
+    fn report(
+        &self,
+        rx: &mpsc::Receiver<std::result::Result<Capture, PropelError>>,
+        within: Duration,
+    ) -> std::result::Result<std::result::Result<Capture, PropelError>, mpsc::RecvTimeoutError> {
+        match rx.recv_timeout(within) {
+            Err(mpsc::RecvTimeoutError::Timeout) if self.take().is_none() => {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            }
+            r => r,
+        }
     }
 
     /// What a checkpoint of `l` is told once no job is taken any more: what its server crashed of, or that
@@ -612,7 +627,7 @@ impl Inner {
         };
         job_slot.offer(job).map_err(|_| over())?;
         let wait = snapshot_limit + REPORT_MARGIN;
-        let cap = match rx.recv_timeout(wait) {
+        let cap = match job_slot.report(&rx, wait) {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
                 // Refused before the pause, it is `ready` again (or it failed after, and is gone).
@@ -621,9 +636,6 @@ impl Inner {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(over()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Taken back unless its thread already runs it (then that thread lists it failed
-                // once it finds nobody waiting).
-                job_slot.take();
                 self.thaw_mds(&l.id);
                 return Err(PropelError::Internal(format!(
                     "{}: the checkpoint didn't report within {} s",
@@ -923,6 +935,40 @@ mod tests {
         // A job offered after it ended is given back, never left for nobody.
         let (j, _rx) = job();
         assert!(slot.offer(j).is_err());
+        assert!(!slot.offered());
+    }
+
+    /// What a slow store still has of its memory may take longer than any dump.
+    #[test]
+    fn a_checkpoint_that_its_thread_works_on_is_waited_for() {
+        let within = Duration::from_millis(20);
+        let slot = Slot::default();
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        let taken = slot.take().unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(within * 5);
+            taken.finish(Err(PropelError::Internal("done".into())))
+        });
+        let r = slot.report(&rx, within).unwrap();
+        assert!(r.unwrap_err().to_string().contains("done"));
+        assert!(late.join().unwrap(), "somebody waited for it");
+
+        // One that is dropped is over, and one that nobody took is taken back.
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        let taken = slot.take();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(within * 5);
+            drop(taken);
+        });
+        let r = slot.report(&rx, within);
+        assert_eq!(r.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
+        late.join().unwrap();
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        let r = slot.report(&rx, within);
+        assert_eq!(r.unwrap_err(), mpsc::RecvTimeoutError::Timeout);
         assert!(!slot.offered());
     }
 

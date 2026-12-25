@@ -1772,7 +1772,7 @@ mod tests {
         drop(srv);
         // Chunk 1 is zeros as it is.
         assert_eq!(unloaded.bytes(), (CHUNK + (192 << 10)) as u64);
-        unloaded.copy_into(&mem, &|| false).unwrap();
+        unloaded.copy_into(&mem, false).unwrap();
         assert!(std::fs::read(&mem).unwrap() == whole);
     }
 

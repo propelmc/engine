@@ -303,7 +303,7 @@ impl PausedVm for HeldPaused {
         // With the VM gone its memory is free again, for the file pages this takes.
         if let Some(u) = unloaded {
             let t = Instant::now();
-            u.copy_into(&files.mem, &crate::boot::stop_requested)
+            u.copy_into(&files.mem, dst.is_on_disk())
                 .map_err(|e| failure("snapshot", e, &dir))?;
             files.never_loaded = u.bytes();
             files.create_ms += ms(t.elapsed());

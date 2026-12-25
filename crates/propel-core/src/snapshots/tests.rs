@@ -4,6 +4,7 @@ use crate::digest::Digest;
 use crate::manifest::{Arch, FileDigest, ImageRef, ImageRole};
 use propel_proto::ErrorCode;
 use std::cell::RefCell;
+use std::io::Write as _;
 
 /// [`super::prune`] with no grace unless the request names one: fixtures are written now, while
 /// [`now`] is a fixed earlier date (the grace has its own tests).
@@ -3222,16 +3223,12 @@ fn a_base_goes_before_the_users_hot_tiers() {
     };
     let disk = format!("{}/x", hot::DUMP_SPACE);
     let (user, env) = (fx.with_disk(Some("a"), 1, 1), Counting::default());
-    // 6 MiB of RAM and more than 4 of the disk.
+    // 6 MiB of RAM, where its hot file has holes, and more than 4 of the disk.
     let base = |seed, memory_mib| {
         let mut m = into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
         m.artifacts.mem.bytes = 12 << 20;
-        // Holes, which give nothing back, are as big again.
-        std::fs::write(s.shm_hot(&m.id), vec![1; 6 << 20]).unwrap();
-        let hot = std::fs::File::options()
-            .append(true)
-            .open(s.shm_hot(&m.id))
-            .unwrap();
+        let mut hot = std::fs::File::create(s.shm_hot(&m.id)).unwrap();
+        hot.write_all(&vec![1; 6 << 20]).unwrap();
         hot.set_len(12 << 20).unwrap();
         std::fs::write(s.snapshot_dir(&m.id).join("more"), vec![1; 4 << 20]).unwrap();
         write_manifest(s, &m).unwrap();
@@ -3240,11 +3237,16 @@ fn a_base_goes_before_the_users_hot_tiers() {
     let evict =
         |except: &[&str], resource: &str, need| evict_one_for(s, except, &env, &short(resource, need));
 
-    // Beside what the user's takes. Of the disk a hot tier in RAM is no part.
-    let users = given_back_by(user.artifacts.mem.tiers.hot.as_ref().unwrap());
-    let users = crate::hugepool::pages_for_bytes(users) * crate::backing::HUGEPAGE_MIB;
+    // What a file has data in: its holes give nothing back. Not every system makes some.
+    let back = |m: &Manifest| given_back_by(m.artifacts.mem.tiers.hot.as_ref().unwrap());
+    let users = crate::hugepool::pages_for_bytes(back(&user)) * crate::backing::HUGEPAGE_MIB;
     let first = base(2, 1024);
-    for (resource, all) in [("RAM", users + 6), (disk.as_str(), users + 4)] {
+    let firsts = back(&first) >> 20;
+    if cfg!(target_os = "linux") {
+        assert_eq!(firsts, 6);
+    }
+    // Beside what the user's takes. Of the disk a hot tier in RAM is no part.
+    for (resource, all) in [("RAM", users + firsts), (disk.as_str(), users + 4)] {
         assert!(eviction_could_help(s, &[], &env, &short(resource, all)));
         assert!(!eviction_could_help(
             s,

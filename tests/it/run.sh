@@ -844,6 +844,14 @@ cmd_it7() {
   jq -e '.steady_ok and .worst_ok and .chunkgen_ok' "$f.verdict" > /dev/null || die "IT-7 $backing: MSPT parity"
 }
 
+# `no_kicks FILE`: the guest has no spinlocks that sleep until a kick, which the host's KVM may lose
+# (`fc::config::cpu_call`).
+no_kicks() {
+  local said
+  said=$(sp exec "$(id_of "$1")" --shell --timeout 10s -- timeout 5 grep -a -m 1 -o "PV spinlocks [a-z]*" /dev/kmsg) || true
+  [ "$said" = "PV spinlocks disabled" ] || die "the guest's kernel says \"$said\", not that PV spinlocks are disabled"
+}
+
 cmd_it8() {
   local n=${1:-20} i f list kept='' now
   daemon_flags --memory-backing uffd
@@ -859,6 +867,7 @@ cmd_it8() {
       [ "${kept:=$now}" = "$now" ] || die "IT-8 #$i: the list was written again"
     fi
     ladder "$f" "u$i"
+    [ "$i" != 1 ] || [ "$(uname -m)" != x86_64 ] || no_kicks "$f"
     # The handler served the guest's faults: refresh its counters before the kill.
     sudo jq -c .uffd "$(idir "$f")/state.json" > "$f.uffd" || true
     kill_checked "$f"

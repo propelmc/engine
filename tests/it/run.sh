@@ -87,6 +87,9 @@
 #                                #   on bare metal: 2 at once, a reset, a checkpoint and its fork, a
 #                                #   world's sleep and wake, a build; the hot files of the backing
 #                                #   before go at the daemon's start, there and back
+#   run.sh it27 PAYLOAD          # small servers (tests/it/small.sh): 1 GiB gets Paper 1.21.11 and 26.3
+#                                #   through their first start, and a player onto it; 512 MiB is told
+#                                #   that the memory is what it lacks
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -127,6 +130,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/tight.sh"
 # shellcheck source=tests/it/shared.sh
 . "$here/shared.sh"
+# shellcheck source=tests/it/small.sh
+. "$here/small.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -3030,6 +3035,7 @@ deadline() {
     it21) echo $((900 + ${n:-20} * 45 + ${3:-10} * 30)) ;;
     it23) echo 1200 ;;
     it24) echo 1800 ;;
+    it27) echo 900 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -3056,7 +3062,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it27 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

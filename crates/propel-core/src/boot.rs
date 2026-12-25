@@ -292,15 +292,21 @@ const LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 })
 /// just exited, if that is behind it, with its last lines. `e` stays what it is where the server runs on, and
 /// where it only lacked memory before.
 pub fn explained(e: PropelError, dir: &Path) -> PropelError {
-    explain(e, dir, true)
+    explain(e, dir, Some("the snapshot"))
+}
+
+/// [`explained`] for the `e` of a server that wasn't ready yet.
+pub fn explained_start(e: PropelError, dir: &Path) -> PropelError {
+    explain(e, dir, Some("it was ready"))
 }
 
 /// [`explained`] for an `e` that says itself that the server exited.
 pub fn explained_exit(e: PropelError, dir: &Path) -> PropelError {
-    explain(e, dir, false)
+    explain(e, dir, None)
 }
 
-fn explain(e: PropelError, dir: &Path, tell_exit: bool) -> PropelError {
+/// That it exited is told as before `what`, if at all.
+fn explain(e: PropelError, dir: &Path, what: Option<&str>) -> PropelError {
     let known = matches!(&e, PropelError::BootFailed { message, .. } if of_the_machine(message));
     if known || stop_requested() {
         return e;
@@ -311,14 +317,14 @@ fn explain(e: PropelError, dir: &Path, tell_exit: bool) -> PropelError {
         let console = tail(&serial, TAIL_LINES);
         let over = std::time::Instant::now() >= until;
         // Why it exited comes after that it did, and so do its last lines.
-        let exited = exit_code(&console).filter(|_| tell_exit && over);
+        let exited = what.filter(|_| over).zip(exit_code(&console));
         if out_of_memory(&console).is_some() || exited.is_some() {
             let (mut message, mut paper) = match &e {
                 PropelError::BootFailed { message, log_tail } => (message.clone(), log_tail.clone()),
                 e => (e.to_string(), vec![]),
             };
-            if let Some(code) = exited {
-                message = format!("the server exited with {code} before the snapshot: {message}");
+            if let Some((what, code)) = exited {
+                message = format!("the server exited with {code} before {what}: {message}");
             }
             // One from `failure` has them all, of which the VM's may have grown since.
             paper.retain(|l| !l.starts_with("fc: ") && !l.starts_with("serial: "));

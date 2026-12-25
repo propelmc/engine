@@ -443,7 +443,7 @@ impl Hypervisor for FakeHv {
         self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
         if self.fail.get() == Fail::Bake {
             return Err(PropelError::BootFailed {
-                message: "the server exited (code Some(1)) before it was ready".into(),
+                message: "the server exited with 1 before it was ready".into(),
                 log_tail: vec![],
             });
         }

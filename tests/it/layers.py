@@ -70,6 +70,8 @@ WARMUP = """
 [snapshot]
 warmup = [{ line = "mine" }]
 """
+# After a reload all of Paper's lifecycle commands are new ones, those of the base's plugins too.
+RELOAD = WARMUP.replace("[{", '[{ line = "minecraft:reload" }, {')
 CONFIG = """
 [[files]]
 src = "mine.yml"
@@ -208,7 +210,7 @@ class Project:
         listed = self.e.run("exec", name, "plugins").stdout
         for plugin in (
             *("First", "Second", "Mine", "Leans", "Whispers", "Quits", "Later", "Takes", "Starts", "Both", "Works"),
-            *("Lends", "Borrows", "Begs", "Grafts"),
+            *("Lends", "Borrows", "Begs", "Grafts", "Rids"),
         ):
             ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
         for plugin, command, says in (
@@ -472,7 +474,7 @@ def odd(e, scratch, jars):
             p.put(name, version)
 
     change("1")
-    for name in ("First", "Second", "Whispers", "Quits"):
+    for name in ("First", "Second", "Whispers", "Quits", "Rids"):
         p.put(name)
     p.whole("first_build")
     # Only a start shows whether Quits is still off beside what changed, so there is no base while it is here.
@@ -535,6 +537,17 @@ def odd(e, scratch, jars):
         e.spawn(p.name, p.name)
         e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
         e.run("kill", p.name)
+    # Rids, which is in the base, takes a command of its away in the first tick, and that was before Works came. Only
+    # a start shows it.
+    rid = {"was": "works: {", "now": "rid: {description: soon gone}\n  works: {"}
+    change("6.1")
+    p.put("Works", "1", **rid)
+    p.whole("disabled", "--no-layers")
+    p.runs()
+    p.put("Works", "2", **rid)
+    p.whole("needs_start")
+    ok("a start gives the command /rid of Works to nobody" in p.said, "why it was whole", p.said)
+    p.runs()
     p.remove("Works")
 
     # One that puts its command where only Minecraft looks: alone it does no harm.
@@ -581,9 +594,10 @@ def lent(p):
 
 def two(e, scratch, jars):
     """Two recipes of one server, built in turn, as of two branches: neither takes the other's base away. The
-    command that runs before their snapshots is the changed plugin's own: a base is from before it."""
+    command that runs before their snapshots is the changed plugin's own: a base is from before it. The second one
+    reloads Minecraft's data first."""
     a = Project(e, scratch, jars, "layers-two-a-it", keeps=1, more=WARMUP)
-    b = Project(e, scratch, jars, "layers-two-b-it", like=a, keeps=1, more=WARMUP)
+    b = Project(e, scratch, jars, "layers-two-b-it", like=a, keeps=1, more=RELOAD)
     for p, more in ((a, "Second"), (b, "Later")):
         for name in ("First", "Mine", more):
             p.put(name)

@@ -19,6 +19,7 @@ real plugins:
 - `Lends` has a class of commands, `/lent`, and `Borrows` and `Begs` each register one of it: its class says
   that it is `Lends`'s.
 - `Grafts` puts a `/lent` into the server's own dispatcher, past Bukkit's map of the commands.
+- `Rids` takes away the command `/rid` in its server's first tick, whoever has it.
 - `Works` has a task aside for as many seconds as its version says, and `/works` says whether that is done.
 - `Both` is a Paper plugin as well as Bukkit's, and nothing else.
 - `Plants` adds something to new land, and listens to the chunks that load.

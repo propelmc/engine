@@ -876,9 +876,10 @@ What is different, and only told if it can be seen:
   then it is late too, and comes after it. One that turns itself off for want of another needs neither: Propel
   sees that when it makes the base, and leaves both out of the next. The other way round, a late plugin whose
   code asks for one of the base finds it, though a start might not have had it yet; the build says so. Code can
-  name a plugin in ways that Propel doesn't see: by a name that it puts together as it runs, or one that a class
-  hands on, as in `new Hook("Vault")`, whose base class then looks for the plugin. Name such a plugin in your
-  `softdepend`.
+  name a plugin in ways that Propel doesn't see: by a name that it puts together as it runs, by that of a class
+  otherwise than as `com.example.Thing` (with slashes, as the array `[Lcom.example.Thing;`, or `Thing` in lower
+  case), or by one that a class hands on, as in `new Hook("Vault")`, whose base class then looks for the plugin.
+  Name such a plugin in your `softdepend`.
 - **Handlers of one event with the same priority** run in the order in which their plugins came up, so a late
   plugin's come last. A start may do that too: plugins that don't name each other come up in no particular
   order, which is another one with each server image. If it matters whether yours or EssentialsX hears of a
@@ -920,7 +921,14 @@ commands, for example, and get the same ones either way.
 
 If it goes another way, the late plugin belongs into the base, and builds are layered again once there is one with
 it. The build stays whole, too, if a late plugin takes a command that nobody can tell the owner of, as after one that
-adds it to Minecraft's own dispatcher.
+adds it to Minecraft's own dispatcher. And it does if the last start knew of something about a late plugin's command
+that doesn't show now: a plugin in the base may take commands away in the server's first tick, and that is over when
+the late one comes.
+
+Two cases stay open. A plugin that no start had beside the others yet may lose a command like that, and Propel
+learns of it with the next whole build. And a plugin may put its command into Bukkit's map itself, without its
+prefix, and only if nobody has the name yet: at a start it is chance who comes first, a late plugin never does, and
+nothing says that it wanted the name.
 
 ### One world per recipe
 

@@ -75,7 +75,8 @@ pub struct Sample {
 }
 
 impl Files {
-    /// `None` where there are no such numbers (gVisor).
+    /// `None` where there are no such numbers: behind gVisor, and in a VM that isn't small
+    /// ([`propel_proto::guest::PRESSURE`]).
     pub fn sample(&self) -> Option<Sample> {
         let mem = std::fs::read_to_string(&self.meminfo).ok()?;
         let pressure = std::fs::read_to_string(&self.pressure).ok()?;

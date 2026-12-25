@@ -663,7 +663,7 @@ pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
 /// Whether `server`'s JVM has to make do with little: beside its heap it takes some 340 MiB, however small the
 /// heap is. A proxy's takes much less.
 pub fn is_small(server: GuestServer, memory_mib: u32) -> bool {
-    memory_mib < 1536 && server != GuestServer::Velocity
+    memory_mib < propel_proto::guest::SMALL_MIB && server != GuestServer::Velocity
 }
 
 /// The default `java.heap`: half the VM's memory, and a little less in a small one ([`is_small`]). With 1 GiB

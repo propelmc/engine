@@ -73,14 +73,19 @@ pub const SERVER_DEVICE: &str = "/dev/vdb";
 // ---- kernel command line ------------------------------------------------------------------
 
 /// The cmdline of every boot whose memory `prep` may work on (spec §4.1). There `init_on_free=1` is
-/// non-negotiable: without it pre-snapshot prep frees nothing [H f8]. `psi=1` has the kernel account for
-/// the time lost for lack of memory, by which guest init sees that a server starves.
+/// non-negotiable: without it pre-snapshot prep frees nothing [H f8].
 pub const KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
-     init=/sbin/propel-guest-init quiet loglevel=3 psi=1 init_on_free=1";
+     init=/sbin/propel-guest-init quiet loglevel=3 init_on_free=1";
 /// [`KERNEL_CMDLINE`] without `init_on_free=1`, for a boot that never gets a `prep`: the kernel
 /// clears all of the guest's memory with it as it starts, 1.6–4 s of a 2 GiB guest's boot.
 pub const KERNEL_CMDLINE_FAST: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
-     init=/sbin/propel-guest-init quiet loglevel=3 psi=1";
+     init=/sbin/propel-guest-init quiet loglevel=3";
+/// What a VM with less than [`SMALL_MIB`] gets too: its kernel accounts for the time lost for lack of memory,
+/// by which guest init sees that a server starves. Not every VM, as servers seemed to tick some 4 % slower
+/// with it (8 machines, from 0 to 18 %).
+pub const PRESSURE: &str = "psi=1";
+/// A VM with less memory than this, in MiB, is a small one.
+pub const SMALL_MIB: u32 = 1536;
 /// The cmdline token selecting the guest mode.
 pub const MODE_TOKEN: &str = "propel.mode";
 
@@ -107,18 +112,22 @@ pub use crate::control::GuestMode;
 /// The full cmdline for `mode`: bake and durable append `propel.mode=…`; a run boot is exactly
 /// [`KERNEL_CMDLINE`].
 pub fn kernel_cmdline(mode: GuestMode) -> String {
-    boot_cmdline(mode, false)
+    boot_cmdline(mode, false, SMALL_MIB)
 }
 
-/// [`kernel_cmdline`], on [`KERNEL_CMDLINE_FAST`] with `fast_boot`.
-pub fn boot_cmdline(mode: GuestMode, fast_boot: bool) -> String {
-    let base = if fast_boot {
+/// [`kernel_cmdline`] of a VM with `mem_mib`, on [`KERNEL_CMDLINE_FAST`] with `fast_boot`.
+pub fn boot_cmdline(mode: GuestMode, fast_boot: bool, mem_mib: u32) -> String {
+    let mut base = if fast_boot {
         KERNEL_CMDLINE_FAST
     } else {
         KERNEL_CMDLINE
-    };
+    }
+    .to_owned();
+    if mem_mib < SMALL_MIB {
+        base = format!("{base} {PRESSURE}");
+    }
     match mode {
-        GuestMode::Run => base.to_owned(),
+        GuestMode::Run => base,
         GuestMode::Bake => format!("{base} {MODE_TOKEN}=bake"),
         GuestMode::Durable => format!("{base} {MODE_TOKEN}=durable"),
     }
@@ -637,7 +646,7 @@ mod tests {
         assert_eq!(
             kernel_cmdline(GuestMode::Run),
             "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 init=/sbin/propel-guest-init \
-             quiet loglevel=3 psi=1 init_on_free=1"
+             quiet loglevel=3 init_on_free=1"
         );
         assert!(kernel_cmdline(GuestMode::Run).contains("init_on_free=1"));
         assert_eq!(
@@ -656,11 +665,21 @@ mod tests {
     #[test]
     fn a_fast_boot_differs_only_in_init_on_free() {
         for m in [GuestMode::Run, GuestMode::Bake, GuestMode::Durable] {
-            let (slow, fast) = (boot_cmdline(m, false), boot_cmdline(m, true));
+            let (slow, fast) = (boot_cmdline(m, false, 2048), boot_cmdline(m, true, 2048));
             assert_eq!(slow, kernel_cmdline(m));
             assert!(!fast.contains("init_on_free"), "{fast}");
             assert_eq!(slow.replace(" init_on_free=1", ""), fast);
             assert_eq!(parse_mode(&fast), Ok(m));
+        }
+    }
+
+    #[test]
+    fn only_a_small_vm_accounts_for_memory_pressure() {
+        for (m, fast) in [(GuestMode::Run, false), (GuestMode::Bake, true)] {
+            let small = boot_cmdline(m, fast, SMALL_MIB - 1);
+            assert!(small.contains(" psi=1"), "{small}");
+            assert_eq!(small.replace(" psi=1", ""), boot_cmdline(m, fast, SMALL_MIB));
+            assert_eq!(parse_mode(&small), Ok(m));
         }
     }
 

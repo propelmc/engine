@@ -16,7 +16,7 @@ use propel_proto::vsock::{
     CONTROL_PORT, STEP_PORT, decode_connect, encode_connect_reply, read_handshake_line,
 };
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,6 +97,17 @@ pub fn jvm(
     pid: i32,
     answer: impl Fn(&str) -> String + Send + 'static,
 ) -> Arc<Mutex<Vec<String>>> {
+    jvm_that(dir, pid, move |command, mut s| {
+        let _ = s.write_all(answer(command).as_bytes());
+    })
+}
+
+/// [`jvm`], which `does` what it does with each command and its connection.
+pub fn jvm_that(
+    dir: &Path,
+    pid: i32,
+    does: impl Fn(&str, &UnixStream) + Send + 'static,
+) -> Arc<Mutex<Vec<String>>> {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let l = UnixListener::bind(dir.join(format!(".java_pid{pid}"))).unwrap();
     let got = asked.clone();
@@ -110,7 +121,7 @@ pub fn jvm(
             let command = words.next().unwrap();
             assert_eq!([words.next(), words.next()].map(Option::unwrap), ["", ""]);
             got.lock().unwrap().push(command.clone());
-            let _ = (&s).write_all(answer(&command).as_bytes());
+            does(&command, &s);
         }
     });
     asked

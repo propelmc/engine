@@ -40,6 +40,8 @@ pub const FOLLOW_POLL: Duration = Duration::from_millis(250);
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(2);
 /// `prep`'s limit for `GC.run`.
 pub const GC_TIMEOUT: Duration = propel_proto::control::PREP_GC_TIMEOUT;
+/// How long a JVM that ended in a command may take to be seen as ended, once its connection is closed.
+const DIED_OF_IT: Duration = Duration::from_millis(50);
 const TRUNCATED: &str = "\n[propel: output truncated]\n";
 
 /// Why an op failed, as its error reply carries it.
@@ -440,12 +442,14 @@ impl Guest {
             let trim = tidy.then_some("System.trim_native_heap");
             for command in ["GC.run"].into_iter().chain(trim) {
                 let left = GC_TIMEOUT.saturating_sub(t.elapsed());
-                self.paths.attach.run(pid, command, left).map_err(|e| {
-                    match self.java.wait_exit(EXIT_GRACE) {
-                        Some(code) => (Code::JavaNotRunning, format!("the JVM exited with {code}: {e}")),
-                        None => (Code::Internal, e),
-                    }
-                })?;
+                let ran = self.paths.attach.run(pid, command, left);
+                // The JVM may say that all went well before it does it, and die of it.
+                let grace = if ran.is_ok() { DIED_OF_IT } else { EXIT_GRACE };
+                if let Some(code) = self.java.wait_exit(grace) {
+                    let e = ran.err().unwrap_or_else(|| format!("in {command}"));
+                    return Err((Code::JavaNotRunning, format!("the JVM exited with {code}: {e}")));
+                }
+                ran.map_err(|e| (Code::Internal, e))?;
             }
             res.gc_ms = t.elapsed().as_millis() as u64;
         }
@@ -683,8 +687,8 @@ impl Guest {
 
     /// `r`, of the last thing a server that starts is asked for.
     fn up<T, E>(&self, r: Result<T, E>) -> Result<T, E> {
-        if r.is_ok() {
-            self.watch.end();
+        if r.is_ok() && self.watch.end() {
+            let _ = writeln!(io::stderr(), "propel-guest-init: {}", propel_proto::guest::IS_UP);
         }
         r
     }
@@ -1668,6 +1672,21 @@ mod tests {
             *asked.lock().unwrap(),
             ["GC.run", "GC.run", "System.trim_native_heap"]
         );
+        assert!(!f.guest.watch.end(), "it is up");
+        // A JVM says that all went well, and dies of the collection: it isn't up.
+        let dying = fixture(true, true);
+        let java = dying.guest.java.clone();
+        crate::testkit::jvm_that(&dying.dir, java.pid().unwrap(), move |_, mut s| {
+            s.write_all(b"0\n").unwrap();
+            java.console("stop").unwrap();
+            java.wait_exit(Duration::from_secs(10)).unwrap();
+        });
+        let e = Host::connect(&dying.guest).fail(gc(true, false));
+        assert_eq!(
+            (e.code, &*e.message),
+            (Code::JavaNotRunning, "the JVM exited with 3: in GC.run")
+        );
+        assert!(dying.guest.watch.end(), "still watched");
         // An unwritable drop_caches path.
         std::fs::create_dir(f.dir.join("drop_caches.d")).unwrap();
         let mut g2 = fixture(true, false);

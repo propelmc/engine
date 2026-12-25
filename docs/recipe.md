@@ -341,30 +341,33 @@ sha256 changes only when its content does.
 
 #### How much memory
 
-| `memory_mib` | Good for |
+| `memory_mib` | What Paper 1.21.4, 1.21.11 and 26.3 did with it |
 |---|---|
-| 768 | No Paper gets through its first start. |
-| 1024 | A plain Paper and a few players who walk. Where someone flies far, `view-distance = 6` keeps it from stuttering. |
-| 1280 | The same with two or three plugins (measured with LuckPerms, ViaVersion and EssentialsX). |
-| 2048, the default | Most servers. |
+| 768 | None got through its first start. |
+| 1024 | Without plugins, all did, and ticked in time for one player who walks. With one who jumps far every few seconds each of them stuttered, 26.3 the most; there `view-distance = 6` cured it. |
+| 1280 | All started with LuckPerms, ViaVersion and EssentialsX too. |
+| 2048 | The default. |
 
-Measured with Paper 1.21.4, 1.21.11 and 26.3 and one player.
+This was measured on Linux with one player. Not measured with less than the default: more players, Fabric,
+vanilla and Folia servers, macOS and gVisor.
 
 Beside its heap a Minecraft server's JVM takes some 340 MiB, whatever the size of the heap, and what it writes
 to its disk is in the same memory. So a server with less than 1536 MiB, a proxy excepted, is set up as a small
 one: its heap is a little smaller (480 MiB of 1 GiB), starts small, and its objects take less room
 (`-XX:+UseCompactObjectHeaders`). `java.heap` still sets the largest size of the heap, and `java.args` come
-last.
+last: should a plugin break that reads the JVM's objects by fixed offsets, `args = ["-XX:-UseCompactObjectHeaders"]`
+gives it the usual ones.
 
-A server that has too little fails its build with `boot_failed`, usually within a minute, and the message says
-so:
+A server that has too little fails its build with `boot_failed`, usually within two minutes, and the message
+says so:
 
 ```
 the server ran out of memory: it has 512 MiB; set a larger `memory_mib` under [vm] in propel.toml
 ```
 
 Where it says `its Java heap (-Xmx480M) is full` instead of what the server has, a larger `java.heap` can help
-too.
+too. If the server ran on with a full heap, or with hardly any memory left, and the build failed at something else,
+that stays the message, and the lack is named after it.
 
 A build that passes with hardly any memory left says `short of memory: ` and how much: a server started from
 that snapshot is likely to end soon after somebody joins.

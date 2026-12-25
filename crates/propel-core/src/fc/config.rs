@@ -184,7 +184,7 @@ mod tests {
                 (
                     "PUT /boot-source".into(),
                     json!({"kernel_image_path":"/var/lib/propel/runtime/kernel/vmlinux-6.1.155-x86_64",
-                    "boot_args":"console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 init=/sbin/propel-guest-init quiet loglevel=3 init_on_free=1"})
+                    "boot_args":"console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 init=/sbin/propel-guest-init quiet loglevel=3 psi=1 init_on_free=1"})
                 ),
                 (
                     "PUT /drives/rootfs".into(),

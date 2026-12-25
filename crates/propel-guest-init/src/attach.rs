@@ -71,7 +71,7 @@ impl Attach {
     /// Has the JVM open its `socket`.
     fn open(&self, pid: i32, socket: &Path, deadline: Instant) -> Result<(), String> {
         if !self.takes_quit(pid) {
-            return Err("the JVM takes no commands (it runs with -Xrs, or has just ended)".into());
+            return Err("the JVM takes no commands (has it just ended?)".into());
         }
         let ask = self.tmp.join(format!(".attach_pid{pid}"));
         std::fs::write(&ask, "").map_err(|e| format!("create {}: {e}", ask.display()))?;
@@ -83,7 +83,11 @@ impl Attach {
                 Ok(_) if socket.exists() => break Ok(()),
                 Ok(_) if !self.takes_quit(pid) => break Err("the JVM ended".into()),
                 Ok(_) if Instant::now() >= deadline => {
-                    break Err("the JVM didn't open its socket for commands in time".into());
+                    break Err(
+                        "the JVM didn't open its socket for commands in time (does it run with \
+                               -XX:+DisableAttachMechanism?)"
+                            .into(),
+                    );
                 }
                 Ok(_) => std::thread::sleep(POLL),
             }
@@ -198,7 +202,7 @@ mod tests {
         let mut c = process(d.path(), ":");
         let pid = c.id() as i32;
         let e = a.run(pid, "GC.run", Duration::from_millis(50)).unwrap_err();
-        assert!(e.contains("in time"), "{e}");
+        assert!(e.contains("in time (does it run with"), "{e}");
         assert!(!d.path().join(format!(".attach_pid{pid}")).exists());
         // One that ends instead.
         let gone = d.path().join("proc").join(pid.to_string());

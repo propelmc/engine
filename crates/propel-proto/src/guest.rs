@@ -73,21 +73,33 @@ pub const SERVER_DEVICE: &str = "/dev/vdb";
 // ---- kernel command line ------------------------------------------------------------------
 
 /// The cmdline of every boot whose memory `prep` may work on (spec §4.1). There `init_on_free=1` is
-/// non-negotiable: without it pre-snapshot prep frees nothing [H f8].
+/// non-negotiable: without it pre-snapshot prep frees nothing [H f8]. `psi=1` has the kernel account for
+/// the time lost for lack of memory, by which guest init sees that a server starves.
 pub const KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
-     init=/sbin/propel-guest-init quiet loglevel=3 init_on_free=1";
+     init=/sbin/propel-guest-init quiet loglevel=3 psi=1 init_on_free=1";
 /// [`KERNEL_CMDLINE`] without `init_on_free=1`, for a boot that never gets a `prep`: the kernel
 /// clears all of the guest's memory with it as it starts, 1.6–4 s of a 2 GiB guest's boot.
 pub const KERNEL_CMDLINE_FAST: &str = "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 \
-     init=/sbin/propel-guest-init quiet loglevel=3";
+     init=/sbin/propel-guest-init quiet loglevel=3 psi=1";
 /// The cmdline token selecting the guest mode.
 pub const MODE_TOKEN: &str = "propel.mode";
 
 /// What guest init says on the console when the server ran out of memory, followed by what it had. The
 /// host gives the line as the reason of whatever failed.
 pub const OUT_OF_MEMORY: &str = "the server ran out of memory: ";
-/// What it had when its Java heap was full (`its Java heap (-Xmx1G) is full`), and not the VM.
+/// What it had when it ended because its Java heap was full (`its Java heap (-Xmx1G) is full`), and not the
+/// VM.
 pub const HEAP_FULL: &str = "its Java heap";
+/// What guest init says, followed by the same, as soon as the server logs that its heap is full. It may run
+/// on, so on its own that isn't yet the reason of what fails.
+pub const HEAP_NOTE: &str = "the server logged that ";
+/// What guest init says when the server has little memory left and waits for it much of the time. It may still
+/// come up, so on its own this isn't the reason of what fails either.
+pub const SHORT_NOTE: &str = "the server is short of memory";
+/// What it says when the server's JVM has exited, followed by the code.
+pub const JVM_EXITED: &str = "the JVM exited with ";
+/// What it says once the server is up: nothing from before explains what fails from then on.
+pub const IS_UP: &str = "the server is up";
 
 /// Which boot the guest is in. The wire enum lives in [`crate::control::GuestMode`].
 pub use crate::control::GuestMode;
@@ -625,7 +637,7 @@ mod tests {
         assert_eq!(
             kernel_cmdline(GuestMode::Run),
             "console=ttyS0 reboot=k panic=1 ro root=/dev/vda rootfstype=ext4 init=/sbin/propel-guest-init \
-             quiet loglevel=3 init_on_free=1"
+             quiet loglevel=3 psi=1 init_on_free=1"
         );
         assert!(kernel_cmdline(GuestMode::Run).contains("init_on_free=1"));
         assert_eq!(

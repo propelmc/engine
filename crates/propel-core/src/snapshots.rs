@@ -1514,7 +1514,8 @@ fn taken_by(store: &Store, m: &Manifest, what: Resource) -> u64 {
 }
 
 /// The bases that nobody uses and that go ([`crate::layers::surplus`]), in their order, with why and what
-/// that frees in bytes: those kept for nothing or, if the host is `short_of` something, all that take some of it.
+/// that frees in bytes: those kept for nothing or, if the host is `short_of` something, all that take some of it. One
+/// that a build has restored isn't among them: it can't go, so nobody may count on what it takes.
 fn idle_bases(
     store: &Store,
     host: Option<&HostFacts>,
@@ -1524,7 +1525,8 @@ fn idle_bases(
     let all = list(store)?;
     let mut going = surplus_bases(store, &all, host, now, short_of.is_some());
     let instances = crate::instance::list_here(&store.instances());
-    going.retain(|(id, _)| crate::instance::dependents_in(&instances, id).next().is_none());
+    let is_free = |id: &str| matches!(crate::fsx::try_lock_file(&tier_lock_path(store, id)), Ok(Some(_)));
+    going.retain(|(id, _)| crate::instance::dependents_in(&instances, id).next().is_none() && is_free(id));
     let mut bases: BTreeMap<_, _> = all
         .into_iter()
         .filter_map(Entry::ok)
@@ -1563,7 +1565,8 @@ pub fn drop_a_base(
         if !crate::instance::dependents(&store.instances(), id).is_empty() {
             return Ok(false);
         }
-        with_room_back(store, frees, || remove(store, id, Some(m), env))?;
+        let what = short_of.unwrap_or(Resource::Disk);
+        with_room_back(store, what, frees, || remove(store, id, Some(m), env))?;
         crate::logln!(
             "propel-engine serve: removed the base {id} ({} MiB): {why}",
             frees >> 20
@@ -1597,12 +1600,12 @@ pub fn evict_one_for(
     if !eviction_could_help(store, except, short) {
         return None;
     }
-    let (what, now) = (Some(short_of(short)), Timestamp::now());
-    if let Some(id) = drop_a_base(store, except, None, now, what, env) {
+    let (what, now) = (short_of(short), Timestamp::now());
+    if let Some(id) = drop_a_base(store, except, None, now, Some(what), env) {
         return Some(id);
     }
     let bytes = shortfall_mib(short).unwrap_or(0) << 20;
-    with_room_back(store, bytes, || evict_one(store, except, env)).map(|e| e.id)
+    with_room_back(store, what, bytes, || evict_one(store, except, env)).map(|e| e.id)
 }
 
 /// Runs `attempt`, which takes space for a dump on the store's disk, again for as long as that is refused for
@@ -1622,10 +1625,14 @@ pub fn with_space_of_bases<T>(
     })
 }
 
-/// `remove`, and then until `bytes` of what that frees are there.
-fn with_room_back<T>(store: &Store, bytes: u64, remove: impl FnOnce() -> T) -> T {
-    // Hot tiers are on a disk on macOS alone, whose directory is only there.
-    let dir = store.hot_dir(&HotKind::Disk);
+/// `remove`, and then until `bytes` of `what` that frees are there. RAM is at once, if no hot tier is on a disk.
+fn with_room_back<T>(store: &Store, what: Resource, bytes: u64, remove: impl FnOnce() -> T) -> T {
+    // They are on macOS alone, and their directory is only there.
+    let hot = store.hot_dir(&HotKind::Disk);
+    let dir = match what {
+        Resource::Disk => store.snapshots_dir(),
+        Resource::Memory => hot,
+    };
     let room = dir.exists().then(|| hot::RoomBack::before(&dir));
     let gone = remove();
     if let Some(room) = room {

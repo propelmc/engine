@@ -714,22 +714,7 @@ const DUMP_RAM: &str = "RAM for a memory dump in ";
 /// Whether files in `dir` are in RAM: it is on a tmpfs.
 #[cfg(target_os = "linux")]
 fn in_ram(dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    /// `<linux/magic.h>`.
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: statfs fills the struct it is given, for a NUL-terminated path.
-    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: initialised by the successful call above.
-    let st = unsafe { st.assume_init() };
-    #[allow(clippy::unnecessary_cast)] // another type on some targets: each holds the magic
-    let magic = st.f_type as i64;
-    magic == TMPFS_MAGIC
+    std::fs::File::open(dir).is_ok_and(|d| filesystem(&d) == Some(TMPFS_MAGIC))
 }
 #[cfg(not(target_os = "linux"))]
 fn in_ram(_: &Path) -> bool {
@@ -791,7 +776,8 @@ pub fn fs_space(dir: &Path) -> Option<FsSpace> {
 
 /// Waits for the room of a removed file. macOS gives a big one's back in pieces, the last of them up to tens
 /// of milliseconds after the file is gone, so whoever asks at once for what it was removed for is refused.
-/// (It may refuse it for some more once it counts as free: `take_room` of the VM host waits for that.)
+/// (It may refuse it for some more once it counts as free: `take_room` of the VM host waits for that.) XFS takes
+/// some milliseconds too, and Btrfs says nothing of it before its next commit, up to half a minute later.
 pub(crate) struct RoomBack<'a> {
     dir: &'a Path,
     free: Option<u64>,
@@ -814,6 +800,8 @@ impl<'a> RoomBack<'a> {
     /// Once it is gone: until the `bytes` that somebody was short of are free besides, or no more get free.
     pub fn wait(self, bytes: u64) {
         let Some(before) = self.free else { return };
+        #[cfg(target_os = "linux")]
+        commit_if_btrfs(self.dir);
         let began = Instant::now();
         let (mut most, mut since) = (before, began);
         while let Some(now) = fs_space(self.dir).map(|s| s.free) {
@@ -828,6 +816,38 @@ impl<'a> RoomBack<'a> {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+}
+
+/// `<linux/magic.h>`.
+#[cfg(target_os = "linux")]
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+#[cfg(target_os = "linux")]
+const BTRFS_MAGIC: i64 = 0x9123_683e;
+
+/// Which kind of filesystem `file` is on.
+#[cfg(target_os = "linux")]
+fn filesystem(file: &std::fs::File) -> Option<i64> {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: fstatfs fills the struct it is given, for a descriptor that is open here.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: initialised by the successful call above.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)] // another type on some targets: each holds the magic
+    Some(st.f_type as i64)
+}
+
+/// Has the filesystem of `dir` commit what it has, if that is Btrfs.
+#[cfg(target_os = "linux")]
+fn commit_if_btrfs(dir: &Path) {
+    use std::os::fd::AsRawFd;
+    let Ok(d) = std::fs::File::open(dir) else { return };
+    if filesystem(&d) == Some(BTRFS_MAGIC) {
+        // SAFETY: a descriptor that is open here. Whoever asks for the room hears if there is none.
+        unsafe { libc::syncfs(d.as_raw_fd()) };
     }
 }
 

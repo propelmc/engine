@@ -3278,6 +3278,10 @@ fn a_base_gives_a_dump_its_space() {
         })
     };
     assert!(with_space_of_bases(s, &env, ram).is_err() && bases.iter().all(is_there));
+    // One that a build has restored can't go, so the other one alone wouldn't do either.
+    let held = crate::fsx::lock_file_shared(&tier_lock_path(s, &bases[0].id)).unwrap();
+    assert!(dump(0, 5).is_err() && bases.iter().all(is_there));
+    drop(held);
     // The longer unused first, and no more than it takes.
     assert_eq!(dump(1, 5).unwrap(), 1);
     assert!(is_there(&bases[0]) && !is_there(&bases[1]));

@@ -282,7 +282,7 @@ whole_house_sleeps() {
   f=$IT/it26-w1.json
   id=$(id_of "$f")
   hibernate_into "$f.h" "$id" --timeout "$IT26_WAIT"
-  sp kill --all > /dev/null
+  for n in 2 3 4; do kill_inst "$IT/it26-w$n.json"; done
   DAEMON_ENV="PROPEL_FAKE_PROBE=$IT/it26-probe.json" daemon_flags --slots 16 --max-instances 16 --room full
   wake_into "$f" "$id" --timeout "$IT26_WAIT"
   saved_with 100 "$f" whole

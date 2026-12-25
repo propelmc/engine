@@ -418,6 +418,17 @@ cmd_it19b() {
   trap 'it19_down it19b-world' EXIT
   hid=$(health | jq -r .remote.host_id)
   sid=$(snap_json "$SNAP" | jq -r .id)
+  # For (7), a snapshot whose server has random bytes in its memory, made while the IT snapshot has a disk tier:
+  # without one there is none for its checkpoints, and a push needs it.
+  f=$IT/it19b-snapped.json
+  h=$IT/it19b-snap.json
+  spawn_into "$f" "$SNAP" || die "IT-19b (7): spawn"
+  sum=$(noise "$(id_of "$f")" 64)
+  sp --json snap "$(id_of "$f")" > "$h" || die "IT-19b (7): snap"
+  sp kill "$(jq -r .instance.id "$h")" > /dev/null
+  s1=$(jq -r .snapshot.id "$h")
+  disk_ready "$s1"
+  drop_local "$s1"
   # The IT snapshot's memory only in the store: its spawns page it in lazily.
   drop_local "$sid"
 
@@ -441,15 +452,6 @@ cmd_it19b() {
   # (7) A server is snapped whose memory is still partly in the store. The dump leaves out what it never asked
   # for, and that comes once its VM is gone. There is no way back then, so neither a slow link nor a store that
   # goes away for a while may end it. And it is all there: the successor has what its parent never touched.
-  f=$IT/it19b-snapped.json
-  h=$IT/it19b-snap.json
-  spawn_into "$f" "$SNAP" || die "IT-19b (7): a lazy spawn failed"
-  sum=$(noise "$(id_of "$f")" 64)
-  sp --json snap "$(id_of "$f")" > "$h" || die "IT-19b (7): snap"
-  sp kill "$(jq -r .instance.id "$h")" > /dev/null
-  s1=$(jq -r .snapshot.id "$h")
-  disk_ready "$s1"
-  drop_local "$s1"
   spawn_into "$f" "$s1" || die "IT-19b (7): a lazy spawn of a snapped server failed"
   jq -e '.memory_backing == "uffd-4k"' "$f" > /dev/null || { jq . "$f" >&2; die "IT-19b (7): the lazy spawn isn't a uffd restore"; }
   id=$(id_of "$f")

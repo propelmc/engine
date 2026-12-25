@@ -43,6 +43,9 @@ cmd_it27() {
   trap 'sp kill --all > /dev/null 2>&1; true' EXIT
   small it27-old 1024 'type = "paper@1.21.11"'
   small_build it27-old
+  # In a heap that is too small this ends without a word, and the server starts all the same.
+  sudo grep -F '[ReobfServer] Done remapping server' "/var/lib/propel/snapshots/$(jq -r .id "$IT/it27-it27-old.json")/boot.log" > /dev/null \
+    || die "IT-27: Paper 1.21.11 has not finished rewriting its jar"
   small it27-new 1024 'type = "paper"' 'jar = "paper.jar"'
   cp "$payload/paper.jar" "$IT/it27/it27-new/"
   small_build it27-new

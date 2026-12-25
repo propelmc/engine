@@ -6,6 +6,7 @@ use crate::control::{Guest, Paths, Shutdown};
 use crate::java::Java;
 use crate::logstore::{LogStore, MEMORY_ROTATE_AT, ROTATE_AT};
 use crate::mds::Mds;
+use crate::memory::{self, Lack};
 use crate::mounts;
 use crate::netlink::linux::{Rtnl, ifindex};
 use crate::reaper::{Mode, Reaper};
@@ -321,6 +322,12 @@ pub fn run() -> ! {
             errors.push(e.to_string());
         }
         reopen_console();
+        if let Err(e) = std::fs::write(
+            "/proc/sys/vm/min_free_kbytes",
+            memory::Files::default().min_free_kib().to_string(),
+        ) {
+            log(&format!("min_free_kbytes: {e}"));
+        }
     }
     log(&format!("{} starting", crate::banner()));
     let parsed = match &env_mode {
@@ -377,6 +384,7 @@ pub fn run() -> ! {
     let java = Arc::new(Java::new(reaper));
     let shutdown = Arc::new(Shutdown::default());
     let mds = Arc::new(Mds::new(Some(propel_proto::mds::STATE_FILE.into())));
+    let watch = Arc::new(memory::Watch::default());
     let g = Arc::new(Guest {
         mode,
         launch: launch.clone(),
@@ -387,6 +395,7 @@ pub fn run() -> ! {
         paths: Paths::default(),
         shutdown: shutdown.clone(),
         mds: mds.clone(),
+        watch: watch.clone(),
         loading: std::sync::Mutex::new(()),
     });
     start_control_thread(g.clone(), gvisor);
@@ -418,6 +427,18 @@ pub fn run() -> ! {
         }
     }
 
+    let kernel = memory::Files::default();
+    let out_of_memory = || log(&format!("{}it has {} MiB", guest::OUT_OF_MEMORY, kernel.mib()));
+    let heap = launch
+        .as_ref()
+        .and_then(|l| l.java.args.iter().rfind(|a| a.starts_with("-Xmx")));
+    let heap = heap.map_or(String::new(), |h| format!(" ({h})"));
+    let its_heap = |said: &str| log(&format!("{said}{}{heap} is full", guest::HEAP_FULL));
+    let heap_full = || {
+        if watch.heap_filled(&logs) {
+            its_heap(guest::HEAP_NOTE);
+        }
+    };
     loop {
         let ts = libc::timespec {
             tv_sec: 0,
@@ -427,10 +448,25 @@ pub fn run() -> ! {
         unsafe { libc::sigtimedwait(&sigset, std::ptr::null_mut(), &ts) };
         reaper.reap_all();
         let st = java.status();
+        heap_full();
         if st.state != JavaState::Exited {
+            let Some(pid) = java.running_pid() else { continue };
+            match watch.lacks(Instant::now(), || kernel.sample()) {
+                None => {}
+                Some(Lack::Short) => log(guest::SHORT_NOTE),
+                Some(Lack::Starved) => {
+                    out_of_memory();
+                    watch.end();
+                    // SAFETY: a signal to our child, which nobody but this loop reaps.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
             continue;
         }
-        log(&format!("the JVM exited with {}", st.exit_code.unwrap_or(-1)));
+        if st.exit_code == Some(128 + libc::SIGKILL) && kernel.killed() {
+            out_of_memory();
+        }
+        log(&format!("{}{}", guest::JVM_EXITED, st.exit_code.unwrap_or(-1)));
         // The host may be waiting for a reply that this exit is about. That it was written only means
         // that it left our socket: give the vsock device a moment to deliver it before the VM dies.
         let requested = shutdown.is_requested();
@@ -440,12 +476,18 @@ pub fn run() -> ! {
         if g.wait_loaded(REPLY_GRACE) || requested {
             std::thread::sleep(Duration::from_millis(100));
         }
+        if !requested {
+            logs.wait_closed();
+            heap_full();
+            if watch.ended_of_heap() {
+                its_heap(guest::OUT_OF_MEMORY);
+            }
+        }
         if !requested && unexpected_exit(mode) {
             // Nothing serves players any more: the VM goes, so the host sees it end (`crashed`,
             // or a volume's `stopped`) instead of a `ready` instance with no server. The
             // console is what the host's crash report tails, so the server's last lines go there,
-            // once the pump has read them.
-            logs.wait_closed();
+            // which the pump has read by now.
             let mut console = io::stderr();
             for line in logs.tail(EXIT_TAIL_LINES) {
                 let _ = writeln!(console, "[server] {line}");

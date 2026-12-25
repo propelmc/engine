@@ -98,6 +98,9 @@
 #                                #   use their room at once; next to nothing left (said once; no start, no
 #                                #   checkpoint, no wake; a hibernate and a reset go through); the kernel
 #                                #   ends a build, then the biggest server, never the daemon
+#   run.sh it27 PAYLOAD          # small servers (tests/it/small.sh): 1 GiB gets Paper 1.21.11 and 26.3
+#                                #   through their first start, and a player onto it; 512 MiB is told
+#                                #   that the memory is what it lacks
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -140,6 +143,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/shared.sh"
 # shellcheck source=tests/it/room.sh
 . "$here/room.sh"
+# shellcheck source=tests/it/small.sh
+. "$here/small.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -1721,9 +1726,15 @@ java_signal() {
 }
 
 # `prep_seen FILE CMD`: runs CMD in the guest of the instance in FILE as soon as a `prep` asks its server
-# for a garbage collection; `flush_seen FILE CMD`: as soon as its server writes the first files of a save
-# (by the time it logs that the world is saved, the VM may be paused already).
-prep_seen() { gsh "$1" "until grep -qs 'GC[.]run' /proc/[0-9]*/cmdline; do sleep 0.01; done; $2" > /dev/null; }
+# for a garbage collection, over a connection to the JVM's socket for commands (state 02 until the JVM takes
+# it, then 03; the socket itself, 01, stays open from the first one on); `flush_seen FILE CMD`: as soon as its
+# server writes the first files of a save (by the time it logs that the world is saved, the VM may be paused
+# already).
+prep_seen() {
+  gsh "$1" "until grep -qE ' 0[23] +[0-9]+ .*/[.]java_pid' /proc/net/unix; do sleep 0.01; done; $2" > /dev/null
+}
+# `prep_held FILE JAVA`: that prep then takes 2 s at least, as the JVM (pid JAVA) stands still for so long.
+prep_held() { prep_seen "$1" "kill -STOP $2; (sleep 2; kill -CONT $2) > /dev/null 2>&1 &"; }
 flush_seen() {
   local dir=/srv/server/world/dimensions/minecraft/overworld/data/minecraft
   gsh "$1" ": > /tmp/ref; until [ $dir/world_clocks.dat -nt /tmp/ref ]; do :; done; $2" > /dev/null
@@ -1732,13 +1743,15 @@ flush_seen() {
 # `hung_in PHASE CODE FILE JAVA`: the JVM (pid JAVA) of the instance in FILE stops in PHASE of a hibernate,
 # which is refused there with CODE; the instance is ready again.
 hung_in() {
-  local phase=$1 code=$2 f=$3 java=$4 id out=$IT/it15w-hib-$1 gc
+  local phase=$1 code=$2 f=$3 java=$4 id out=$IT/it15w-hib-$1 gc body='{}'
+  # It waits for a collection for as long as the hibernate may take.
+  [ "$phase" != prep ] || body='{"timeout_ms": 30000}'
   id=$(id_of "$f")
   "${phase}_seen" "$f" "kill -STOP $java" &
   gc=$!
   # The phases it got through, and its error.
   sudo curl -sS --max-time 120 --unix-socket "$SOCK" -H 'Accept: application/x-ndjson' \
-    -H 'content-type: application/json' -d '{}' \
+    -H 'content-type: application/json' -d "$body" \
     "http://propel/v1/instances/$id/hibernate" > "$out" || die "IT-15w: $phase: the hibernate's stream"
   wait "$gc" || die "IT-15w: stopping the JVM in its $phase"
   jq -e -s --arg last "$phase" --arg code "$code" '.[-1].error.code == $code and .[-2].phase == $last' "$out" > /dev/null \
@@ -1886,9 +1899,8 @@ cmd_it15w() {
     || die "IT-15w: the restart lost the unsaved block (no save before the shutdown)"
   log "IT-15w: (f) a daemon restart saved the world before stopping it"
   # (g) A server that hangs isn't put to sleep, and loses nothing by the attempt: `server_busy` (exit 4)
-  # when it gives no status, and when it hangs as `prep` asks it for a collection (which fails then, or
-  # ends too late: either way no status follows). It is ready again, lets a player in, takes metadata, and
-  # sleeps once it can.
+  # when it gives no status, and when it hangs as `prep` asks it for a collection. It is ready again, lets a
+  # player in, takes metadata, and sleeps once it can.
   java_signal "$f" STOP
   refused_code "IT-15w (g) no status" 4 server_busy "$IT/it15w-hib3" sp --json hibernate "$id"
   java_signal "$f" CONT
@@ -1906,7 +1918,7 @@ cmd_it15w() {
   # A wake while it still collects: it stays up, and the hibernate is told so.
   sudo "$P" --json hibernate "$id" > "$IT/it15w-hib4.out" 2> "$IT/it15w-hib4.err" &
   gc=$!
-  prep_seen "$f" true || die "IT-15w: (g) no prep"
+  prep_held "$f" "$java" || die "IT-15w: (g) no prep"
   wake_into "$IT/it15w-up.json" "$id"
   wait "$gc" && die "IT-15w: (g) the hibernate went on under a server that was woken"
   jq -e '.error.code == "in_use"' "$IT/it15w-hib4.err" > /dev/null \
@@ -1923,7 +1935,7 @@ cmd_it15w() {
     || die "IT-15w: setblock (h)"
   sudo "$P" --json hibernate "$id" > "$IT/it15w-hib5.out" 2> "$IT/it15w-hib5.err" &
   gc=$!
-  prep_seen "$f" true || die "IT-15w: (h) no prep"
+  prep_held "$f" "$java" || die "IT-15w: (h) no prep"
   sp kill "$id" > /dev/null || die "IT-15w: (h) the kill during a hibernate"
   wait "$gc" && die "IT-15w: (h) the hibernate was done before the kill"
   jq -e '.error.code == "durable_ineligible"' "$IT/it15w-hib5.err" > /dev/null \
@@ -3064,6 +3076,7 @@ deadline() {
     it23) echo 1200 ;;
     it24 | it26) echo 1800 ;;
     it25) echo 3000 ;;
+    it27) echo 900 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -3090,7 +3103,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | it27 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

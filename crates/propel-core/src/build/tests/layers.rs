@@ -1157,15 +1157,14 @@ fn a_plugin_that_does_not_run_in_the_base_is_loaded_with_the_one_it_needs() {
 fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
     let fx = three(CloneFrom::Chunks);
     let prep = THREE.replace("prep = false", "prep = true");
-    let quick = "case $* in *GC.run*) echo Command executed successfully;; esac";
-    fx.hv.jcmd.set(Some(quick));
+    fx.hv.collects.set(true);
     try_build(&fx, &prep, &BuildOptions::default()).0.unwrap();
     put(&fx, "a", 2);
     let (b, _) = try_build(&fx, &prep, &BuildOptions::default());
     let want = wanted(&b.unwrap()).unwrap();
     let there = snapshots_in(&fx);
 
-    fx.hv.jcmd.set(Some("sleep 20"));
+    fx.hv.slow_gcs.store(1, Ordering::SeqCst);
     std::thread::scope(|s| {
         let (tell, preps) = std::sync::mpsc::channel();
         let work = Behind::here();
@@ -1195,7 +1194,7 @@ fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
     fx.assert_clean();
 
     // It says nothing of the server: the next build wants the same.
-    fx.hv.jcmd.set(Some(quick));
+    assert_eq!(fx.hv.slow_gcs.load(Ordering::SeqCst), 0);
     assert!(try_base(&fx, &want).unwrap().is_some());
 }
 
@@ -1206,20 +1205,18 @@ fn a_restored_server_that_needs_long_for_its_prep_is_no_snapshot() {
     let fx = three(CloneFrom::Chunks);
     let prep = THREE.replace("prep = false", "prep = true");
     let build = || try_build(&fx, &prep, &BuildOptions::default()).0.unwrap();
-    let quick = "case $* in *GC.run*) echo Command executed successfully;; esac";
-    fx.hv.jcmd.set(Some(quick));
+    fx.hv.collects.set(true);
     build();
     put(&fx, "a", 2);
     let base = try_base(&fx, &wanted(&build()).unwrap()).unwrap().unwrap();
 
     // The first one only.
-    let was = fx.store.home.join("was");
-    let slow = format!("mkdir {} 2>/dev/null && sleep 20; {quick}", was.display());
-    fx.hv.jcmd.set(Some(slow.leak()));
+    fx.hv.slow_gcs.store(1, Ordering::SeqCst);
     put(&fx, "a", 3);
     let began = Instant::now();
     let how_it_went = how(&build());
-    assert!(was.exists() && began.elapsed() < Duration::from_secs(15));
+    assert_eq!(fx.hv.slow_gcs.load(Ordering::SeqCst), 0);
+    assert!(began.elapsed() < Duration::from_secs(15));
     assert_eq!(how_it_went.reason.as_deref(), Some("snapshot_failed"));
     let detail = how_it_went.detail.unwrap();
     assert!(detail.contains("garbage collection"), "{detail}");

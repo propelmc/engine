@@ -1012,8 +1012,9 @@ shortened):
 {"event":"result","snapshot":{"id":"snp_01M9FRCN4W4823QYAN6T0J7J6E","name":"lp-demo",…,"eligible":true,"ineligible_reasons":[]}}
 ```
 
-`msg` texts are for people and are not stable, except how two of them start: `waiting for room`
-([above](#waiting-for-room)), and `building again: `, in phase `resolve`, when a snapshot has the
+`msg` texts are for people and are not stable, except how three of them start: `waiting for room`
+([above](#waiting-for-room)), `short of memory: `, in phase `prep`, when a started server has hardly any
+memory left before anyone plays, and `building again: `, in phase `resolve`, when a snapshot has the
 build's name and can't be reused: `building again: the snapshot "lobby" was built by another version
 of the Propel runtime`.
 

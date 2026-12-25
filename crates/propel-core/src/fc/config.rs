@@ -62,6 +62,11 @@ fn cpu_call(arch: &str) -> Option<Call> {
 }
 
 impl BootConfig {
+    /// The guest kernel's command line.
+    pub fn cmdline(&self) -> String {
+        boot_cmdline(self.mode, self.fast_boot, self.mem_mib)
+    }
+
     /// Every configuration call, then `InstanceStart`. Boot memory is always ordinary
     /// memory (no `huge_pages`), so one snapshot restores under both memory backings (§6.2); the
     /// kernel makes its 2 MiB pages (`crate::thp`).
@@ -70,7 +75,7 @@ impl BootConfig {
         let mut calls = vec![
             put(
                 "/boot-source",
-                json!({"kernel_image_path": self.kernel, "boot_args": boot_cmdline(self.mode, self.fast_boot)}),
+                json!({"kernel_image_path": self.kernel, "boot_args": self.cmdline()}),
             ),
             root,
             server,

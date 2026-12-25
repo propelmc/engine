@@ -22,6 +22,7 @@
 
 use crate::duration::HumanDuration;
 use crate::{PropelError, Result};
+use propel_proto::guest::GuestServer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -415,7 +416,7 @@ impl Default for Vm {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Java {
-    /// `-Xms` = `-Xmx`. Default `memory_mib / 2`.
+    /// The heap's largest size, and its first too but in a small server. Default: [`default_heap_mib`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heap: Option<MemSize>,
     pub args: Vec<String>,
@@ -667,9 +668,20 @@ pub fn java_arg_problem(arg: &str) -> Option<&'static str> {
     }
 }
 
-/// The default `java.heap`: half the VM's memory.
-pub fn default_heap_mib(memory_mib: u32) -> u32 {
-    memory_mib / 2
+/// Whether `server`'s JVM has to make do with little: beside its heap it takes some 340 MiB, however small the
+/// heap is. A proxy's takes much less.
+pub fn is_small(server: GuestServer, memory_mib: u32) -> bool {
+    memory_mib < propel_proto::guest::SMALL_MIB && server != GuestServer::Velocity
+}
+
+/// The default `java.heap`: half the VM's memory, and a little less in a small one ([`is_small`]). With 1 GiB
+/// half leaves a busy server no room for its files' pages, which it then reads again and again.
+pub fn default_heap_mib(server: GuestServer, memory_mib: u32) -> u32 {
+    if is_small(server, memory_mib) {
+        memory_mib / 32 * 15
+    } else {
+        memory_mib / 2
+    }
 }
 
 /// `server.properties` key Paper listens on; the guest's game port is fixed, so it's Propel's.
@@ -863,9 +875,10 @@ impl Recipe {
 
     /// Heap in MiB with the default applied.
     pub fn heap_mib(&self) -> u32 {
-        self.java
-            .heap
-            .map_or(default_heap_mib(self.vm.memory_mib), |h| h.mib)
+        self.java.heap.map_or_else(
+            || default_heap_mib(self.server.kind.guest(), self.vm.memory_mib),
+            |h| h.mib,
+        )
     }
 
     /// Whether the server runs in online mode (Propel's default is offline).

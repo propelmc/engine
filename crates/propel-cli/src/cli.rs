@@ -722,7 +722,7 @@ pub struct DebugBootArgs {
     pub memory_mib: u32,
     #[arg(long, default_value_t = DEFAULT_VCPUS)]
     pub vcpus: u32,
-    /// JVM heap (`-Xms`=`-Xmx`). Default: half the memory.
+    /// JVM heap (`-Xmx`). Default: half the memory, a little less below 1536 MiB.
     #[arg(long, value_name = "MiB")]
     pub heap_mib: Option<u32>,
     /// Extra JVM argument after Propel's fixed flags (repeatable).

@@ -45,7 +45,9 @@ pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use layered::{Layers, Loaded};
 use propel_proto::api::{BuildPhase, PortProto, PortRole};
-use propel_proto::control::{HealthResult, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult};
+use propel_proto::control::{
+    HealthResult, JavaState, MemInfo, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult,
+};
 use propel_proto::guest::{DirectLaunch, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig, LaunchEgress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -665,6 +667,25 @@ enum Reuse {
 /// How the progress line starts that says why a snapshot is built again rather than reused
 /// ([`Builder::why_again`]); clients show it past the build.
 pub const BUILDING_AGAIN: &str = "building again: ";
+
+/// How the progress line starts that says that a server has hardly any memory left once it is up; clients show
+/// it past the build.
+pub const SHORT_OF_MEMORY: &str = "short of memory: ";
+
+/// With less left than this just before its snapshot, a server is likely to end as soon as somebody plays: those
+/// that did had 2 to 20 MiB, and a plain Paper in 1 GiB, which keeps its players, has 53 or more.
+const TIGHT_MIB: u64 = 40;
+
+/// The [`SHORT_OF_MEMORY`] line of a guest whose memory is `mem`.
+fn short_of_memory(mem: &MemInfo) -> Option<String> {
+    let [total, left] = [mem.total, mem.available].map(|b| b >> 20);
+    (left < TIGHT_MIB).then(|| {
+        format!(
+            "{SHORT_OF_MEMORY}only {left} of its {total} MiB are left before anyone plays, so the server may run \
+             out of memory; set a larger `memory_mib` under [vm] in propel.toml"
+        )
+    })
+}
 
 fn ms_since(t: Instant) -> f64 {
     boot::ms(t.elapsed())
@@ -1386,12 +1407,13 @@ impl Builder<'_> {
         );
         if report.paper_exit_code != 0 {
             // A Paper that stopped by itself (a plugin crash, OOM) left a world to never cache.
+            let message = format!(
+                "{title} exited {} during the bake instead of at Propel's `{}`",
+                report.paper_exit_code,
+                launch.server.stop_command()
+            );
             return Err(PropelError::BootFailed {
-                message: format!(
-                    "{title} exited {} during the bake instead of at Propel's `{}`",
-                    report.paper_exit_code,
-                    launch.server.stop_command()
-                ),
+                message: boot::reason(message, &report.log_tail),
                 log_tail: report.log_tail,
             });
         }
@@ -1535,6 +1557,7 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
         let h = subject.vm.handle();
+        let explained = |e| boot::explained(e, &h.dir);
         let t = Instant::now();
         for (i, w) in r.snapshot.warmup.iter().enumerate() {
             boot::stop_checkpoint("during the warmup")?;
@@ -1556,19 +1579,20 @@ impl Builder<'_> {
                 expect.as_ref(),
                 WARMUP_IDLE,
                 Duration::from_millis(w.timeout_ms),
-            )?;
+            )
+            .map_err(explained)?;
         }
         timings.insert("warmup".to_owned(), ms_since(t));
         if r.snapshot.warmup_join {
             boot::stop_checkpoint("before the warmup join")?;
-            let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+            let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
             let host = warmup_join::Host {
                 vm: h,
                 ctl: &mut ctl,
                 recipe: r,
                 progress,
             };
-            warmup_join::before_snapshot(host, timings)?;
+            warmup_join::before_snapshot(host, timings).map_err(explained)?;
         }
         let still = subject.loaded.as_ref().map(Loaded::has_to_settle_for);
         let settle = Duration::from_millis(r.snapshot.settle_ms).max(still.unwrap_or_default());
@@ -1588,19 +1612,21 @@ impl Builder<'_> {
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
-        let gvisor = self.hv.backend() == propel_proto::api::BackendId::Gvisor;
-        let (mut ctl, _) = Control::connect(&subject.vm.handle().vsock(), CONTROL_TIMEOUT)?;
-        if r.snapshot.prep && !gvisor {
+        let h = subject.vm.handle();
+        let explained = |e| boot::explained(e, &h.dir);
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
+        if self.collects(r) {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
             let done = ctl.call::<PrepResult>(crate::vm::prep(self.hv.backend()), within);
-            let p = done.map_err(|e| match e {
+            let done = done.map_err(|e| match e {
                 PropelError::Timeout { .. } => {
                     PropelError::timeout("the server's garbage collection", t.elapsed())
                 }
                 e => e,
-            })?;
+            });
+            let p = done.map_err(explained)?;
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);
@@ -1612,9 +1638,20 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Asks the guest `h`, whose CPUs stop next, for what goes with its snapshot.
-    fn last_words(&self, h: &crate::vm::VmHandle, mut loaded: Option<Loaded>) -> Result<LastWords> {
-        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+    /// Whether the server of `r` is made small before its snapshot.
+    fn collects(&self, r: &ResolvedRecipe) -> bool {
+        r.snapshot.prep && self.hv.backend() != propel_proto::api::BackendId::Gvisor
+    }
+
+    /// Asks the guest `h` with the server of `r`, whose CPUs stop next, for what goes with its snapshot.
+    fn last_words(
+        &self,
+        r: &ResolvedRecipe,
+        h: &crate::vm::VmHandle,
+        mut loaded: Option<Loaded>,
+    ) -> Result<LastWords> {
+        let explained = |e| boot::explained(e, &h.dir);
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT).map_err(explained)?;
         let mut paper_log = Vec::new();
         let log_end = ctl.drain_logs(0, CONTROL_TIMEOUT, |l| {
             let is_theirs = |loaded: &mut Loaded| loaded.log_offset.is_some_and(|at| l.offset >= at);
@@ -1623,12 +1660,21 @@ impl Builder<'_> {
             }
             paper_log.push(strip_ansi(&l.text));
             Ok(())
-        })?;
-        let uptime: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT)?;
+        });
+        let log_end = log_end.map_err(explained)?;
+        let health: HealthResult = ctl.call(Op::Health, CONTROL_TIMEOUT).map_err(explained)?;
+        if health.java.state == JavaState::Exited {
+            // Of a server that died of the collection, or as it settled.
+            let code = health.java.exit_code.unwrap_or(-1);
+            let message = format!("{} exited with {code} before the snapshot", r.server.kind.title());
+            let e = boot::boot_failure(message, &h.dir, &paper_log);
+            return Err(boot::explained_exit(e, &h.dir));
+        }
         Ok(LastWords {
             paper_log,
             log_end,
-            uptime_ms: uptime.uptime_ms,
+            uptime_ms: health.uptime_ms,
+            short: short_of_memory(&health.mem).filter(|_| self.collects(r)),
         })
     }
 
@@ -1663,8 +1709,12 @@ impl Builder<'_> {
         let h = vm.handle().clone();
 
         // Any failure kills the VM (the box drops).
-        let last = self.last_words(&h, loaded);
+        let last = self.last_words(r, &h, loaded);
         let last = last.map_err(|e| vm.memory_failure().unwrap_or(e))?;
+        if let Some(short) = last.short {
+            crate::logln!("build: snapshot {id}: {short}");
+            progress(BuildPhase::Prep, short);
+        }
         boot::stop_checkpoint("before the snapshot")?;
 
         // 7. snapshot: pause → snapshot_and_kill (the VM dies either way).
@@ -1832,6 +1882,8 @@ struct LastWords {
     log_end: u64,
     /// The guest's CLOCK_MONOTONIC (≈ at the pause): a restore must not advance it by the downtime (spec §4.4).
     uptime_ms: u64,
+    /// The [`SHORT_OF_MEMORY`] line, if it is.
+    short: Option<String>,
 }
 
 /// What a snapshot's manifest is made of.

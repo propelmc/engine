@@ -12,11 +12,11 @@ use crate::resolve::tests::{
 use crate::snapshots::hot::PAGE;
 use crate::vm::StagingDir;
 use crate::vm::{BakeReport, CloneSpec, Exited, PausedVm, RunningVm, SnapshotFiles, VmHandle};
-use propel_guest_init::testkit::{FakeVm, fake_vm, load_agent, renew_agent};
+use propel_guest_init::testkit::{FakeVm, fake_vm, jvm, load_agent, renew_agent};
 use propel_proto::ErrorCode;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const LP_URL: &str = "https://cdn.modrinth.com/data/Vebnzrzj/versions/b0mk8uS6/LuckPerms-Bukkit-5.5.71.jar";
@@ -40,6 +40,8 @@ enum Fail {
     Bake,
     /// The bake ran, but Paper exited non-zero.
     BakeExit,
+    /// So it did, for lack of memory.
+    BakeStarved,
     Boot,
     Pause,
     Snapshot,
@@ -113,8 +115,9 @@ struct FakeHv {
     works: Cell<usize>,
     /// The page that each clone's server asks for first.
     asks_first: Cell<Option<u64>>,
-    /// What each VM's `jcmd` does (a shell script).
-    jcmd: Cell<Option<&'static str>>,
+    /// Whether the JVMs take commands, and how many garbage collections from now on need long.
+    collects: Cell<bool>,
+    slow_gcs: Arc<AtomicUsize>,
     /// How much of its memory a clone's server never asked for.
     never_asked_for: Cell<u64>,
     /// Whatever fails did because the kernel ended the VM for want of memory.
@@ -190,7 +193,8 @@ impl FakeHv {
             shares: Cell::new(None),
             works: Cell::new(0),
             asks_first: Cell::new(None),
-            jcmd: Cell::new(None),
+            collects: Cell::new(false),
+            slow_gcs: Arc::default(),
             never_asked_for: Cell::new(0),
             out_of_memory: Cell::new(false),
             behind: RefCell::new(None),
@@ -457,8 +461,17 @@ impl Hypervisor for FakeHv {
         Ok(BakeReport {
             boot_ms: 9000.0,
             paper_done_secs: Some(8.0),
-            paper_exit_code: if self.fail.get() == Fail::BakeExit { 1 } else { 0 },
-            log_tail: vec!["[ERROR] plugin crashed".into()],
+            paper_exit_code: match self.fail.get() {
+                Fail::BakeExit => 1,
+                Fail::BakeStarved => 137,
+                _ => 0,
+            },
+            log_tail: match self.fail.get() {
+                Fail::BakeStarved => {
+                    vec!["propel-guest-init: the server ran out of memory: it has 1024 MiB".into()]
+                }
+                _ => vec!["[ERROR] plugin crashed".into()],
+            },
         })
     }
 }
@@ -490,11 +503,18 @@ impl FakeHv {
         }
         let server_dir = vm.dir.path().join("server");
         std::fs::create_dir_all(&server_dir).unwrap();
-        if let Some(script) = self.jcmd.get() {
-            use std::os::unix::fs::PermissionsExt;
-            let p = vm.dir.path().join("jcmd");
-            std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if self.collects.get() {
+            let slow = self.slow_gcs.clone();
+            jvm(vm.dir.path(), vm.guest.java.pid().unwrap(), move |_| {
+                let one_less = |n: usize| n.checked_sub(1);
+                if slow
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                    .is_ok()
+                {
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                "0\nCommand executed successfully\n".into()
+            });
         }
         if let Some(b) = &*self.behind.borrow() {
             b.runs(Arc::new(vm.connections.clone()));
@@ -1363,16 +1383,28 @@ fn a_failed_warmup_or_prep_kills_the_vm_and_commits_nothing() {
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
     fx.assert_clean();
 
-    // The fake guest has no jcmd, so prep fails like a broken JVM would.
+    // The fake guest's JVM takes no commands, so prep fails like a broken one's would.
     let text = RECIPE.replace("prep = false", "prep = true");
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let e = r.unwrap_err();
-    assert!(
-        e.to_string().contains("jcmd") || e.to_string().contains("nonexistent"),
-        "{e}"
-    );
+    assert!(e.to_string().contains("takes no commands"), "{e}");
     assert_eq!(fx.calls().kills, 2);
     assert!(snapshots::list(&fx.store).unwrap().is_empty());
+    fx.assert_clean();
+
+    // One that ends as it settles is no snapshot of a server.
+    let text = RECIPE
+        .replace("lp creategroup base", "stop")
+        .replace(", expect = \"successfully created\"", "")
+        .replace("[snapshot]", "[snapshot]\nwarmup_join = false");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
+    let e = r.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::BootFailed, "{e}");
+    assert!(
+        e.to_string().contains("Paper exited with 0 before the snapshot"),
+        "{e}"
+    );
+    assert_eq!(fx.calls().kills, 3);
     fx.assert_clean();
 }
 
@@ -1954,6 +1986,13 @@ fn a_paper_that_exits_by_itself_fails_the_bake() {
         }
         other => panic!("{other:?}"),
     }
+    fx.hv.fail.set(Fail::BakeStarved);
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let e = r.unwrap_err().to_string();
+    assert!(
+        e.contains("ran out of memory: it has 1024 MiB; set a larger"),
+        "{e}"
+    );
     assert_eq!(
         std::fs::read_dir(fx.store.images_dir()).unwrap().count(),
         0,
@@ -2776,7 +2815,7 @@ mod variants {
 fn a_gvisor_build_skips_prep_and_keeps_the_checkpoints_pages_meta() {
     let fx = Fx::new();
     fx.hv.gvisor.set(true);
-    // The fake guest has no jcmd: a prep would fail the build.
+    // The fake guest's JVM takes no commands: a prep would fail the build.
     let text = RECIPE.replace("prep = false", "prep = true");
     let (r, _) = fx.build_with(online(), &fx.recipe(&text), None, &BuildOptions::default());
     let b = r.unwrap();
@@ -3515,6 +3554,24 @@ mod fast {
         assert!(!fx.store.worlds_dir().join("x").exists());
         fx.assert_clean();
     }
+}
+
+#[test]
+fn a_server_with_hardly_any_memory_left_is_pointed_out() {
+    let of = |available: u64| {
+        short_of_memory(&MemInfo {
+            total: 984 << 20,
+            free: 0,
+            available: available << 20,
+        })
+    };
+    let said = of(21).unwrap();
+    assert!(said.starts_with(SHORT_OF_MEMORY), "{said}");
+    assert!(
+        said.contains("only 21 of its 984 MiB") && said.contains("`memory_mib` under [vm]"),
+        "{said}"
+    );
+    assert_eq!(of(TIGHT_MIB), None);
 }
 
 mod layers;

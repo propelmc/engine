@@ -19,7 +19,7 @@ use crate::snapshots::hot::View;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
 use propel_proto::api::UffdStats;
-use propel_proto::guest::{GAME_PORT, LaunchEgress, VSOCK_UDS, boot_cmdline};
+use propel_proto::guest::{GAME_PORT, LaunchEgress, VSOCK_UDS};
 use propel_vmhost::client::{Error, Host, Patience};
 use propel_vmhost::wire::{self, Disk, Spec, Start};
 use std::collections::BTreeSet;
@@ -195,10 +195,7 @@ impl Vm {
         let start = Start::Boot {
             kernel: cfg.kernel.clone(),
             // Pages of 2 MiB would make each clone's writes cost 2 MiB: they are 16 KiB here.
-            cmdline: format!(
-                "{} transparent_hugepage=madvise",
-                boot_cmdline(cfg.mode, cfg.fast_boot)
-            ),
+            cmdline: format!("{} transparent_hugepage=madvise", cfg.cmdline()),
             cpus: cfg.vcpus,
             mem_mib: cfg.mem_mib,
         };

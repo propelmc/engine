@@ -82,7 +82,7 @@ run_mib    = 768                # guest /run tmpfs cap (overlay upper layer + Pa
 tmp_mib    = 256                # guest /tmp tmpfs cap
 
 [java]
-heap = "1G"                     # default: memory_mib / 2; sets -Xms and -Xmx
+heap = "1G"                     # default: memory_mib / 2; the largest size of the heap (-Xmx)
 args = []                       # extra JVM flags, validated
 
 [network]
@@ -335,16 +335,49 @@ sha256 changes only when its content does.
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `memory_mib` | integer | `2048` | Even, in 512..=262144. Guest memory, and the working set `--memory-backing auto` sizes for. On macOS at most 63488. |
+| `memory_mib` | integer | `2048` | Even, in 512..=262144. [How much a server needs](#how-much-memory). Guest memory, and the working set `--memory-backing auto` sizes for. On macOS at most 63488. |
 | `vcpus` | integer | `4` | 1..=64, on Firecracker 1..=32. How many of the host's CPUs a server may use at once: they aren't set aside for it, and may be more than the host has. Paper gets `vcpus` − 1 chunk workers, at least 3. |
 | `run_mib` | integer | `768` | ≥ 64. Size cap of the guest's `/run` tmpfs, which holds the overlay upper layer and the Paper log. |
 | `tmp_mib` | integer | `256` | ≥ 16. Size cap of the guest's `/tmp` tmpfs. |
+
+#### How much memory
+
+| `memory_mib` | What Paper 1.21.4, 1.21.11 and 26.3 did with it |
+|---|---|
+| 768 | None got through its first start. |
+| 1024 | Without plugins, all did, and ticked in time for one player who walks. With one who jumps far every few seconds each of them stuttered, 26.3 the most; there `view-distance = 6` cured it. |
+| 1280 | All started with LuckPerms, ViaVersion and EssentialsX too. |
+| 2048 | The default. |
+
+This was measured on Linux with one player. Not measured with less than the default: more players, Fabric,
+vanilla and Folia servers, macOS and gVisor.
+
+Beside its heap a Minecraft server's JVM takes some 340 MiB, whatever the size of the heap, and what it writes
+to its disk is in the same memory. So a server with less than 1536 MiB, a proxy excepted, is set up as a small
+one: its heap is a little smaller (480 MiB of 1 GiB), starts small, and its objects take less room
+(`-XX:+UseCompactObjectHeaders`). `java.heap` still sets the largest size of the heap, and `java.args` come
+last: should a plugin break that reads the JVM's objects by fixed offsets, `args = ["-XX:-UseCompactObjectHeaders"]`
+gives it the usual ones.
+
+A server that has too little fails its build with `boot_failed`, usually within two minutes, and the message
+says so:
+
+```
+the server ran out of memory: it has 512 MiB; set a larger `memory_mib` under [vm] in propel.toml
+```
+
+Where it says `its Java heap (-Xmx480M) is full` instead of what the server has, a larger `java.heap` can help
+too. If the server ran on with a full heap, or with hardly any memory left, and the build failed at something else,
+that stays the message, and the lack is named after it.
+
+A build that passes with hardly any memory left says `short of memory: ` and how much: a server started from
+that snapshot is likely to end soon after somebody joins.
 
 ### `[java]`
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `heap` | string | `memory_mib / 2` | A size such as `"1G"` or `"1536M"`; see [Sizes](#sizes). It sets `-Xmx` and, but on [`hvf`](api-v1.md#backends), `-Xms`, and must be smaller than `vm.memory_mib`. |
+| `heap` | string | `memory_mib / 2`, in a [small server](#how-much-memory) 15/32 of it | A size such as `"1G"` or `"1536M"`; see [Sizes](#sizes). It sets `-Xmx` and, but in a small server and on [`hvf`](api-v1.md#backends), `-Xms`, and must be smaller than `vm.memory_mib`. |
 | `args` | array of strings | `[]` | Extra JVM flags, appended after Propel's own. Validated as listed below. |
 
 Each entry of `java.args` must start with `-`; it is then trimmed and refused if it matches one of these rules:
@@ -554,8 +587,8 @@ Fields named `sha256` take 64 lowercase hex characters. `sha512` in the lock tak
 
 | Value | Derived as |
 |---|---|
-| Heap | `java.heap`, or `vm.memory_mib / 2` (integer division). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
-| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -DPaper.WorkerThreadCount=<vcpus − 1, at least 3> -XX:CICompilerCount=2 -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). `CICompilerCount` is only set for up to 4 CPUs: with 4 the JVM would take a third compiler thread, and servers of a snapshot built with that tick slower. The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000`. |
+| Heap | `java.heap`, or `vm.memory_mib / 2` (integer division), or 15/32 of it in a [small server](#how-much-memory). The default recipe gets a 1 GiB heap in a 2 GiB guest. |
+| JVM arguments | `-Xms<heap> -Xmx<heap> -XX:+UseG1GC -javaagent:/opt/propel/propel-guard-agent.jar -javaagent:/opt/propel/propel-renew-agent.jar=/run/propel-renew.sock -javaagent:/opt/propel/propel-load-agent.jar=/run/propel-load.sock -Dsun.net.inetaddr.ttl=0 -Djava.security.properties=/opt/propel/java.security.override -DPaper.WorkerThreadCount=<vcpus − 1, at least 3> -XX:CICompilerCount=2 -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=85 -XX:MaxNewSize=<an eighth of the heap, at least 128M>`, then `java.args`. Only Paper and Purpur have the [load agent](../guest/load/README.md). `CICompilerCount` is only set for up to 4 CPUs: with 4 the JVM would take a third compiler thread, and servers of a snapshot built with that tick slower. The heap is written in the largest exact unit (`1G`, `1536M`). The last three keep an idle server from going through its whole heap, each page of which would become its own. On [`hvf`](api-v1.md#backends), where a server costs only the memory it uses, and in a [small server](#how-much-memory), `-Xms` is at most `192M`, and before `-XX:-G1UseAdaptiveIHOP` come `-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40 -XX:+UnlockExperimentalVMOptions -XX:TrimNativeHeapInterval=3000`, in a small server also `-XX:+UseCompactObjectHeaders`. |
 | Server command | `java <args> -jar paper.jar --nogui` in the server directory. |
 | `server.properties` | Propel's defaults merged with `[server.properties]`, plus `server-port=25565`. |
 | `eula.txt` | `eula=true`. |

@@ -1,8 +1,8 @@
 //! Child bookkeeping for PID 1.
 //!
 //! As PID 1, init inherits every orphan and must reap all of them (`waitpid(-1)` on SIGCHLD),
-//! yet the control channel also needs the exit status of its *own* children (`exec`, `jcmd`,
-//! the JVM). The [`Reaper`] reconciles the two: a child is spawned and registered under one
+//! yet the control channel also needs the exit status of its *own* children (`exec`, the
+//! JVM). The [`Reaper`] reconciles the two: a child is spawned and registered under one
 //! lock, and the global reap takes the same lock before it collects a zombie. So a status is
 //! never lost to a race, and a child whose `exec` failed — which std or libc reaps itself inside
 //! `spawn` — has been collected before the global reap can see it.

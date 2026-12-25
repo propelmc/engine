@@ -175,7 +175,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it25 it26 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it25 it26 it27 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1312,7 +1312,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it22 ') || contains(format(' {0} ', inputs.only), ' it14fabric ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it22 ') || contains(format(' {0} ', inputs.only), ' it14fabric ') || contains(format(' {0} ', inputs.only), ' it27 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1367,6 +1367,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it14fabric ') }}
         run: tests/it/run.sh it14fabric 10
 
+      - name: IT-27 small servers (1 GiB starts and takes a player, 512 MiB is told why it can't)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it27 ') }}
+        run: tests/it/run.sh it27 work/it
+
       - name: nothing left
         run: tests/it/run.sh leftovers
 
@@ -1379,7 +1383,7 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 40 "$IT"/it22-*.err "$IT"/it14f-*.err "$IT"/*.client.err
+          tail -n 40 "$IT"/it22-*.err "$IT"/it14f-*.err "$IT"/it27-*.err "$IT"/*.client.err
           tail -n 40 "$IT"/*.client
           sudo find "$IT"/it22 -name propel.lock -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
           sudo find /var/lib/propel/volumes /var/lib/propel/instances.d -maxdepth 2 2> /dev/null
@@ -1397,7 +1401,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### variant ITs (IT-22 a–c, IT-14-fabric) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
+            echo "### variant ITs (IT-22 a–c, IT-14-fabric, IT-27) on $(sudo cat /sys/class/dmi/id/sys_vendor 2>/dev/null) ($(nproc) vCPU)"
             tests/it/run.sh summary
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

@@ -82,22 +82,25 @@ fn enable(controller: &str, dir: &Path) -> io::Result<()> {
     std::fs::write(&ctl, format!("+{controller}"))
 }
 
-/// Lets the kernel count the memory of each instance's cgroup by itself: for what is read and set there
-/// ([`InstanceCgroup::out_of_memory`], [`InstanceCgroup::slowed`], a sandbox's memory).
-fn count_memory(root: &Path) -> io::Result<()> {
+/// Lets the kernel count the memory of each cgroup in `<root>/<of>`, a VM's, by itself: for what is read and set
+/// there ([`InstanceCgroup::out_of_memory`], [`InstanceCgroup::slowed`], a sandbox's memory).
+fn count_memory(root: &Path, of: &str) -> io::Result<()> {
     if !root.join("cgroup.controllers").is_file() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let instances = root.join(BASE);
-    std::fs::create_dir_all(&instances)?;
-    [root, &root.join("propel"), &instances]
-        .into_iter()
-        .try_for_each(|dir| enable("memory", dir))
+    let mut dir = root.to_owned();
+    enable("memory", &dir)?;
+    for part in Path::new(of) {
+        dir.push(part);
+        std::fs::create_dir_all(&dir)?;
+        enable("memory", &dir)?;
+    }
+    Ok(())
 }
 
 /// Why the kernel doesn't count the memory of each instance's cgroup here, if it doesn't.
 pub fn memory_uncounted(root: &Path) -> Option<String> {
-    count_memory(root).err().map(|e| match e.kind() {
+    count_memory(root, BASE).err().map(|e| match e.kind() {
         // cgroup v2: one with processes in it can't share out its memory (but for the machine's own).
         io::ErrorKind::ResourceBusy => format!(
             "{} has processes in it, as a container's has; only one without any can share out its memory",
@@ -126,7 +129,7 @@ impl InstanceCgroup {
         }
         let cg = InstanceCgroup::of(root, id);
         // Without it a VM runs as well.
-        let _ = count_memory(root);
+        let _ = count_memory(root, BASE);
         std::fs::create_dir_all(&cg.path)?;
         Ok(cg)
     }
@@ -224,6 +227,8 @@ impl InstanceCgroup {
 /// next one.
 pub fn behind(root: &Path, id: &str) -> io::Result<(IdleCgroup, InstanceCgroup)> {
     let idle = IdleCgroup::create(root, BASES)?;
+    // As in [`InstanceCgroup::create`].
+    let _ = count_memory(root, BASES);
     let path = idle.path.join(id);
     std::fs::create_dir_all(&path)?;
     Ok((idle, InstanceCgroup { path }))
@@ -479,8 +484,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "1");
         idle.set_idle(false).unwrap();
         assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "0");
+        // Its memory is counted like any VM's, so that it is known if the kernel ended it for that.
+        let control = |dir: &str| d.path().join(dir).join("cgroup.subtree_control");
+        for dir in ["", BASES] {
+            std::fs::write(control(dir), "cpu").unwrap();
+        }
         behind(d.path(), "build-b").unwrap();
+        for dir in ["", BASES] {
+            assert_eq!(std::fs::read_to_string(control(dir)).unwrap(), "+memory", "{dir}");
+        }
         assert_eq!(std::fs::read_to_string(&cpu).unwrap(), "1", "for the next one");
+        std::fs::write(control(""), "cpu memory").unwrap();
         InstanceCgroup::create(d.path(), "ins_a").unwrap();
         let left = leftovers(d.path());
         assert!(left.len() == 3 && left.contains(&vm), "{left:?}");

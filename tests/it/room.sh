@@ -305,6 +305,8 @@ ended_for_memory() {
 # a machine that is too small. It says why, whatever it was at.
 build_goes_first() {
   local build vm="" i _
+  # Until then it fits, with 2 GiB for its VM beside what is promised to three servers.
+  machine_leaves 5120
   sp --json build "$(cat "$IT/recipe-dir")" --force > "$IT/it26-build.json" 2> "$IT/it26-build.err" &
   build=$!
   for _ in $(seq 1 1200); do

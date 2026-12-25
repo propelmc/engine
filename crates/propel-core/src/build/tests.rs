@@ -141,9 +141,9 @@ fn loaded(names: &[String]) -> String {
 #[derive(Debug, Clone, Copy)]
 struct Shares {
     plugins: [&'static str; 2],
-    /// Who gets it where all have started, unless they don't share it there, and who where some came late.
+    /// Who gets it where all have started, and who where some came late, unless they don't share it there.
     start: Option<&'static str>,
-    late: &'static str,
+    late: Option<&'static str>,
     /// It is only there a while after a late one has loaded.
     later: bool,
 }
@@ -363,7 +363,11 @@ impl Hypervisor for FakeHv {
         let off = [self.off.get(), self.off_late.get()].map(Option::unwrap_or_default);
         let shares = self.shares.get();
         let works = Mutex::new(0..self.works.get());
-        let shared = move |names: &[String]| shares.map_or(String::new(), |s| s.said(names, s.late));
+        let shared = move |names: &[String]| {
+            shares
+                .and_then(|s| Some(s.said(names, s.late?)))
+                .unwrap_or_default()
+        };
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             let mut running = running.lock().unwrap();
             if !dir.join("plugins").exists() {

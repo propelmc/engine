@@ -510,6 +510,7 @@ fn whose_a_shared_command_is_only_a_start_of_the_same_plugins_says() {
     let mut record = j.after(&[&["A 1", "B 1"]]);
     let next = j.plugins(&["A 2", "B 1"]);
     assert_eq!(record.gave(&next, &shared("A", "declared")), None);
+    assert!(record.shared(&next).is_empty());
     let ran = Ran {
         shared: vec![shared("B", "declared")],
         ..Ran::default()
@@ -520,6 +521,8 @@ fn whose_a_shared_command_is_only_a_start_of_the_same_plugins_says() {
     assert_eq!(record.gave(&next, &shared("B", "alias")), None);
     let of_others = j.plugins(&["A 1", "B 1", "C 1"]);
     assert_eq!(record.gave(&of_others, &shared("B", "declared")), None);
+    assert_eq!(record.shared(&next), ran.shared);
+    assert!(record.shared(&of_others).is_empty());
     // What a store keeps has it too.
     let kept: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
     assert_eq!(kept, record);

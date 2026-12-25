@@ -904,9 +904,17 @@ impl Record {
     /// Whom the last start of these plugins, in whichever versions, gave the command that these share to, if they
     /// came to it as they do now. Beside other plugins they may start in another order.
     pub fn gave(&self, now: &Plugins, shared: &Shared) -> Option<&str> {
+        self.last_run(now)?.gave(shared)
+    }
+
+    /// The commands that the last start of these plugins, in whichever versions, said are shared.
+    pub fn shared(&self, now: &Plugins) -> &[Shared] {
+        self.last_run(now).map_or(&[], |r| &r.shared)
+    }
+
+    fn last_run(&self, now: &Plugins) -> Option<&Ran> {
         let line_up = now.line_up();
-        let run = self.runs.iter().find(|r| r.line_up == line_up)?;
-        run.ran.gave(shared)
+        self.runs.iter().find(|r| r.line_up == line_up).map(|r| &r.ran)
     }
 
     /// Whether the plugin called `key`, as it is in `now`, was off after the last start: that of these plugins,

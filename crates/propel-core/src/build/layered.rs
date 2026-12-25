@@ -4,11 +4,12 @@
 //! - **The snapshot is the one that a whole build would have made, or the build goes whole and says why.**
 //!   So the late plugins go through all that they would there: the recipe's warmup, a player's visit, the
 //!   ticks and the save after it, and the settle ([`Builder::warm`]). Those that have work running then are waited
-//!   for ([`Builder::await_work`]). After that the server is looked at. The agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a
-//!   bake would have given it, is in the log ([`misses_network`]); and no plugin may be off. Nor may one in a
-//!   base ([`Builder::make_base`]). Which are off after a start, and which of them gets a command that others
-//!   have too ([`look_at_commands`]), each whole build asks its server ([`Builder::see_how_they_ran`]), and only
-//!   a whole one: a server that was made of another says nothing of starts.
+//!   for ([`Builder::await_work`]). After that the server is looked at. The agent in it says what it saw
+//!   ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a bake would have given it, is in the
+//!   log ([`misses_network`]); and no plugin may be off. Nor may one in a base ([`Builder::make_base`]). Which are
+//!   off after a start, and which of them gets a command that others have too ([`look_at_commands`],
+//!   [`look_for_commands`]), each whole build asks its server ([`Builder::see_how_they_ran`]), and only a whole
+//!   one: a server that was made of another says nothing of starts.
 //! - What `--fail-on-log` looks for it looks for in the lines that a start has before it is ready: those of the
 //!   base's start, and those of the late plugins' loading.
 //! - **No build is lost to this, and none is slower for its want of a base.** Whatever goes wrong here,
@@ -958,7 +959,8 @@ impl Builder<'_> {
         let running = late_plugins::running(vsock, abort).map_err(Failure::snapshot)?;
         let off = plugins.off(&running.plugins);
         if off.is_empty() {
-            return look_at_commands(&running, server, layer);
+            look_at_commands(&running, server, layer)?;
+            return look_for_commands(&running, server, layer);
         }
         let what = format!("{} was off before the snapshot", plugins.names(&off).join(", "));
         let late = plugins.names(&off.intersection(&layer.late).cloned().collect());
@@ -1268,15 +1270,7 @@ fn look_at_commands(
         let all = all_of(s);
         let (of, what) = match server.record.gave(&server.plugins, s) {
             Some(to) if to == s.has => continue,
-            Some(to) => {
-                let to = match to {
-                    "" => "none of them",
-                    Shared::UNKNOWN => "one that nothing tells",
-                    to => to,
-                };
-                let what = format!("a start gives the command /{} of {all} to {to}", s.command);
-                (Of::Late(Fault::Unfit, late), what)
-            }
+            Some(to) => (Of::Late(Fault::Unfit, late), given(s, to)),
             // The next one does, and this build needs one now.
             None => {
                 let which = if s.of.len() > 1 { "which of" } else { "whether" };
@@ -1287,6 +1281,41 @@ fn look_at_commands(
         return Err(Failure::seen(Reason::NeedsStart, of, what));
     }
     Ok(())
+}
+
+/// Whether `l`, which came last before the snapshot, has all that the last start of these plugins said of the late
+/// ones' commands: what they registered is in it. If not, one in the base was done before they came, as one that
+/// removes commands in its first tick. Or their versions don't have it any more, and then the start that follows says
+/// so too. Nothing here tells the two apart, so nobody is to blame.
+fn look_for_commands(
+    l: &late_plugins::Loaded,
+    server: &Server,
+    layer: &Layer,
+) -> std::result::Result<(), Failure> {
+    let is_missed = |s: &&Shared| {
+        let is_theirs = s.of.keys().any(|name| layer.late.contains(&plugin_key(name)));
+        is_theirs && !l.shared.iter().any(|o| o.command == s.command)
+    };
+    let shared = server.record.shared(&server.plugins);
+    shared.iter().find(is_missed).map_or(Ok(()), |s| {
+        let what = format!("{}, and nothing shows that here", given(s, &s.has));
+        Err(Failure::seen(Reason::NeedsStart, Of::Host, what))
+    })
+}
+
+/// That a start gives `shared` to the plugin `to`, in words.
+fn given(shared: &Shared, to: &str) -> String {
+    let to = match to {
+        "" if shared.of.len() == 1 => "nobody",
+        "" => "none of them",
+        Shared::UNKNOWN => "one that nothing tells",
+        to => to,
+    };
+    format!(
+        "a start gives the command /{} of {} to {to}",
+        shared.command,
+        all_of(shared)
+    )
 }
 
 /// Whether the log of the server at `vsock` says from `from` on, when the late plugins came, that one of them

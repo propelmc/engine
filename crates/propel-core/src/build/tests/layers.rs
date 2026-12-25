@@ -474,6 +474,20 @@ fn what_does_not_load_is_built_whole_and_not_tried_again() {
     }
 }
 
+/// How a build with another A goes, where the plugins share a command like this: how many were loaded into a base,
+/// and why it was whole then, if it was.
+fn went(fx: &Fx, shares: Option<Shares>, version: u32) -> (usize, String, String) {
+    fx.hv.shares.set(shares);
+    put(fx, "a", version);
+    let (before, l) = (counts(fx), how(&build(fx).0));
+    let tries = counts(fx).1 - before.1;
+    (tries, l.reason.unwrap_or_default(), l.detail.unwrap_or_default())
+}
+
+fn needs_start(why: &str) -> (usize, String, String) {
+    (1, "needs_start".to_owned(), why.to_owned())
+}
+
 /// Late, a plugin comes after all others, and at a start it may not. The first build with such a command is whole,
 /// as only a start shows whose it is there; the next ones only are if it is another's.
 #[test]
@@ -481,27 +495,21 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
     let shares = |start, late| Shares {
         plugins: ["A", "B"],
         start: Some(start),
-        late,
+        late: Some(late),
         later: false,
     };
-    let went = |fx: &Fx, shares, version| {
-        fx.hv.shares.set(Some(shares));
-        put(fx, "a", version);
-        let (before, l) = (counts(fx), how(&build(fx).0));
-        let tries = counts(fx).1 - before.1;
-        (tries, l.reason.unwrap_or_default(), l.detail.unwrap_or_default())
-    };
     let is_open = "only a start shows which of A and B gets the command /x";
-    let whole = |why: &str| (1, "needs_start".to_owned(), why.to_owned());
-    let layered = (1, String::new(), String::new());
+    let (whole, layered) = (|why: &str| needs_start(why), (1, String::new(), String::new()));
     for later in [false, true] {
         let (fx, base) = with_base(CloneFrom::Chunks);
-        let with = |start, late| Shares {
-            later,
-            ..shares(start, late)
+        let some = |start, late| {
+            Some(Shares {
+                later,
+                ..shares(start, late)
+            })
         };
-        assert_eq!(went(&fx, with("B", "B"), 3), whole(is_open));
-        assert_eq!(went(&fx, with("B", "B"), 4), layered);
+        assert_eq!(went(&fx, some("B", "B"), 3), whole(is_open));
+        assert_eq!(went(&fx, some("B", "B"), 4), layered);
         assert_eq!(
             how(&build(&fx).0).base,
             Some(base.id),
@@ -509,8 +517,8 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
         );
         // A has it now, where it comes last.
         let why = "a start gives the command /x of A and B to B";
-        assert_eq!(went(&fx, with("B", "A"), 5), whole(why));
-        let (tries, reason, _) = went(&fx, with("B", "A"), 6);
+        assert_eq!(went(&fx, some("B", "A"), 5), whole(why));
+        let (tries, reason, _) = went(&fx, some("B", "A"), 6);
         assert_eq!(
             (tries, reason.as_str()),
             (0, "failed_before"),
@@ -526,9 +534,9 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
         ..shares("B", "C")
     };
     let why = "only a start shows which of B and C gets the command /x";
-    assert_eq!(went(&fx, others, 3), whole(why));
+    assert_eq!(went(&fx, Some(others), 3), whole(why));
     let why = "a start gives the command /x of B and C to B";
-    assert_eq!(went(&fx, others, 4), whole(why));
+    assert_eq!(went(&fx, Some(others), 4), whole(why));
 
     // Whoever waits for a start that shows it would wait for ever. This version is to blame, not the next.
     let (fx, _) = with_base(CloneFrom::Chunks);
@@ -536,13 +544,57 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
         start: None,
         ..shares("", "A")
     };
-    assert_eq!(went(&fx, never, 3), whole(is_open));
+    assert_eq!(went(&fx, Some(never), 3), whole(is_open));
     let (r, _) = build_again(&fx, &BuildOptions::default());
     let l = how(&r);
     assert_eq!(l.reason.as_deref(), Some("failed_before"));
     let why = "no start has the command /x of A and B as a running server has it then";
     assert!(l.detail.unwrap().contains(why));
-    assert_eq!(went(&fx, never, 4), whole(is_open));
+    assert_eq!(went(&fx, Some(never), 4), whole(is_open));
+}
+
+/// One in the base that takes a late plugin's command away as its server starts to tick has done so before the late
+/// one came: then this has the command, and says nothing of it. Where the new version doesn't have it any more nothing is
+/// said either, and the next start shows that that was why.
+#[test]
+fn a_command_that_a_late_plugin_had_after_a_start_is_not_lost_unseen() {
+    let shares = |start, late| Shares {
+        plugins: ["A", "B"],
+        start,
+        late,
+        later: false,
+    };
+    let (fx, base) = with_base(CloneFrom::Chunks);
+    let layered = (1, String::new(), String::new());
+    let given = |to| {
+        needs_start(&format!(
+            "a start gives the command /x of A and B to {to}, and nothing shows that here"
+        ))
+    };
+    let both = Some(shares(Some("B"), Some("B")));
+    went(&fx, both, 3);
+    assert_eq!(went(&fx, both, 4), layered);
+    // Another version of A, without the command.
+    assert_eq!(went(&fx, None, 5), given("B"));
+    assert_eq!(went(&fx, None, 6), layered, "the last start said nothing of it");
+    assert_eq!(went(&fx, None, 7), layered);
+
+    // One that B takes it from after each start.
+    went(&fx, both, 8);
+    let gone = Some(shares(Some(""), None));
+    assert_eq!(went(&fx, gone, 9), given("B"));
+    assert_eq!(went(&fx, gone, 10), given("none of them"), "nobody is to blame");
+    assert_eq!(went(&fx, gone, 11), given("none of them"));
+    // Nor is it held against A when that is over. What two in the base share the load has no part in.
+    let others = Some(Shares {
+        plugins: ["B", "C"],
+        ..shares(Some("B"), None)
+    });
+    assert_eq!(went(&fx, others, 12), given("none of them"));
+    assert_eq!(went(&fx, others, 13), layered);
+    let l = how(&build(&fx).0);
+    assert_eq!(l.base, Some(base.id));
+    fx.assert_clean();
 }
 
 /// A snapshot of it at work would have half of what it does. One that is never done is said to be.

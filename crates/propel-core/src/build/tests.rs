@@ -86,6 +86,8 @@ struct FakeHv {
     gvisor: Cell<bool>,
     /// A bake boots a serving fake VM for its `during` (a pre-join).
     bake_serves: Cell<bool>,
+    /// What every boot says of itself.
+    note: Cell<Option<&'static str>>,
 }
 
 impl FakeHv {
@@ -106,6 +108,7 @@ impl FakeHv {
             protocol: Cell::new(777),
             gvisor: Cell::new(false),
             bake_serves: Cell::new(false),
+            note: Cell::new(None),
         }
     }
 }
@@ -215,7 +218,8 @@ impl Hypervisor for FakeHv {
         }
     }
 
-    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
+    fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>> {
+        self.note.get().into_iter().for_each(|n| note(n.into()));
         self.calls.lock().unwrap().boots.push(spec.clone());
         self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         if self.fail.get() == Fail::Boot {
@@ -227,7 +231,13 @@ impl Hypervisor for FakeHv {
         Ok(Box::new(self.start(spec)))
     }
 
-    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
+    fn bake(
+        &self,
+        spec: &VmSpec,
+        note: &mut dyn FnMut(String),
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport> {
+        self.note.get().into_iter().for_each(|n| note(n.into()));
         self.calls.lock().unwrap().bake_egress.push(spec.egress);
         self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         assert!(spec.id.starts_with("bake-"), "{}", spec.id);
@@ -2881,6 +2891,29 @@ fn only_a_boot_that_is_prepped_zeroes_its_freed_memory() {
         // The bake never gets one, whatever the recipe says.
         assert_eq!(fx.calls().fast_boots, [true, fast], "prep = {prep}");
     }
+}
+
+/// What slows a boot down is said while it happens, by the phase that waits for it.
+#[test]
+fn a_slow_boot_says_why_in_the_builds_output() {
+    let fx = Fx::new();
+    fx.hv.note.set(Some("slower than usual"));
+    let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    r.unwrap();
+    let at = |phase, text: &str| {
+        let mut all = events.iter();
+        all.position(|(p, m)| *p == phase && m.starts_with(text)).unwrap()
+    };
+    let bake = (at(BuildPhase::Bake, "baking ("), at(BuildPhase::Bake, "slower"));
+    let boot = (at(BuildPhase::Boot, "booting"), at(BuildPhase::Boot, "slower"));
+    assert!(
+        bake.0 < bake.1 && bake.1 < at(BuildPhase::Bake, "baked:"),
+        "{events:?}"
+    );
+    assert!(
+        boot.0 < boot.1 && boot.1 < at(BuildPhase::Boot, "ready in"),
+        "{events:?}"
+    );
 }
 
 /// Patched Paperclips: direct launch, single-boot builds and the base world cache.

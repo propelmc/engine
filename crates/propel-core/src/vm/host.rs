@@ -67,10 +67,16 @@ impl HostVms {
     }
 
     /// Boots in the first slot nobody holds.
-    fn boot_any(&self, s: &VmSpec, mode: GuestMode, gvisor: Option<GvisorBoot>) -> Result<Instance> {
+    fn boot_any(
+        &self,
+        s: &VmSpec,
+        mode: GuestMode,
+        gvisor: Option<GvisorBoot>,
+        note: &mut dyn FnMut(String),
+    ) -> Result<Instance> {
         for slot in 0..MAX_SLOTS {
             let spec = self.spec_with(s, mode, slot, gvisor.clone());
-            match Instance::boot(&spec) {
+            match Instance::boot(&spec, note) {
                 Err(PropelError::InUse { kind, .. }) if kind == crate::net::slots::SLOT_KIND => continue,
                 Err(e) => {
                     // The error carries the logs' tails; the dir has nothing else.
@@ -111,6 +117,7 @@ impl HostVms {
         &self,
         rt: &crate::gvisor::Runtime,
         spec: &VmSpec,
+        note: &mut dyn FnMut(String),
         during: &mut dyn FnMut(&VmHandle) -> Result<()>,
     ) -> Result<BakeReport> {
         crate::gvisor::host::ensure_rootfs(rt)?;
@@ -137,7 +144,7 @@ impl HostVms {
             run_mib: launch.vm.run_mib,
             tmp_mib: launch.vm.tmp_mib,
         };
-        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g))?, during)?;
+        let report = self.finish_bake(self.boot_any(spec, GuestMode::Bake, Some(g), note)?, during)?;
         if report.paper_exit_code == 0 {
             let mib = std::fs::metadata(img)
                 .map_err(|e| PropelError::io("stat", img, e))?
@@ -198,21 +205,26 @@ impl Hypervisor for HostVms {
         }
     }
 
-    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {
+    fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>> {
         let g = match &self.gvisor {
             Some(rt) => Some(self.gvisor_run(rt, &spec.server_image)?),
             None => None,
         };
-        let inst = self.boot_any(spec, GuestMode::Run, g)?;
+        let inst = self.boot_any(spec, GuestMode::Run, g, note)?;
         let handle = handle(&inst);
         Ok(Box::new(inst.into_vm(handle, spec.mem_mib)))
     }
 
-    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport> {
+    fn bake(
+        &self,
+        spec: &VmSpec,
+        note: &mut dyn FnMut(String),
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport> {
         if let Some(rt) = &self.gvisor {
-            return self.gvisor_bake(rt, spec, during);
+            return self.gvisor_bake(rt, spec, note, during);
         }
-        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None)?, during)
+        self.finish_bake(self.boot_any(spec, GuestMode::Bake, None, note)?, during)
     }
 }
 

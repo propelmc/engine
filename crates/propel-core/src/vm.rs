@@ -332,12 +332,18 @@ pub trait Hypervisor {
     fn backend(&self) -> propel_proto::api::BackendId {
         MICROVMS
     }
-    /// A run-mode boot, returned once ready (`Done (` + `spec.ready`).
-    fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>>;
+    /// A run-mode boot, returned once ready (`Done (` + `spec.ready`). `note` hears, as it happens, what
+    /// makes it take longer than it should ([`crate::vmm::Shortage::line`]).
+    fn boot(&self, spec: &VmSpec, note: &mut dyn FnMut(String)) -> Result<Box<dyn RunningVm>>;
     /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
-    /// kills the VM and fails the bake. The image is left for the caller to fsck.
-    fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport>;
+    /// kills the VM and fails the bake. The image is left for the caller to fsck. `note`: as for a boot.
+    fn bake(
+        &self,
+        spec: &VmSpec,
+        note: &mut dyn FnMut(String),
+        during: &mut dyn FnMut(&VmHandle) -> Result<()>,
+    ) -> Result<BakeReport>;
 }
 
 #[cfg(all(test, unix))]

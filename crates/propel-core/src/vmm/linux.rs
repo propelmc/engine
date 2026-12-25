@@ -19,12 +19,13 @@ use crate::net::slots::Slot;
 use crate::oom::Who;
 use crate::pagesource::{ChunkSource, MappedFile, PageSource};
 use crate::snapshots::hot::Mapped;
-use crate::thp::Pages;
+use crate::thp::{Pages, Worth};
 use crate::uffd::linux::UffdServer;
 use crate::uffd::unloaded::Unloaded;
 use crate::vm::{SnapshotFiles, StagingDir};
 use crate::{PropelError, Result};
 use propel_proto::api::{MemoryBacking, UffdStats};
+use propel_proto::vsock::CONTROL_PORT;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -191,6 +192,7 @@ impl Vm {
                     configure: Duration::ZERO,
                     run: Duration::ZERO,
                     at,
+                    shortage: None,
                 },
             ));
         }
@@ -207,19 +209,29 @@ impl Vm {
                 stopped.unwrap_or_else(|| boot_failure(vm.why(format!("{}: {e}", c.path)), p.dir, &[]))
             })
         };
-        let calls = cfg.calls();
+        let memory = u64::from(cfg.mem_mib) << 20;
+        let slow = crate::backing::small_pages_slow(crate::probe::env());
+        // On small pages, a guest is up and running sooner if its kernel touches all of its memory first.
+        let fast_boot = cfg.fast_boot && !(slow && crate::thp::scarce(memory));
+        let calls = BootConfig {
+            fast_boot,
+            ..cfg.clone()
+        }
+        .calls();
         let (start, configure) = calls.split_last().expect("calls end with InstanceStart");
         let t = Instant::now();
         configure.iter().try_for_each(|c| put(&vm, &api, c))?;
         let configure = t.elapsed();
-        let memory = u64::from(cfg.mem_mib) << 20;
-        let slow = crate::backing::small_pages_slow(crate::probe::env());
-        let hold = crate::thp::hold_max(memory, slow);
-        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, hold));
-        let api = vm.api(API_TIMEOUT + hold);
+        let worth = Worth::of(slow);
+        let guest = p.dir.join(config::VSOCK_UDS);
+        // Its guest init listens once the kernel is up.
+        let up = move || crate::vsock::connect(&guest, CONTROL_PORT, Duration::ZERO).is_ok();
+        vm.memory = Some(Pages::of_boot(p.id, vm.pid, memory, worth, up));
+        let api = vm.api(API_TIMEOUT + worth.hold_max(memory));
         let at = Instant::now();
         put(&vm, &api, start)?;
         let run = at.elapsed();
+        let shortage = vm.memory.as_ref().and_then(Pages::shortage);
         Ok((
             vm,
             Started {
@@ -227,6 +239,7 @@ impl Vm {
                 configure,
                 run,
                 at,
+                shortage,
             },
         ))
     }
@@ -310,6 +323,7 @@ impl Vm {
                 configure: Duration::ZERO,
                 run,
                 at,
+                shortage: None,
             },
         ))
     }
@@ -346,7 +360,7 @@ impl Vm {
         self.fork(&g.runsc, sb.restore_args(&g.image_dir), None, serial, started)?;
         let up = crate::vsock::connect_with(
             &p.dir.join(config::VSOCK_UDS),
-            propel_proto::vsock::CONTROL_PORT,
+            CONTROL_PORT,
             API_TIMEOUT + LOAD_TIMEOUT,
             GVISOR_CONTROL_RETRY,
             || self.check_restoring("during the restore"),
@@ -442,8 +456,12 @@ impl Vm {
         }
     }
 
-    /// Its server answers: what it asked for until now is what it asks for first ([`Vm::first`]).
+    /// Its server answers, and stays: what it asked for until now is what it asks for first ([`Vm::first`]), and
+    /// what its boot missed of large pages is made up for.
     pub fn settle(&self) {
+        if let Some(m) = &self.memory {
+            m.settle();
+        }
         if let Some(u) = &self.uffd {
             u.settle();
         }

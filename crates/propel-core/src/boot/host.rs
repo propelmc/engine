@@ -210,8 +210,9 @@ pub struct Instance {
 
 impl Instance {
     /// Boots `spec` and waits until it is ready: in run mode the `Done (` line **and** a real
-    /// SLP on the direct address; in bake mode the `Done (` line.
-    pub fn boot(spec: &BootSpec) -> crate::Result<Instance> {
+    /// SLP on the direct address; in bake mode the `Done (` line. `note`: as for
+    /// [`crate::vm::Hypervisor::boot`].
+    pub fn boot(spec: &BootSpec, note: &mut dyn FnMut(String)) -> crate::Result<Instance> {
         let t0 = Instant::now();
         check_extra_ports(&spec.extra_ports)?;
         let slot = spec.net.slot(spec.slot).map_err(PropelError::InvalidArgument)?;
@@ -263,7 +264,12 @@ impl Instance {
         let vm = held.vm.insert(vm);
         let t_start = started.at;
 
-        let deadline = t_start + spec.ready_timeout;
+        let shortage = started.shortage.unwrap_or_default();
+        if let Some(line) = shortage.line() {
+            note(line);
+        }
+        // What the host costs it isn't the server's fault. It may cost twice that on a busy one.
+        let deadline = t_start + spec.ready_timeout + 2 * shortage.longer();
         if let Some(f) = &held.forwarder {
             f.starting(deadline);
         }

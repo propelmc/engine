@@ -57,6 +57,8 @@ pub struct Started {
     pub run: Duration,
     /// When that began.
     pub at: Instant,
+    /// What it cost that the host's free memory is in small pieces, where that is known.
+    pub shortage: Option<Shortage>,
 }
 
 impl Started {
@@ -67,7 +69,38 @@ impl Started {
             configure: Duration::ZERO,
             run: at.elapsed(),
             at,
+            shortage: None,
         }
+    }
+}
+
+/// What it costs the start of a guest that too little of the host's free memory is in pieces of 2 MiB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shortage {
+    /// How long the guest waited while the host made room.
+    pub held: Duration,
+    /// How much longer its start takes for what is still in small pieces.
+    pub missing: Duration,
+}
+
+impl Shortage {
+    /// What nobody notices isn't said.
+    const SAID_FROM: Duration = Duration::from_secs(2);
+
+    /// How much longer the start takes in all.
+    pub fn longer(&self) -> Duration {
+        self.held + self.missing
+    }
+
+    /// That, for whoever waits for the server.
+    pub fn line(&self) -> Option<String> {
+        (self.longer() >= Shortage::SAID_FROM).then(|| {
+            format!(
+                "this start takes about {:.0} s longer than usual: the host has enough free memory, but in small \
+                 pieces, which a server starts slower on",
+                self.longer().as_secs_f64()
+            )
+        })
     }
 }
 
@@ -231,6 +264,18 @@ mod tests {
         let e = relabel(PropelError::Internal("x".into()), restore_failed);
         assert!(matches!(e, PropelError::Internal(_)), "{e:?}");
         assert!(fresh_logs(&d.path().join("gone")).is_err());
+    }
+
+    #[test]
+    fn a_start_says_that_it_is_slower_only_if_somebody_would_notice() {
+        let cost = |held, missing| Shortage {
+            held: Duration::from_millis(held),
+            missing: Duration::from_millis(missing),
+        };
+        assert_eq!(Shortage::default().line(), None);
+        assert_eq!(cost(900, 1050).line(), None);
+        let line = cost(1100, 8400).line().unwrap();
+        assert!(line.contains("about 10 s longer than usual"), "{line}");
     }
 
     #[test]

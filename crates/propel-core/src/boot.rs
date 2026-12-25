@@ -9,7 +9,7 @@
 
 use crate::PropelError;
 use crate::console::strip_ansi;
-use propel_proto::guest::{GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig};
+use propel_proto::guest::{self, GAME_PORT, GuestMode, LAUNCH_PATH, LaunchConfig};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -233,8 +233,52 @@ pub fn retire_sockets(dir: &Path) {
     }
 }
 
+/// Why the server failed, if its VM's console (`serial`) says that it ran out of memory
+/// ([`guest::OUT_OF_MEMORY`]), and what to do about it.
+fn out_of_memory(serial: &[String]) -> Option<String> {
+    let had = serial
+        .iter()
+        .rev()
+        .find_map(|l| l.split_once(guest::OUT_OF_MEMORY).map(|(_, had)| had.trim_end()))?;
+    let heap = if had.starts_with(guest::HEAP_FULL) {
+        " (or `heap` under [java], if you set it)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{}{had}; set a larger `memory_mib` under [vm] in propel.toml{heap}",
+        guest::OUT_OF_MEMORY
+    ))
+}
+
+/// How long a server's end may take to show on its console.
+const LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
+
+/// `e` of a VM in `dir` that had booted: its server's lack of memory, if that is behind it.
+pub fn explained(e: PropelError, dir: &Path) -> PropelError {
+    if stop_requested() {
+        return e;
+    }
+    let serial = dir.join(crate::fc::config::SERIAL_LOG);
+    let until = std::time::Instant::now() + LAST_WORDS;
+    loop {
+        if out_of_memory(&tail(&serial, TAIL_LINES)).is_some() {
+            let paper = match &e {
+                PropelError::BootFailed { log_tail, .. } => log_tail.as_slice(),
+                _ => &[],
+            };
+            return boot_failure(e.to_string(), dir, paper);
+        }
+        if std::time::Instant::now() >= until {
+            return e;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A boot failure with the Firecracker and serial logs' tails; `KVM_EXIT_FAIL_ENTRY` (runner
-/// images #15441) is the retryable `infra_kvm_entry_failed`.
+/// images #15441) is the retryable `infra_kvm_entry_failed`. A server that ran out of memory is told so,
+/// whatever it failed at.
 pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> PropelError {
     let fc = tail(&dir.join(crate::fc::config::FC_LOG), TAIL_LINES);
     if fc.iter().any(|l| l.contains("KVM_EXIT_FAIL_ENTRY")) {
@@ -242,12 +286,10 @@ pub fn boot_failure(message: String, dir: &Path, paper_tail: &[String]) -> Prope
             message: format!("{message}: Firecracker reported KVM_EXIT_FAIL_ENTRY"),
         };
     }
+    let serial = tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES);
+    let message = out_of_memory(&serial).unwrap_or(message);
     let mut log_tail: Vec<String> = fc.into_iter().map(|l| format!("fc: {l}")).collect();
-    log_tail.extend(
-        tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES)
-            .into_iter()
-            .map(|l| format!("serial: {l}")),
-    );
+    log_tail.extend(serial.into_iter().map(|l| format!("serial: {l}")));
     log_tail.extend(paper_tail.iter().map(|l| format!("paper: {}", strip_ansi(l))));
     PropelError::BootFailed { message, log_tail }
 }

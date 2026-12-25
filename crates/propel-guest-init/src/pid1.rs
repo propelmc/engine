@@ -6,6 +6,7 @@ use crate::control::{Guest, Paths, Shutdown};
 use crate::java::Java;
 use crate::logstore::{LogStore, MEMORY_ROTATE_AT, ROTATE_AT};
 use crate::mds::Mds;
+use crate::memory;
 use crate::mounts;
 use crate::netlink::linux::{Rtnl, ifindex};
 use crate::reaper::{Mode, Reaper};
@@ -321,6 +322,9 @@ pub fn run() -> ! {
             errors.push(e.to_string());
         }
         reopen_console();
+        if let Err(e) = std::fs::write("/proc/sys/vm/min_free_kbytes", memory::MIN_FREE_KIB.to_string()) {
+            log(&format!("min_free_kbytes: {e}"));
+        }
     }
     log(&format!("{} starting", crate::banner()));
     let parsed = match &env_mode {
@@ -377,6 +381,7 @@ pub fn run() -> ! {
     let java = Arc::new(Java::new(reaper));
     let shutdown = Arc::new(Shutdown::default());
     let mds = Arc::new(Mds::new(Some(propel_proto::mds::STATE_FILE.into())));
+    let watch = Arc::new(memory::Watch::default());
     let g = Arc::new(Guest {
         mode,
         launch: launch.clone(),
@@ -387,6 +392,7 @@ pub fn run() -> ! {
         paths: Paths::default(),
         shutdown: shutdown.clone(),
         mds: mds.clone(),
+        watch: watch.clone(),
         loading: std::sync::Mutex::new(()),
     });
     start_control_thread(g.clone(), gvisor);
@@ -418,6 +424,21 @@ pub fn run() -> ! {
         }
     }
 
+    let kernel = memory::Files::default();
+    let out_of_memory = || log(&format!("{}it has {} MiB", guest::OUT_OF_MEMORY, kernel.mib()));
+    let heap = launch
+        .as_ref()
+        .and_then(|l| l.java.args.iter().rfind(|a| a.starts_with("-Xmx")));
+    let heap_full = || {
+        if watch.heap_filled(&logs) {
+            let heap = heap.map_or(String::new(), |h| format!(" ({h})"));
+            log(&format!(
+                "{}{}{heap} is full",
+                guest::OUT_OF_MEMORY,
+                guest::HEAP_FULL
+            ));
+        }
+    };
     loop {
         let ts = libc::timespec {
             tv_sec: 0,
@@ -427,8 +448,20 @@ pub fn run() -> ! {
         unsafe { libc::sigtimedwait(&sigset, std::ptr::null_mut(), &ts) };
         reaper.reap_all();
         let st = java.status();
+        heap_full();
         if st.state != JavaState::Exited {
+            if let Some(pid) = java.running_pid()
+                && watch.starved(Instant::now(), || kernel.sample())
+            {
+                out_of_memory();
+                watch.end();
+                // SAFETY: a signal to our child, which nobody but this loop reaps.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
             continue;
+        }
+        if st.exit_code == Some(128 + libc::SIGKILL) && kernel.killed() {
+            out_of_memory();
         }
         log(&format!("the JVM exited with {}", st.exit_code.unwrap_or(-1)));
         // The host may be waiting for a reply that this exit is about. That it was written only means

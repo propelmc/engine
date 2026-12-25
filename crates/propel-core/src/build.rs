@@ -1360,6 +1360,7 @@ impl Builder<'_> {
         })?;
         let h = vm.handle().clone();
         let _instance = RemoveOnDrop::new(&h.dir);
+        let explained = |e| boot::explained(e, &h.dir);
         timings.insert("boot_to_ready".to_owned(), h.boot_ms);
         progress(
             BuildPhase::Boot,
@@ -1403,7 +1404,8 @@ impl Builder<'_> {
                 expect.as_ref(),
                 WARMUP_IDLE,
                 Duration::from_millis(w.timeout_ms),
-            )?;
+            )
+            .map_err(explained)?;
         }
         timings.insert("warmup".to_owned(), ms_since(t));
         if r.snapshot.warmup_join {
@@ -1414,7 +1416,7 @@ impl Builder<'_> {
                 recipe: r,
                 progress,
             };
-            warmup_join::before_snapshot(host, timings)?;
+            warmup_join::before_snapshot(host, timings).map_err(explained)?;
         }
         let settle = Duration::from_millis(r.snapshot.settle_ms);
         progress(BuildPhase::Settle, format!("settling {} s", settle.as_secs_f64()));
@@ -1425,7 +1427,9 @@ impl Builder<'_> {
             boot::stop_checkpoint("before prep")?;
             progress(BuildPhase::Prep, "GC.run + drop_caches".into());
             let t = Instant::now();
-            let p: PrepResult = ctl.call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)?;
+            let p: PrepResult = ctl
+                .call(crate::vm::prep(self.hv.backend()), PREP_TIMEOUT)
+                .map_err(explained)?;
             timings.insert("prep".to_owned(), ms_since(t));
             timings.insert("prep_gc".to_owned(), p.gc_ms as f64);
             timings.insert("prep_drop_caches".to_owned(), p.drop_ms as f64);

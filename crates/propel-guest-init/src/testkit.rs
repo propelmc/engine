@@ -146,6 +146,7 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool)
         },
         shutdown: Arc::new(Shutdown::default()),
         mds: Arc::new(Mds::new(Some(dir.join(MDS_STATE_FILE)))),
+        watch: Arc::default(),
         loading: std::sync::Mutex::new(()),
     }
 }

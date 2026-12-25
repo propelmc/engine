@@ -4,7 +4,9 @@
 
 use crate::attach::Attach;
 use crate::java::Java;
+use crate::load::EXIT_GRACE;
 use crate::logstore::{LogStore, MAX_READ};
+use crate::memory::Watch;
 use crate::reaper::Reaper;
 use propel_proto::control::{
     ConsoleResult, ControlErrorCode as Code, Event, ExecResult, FLUSH_TIMEOUT, FlushResult,
@@ -176,6 +178,8 @@ pub struct Guest {
     pub shutdown: Arc<Shutdown>,
     /// The metadata service's state: `mds_set` writes it, the HTTP server reads it.
     pub mds: Arc<crate::mds::Mds>,
+    /// Over once the server is up: `prep` and `renew_random` come before a snapshot, `mds_set` before use.
+    pub watch: Arc<Watch>,
     /// Held while plugins are loaded, until the reply is out: one request at a time.
     pub loading: Mutex<()>,
 }
@@ -435,10 +439,13 @@ impl Guest {
             // What the collection gave back, then goes back from the C library to the kernel.
             let trim = tidy.then_some("System.trim_native_heap");
             for command in ["GC.run"].into_iter().chain(trim) {
-                self.paths
-                    .attach
-                    .run(pid, command, GC_TIMEOUT.saturating_sub(t.elapsed()))
-                    .map_err(|e| (Code::Internal, e))?;
+                let left = GC_TIMEOUT.saturating_sub(t.elapsed());
+                self.paths.attach.run(pid, command, left).map_err(|e| {
+                    match self.java.wait_exit(EXIT_GRACE) {
+                        Some(code) => (Code::JavaNotRunning, format!("the JVM exited with {code}: {e}")),
+                        None => (Code::Internal, e),
+                    }
+                })?;
             }
             res.gc_ms = t.elapsed().as_millis() as u64;
         }
@@ -674,6 +681,14 @@ impl Guest {
         }
     }
 
+    /// `r`, of the last thing a server that starts is asked for.
+    fn up<T, E>(&self, r: Result<T, E>) -> Result<T, E> {
+        if r.is_ok() {
+            self.watch.end();
+        }
+        r
+    }
+
     /// Answers one non-streaming request.
     pub fn answer(&self, req: &Request) -> Reply {
         let id = req.id;
@@ -686,7 +701,7 @@ impl Guest {
                 gc,
                 drop_caches,
                 tidy,
-            } => reply(id, self.prep(*gc, *drop_caches, *tidy)),
+            } => reply(id, self.up(self.prep(*gc, *drop_caches, *tidy))),
             Op::Shutdown { timeout_ms } => reply(id, self.shutdown(*timeout_ms)),
             Op::Exec { argv, timeout_ms } => reply(id, self.exec(argv, *timeout_ms)),
             Op::ForgetPlayer { level, uuid, name } => reply(id, self.forget_player(level, uuid, name)),
@@ -697,12 +712,11 @@ impl Guest {
                 metadata,
             } => reply(
                 id,
-                self.mds
-                    .set(*version, instance.clone(), metadata.clone())
+                self.up(self.mds.set(*version, instance.clone(), metadata.clone()))
                     .map(|version| MdsSetResult { version })
                     .map_err(|e| (Code::BadRequest, format!("mds_set: {e}"))),
             ),
-            Op::RenewRandom => reply(id, self.renew_random()),
+            Op::RenewRandom => reply(id, self.up(self.renew_random())),
             Op::HoldChunks { player, radius } => reply(id, self.hold_chunks(player, *radius)),
             Op::LogsFollow { .. } | Op::LoadPlugins { .. } => {
                 Reply::err(id, Code::Internal, format!("{} is a stream", req.op.name()))
@@ -907,25 +921,6 @@ mod tests {
         _dir: tempfile::TempDir,
         guest: Arc<Guest>,
         dir: PathBuf,
-    }
-
-    /// Writes an executable script from a child process: written here, its open write fd would
-    /// be inherited by whatever another test thread forks meanwhile, and running the script
-    /// before that child execs fails with ETXTBSY ("Text file busy").
-    fn write_exe(path: &std::path::Path, body: &str) {
-        use std::io::Write as _;
-        let mut c = std::process::Command::new("sh")
-            .args([
-                "-c",
-                "cat > \"$1.tmp\" && chmod 755 \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
-                "sh",
-            ])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
-        assert!(c.wait().unwrap().success());
     }
 
     fn fixture(debug_exec: bool, start_java: bool) -> Fixture {

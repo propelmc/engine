@@ -177,6 +177,13 @@ fn builds_a_real_image_and_fscks_it() {
     assert!(fsck(&img).is_err());
 }
 
+fn boot_failure_of(line: &str) -> PropelError {
+    PropelError::BootFailed {
+        message: "snapshot.warmup_join: no answer".into(),
+        log_tail: vec![line.into()],
+    }
+}
+
 #[test]
 fn tails_and_failure_classification() {
     let d = tempfile::tempdir().unwrap();
@@ -203,6 +210,37 @@ fn tails_and_failure_classification() {
             );
         }
         other => panic!("{other:?}"),
+    }
+    // The server's lack of memory is the reason, whatever else was thought of.
+    let serial = |had: &str| {
+        let said = format!("a\npropel-guest-init: the server ran out of memory: {had}\r\n[server] b\n");
+        std::fs::write(d.path().join("serial.log"), said).unwrap();
+    };
+    let late = PropelError::Internal("jcmd".into());
+    assert_eq!(explained(late.clone(), d.path()), late);
+    for (had, says) in [
+        (
+            "it has 1024 MiB",
+            "it has 1024 MiB; set a larger `memory_mib` under [vm] in propel.toml",
+        ),
+        (
+            "its Java heap (-Xmx512M) is full",
+            "its Java heap (-Xmx512M) is full; set a larger `memory_mib` under [vm] in propel.toml (or `heap` \
+             under [java], if you set it)",
+        ),
+    ] {
+        serial(had);
+        for (e, logged) in [
+            (boot_failure("boom".into(), d.path(), &["x".into()]), 1),
+            (explained(late.clone(), d.path()), 0),
+            (explained(boot_failure_of("x"), d.path()), 1),
+        ] {
+            let PropelError::BootFailed { message, log_tail } = e else {
+                panic!("{e:?}")
+            };
+            assert_eq!(message, format!("the server ran out of memory: {says}"));
+            assert_eq!(log_tail.iter().filter(|l| *l == "paper: x").count(), logged);
+        }
     }
     std::fs::write(d.path().join("fc.log"), "Received KVM_EXIT_FAIL_ENTRY signal\n").unwrap();
     let e = boot_failure("boom".into(), d.path(), &[]);

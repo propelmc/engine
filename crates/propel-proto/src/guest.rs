@@ -83,6 +83,12 @@ pub const KERNEL_CMDLINE_FAST: &str = "console=ttyS0 reboot=k panic=1 ro root=/d
 /// The cmdline token selecting the guest mode.
 pub const MODE_TOKEN: &str = "propel.mode";
 
+/// What guest init says on the console when the server ran out of memory, followed by what it had. The
+/// host gives the line as the reason of whatever failed.
+pub const OUT_OF_MEMORY: &str = "the server ran out of memory: ";
+/// What it had when its Java heap was full (`its Java heap (-Xmx1G) is full`), and not the VM.
+pub const HEAP_FULL: &str = "its Java heap";
+
 /// Which boot the guest is in. The wire enum lives in [`crate::control::GuestMode`].
 pub use crate::control::GuestMode;
 

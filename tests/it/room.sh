@@ -197,6 +197,84 @@ answers() {
 # `grow FILE NAME MIB`: the server uses MIB more, for good.
 grow() { sp exec "$(id_of "$1")" --shell --timeout "$IT26_WAIT" -- sh -c "head -c $3M /dev/zero > /run/$2" > /dev/null; }
 
+# What the servers in FILE… have of their own, and the hot file they map, in MiB.
+taken_mib() {
+  local f all
+  all=$(file_mib "$(hot_of "$SNAP")")
+  for f in "$@"; do all=$((all + $(anon_mib "$f"))); done
+  echo "$all"
+}
+
+# `saved_with MIB FILE MARKER`: the server in FILE woke from its snapshot, and so has only what it asked for of its
+# memory since. On a machine with MIB left it is saved all the same: that takes no more memory, and not much longer.
+# Then it wakes with all it had, what it never asked for too, which only its next sleep and wake show.
+saved_with() {
+  local f=$2 id own ooms ms
+  id=$(id_of "$f")
+  restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id didn't wake from its snapshot"; }
+  own=$(anon_mib "$f")
+  [ "$own" -le 1500 ] || die "IT-26: $id has $own MiB already, so saving it loads next to nothing"
+  marker "$id" "$3"
+  ooms=$(machine_ooms)
+  machine_leaves "$1"
+  hibernate_into "$IT/it26-h.json" "$id" --timeout "$IT26_WAIT"
+  ms=$(jq '.timings_ms.hibernate | round' "$IT/it26-h.json")
+  [ "$(machine_ooms)" = "$ooms" ] || die "IT-26: the kernel ended something as $id was saved with $1 MiB left"
+  [ "$ms" -le 60000 ] || die "IT-26: with $1 MiB left it took $ms ms to save $id"
+  log "IT-26: with $1 MiB left, a woken server that had $own MiB was saved in $ms ms"
+  jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson left "$1" --argjson own "$own" --argjson ms "$ms" \
+    '{it: "it26", runner: $runner, hibernate_with_mib_left: $left, own_mib: $own, hibernate_ms: $ms}' >> "$IT/results.jsonl"
+  machine_back
+  wake_into "$f" "$id" --timeout "$IT26_WAIT"
+  restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id came back by a cold boot"; }
+}
+
+# `whole_house_sleeps`: as many woken servers as the machine takes, four at least, are saved all at once. (Their
+# dumps go to the disk: there is no room for a copy.)
+whole_house_sleeps() {
+  local n f id ooms i
+  local -a worlds=() saving=()
+  # A first boot takes all of its memory, so two at a time.
+  for n in 1 3; do
+    for i in "$n" $((n + 1)); do
+      spawn_into "$IT/it26-w$i.json" "$SNAP" --volume "it26-world$i" --timeout "$IT26_WAIT" &
+      saving+=($!)
+    done
+    for i in "${saving[@]}"; do wait "$i" || die "IT-26: a world's first boot"; done
+    saving=()
+    for i in "$n" $((n + 1)); do
+      f=$IT/it26-w$i.json
+      worlds+=("$f")
+      marker "$(id_of "$f")" "world$i"
+      hibernate_into "$f.h" "$(id_of "$f")" --timeout "$IT26_WAIT"
+    done
+  done
+  for f in "${worlds[@]}"; do wake_into "$f" "$(id_of "$f")" --timeout "$IT26_WAIT"; done
+  # Only a fifth has no room any more: it would start on what it loads.
+  if sp --json spawn "$SNAP" --volume it26-world5 > "$IT/it26-w5.json" 2> "$IT/it26-no.err"; then
+    die "IT-26: a first boot beside four woken servers, with $(machine_avail) MiB left"
+  fi
+  no_room "$IT/it26-no.err"
+  ooms=$(machine_ooms)
+  log "IT-26: four woken servers, $(machine_avail) MiB left; all are saved at once"
+  for f in "${worlds[@]}"; do
+    hibernate_into "$f.h" "$(id_of "$f")" --timeout "$IT26_WAIT" &
+    saving+=($!)
+  done
+  for i in "${saving[@]}"; do wait "$i" || die "IT-26: one of four wasn't saved"; done
+  [ "$(machine_ooms)" = "$ooms" ] || die "IT-26: the kernel ended something as four servers were saved"
+  for n in 1 2 3 4; do
+    f=$IT/it26-w$n.json
+    id=$(id_of "$f")
+    wake_into "$f" "$id" --timeout "$IT26_WAIT"
+    restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id came back by a cold boot"; }
+    [ "$(markers "$id")" = "world$n" ] || die "IT-26: $id lost its marker"
+    log "IT-26: world $n: saved in $(jq '.timings_ms.hibernate | round' "$f.h") ms with three others"
+  done
+  sp kill --all > /dev/null
+  for n in 1 2 3 4 5; do sp volumes rm --force "it26-world$n" > /dev/null 2>&1 || true; done
+}
+
 # `memory_is SHORT`: the daemon says, within 5 s, whether (`true`) the machine is nearly out of memory.
 memory_is() {
   local _
@@ -280,10 +358,10 @@ only_one() {
 }
 
 cmd_it26() {
-  local probe=$IT/it26-probe.json whole many least ooms f id t pid i vol=it26-world
+  local probe=$IT/it26-probe.json whole many least ooms f id t pid i vol=it26-world left taken
   local -a up=() growing=() ended=()
   daemon_flags
-  trap '(machine_back) 2> /dev/null; sp kill --all > /dev/null 2>&1; sp volumes rm --force it26-world > /dev/null 2>&1; machine_down; true' EXIT
+  trap '(machine_back) 2> /dev/null; sp kill --all > /dev/null 2>&1; for i in "" 1 2 3 4 5; do sp volumes rm --force "it26-world$i" > /dev/null 2>&1; done; machine_down; true' EXIT
   metal_probe "$probe"
   disk_ready "$(jq -r .id "$IT/build.json")"
 
@@ -293,6 +371,8 @@ cmd_it26() {
   backed_by file-4k
   health | jq -e '.memory.room == "full"' > /dev/null || die "IT-26: --room full: $(health | jq -c .memory)"
   whole=$(fill full)
+  # 4 GiB, what is empty in their hot file and what stays free, and no third.
+  [ "$whole" = 2 ] || die "IT-26: $whole servers fit when counted whole, not 2"
   sp kill --all > /dev/null
   DAEMON_ENV="PROPEL_FAKE_PROBE=$probe" daemon_flags --slots 16 --max-instances 16
   health | jq -e '.memory.room == "expected"' > /dev/null || die "IT-26: by default: $(health | jq -c .memory)"
@@ -304,6 +384,9 @@ cmd_it26() {
 
   # 2. All of them take what they were counted with, at once. All are still there, and the machine never came
   # close to its end.
+  machine_counted
+  left=$(machine_avail)
+  taken=$(taken_mib "${up[@]}")
   for f in "${up[@]}"; do
     grow "$f" one 470 &
     growing+=($!)
@@ -317,7 +400,12 @@ cmd_it26() {
   [ "$(machine_ooms)" = "$ooms" ] || die "IT-26: the kernel ended $(($(machine_ooms) - ooms)) of what runs there"
   [ "$least" -ge 256 ] || die "IT-26: only $least MiB were left"
   [ "$(log_says "$t" "nearly out of memory")" = 0 ] || die "IT-26: the daemon warned with $least MiB left"
-  log "IT-26: $many servers grew by 470 MiB each at once; at least $least MiB were left"
+  # What went is what they took: nothing else grows with them that nobody counts.
+  machine_counted
+  left=$((left - $(machine_avail)))
+  taken=$(($(taken_mib "${up[@]}") - taken))
+  [ "$left" -le $((taken + 40 * many)) ] || die "IT-26: $left MiB went, and the servers and their hot file took $taken"
+  log "IT-26: $many servers grew by 470 MiB each at once; $left MiB went, $taken of that to them; at least $least MiB were left"
 
   # 3. Two go on, and one with a world (whose first boot takes all of its memory), on a machine that has next
   # to nothing left. The daemon says so, once, wherever one looks.
@@ -343,6 +431,14 @@ cmd_it26() {
   machine_leaves 100
   if sp --json wake "$id" > /dev/null 2> "$IT/it26-no.err"; then die "IT-26: a server woke"; fi
   no_room "$IT/it26-no.err"
+  # A wake counts with what it loads, a world's first boot with all of its memory.
+  grep -qE 'counts with the [0-9]{3,4} MiB its start loads and 512 MiB to grow' "$IT/it26-no.err" \
+    || { cat "$IT/it26-no.err" >&2; die "IT-26: the wake isn't counted with what it loads"; }
+  machine_leaves 1500
+  if sp --json spawn "$SNAP" --volume it26-world5 > /dev/null 2> "$IT/it26-no.err"; then die "IT-26: a first boot with 1500 MiB left"; fi
+  no_room "$IT/it26-no.err"
+  grep -qF '(2048 MiB for it' "$IT/it26-no.err" || { cat "$IT/it26-no.err" >&2; die "IT-26: a first boot isn't counted whole"; }
+  machine_leaves 100
   sp --json ls --all | jq -e --arg id "$id" 'any(.[]; .id == $id and .state == "asleep")' > /dev/null \
     || die "IT-26: the world isn't asleep after a wake that was refused"
   # What starts over has its place.
@@ -355,7 +451,11 @@ cmd_it26() {
   [ "$(log_says "$t" "has memory again")" -ge 1 ] || die "IT-26: the log doesn't say that it is over"
   wake_into "$IT/it26-w.json" "$id" --timeout "$IT26_WAIT"
   [ "$(markers "$id")" = kept ] || die "IT-26: the world lost its marker"
-  promised_at_most 2048 # 512 MiB to grow for each of three servers, and for the holes of their hot file
+  promised_at_most 2560 # 512 MiB to grow for each of three servers, and for each of the two on it in their hot file
+  # Now it has only part of its memory, unlike after its first boot. Saving it takes no more than it has.
+  saved_with 100 "$IT/it26-w.json" with100
+  saved_with 600 "$IT/it26-w.json" with600
+  [ "$(markers "$id")" = "kept with100 with600" ] || die "IT-26: the world lost a marker: $(markers "$id")"
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
 
@@ -372,6 +472,8 @@ cmd_it26() {
   [ "$(daemon_pid)" = "$pid" ] || die "IT-26: the daemon started over"
 
   sp kill --all > /dev/null
+  # 5. As many woken servers as there is room for go to sleep at once.
+  whole_house_sleeps
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson whole "$whole" --argjson many "$many" --argjson least "$least" \
     '{it: "it26", runner: $runner, servers_whole: $whole, servers: $many, least_left_mib: $least}' >> "$IT/results.jsonl"
   machine_down

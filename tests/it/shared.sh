@@ -176,6 +176,8 @@ cmd_it24() {
   f=$IT/it24-8.json
   spawn_into "$f" "$b" || die "IT-24: the spawn after the way back"
   up24 after "$f" 1 hugetlb-2m
+  # Its end would give back nothing that is missing when the machine runs out of memory.
+  [ "$(cat "/proc/$(jq .pid "$f")/oom_score_adj")" = 0 ] || die "IT-24: a server in 2 MiB pages goes as early as others"
   [[ "$(hot_of "$b")" == /run/propel/hugetlbfs/* ]] || die "IT-24: $b's hot file is $(hot_of "$b")"
   [ -z "$(sudo find /run/propel/shm/hot -type f)" ] || { sudo ls -la /run/propel/shm/hot >&2; die "IT-24: hot files stay on the tmpfs"; }
   [[ "$(shm_options)" != *huge=* ]] || die "IT-24: /run/propel/shm stays mounted $(shm_options)"

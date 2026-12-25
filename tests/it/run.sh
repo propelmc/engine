@@ -2929,7 +2929,8 @@ cmd_summary() {
     echo "  snap total ms            $(jq -r 'select(.it == "it17p") | .snap_total_ms' "$r" | pstats)"
     echo "  post-snap spawn api→ready ms $(jq -r 'select(.it == "it17p") | .post_snap_spawn_ms' "$r" | pstats)"
   fi
-  jq -r 'select(.it == "it26") | "room by expected use: \(.servers) servers of 2 GiB on a machine of 7 GiB (\(.servers_whole) counted whole); \(.least_left_mib) MiB left once all had used their room"' "$r"
+  jq -r 'select(.it == "it26" and .hibernate_ms) | "a woken server saved with \(.hibernate_with_mib_left) MiB left: \(.hibernate_ms) ms (it had \(.own_mib) MiB)"' "$r"
+  jq -r 'select(.it == "it26" and .servers) | "room by expected use: \(.servers) servers of 2 GiB on a machine of 7 GiB (\(.servers_whole) counted whole); \(.least_left_mib) MiB left once all had used their room"' "$r"
   jq -r 'select(.it == "tight") | "tight (~5.6 GiB): MemAvailable ≥ \(.min_mem_available_mib) MiB throughout, \(.build_evictions) hot tier(s) evicted by builds, \(.concurrent_build_waits // 0) wait(s) for room by 2 builds at once; hibernate \(.hibernate_ms) ms, staged on disk \(.disk_staged_hibernate_ms) ms; a build staged on disk \(.disk_staged_build_ms) ms; snap over its parent hot tier, staged on disk: blink \(.snap_blink_ms) ms, then \(.snap2_blink_ms) ms; snap --fork 1 \(.fork)"' "$r"
   if grep -q '"it":"itt' "$r"; then
     echo "tight re-warms ms: $(jq -r 'select(.it == "itt") | .timings_ms.warm' "$r" | pstats)"

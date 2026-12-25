@@ -147,7 +147,7 @@ fn how_servers_are_counted_and_how_much_is_left() {
     assert_eq!((c.id.as_str(), c.status), ("room", Status::Pass));
     assert!(
         c.summary
-            .ends_with("a quarter of its memory to grow (--room expected)"),
+            .ends_with("a quarter of its memory (at least 256 MiB) to grow (--room expected)"),
         "{}",
         c.summary
     );
@@ -183,9 +183,15 @@ fn how_servers_are_counted_and_how_much_is_left() {
     assert_eq!(c.status, Status::Warn);
     assert_eq!(c.summary, "nearly out of memory: 200 MiB available");
     assert!(c.fix.unwrap().contains("stop a server"));
-    // A Mac doesn't say how much there is; an older daemon says nothing.
+    // A Mac refuses nothing, however servers are to be counted, and doesn't say how much there is; an older
+    // daemon says nothing.
     let mut h = health(BackendId::Hvf, small, expected, None, false);
-    assert!(row(&h).detail.is_none());
+    for room in [expected, full] {
+        h.memory.as_mut().unwrap().room = room;
+        let c = row(&h);
+        assert_eq!(c.summary, "on a Mac no server is refused for want of memory");
+        assert!(c.detail.is_none());
+    }
     h.memory = None;
     assert!(room_check(&h).is_none());
 }

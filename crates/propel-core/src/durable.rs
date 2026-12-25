@@ -12,6 +12,7 @@ use crate::eligibility::HostFacts;
 use crate::manifest::{
     DiskGeneration, DiskMode, HotKind, ImageRef, ImageRole, Lifecycle, Manifest, SnapshotState, Tiers,
 };
+use crate::room::Loads;
 use crate::store::Store;
 use crate::volume::VolumeRecord;
 use jiff::{SignedDuration, Timestamp};
@@ -177,6 +178,16 @@ pub enum WakePath {
     Restore(Box<Manifest>, MemoryBacking),
     /// Boot the volume from scratch, and why.
     ColdBoot(String),
+}
+
+impl WakePath {
+    /// What a server that wakes this way takes of its memory right away.
+    pub fn loads(&self) -> Loads {
+        match self {
+            WakePath::Restore(m, backing) => Loads::of_restore(*backing, m.artifacts.mem.nonzero_bytes),
+            WakePath::ColdBoot(_) => Loads::Whole,
+        }
+    }
 }
 
 /// Decides how instance (in `state`) wakes volume `v`: from its committed snapshot when the

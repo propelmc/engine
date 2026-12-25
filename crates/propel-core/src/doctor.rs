@@ -337,13 +337,15 @@ pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
     let m = h.memory?;
     let how = match (m.room, h.memory_backing.mode) {
         _ if h.backend == BackendId::Gvisor => "a server needs all of its memory free to start",
+        _ if h.backend == BackendId::Hvf => "on a Mac no server is refused for want of memory",
         (RoomPolicy::Full, _) => "a server needs all of its memory free to start (--room full)",
         (RoomPolicy::Expected, backing::MemoryBacking::Hugetlb2m) => {
             "a server needs all of its memory free to start, in 2 MiB pages; one that wakes, what it had and a \
-             quarter to grow (--room expected)"
+             quarter (at least 256 MiB) to grow (--room expected)"
         }
         (RoomPolicy::Expected, _) => {
-            "a server needs what its start loads and a quarter of its memory to grow (--room expected)"
+            "a server needs what its start loads and a quarter of its memory (at least 256 MiB) to grow (--room \
+             expected)"
         }
     };
     let row = |status, summary: String| check("room", "Room for servers", status, summary);

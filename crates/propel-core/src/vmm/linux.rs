@@ -740,6 +740,14 @@ mod tests {
         (d, vm)
     }
 
+    /// What such a server has is counted elsewhere, so its cgroup's limit would leave it next to nothing: its
+    /// dump would all but stop.
+    #[test]
+    fn the_dump_of_a_server_in_huge_pages_is_never_slowed_down() {
+        assert!(!may_be_slowed(Who::PooledServer));
+        assert!(may_be_slowed(Who::Server) && may_be_slowed(Who::Helper));
+    }
+
     /// The kernel's own count says so, whatever ended with the VM: what is told is why, in its place.
     #[test]
     fn a_vm_that_the_kernel_ended_for_want_of_memory_says_so() {

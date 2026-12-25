@@ -23,6 +23,9 @@ pub enum Who {
     /// A build's VM, and the programs that the daemon runs: a build can be started again, and a request
     /// that fails loses nobody's world.
     Helper,
+    /// The program that writes a snapshot's memory to the disk: it has next to nothing itself, and until it is
+    /// done that memory stays in RAM.
+    Writer,
 }
 
 impl Who {
@@ -39,14 +42,15 @@ impl Who {
         match self {
             Who::Daemon => -1000,
             Who::Server => 200,
-            Who::PooledServer => 0,
+            Who::PooledServer | Who::Writer => 0,
             Who::Helper => 1000,
         }
     }
 }
 
 /// Says that this process is the daemon. An error where it may not (a container without
-/// `CAP_SYS_RESOURCE`): then it goes after the others still, but can go.
+/// `CAP_SYS_RESOURCE`): then it can go, and before a server too. What it serves on `uffd-4k` it maps itself,
+/// so that the memory of all those servers counts as its own.
 #[cfg(target_os = "linux")]
 pub fn protect_daemon() -> std::io::Result<()> {
     std::fs::write("/proc/self/oom_score_adj", Who::Daemon.adj().to_string())
@@ -121,7 +125,12 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         // From what this test runs with, up only: down may take a capability.
         let own = adj_of(std::process::id());
-        for (who, adj) in [(Who::PooledServer, 0), (Who::Server, 200), (Who::Helper, 1000)] {
+        for (who, adj) in [
+            (Who::PooledServer, 0),
+            (Who::Writer, 0),
+            (Who::Server, 200),
+            (Who::Helper, 1000),
+        ] {
             mark(child.id(), who);
             assert_eq!(who.adj(), adj);
             let is = adj_of(child.id());

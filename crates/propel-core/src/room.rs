@@ -68,6 +68,14 @@ impl Loads {
     }
 }
 
+/// How a server gets `m`'s memory from a daemon whose backing is `mode`, and what its start loads of it: `hot`,
+/// there is a hot file here. Without one its memory is only in an object store, and comes through the UFFD
+/// handler, whatever the backing.
+pub fn of_restore(mode: MemoryBacking, hot: bool, m: &crate::manifest::Manifest) -> (MemoryBacking, Loads) {
+    let backing = if hot { mode } else { MemoryBacking::Uffd4k };
+    (backing, Loads::of_restore(backing, m.artifacts.mem.nonzero_bytes))
+}
+
 /// What a server of `limit` bytes may grow by: a quarter of them, at least [`LEAST_TO_GROW`].
 pub fn to_grow(limit: u64) -> u64 {
     (limit / 4).max(LEAST_TO_GROW).min(limit)
@@ -192,13 +200,17 @@ mod tests {
     }
 
     /// Whoever takes over from a server (a reset's successor) needs no more than that one had and was
-    /// still promised, whatever it had taken.
+    /// still promised, whatever it had taken. Once that one answers, all it hasn't loaded isn't promised any
+    /// more, and its successor may need as much beyond: never more than that.
     #[test]
-    fn a_server_and_its_promise_cover_its_successor() {
+    fn a_server_and_its_promise_cover_its_successor_but_for_what_it_never_loaded() {
         for loads in [0, 830 * MIB, 2 * GIB] {
             for used in (0..=2048).step_by(64).map(|m| m * MIB) {
+                let needs = promised(2 * GIB, loads, 0);
                 let all = used + promised(2 * GIB, loads, used);
-                assert!(all >= promised(2 * GIB, loads, 0), "{loads} {used}");
+                assert!(all >= needs, "{loads} {used}");
+                let started = used + promised(2 * GIB, 0, used);
+                assert!(started + loads.saturating_sub(used) >= needs, "{loads} {used}");
             }
         }
     }
@@ -259,6 +271,17 @@ mod tests {
         ] {
             assert_eq!(Loads::of_restore(backing, nonzero), loads, "{backing} {nonzero}");
         }
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::new(&d.path().join("home"), &d.path().join("run"));
+        let mut m = crate::manifest::tests::sample_in(&store);
+        m.artifacts.mem.nonzero_bytes = 830 * MIB;
+        // Its memory only in an object store, a daemon that maps its hot files loads it as well.
+        let far = (Uffd4k, Loads::Bytes(830 * MIB));
+        for mode in [File4k, Hugetlb2m, Uffd4k] {
+            assert_eq!(of_restore(mode, false, &m), far, "{mode}");
+        }
+        assert_eq!(of_restore(File4k, true, &m), (File4k, Loads::Nothing));
+        assert_eq!(of_restore(Uffd4k, true, &m), far);
     }
 
     #[test]

@@ -123,12 +123,14 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **How much a server counts with is decided in one place** (`room.rs`, for `serve --room`): in ordinary memory
   what its start loads and a quarter to grow, in 2 MiB pages and sandboxes all of it. What must hold is that all that
   runs can take what it was counted with at once; `hostmodel` checks it. A new way to use memory is promised first.
-- **A hot file that servers map (`file-4k`) counts whole until it is written,** and then its holes for what one
-  server may grow by (`room::of_holes`): a server that touches one fills it, a read too. So a dump gives back
-  what it filled (`hot::Mapped`). The tmpfs has all of the RAM: on a full one that kills the VM.
+- **A hot file that servers map (`file-4k`) counts whole until it is written,** and then its holes, for each server
+  on it as much as it may grow by (`room::of_holes`): a server that touches one fills it, a read too. So a dump gives
+  back what it filled (`hot::Mapped`). The tmpfs has all of the RAM: on a full one that kills the VM.
+- **A dump never loads memory** that the VM hasn't: nobody is promised that. The dump gets zeros there, and what
+  belongs there is copied from its source afterwards (`uffd::unloaded`).
 - **Out of memory, the kernel ends builds and helpers first, then servers, never the daemon:** whatever the daemon
-  starts that isn't a server's VM is marked (`oom::marking`) before its exec. That the kernel did it is read from the
-  VM's cgroup, never guessed from the signal.
+  starts that may take much memory says what it is (`oom::Who`), or it had the daemon's -1000. That the kernel did it is
+  read from the VM's cgroup, never guessed from the signal.
 - **Guest memory that is ordinary memory gets its 2 MiB pages one way** (`thp::Huge`: a cold boot, a
   wake, `uffd-4k` on nested hosts but Hyper-V's), before the guest touches it: afterwards costs more
   than it saves.

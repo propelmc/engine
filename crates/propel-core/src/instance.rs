@@ -880,8 +880,11 @@ impl Reservation {
         self.left(0)
     }
 
-    /// Whether `successor` fits in the RAM this one held or had: what a server used and was still promised
-    /// is at least what it needed to start. (2 MiB pages have to be there, whoever had them.)
+    /// Whether `successor`, which takes over from this one, asks for no more RAM than this. That is let in
+    /// unchecked: a server that starts over must never be refused. While its predecessor was starting, that
+    /// one had, or was still promised, all it needs. Later it isn't any more, by what the predecessor had
+    /// never loaded: a few hundred MiB, promised for about the second that a start takes, out of what every
+    /// admission keeps free. (2 MiB pages have to be there, whoever had them.)
     pub fn has_ram_for(&self, successor: &Reservation) -> bool {
         let (pages, ram) = successor.need();
         pages == 0 && ram <= self.need().1

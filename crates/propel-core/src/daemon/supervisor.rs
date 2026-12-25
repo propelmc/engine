@@ -518,7 +518,10 @@ impl Supervisor {
     pub fn start(mut cfg: DaemonConfig, daemon_lock: crate::store::DaemonLock) -> Result<Supervisor> {
         #[cfg(target_os = "linux")]
         if let Err(e) = crate::oom::protect_daemon() {
-            crate::logln!("propel-engine serve: out of memory, the kernel may end this daemon too ({e})");
+            crate::logln!(
+                "propel-engine serve: out of memory, the kernel may end this daemon, and all servers with it: it may \
+                 not ask to be spared ({e})"
+            );
         }
         crate::hugepool::set_static(cfg.static_hugepages);
         let hot_kind = cfg.backing.hot_kind();
@@ -1522,11 +1525,7 @@ impl Inner {
             image_dir: self.cfg.store.shm().join(crate::gvisor::IMAGES_DIR).join(&id),
             ..g
         });
-        // A lazy remote restore is served by the UFFD handler, whatever the backing.
-        let backing = match p.hot {
-            Some(_) => self.cfg.backing.mode,
-            None => MemoryBacking::Uffd4k,
-        };
+        let (backing, loads) = room::of_restore(self.cfg.backing.mode, p.hot.is_some(), m);
         SpawnSpec {
             id,
             name,
@@ -1542,7 +1541,7 @@ impl Inner {
                 Some(_) => m.fingerprint.memory_mib,
                 None => u32::try_from(m.artifacts.mem.bytes >> 20).unwrap_or(u32::MAX),
             },
-            loads: Loads::of_restore(backing, m.artifacts.mem.nonzero_bytes),
+            loads,
             ports: m.guest.ports.iter().map(|p| p.guest).collect(),
             egress: match m.guest.egress {
                 crate::recipe::Egress::Nat => LaunchEgress::Nat,

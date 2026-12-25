@@ -100,9 +100,12 @@ impl Admission {
         self.now(self.claim.res.with_pid(pid));
     }
 
-    /// Its server answers, with all of its memory that it asked for there ([`Reservation::started`]).
-    pub fn started(&mut self) {
-        self.now(self.claim.res.started());
+    /// Its server answers, with all of its memory that it asked for there ([`Reservation::started`]). Unless the
+    /// rest still comes `over_network`: that is all fetched, whether it is asked for or not.
+    pub fn answers(&mut self, over_network: bool) {
+        if !over_network {
+            self.now(self.claim.res.started());
+        }
     }
 
     fn now(&mut self, res: Reservation) {
@@ -166,9 +169,8 @@ pub fn admit(run_dir: &Path, dir: &Path, id: &str, what: Claim) -> Result<Admiss
 /// under the same lock the admission takes, so nothing admitted meanwhile (a build's hot tier,
 /// a warm) gets what it held. Taken even when the admission is refused.
 ///
-/// RAM it held isn't checked again: it was there when it was held, or its predecessor had it
-/// ([`Reservation::has_ram_for`]). On a host short of memory a check would end a server that only starts
-/// over, and leaves the host with more than it had.
+/// RAM it held isn't checked again ([`Reservation::has_ram_for`]): on a host short of memory a check would
+/// end a server that only starts over.
 pub fn admit_over(
     run_dir: &Path,
     dir: &Path,
@@ -732,10 +734,9 @@ impl Live {
         let now = Instant::now();
         self.held.vm().settle();
         // Over a network the rest comes in for minutes: promised until it is there.
-        if !self.held.vm().loads_over_network()
-            && let Some(a) = &mut self.held.admission
-        {
-            a.started();
+        let over_network = self.held.vm().loads_over_network();
+        if let Some(a) = &mut self.held.admission {
+            a.answers(over_network);
         }
         if let Some(f) = &self.held.forwarder {
             f.live(self.targets.clone());
@@ -1255,7 +1256,14 @@ mod tests {
             fc_pid: Some(7),
         };
         a.claim.res = of(1 << 30);
-        a.started();
+        crate::fsx::write_json_volatile(&d.path().join(RESERVED), &a.claim, 0o644).unwrap();
+        a.answers(true);
+        assert_eq!(
+            (on_disk(), a.reservation()),
+            (of(1 << 30), of(1 << 30)),
+            "the rest is on its way"
+        );
+        a.answers(false);
         assert_eq!((on_disk(), a.reservation()), (of(0), of(0)));
         drop(a);
         assert!(!d.path().join(RESERVED).exists());

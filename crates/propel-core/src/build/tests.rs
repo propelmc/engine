@@ -115,6 +115,8 @@ struct FakeHv {
     asks_first: Cell<Option<u64>>,
     /// What each VM's `jcmd` does (a shell script).
     jcmd: Cell<Option<&'static str>>,
+    /// How much of its memory a clone's server never asked for.
+    never_asked_for: Cell<u64>,
     /// Whatever fails did because the kernel ended the VM for want of memory.
     out_of_memory: Cell<bool>,
     /// Who may end the VMs from outside.
@@ -189,6 +191,7 @@ impl FakeHv {
             works: Cell::new(0),
             asks_first: Cell::new(None),
             jcmd: Cell::new(None),
+            never_asked_for: Cell::new(0),
             out_of_memory: Cell::new(false),
             behind: RefCell::new(None),
         }
@@ -214,6 +217,7 @@ struct FakeRunning {
     lost: Arc<AtomicBool>,
     loses_at_pause: bool,
     asked_first: Option<u64>,
+    never_loaded: u64,
 }
 
 impl Drop for FakeRunning {
@@ -295,7 +299,7 @@ impl PausedVm for FakePaused {
                 mem: dst.mem(),
                 pages_meta,
                 create_ms: 12.0,
-                never_loaded: 0,
+                never_loaded: vm.never_loaded,
             },
             Exited {
                 code: None,
@@ -358,6 +362,7 @@ impl Hypervisor for FakeHv {
         }
         let mut vm = self.start_as(&spec.id, &spec.started, true);
         vm.asked_first = self.asks_first.get();
+        vm.never_loaded = self.never_asked_for.get();
         match self.fail.get() {
             Fail::PauseClone => vm.fail = Fail::Pause,
             Fail::MemoryAtPause => vm.loses_at_pause = true,
@@ -563,6 +568,7 @@ impl FakeHv {
             lost: Arc::default(),
             loses_at_pause: false,
             asked_first: None,
+            never_loaded: 0,
         }
     }
 }

@@ -1739,6 +1739,10 @@ impl Builder<'_> {
             timings,
         });
         m.stats.insert(crate::staging::STAT.to_owned(), json!(staged_on));
+        if files.never_loaded > 0 {
+            m.stats
+                .insert("never_loaded_bytes".to_owned(), json!(files.never_loaded));
+        }
         m.extra = marks;
         if let Some(d) = &pages_meta {
             m.artifacts.set_pages_meta(d);

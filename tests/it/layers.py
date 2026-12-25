@@ -166,6 +166,8 @@ class Project:
         how, took = self.build(*args)
         ok(how["used"] and sorted(how["late"]) == sorted(late), f"not {late} loaded late", how)
         ok(how["base"] in (b["id"] for b in self.bases()), "its base isn't there", how)
+        stats = self.e.json("snapshots", "inspect", self.built[-1])["stats"]
+        print(f"{self.name}: {stats.get('never_loaded_bytes', 0) >> 20} MiB as they were in the base, never loaded", flush=True)
         return took
 
     def whole(self, reason, *args):

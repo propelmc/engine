@@ -995,6 +995,35 @@ fn a_vm_that_was_ended_for_want_of_memory_is_nobodys_fault() {
     try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
 }
 
+/// What a server's start loads is counted by it ([`crate::room::Loads`]).
+#[test]
+fn a_layered_snapshot_counts_its_own_memory_and_not_its_bases() {
+    use crate::room::Loads;
+    use propel_proto::api::{MemoryBacking, Store};
+    let (mut fx, base) = with_base(CloneFrom::Chunks);
+    assert_eq!(base.artifacts.mem.nonzero_bytes, PAGE);
+    // The plugins, and what the server did since, take a page that was empty in the base. Another it never asked for.
+    fx.hv.mem[PAGE as usize..].fill(0x7b);
+    fx.hv.never_asked_for.set(4096);
+    for (v, store) in [(3, Store::Disk), (4, Store::Memory)] {
+        put(&fx, "a", v);
+        let opts = BuildOptions {
+            store,
+            ..BuildOptions::default()
+        };
+        let (b, _) = try_build(&fx, THREE, &opts);
+        let m = b.unwrap().manifest;
+        assert_eq!(layering(&m).unwrap().base.as_ref(), Some(&base.id));
+        assert_eq!(m.artifacts.mem.nonzero_bytes, 2 * PAGE);
+        for is_hot in [true, false] {
+            let (_, loads) = crate::room::of_restore(MemoryBacking::Uffd4k, is_hot, &m);
+            assert_eq!(loads, Loads::Bytes(2 * PAGE));
+        }
+        assert_eq!(m.stats["never_loaded_bytes"], 4096);
+    }
+    assert!(!base.stats.contains_key("never_loaded_bytes"));
+}
+
 /// The daemon writes other snapshots' disk tiers afterwards. A base that can't be read is of no use.
 #[test]
 fn a_base_is_there_with_the_memory_that_a_build_reads() {

@@ -3225,8 +3225,14 @@ fn a_base_goes_before_the_users_hot_tiers() {
     // 6 MiB of RAM and more than 4 of the disk.
     let base = |seed, memory_mib| {
         let mut m = into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
-        m.artifacts.mem.bytes = 6 << 20;
+        m.artifacts.mem.bytes = 12 << 20;
+        // Holes, which give nothing back, are as big again.
         std::fs::write(s.shm_hot(&m.id), vec![1; 6 << 20]).unwrap();
+        let hot = std::fs::File::options()
+            .append(true)
+            .open(s.shm_hot(&m.id))
+            .unwrap();
+        hot.set_len(12 << 20).unwrap();
         std::fs::write(s.snapshot_dir(&m.id).join("more"), vec![1; 4 << 20]).unwrap();
         write_manifest(s, &m).unwrap();
         m

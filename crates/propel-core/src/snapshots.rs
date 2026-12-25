@@ -1529,13 +1529,12 @@ fn short_of(short: &PropelError) -> Resource {
     }
 }
 
-/// How much of `what` snapshot `m` takes, in bytes.
+/// How much of `what` snapshot `m`, which nobody uses, takes in bytes.
 fn taken_by(store: &Store, m: &Manifest, what: Resource) -> u64 {
-    let hot = m.artifacts.mem.tiers.hot.as_ref();
-    let in_ram = hot.filter(|h| h.kind.takes_ram()).map_or(0, hot_bytes);
+    let in_ram = m.artifacts.mem.tiers.hot.as_ref().filter(|h| h.kind.takes_ram());
     match what {
-        Resource::Memory => in_ram,
-        Resource::Disk => snapshot_bytes(store, m) - in_ram,
+        Resource::Memory => in_ram.map_or(0, given_back_by),
+        Resource::Disk => snapshot_bytes(store, m) - in_ram.map_or(0, hot_bytes),
     }
 }
 

@@ -276,7 +276,7 @@ whole_house_sleeps() {
     wake_into "$f" "$id" --timeout "$IT26_WAIT"
     restored "$f" || { jq -c . "$f" >&2; die "IT-26: $id came back by a cold boot"; }
     [ "$(markers "$id")" = "world$n" ] || die "IT-26: $id lost its marker"
-    log "IT-26: world $n: saved in $(jq '.timings_ms.hibernate | round' "$f.h") ms with three others"
+    log "IT-26: world $n: saved in $(jq '.timings_ms.hibernate | round' "$f.h") ms with three others, $(jq '.timings_ms.snapshot | round' "$f.h") of it for the dump"
   done
   # A server that is counted whole is saved with as little left. (The probe's result is the test's own.)
   f=$IT/it26-w1.json

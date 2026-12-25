@@ -372,6 +372,8 @@ that stays the message, and the lack is named after it.
 
 A build that passes with hardly any memory left says `short of memory: ` and how much: a server started from
 that snapshot is likely to end soon after somebody joins.
+Paper 26.3 with LuckPerms, ViaVersion and EssentialsX in 1 GiB is such a server: with some 10 MiB left it does
+little but read its files again and again.
 
 ### `[java]`
 
@@ -857,6 +859,10 @@ gVisor.
   server is in each layered build then, which takes some seconds longer.
 - **Recipes that differ in their plugins alone share a server**, as those of two branches do: a build of one
   doesn't count what the other has as changed, nor take its base away.
+- **A [small server](#how-much-memory) is built like this too.** It has as much memory left as after a start:
+  Paper 26.3 with a few tiny plugins some 100 MiB or more of its 1 GiB, and with LuckPerms, ViaVersion and
+  EssentialsX 160 MiB or more of 1280 MiB. If there is too little for what is loaded late, the build is whole
+  (`short_of_memory`).
 
 The server is to be the one that a start would have given. So a build is whole where that is in doubt,
 or where the running server or its log show that it isn't:

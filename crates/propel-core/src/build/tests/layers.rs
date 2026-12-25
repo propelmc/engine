@@ -1058,6 +1058,39 @@ fn a_base_stays_while_a_build_has_it_and_not_a_moment_longer() {
     fx.assert_clean();
 }
 
+/// Nothing of a base is in RAM, so where the host has no more 2 MiB pages it neither needs any nor goes for them. Only
+/// the snapshot that is made from it is in small ones then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_layered_build_whose_2_mib_pages_cant_be_made_is_in_small_ones_and_its_base_stays() {
+    use crate::backing::BackingDecision;
+    use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+    let mut fx = three(CloneFrom::Chunks);
+    fx.hot_kind = HotKind::Hugetlbfs;
+    fx.backing = BackingDecision {
+        fallback: Some(Uffd4k),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    build(&fx);
+    put(&fx, "a", 2);
+    let (b, _) = build(&fx);
+    fx.pool.in_pieces.set(true);
+    let hot_files = || fx.pool.created.borrow().len();
+    let before = hot_files();
+    let base = try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
+    assert_eq!((hot_files(), &base.artifacts.mem.tiers.hot), (before, &None));
+
+    put(&fx, "a", 3);
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).base.as_ref(), Some(&base.id), "{events:?}");
+    let hot = b.manifest.artifacts.mem.tiers.hot.as_ref().unwrap();
+    assert_eq!((hot_files(), &hot.kind), (before + 1, &HotKind::Tmpfs));
+    let says = |what: &str| events.iter().any(|m| m.contains(what));
+    assert!(says(crate::backing::IN_SMALL_PAGES), "{events:?}");
+    assert!(snapshots::load(&fx.store, &base.id).is_ok());
+    fx.assert_clean();
+}
+
 /// Where no bake would have had a network either, there is nothing that the plugins lack.
 #[test]
 fn a_plugin_without_a_network_is_only_told_from_one_that_would_have_had_it() {

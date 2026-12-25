@@ -3335,6 +3335,46 @@ fn a_base_goes_before_the_users_hot_tiers() {
     );
 }
 
+/// A base has a hot tier if a server of it ran. For want of 2 MiB pages alone it is no more use than a user's.
+#[test]
+fn for_want_of_2_mib_pages_alone_a_base_in_small_ones_stays() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let base = |seed, memory_mib| {
+        let mut m = into_base(&fx, &fx.with_disk(None, seed, seed), memory_mib);
+        m.artifacts.mem.bytes = 4 << 20;
+        std::fs::write(s.shm_hot(&m.id), vec![1; 4 << 20]).unwrap();
+        write_manifest(s, &m).unwrap();
+        m
+    };
+    let (small, mut huge) = (base(1, 1024), base(2, 2048));
+    on_hugetlbfs(&fx, &mut huge);
+    let short = |resource: &str, need| PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: resource.into(),
+        need,
+        available: 0,
+        retry_after_s: 1,
+    };
+    let in_pieces = |need| short("memory (the host could make only 1 of 2 2 MiB pages)", need);
+    let env = |falls_back| Counting {
+        falls_back,
+        ..Counting::default()
+    };
+    let (falls_back, refuses) = (env(true), env(false));
+
+    // It isn't counted on either.
+    let helps = |env: &Counting, e: &PropelError| eviction_could_help(s, &[], env, e);
+    assert!(helps(&falls_back, &in_pieces(2)) && !helps(&falls_back, &in_pieces(3)));
+    assert!(helps(&falls_back, &short("memory", 4)) && helps(&refuses, &in_pieces(4)));
+
+    let gone = |env: &Counting, e: &PropelError| evict_one_for(s, &[], env, e);
+    assert_eq!(gone(&falls_back, &in_pieces(2)), Some(huge.id));
+    assert_eq!(gone(&falls_back, &in_pieces(2)), None);
+    assert!(s.snapshot_dir(&small.id).exists());
+    assert_eq!(gone(&refuses, &in_pieces(2)), Some(small.id));
+}
+
 /// Nor may one keep a hibernate, a build or a checkpoint from the disk that these stage a dump on.
 #[test]
 fn a_base_gives_a_dump_its_space() {

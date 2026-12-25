@@ -6,8 +6,9 @@
 # the pool has no pages left over from one that ended.
 #
 # (a) A server falls back to 4 KiB pages, and its answer says why; so do Health and doctor.
+#     So does a layered build (layers.py), whose base takes no RAM and stays, and a server of it.
 # (b) The host has large pieces again, but too little memory for a server in 2 MiB pages: another one is refused, a
-#     reset of the one on small pages isn't. It stays on them.
+#     reset of the one on small pages isn't. It stays on them. So does the layered snapshot's server.
 # (c) So does the successor of its checkpoint, whose hot tier gets its 2 MiB pages.
 # (d) The server in 2 MiB pages is checkpointed in pieces: the hot tier is in small pages, and the successor too. What
 #     its predecessor had of the pool goes back.
@@ -65,9 +66,11 @@ backed() {
 # `hot_kind SNAPSHOT`: what its hot tier is on.
 hot_kind() { sp --json snapshots inspect "$1" | jq -r '.artifacts.mem.tiers.hot.kind // "none"'; }
 
+# `it28 DIR`: DIR has the plugins that tests/fixtures/late/build.sh made.
 cmd_it28() {
   local why='the host could make only ' its='the host could make too few 2 MiB pages for its snapshot'
   local a b c first=$IT/it28-first.json f=$IT/it28-small.json r=$IT/it28-reset.json s=$IT/it28-snap.json oom0 pool
+  local l=$IT/it28-layered.json
   if [ "${GITHUB_ACTIONS:-}" != true ] && [ "${IT_ALONE:-}" != 1 ]; then
     die "IT-28 takes all of the machine's memory for a moment: only on one that nobody else uses (IT_ALONE=1)"
   fi
@@ -93,6 +96,9 @@ cmd_it28() {
   sp doctor --json | jq -e '.checks[] | select(.id == "huge_page_pool") | .status == "warn"' > /dev/null || die "IT-28 (a): doctor doesn't say so"
   log "IT-28 (a): on small pages: $(jq -c '{memory_backing_reason, timings_ms}' "$f")"
 
+  # shellcheck disable=SC2154 # run.sh sets `here`
+  sudo python3 -B "$here/layers.py" "$P" "$IT/layers" "$1" pieces | tee "$IT/it28-layers.txt" >&2
+
   # (b)
   pin_down
   left 1400
@@ -101,6 +107,14 @@ cmd_it28() {
   backed "IT-28 (b)" "$r" . uffd-4k "$why"
   at_mem "IT-28 (b)" "$r" 1
   log "IT-28 (b): reset with 1400 MiB left: $(jq -c .timings_ms "$r")"
+  sp --json reset layers-shared-it > "$l" 2> "$l.err" || { cat "$l.err" >&2; die "IT-28 (b): the reset of a layered snapshot's server was refused"; }
+  backed "IT-28 (b), layered" "$l" . uffd-4k "$why"
+  log "IT-28 (b): and of a layered snapshot's server: $(jq -c .timings_ms "$l")"
+  sp kill layers-shared-it > /dev/null
+  # The daemon may be about to remove the base itself.
+  for b in $(tail -n 1 "$IT/it28-layers.txt" | jq -r '.snapshots[]'); do
+    sp snapshots rm "$b" > /dev/null 2>&1 || true
+  done
 
   # (c)
   left 3400

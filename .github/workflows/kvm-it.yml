@@ -110,8 +110,9 @@
 # at the end the pool holds only the boot's pages and what Propel's hot files need.
 #
 # Before it, on the same runner with all of its memory, IT-28 (tests/it/pieces.sh): free memory in pieces too small for
-# the pool of 2 MiB pages (tests/it/pin.c holds a page of each block). A server and a checkpoint fall back to 4 KiB
-# pages, a reset and a successor stay on them where there is too little memory for others, and it goes back to 2 MiB.
+# the pool of 2 MiB pages (tests/it/pin.c holds a page of each block). A server, a layered build and a checkpoint fall
+# back to 4 KiB pages, a reset and a successor stay on them where there is too little memory for others, and it goes
+# back to 2 MiB.
 #
 # The `gvisor-x64` and `gvisor-arm64` jobs are IT-21a and IT-21b (M10b): the gVisor (`runsc`)
 # backend for hosts without KVM, forced with `setup --backend gvisor` on an x64 runner (which has
@@ -1887,9 +1888,9 @@ jobs:
       - name: build the IT snapshot (mock DNS + TLS up)
         run: tests/it/run.sh build work/it
 
-      - name: IT-28 free memory in small pieces (falls back to 4 KiB pages; reset, snap, starts there and back)
+      - name: IT-28 free memory in small pieces (falls back to 4 KiB pages; a layered build, reset, snap, starts there and back)
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it28 ') }}
-        run: tests/it/run.sh it28
+        run: tests/it/run.sh it28 inputs/late
 
       - name: IT-tight a 6 GiB host; 7 snapshots (2 at once), volumes, snap, a reboot; no OOM
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' tight ') }}

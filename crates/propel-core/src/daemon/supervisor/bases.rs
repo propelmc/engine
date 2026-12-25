@@ -14,6 +14,17 @@ use crate::vm::host::HostVms;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// The RAM that a base takes whose VM has `mem` bytes: beside that the dump of it is written.
+fn in_ram(mem: u64) -> u64 {
+    2 * mem + crate::instance::VMSTATE_ROOM
+}
+
+/// Whether what is left with `takes` more taken isn't plenty. In the RAM that goes with what others are promised
+/// ([`crate::instance::outstanding`]): else the base would be refused its room after all, and not be wanted any more.
+fn is_short((limits, now): (Limits, Memory), takes: u64) -> bool {
+    limits.short_by(now.without(takes)) > 0
+}
+
 impl Bases for Inner {
     fn make_way(&self, fits: &dyn Fn(&WantedBase) -> bool, waits: &mut dyn FnMut()) -> bool {
         // While somebody waits for the base, nor does its memory's compression give way.
@@ -25,15 +36,15 @@ impl Bases for Inner {
     }
 
     /// Unless plenty of room is left with what a base takes: on the disk for its memory, and in the RAM for
-    /// that of its VM, beside which the dump of it is written.
+    /// that of its VM.
     fn no_room(&self, mem: u64) -> Option<&'static str> {
-        let is_short = |(limits, now): (Limits, Memory), takes| limits.short_by(now.without(takes)) > 0;
         if self.disk_room().is_some_and(|r| is_short(r, mem)) {
             return Some("the disk is nearly full");
         }
         let is_short = if self.cfg.backing.hot_kind().takes_ram() {
-            let takes = 2 * mem + crate::instance::VMSTATE_ROOM;
-            self.cache_room().is_some_and(|r| is_short(r, takes))
+            let (_, promised) = crate::instance::host::outstanding_here(&self.cfg.store.instances(), &[]);
+            self.cache_room()
+                .is_some_and(|r| is_short(r, in_ram(mem) + promised))
         } else {
             crate::macos::is_short_of_memory()
         };
@@ -161,5 +172,40 @@ impl Inner {
             self.gate.released();
         }
         gone.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instance::{RamUse, ram_admits};
+
+    #[test]
+    fn a_base_that_is_begun_gets_its_room_whatever_the_servers_are_promised() {
+        const GIB: u64 = 1 << 30;
+        let mem = 2 * GIB;
+        let (mut begun, mut waits) = (0, 0);
+        for total in [8, 16, 64] {
+            for (available, promised) in (0..=total).flat_map(|a| (0..=a).map(move |p| (a * GIB, p * GIB))) {
+                let now = Memory {
+                    available,
+                    stalled: 0.0,
+                };
+                if is_short((Limits::of(total * GIB), now), in_ram(mem) + promised) {
+                    waits += 1;
+                    continue;
+                }
+                begun += 1;
+                ram_admits(available, promised, in_ram(mem), RamUse::Build).unwrap();
+            }
+        }
+        assert!(begun > 0 && waits > 0);
+        // Where servers count whole, much of the memory is there and not to be had.
+        let now = Memory {
+            available: 32 * GIB,
+            stalled: 0.0,
+        };
+        assert!(!is_short((Limits::of(64 * GIB), now), in_ram(mem)));
+        assert!(is_short((Limits::of(64 * GIB), now), in_ram(mem) + 25 * GIB));
     }
 }

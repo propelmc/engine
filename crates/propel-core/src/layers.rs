@@ -780,9 +780,17 @@ pub struct Ran {
     /// The plugins that didn't run, by their keys.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub off: BTreeSet<String>,
-    /// The commands that more than one has.
+    /// The commands that more than one wants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared: Vec<Shared>,
+}
+
+impl Ran {
+    /// Whom the command went to that these share, if they came to it in the same ways.
+    pub fn gave(&self, shared: &Shared) -> Option<&str> {
+        let is_it = |s: &&Shared| s.command == shared.command && s.of == shared.of;
+        self.shared.iter().find(is_it).map(|s| s.has.as_str())
+    }
 }
 
 /// Something that didn't work, and isn't tried again for a while.
@@ -898,8 +906,7 @@ impl Record {
     pub fn gave(&self, now: &Plugins, shared: &Shared) -> Option<&str> {
         let line_up = now.line_up();
         let run = self.runs.iter().find(|r| r.line_up == line_up)?;
-        let is_it = |s: &&Shared| s.command == shared.command && s.of == shared.of;
-        run.ran.shared.iter().find(is_it).map(|s| s.has.as_str())
+        run.ran.gave(shared)
     }
 
     /// Whether the plugin called `key`, as it is in `now`, was off after the last start: that of these plugins,

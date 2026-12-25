@@ -69,12 +69,14 @@ pub struct Loaded {
     pub plugins: Vec<LoadedPlugin>,
     /// What may be otherwise than after a start with them ([`plugins::Loaded::problems`]).
     pub problems: Vec<String>,
-    /// The commands that more than one plugin has ([`plugins::Loaded::shared`]).
+    /// The commands that more than one plugin wants ([`plugins::Loaded::shared`]).
     pub shared: Vec<Shared>,
     /// What makes it another server than a start's.
     pub unlike: Vec<Unlike>,
     /// The plugins from before that don't run, as they didn't before.
     pub off: Vec<String>,
+    /// Those that have work running aside ([`plugins::Loaded::busy`]).
+    pub busy: Vec<String>,
     /// How long the server took, without the files' way into the guest.
     pub load_ms: u64,
     /// Where the server's log stood before: what the plugins said follows.
@@ -261,6 +263,7 @@ fn ask(
                 shared: l.shared.iter().map(plain_shared).collect(),
                 unlike: l.unlike.iter().map(plain_unlike).collect(),
                 off: l.off.iter().map(|p| plain(p)).collect(),
+                busy: l.busy.iter().map(|p| plain(p)).collect(),
                 load_ms: l.load_ms,
                 log_offset,
             }),

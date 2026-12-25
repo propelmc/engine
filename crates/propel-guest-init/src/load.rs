@@ -232,8 +232,8 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
 
 /// The agent's answer, as `guest/load`'s `Answer` writes it: lines that begin with a word and a tab. When
 /// the plugins run: `loaded`, name and version of each, `shared` ([`shared`]), `unlike`, whose it is and what,
-/// `off` and a plugin from before, `problem` and what it is, and at last `ok`. Else one line, which may end with
-/// a tab and the plugin's name:
+/// `off` and a plugin from before, `busy` and one that is at work, `problem` and what it is, and at last `ok`.
+/// Else one line, which may end with a tab and the plugin's name:
 ///
 /// | word | the server | the plugins' doing |
 /// |---|---|---|
@@ -257,6 +257,7 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
         shared: Vec::new(),
         unlike: Vec::new(),
         off: Vec::new(),
+        busy: Vec::new(),
         load_ms: began.elapsed().as_millis() as u64,
     };
     let mut lines = text.lines();
@@ -275,6 +276,7 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
                 });
             }
             Some(("off", plugin)) => all.off.push(plugin.into()),
+            Some(("busy", plugin)) => all.busy.push(plugin.into()),
             Some(("loaded", plugin)) if let Some((name, version)) = plugin.split_once('\t') => {
                 all.plugins.push(LoadedPlugin {
                     name: name.into(),
@@ -436,11 +438,15 @@ mod tests {
         );
         // Each in one list alone.
         assert_eq!(l.problems, ["[LuckPerms] no database"]);
-        let land = Unlike {
-            plugin: "My_Plugin".into(),
-            what: "My_Plugin makes land".into(),
-        };
-        assert_eq!((l.unlike, l.off), (vec![land], vec!["Shop".to_owned()]));
+        let land = ["My_Plugin", ""].map(|p| Unlike {
+            plugin: p.into(),
+            what: format!("{} makes land", if p.is_empty() { "somebody" } else { p }),
+        });
+        assert_eq!(l.unlike, land);
+        assert_eq!(
+            (l.off, l.busy),
+            (vec!["Shop".to_owned()], vec!["Shop".to_owned()])
+        );
         let by = [("LuckPerms", "put+registered-alias"), ("My_Plugin", "declared")];
         let ext = Shared {
             command: "ext".into(),

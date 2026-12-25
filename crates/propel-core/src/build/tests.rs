@@ -109,6 +109,8 @@ struct FakeHv {
     off_late: Cell<Option<&'static str>>,
     /// A command that two plugins have.
     shares: Cell<Option<Shares>>,
+    /// How often a clone's load agent says that plugin A has work running before it is done.
+    works: Cell<usize>,
     /// The page that each clone's server asks for first.
     asks_first: Cell<Option<u64>>,
     /// What each VM's `jcmd` does (a shell script).
@@ -139,8 +141,8 @@ fn loaded(names: &[String]) -> String {
 #[derive(Debug, Clone, Copy)]
 struct Shares {
     plugins: [&'static str; 2],
-    /// Who gets it where all have started, and who where some came late.
-    start: &'static str,
+    /// Who gets it where all have started, unless they don't share it there, and who where some came late.
+    start: Option<&'static str>,
     late: &'static str,
     /// It is only there a while after a late one has loaded.
     later: bool,
@@ -182,6 +184,7 @@ impl FakeHv {
             off: Cell::new(None),
             off_late: Cell::new(None),
             shares: Cell::new(None),
+            works: Cell::new(0),
             asks_first: Cell::new(None),
             jcmd: Cell::new(None),
             behind: RefCell::new(None),
@@ -328,7 +331,8 @@ impl Hypervisor for FakeHv {
         let shared = self
             .shares
             .get()
-            .map_or(String::new(), |s| s.said(&names, s.start));
+            .and_then(|s| Some(s.said(&names, s.start?)))
+            .unwrap_or_default();
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             assert!(
                 !dir.join("plugins").exists(),
@@ -358,11 +362,13 @@ impl Hypervisor for FakeHv {
         let running = Mutex::new(self.started_with(&spec.drives[1].path));
         let off = [self.off.get(), self.off_late.get()].map(Option::unwrap_or_default);
         let shares = self.shares.get();
+        let works = Mutex::new(0..self.works.get());
         let shared = move |names: &[String]| shares.map_or(String::new(), |s| s.said(names, s.late));
         load_agent(&vm._vm.guest.paths.load_socket, move |dir| {
             let mut running = running.lock().unwrap();
             if !dir.join("plugins").exists() {
-                return loaded(&running) + &shared(&running) + "ok\n";
+                let busy = works.lock().unwrap().next().map_or("", |_| "busy\tA\nbusy\tB\n");
+                return loaded(&running) + &shared(&running) + busy + "ok\n";
             }
             if let Some(lost) = &lost {
                 lost.store(true, Ordering::SeqCst);
@@ -1944,7 +1950,7 @@ fn concurrent_builds_of_one_recipe_bake_once() {
     let fx = Fx::new();
     let first = fx.build(&BuildOptions::default());
     let image = Path::new(&first.manifest.artifacts.images[1].path);
-    let key = Store::image_key(&image.file_name().unwrap().to_string_lossy()).unwrap();
+    let key = Digest::from_file_stem(&image.file_stem().unwrap().to_string_lossy()).unwrap();
     // Another build holds the key's bake lock until this one waits for it.
     let held = crate::fsx::try_lock_file(&fx.store.bake_lock(&key))
         .unwrap()

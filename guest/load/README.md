@@ -36,8 +36,9 @@ goes on; the agent reads that off the log while it works, and answers with it. A
 server has a part of the plugins, and is no use.
 
 A request without any plugin loads nothing and is a question: the answer has a line per plugin that is
-enabled, and one per command that some of them share. A build asks before each snapshot that it makes, of a started server as of one that plugins were
-loaded into.
+enabled, one per command that some of them share, and one per plugin with work running aside in Bukkit's
+scheduler (`busy`; a thread of its own isn't seen). A build asks before each snapshot that it makes, of a started
+server as of one that plugins were loaded into.
 
 Plugins may run and yet have problems. An error that one logged as it loaded is no failure, as many
 plugins log one at every start, but it is in the answer. So is an order that came too late: a plugin
@@ -53,10 +54,21 @@ starts one instead:
   one, while plugins run that may have looked for it.
 - A plugin has taken a command from one from before that had it without a prefix, so nothing shows this any
   more.
+- Several plugins have registered a command, and nothing tells whose it is now, or somebody took it who hasn't
+  registered it.
 
 It lists the other commands that more than one plugin has (`shared`), whose each is, and how each of them came
 to it (`Commands`). One plugin gets such a command, and the others have it with their prefix alone
-(`/mine:spawn`). At a start that may go another way. Of two that registered theirs as Bukkit does, a command's
+(`/mine:spawn`). So those who want `/spawn` are all that have it with a prefix, and it belongs to the one whose
+command is there without as well. The class of a command only tells whose it is if nothing else does: a plugin may
+register one of another plugin's class. And Bukkit's map doesn't show all: a plugin may put a command into the
+server's own dispatcher (Brigadier) past it, which players and the console then get, so this looks at what the
+dispatcher runs. After a load the list has only what the load touched. The rest is as a start left it.
+
+Of two late plugins one may take what the other has put there with no prefix. That is gone once all are there, so
+this looks after each of them that it enables.
+
+At a start it may go another way. Of two that registered theirs as Bukkit does, a command's
 own name goes before an alias, and else the first one keeps it: the late ones come last here, and at a start the
 order of the directory has a part in it, and when a plugin registers its own. The commands of Paper's lifecycle
 event come last there and take the place of any other, and here only the late ones' do. The agent can't tell
@@ -65,8 +77,7 @@ answer: one with late plugins is as good if the same plugins get the same comman
 WorldEdit share nine, and a start gives them to the same ones as a late load of EssentialsX does.
 
 And it names the plugins from before that don't run (`off`): they didn't before either, but may at a start
-beside the late ones, for want of which they may have disabled themselves. A build knows what was off in the
-server that it restored, and compares what is off with what was after a start.
+beside the late ones, for want of which they may have disabled themselves. A build starts the server then.
 
 ## What it doesn't load
 

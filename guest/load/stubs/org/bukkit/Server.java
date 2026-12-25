@@ -12,6 +12,8 @@ public interface Server {
 
     org.bukkit.plugin.ServicesManager getServicesManager();
 
+    org.bukkit.scheduler.BukkitScheduler getScheduler();
+
     java.util.List<World> getWorlds();
 
     java.util.logging.Logger getLogger();

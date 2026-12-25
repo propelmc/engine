@@ -103,10 +103,9 @@ fn otherwise(l: &Loaded) -> Vec<String> {
     let names: Vec<&str> = l.plugins.iter().map(|p| p.name.as_str()).collect();
     let off = |p: &String| format!("{p} doesn't run, and may at a start with {}", names.join(", "));
     let unlike = l.unlike.iter().map(|u| u.what.clone());
-    let is_new = |p: &String| names.contains(&p.as_str());
-    let shared = l.shared.iter().filter(|s| s.of.keys().any(is_new)).map(|s| {
+    let shared = l.shared.iter().map(|s| {
         let all = s.of.keys().map(String::as_str).collect::<Vec<_>>().join(" and ");
-        let has = if s.has.is_empty() { "the server" } else { &s.has };
+        let has = if s.has.is_empty() { "none" } else { &s.has };
         format!(
             "of {all}, {has} gets the command /{}: at a start it may be another",
             s.command
@@ -382,7 +381,7 @@ mod tests {
                 version: "1".into(),
             }],
             problems: vec!["[A] no database".into()],
-            shared: [("A", "x", "A"), ("A", "y", ""), ("B", "z", "Shop")]
+            shared: [("A", "x", "A"), ("A", "y", "")]
                 .map(|(one, command, has)| Shared {
                     command: command.into(),
                     has: has.into(),
@@ -394,6 +393,7 @@ mod tests {
                 what: "A makes land".into(),
             }],
             off: vec!["Shop".into()],
+            busy: vec!["A".into()],
             load_ms: 7,
             log_offset: 0,
         };
@@ -403,7 +403,7 @@ mod tests {
         // A server of somebody's isn't refused for it, as a build is.
         let off = "Shop doesn't run, and may at a start with A";
         let x = "of A and Shop, A gets the command /x: at a start it may be another";
-        let y = "of A and Shop, the server gets the command /y: at a start it may be another";
+        let y = "of A and Shop, none gets the command /y: at a start it may be another";
         assert_eq!(a.problems, ["A makes land", x, y, off, "[A] no database"]);
 
         // Of use as long as nothing was changed, whoever is to blame.

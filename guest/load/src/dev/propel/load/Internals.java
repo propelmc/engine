@@ -1,5 +1,7 @@
 package dev.propel.load;
 
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.tree.CommandNode;
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -14,6 +16,7 @@ import java.util.concurrent.FutureTask;
 import java.util.function.Predicate;
 import org.bukkit.Bukkit;
 import org.bukkit.Server;
+import org.bukkit.command.Command;
 import org.bukkit.command.CommandMap;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
@@ -40,6 +43,9 @@ final class Internals {
     private final Method registerServerAliases;
     private final Object paperCommands;
     private final Method setValid;
+    private final Method getDispatcherInternal;
+    private final Method getServersDispatcher;
+    private final Class<?> nodeCommand;
     private final Object lifecycle;
     private final Method callEvent;
     private final Object commandsEvent;
@@ -85,6 +91,9 @@ final class Internals {
         Class<?> brigadier = type("io.papermc.paper.command.brigadier.PaperCommands");
         paperCommands = brigadier.getField("INSTANCE").get(null);
         setValid = brigadier.getMethod("setValid");
+        getDispatcherInternal = brigadier.getMethod("getDispatcherInternal");
+        getServersDispatcher = type("io.papermc.paper.command.brigadier.ApiMirrorRootNode").getMethod("getDispatcher");
+        nodeCommand = type("org.bukkit.craftbukkit.command.VanillaCommandWrapper");
         String events = "io.papermc.paper.plugin.lifecycle.event.";
         Class<?> runner = type(events + "LifecycleEventRunner");
         lifecycle = runner.getField("INSTANCE").get(null);
@@ -204,6 +213,21 @@ final class Internals {
         call(setValid, paperCommands);
         Object event = newCommandsEvent.newInstance(paperCommands, Plugin.class, initial);
         call(callEvent, lifecycle, commandsEvent, event, of);
+    }
+
+    /** The commands as Bukkit's map has them, by label. */
+    CommandNode<?> registeredCommands() throws ReflectiveOperationException {
+        return ((CommandDispatcher<?>) getDispatcherInternal.invoke(paperCommands)).getRoot();
+    }
+
+    /** The commands as the server runs them, by label. */
+    CommandNode<?> runCommands() throws ReflectiveOperationException {
+        return ((CommandDispatcher<?>) getServersDispatcher.invoke(registeredCommands())).getRoot();
+    }
+
+    /** Whether {@code c} only stands for a node, one of Minecraft's or of a plugin's. */
+    boolean isNode(Command c) {
+        return nodeCommand.isInstance(c);
     }
 
     /**

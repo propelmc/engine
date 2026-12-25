@@ -480,7 +480,7 @@ fn what_does_not_load_is_built_whole_and_not_tried_again() {
 fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
     let shares = |start, late| Shares {
         plugins: ["A", "B"],
-        start,
+        start: Some(start),
         late,
         later: false,
     };
@@ -519,13 +519,73 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
         fx.assert_clean();
     }
 
-    // The base's plugins have all started, and so has whoever gets it there.
+    // Of two in the base, if the load has changed it.
     let (fx, _) = with_base(CloneFrom::Chunks);
     let others = Shares {
         plugins: ["B", "C"],
         ..shares("B", "C")
     };
-    assert_eq!(went(&fx, others, 3), layered);
+    let why = "only a start shows which of B and C gets the command /x";
+    assert_eq!(went(&fx, others, 3), whole(why));
+    let why = "a start gives the command /x of B and C to B";
+    assert_eq!(went(&fx, others, 4), whole(why));
+
+    // Whoever waits for a start that shows it would wait for ever. This version is to blame, not the next.
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    let never = Shares {
+        start: None,
+        ..shares("", "A")
+    };
+    assert_eq!(went(&fx, never, 3), whole(is_open));
+    let (r, _) = build_again(&fx, &BuildOptions::default());
+    let l = how(&r);
+    assert_eq!(l.reason.as_deref(), Some("failed_before"));
+    let why = "no start has the command /x of A and B as a running server has it then";
+    assert!(l.detail.unwrap().contains(why));
+    assert_eq!(went(&fx, never, 4), whole(is_open));
+}
+
+/// A snapshot of it at work would have half of what it does. One that is never done is said to be.
+#[test]
+fn a_late_plugin_that_is_at_work_is_waited_for() {
+    let build_with = |works| {
+        let (fx, _) = with_base(CloneFrom::Chunks);
+        fx.hv.works.set(works);
+        let (b, events) = build(&fx);
+        let l = how(&b);
+        assert!(l.used, "{l:?}");
+        let waits = events
+            .iter()
+            .filter(|m| m.contains("it has work running"))
+            .count();
+        (l.problems, waits, b.manifest.stats["settle_ms"].as_f64().unwrap())
+    };
+    let (problems, waits, _) = build_with(0);
+    assert_eq!((problems.len(), waits), (1, 0));
+    // B is in the base, and was at work after its own start as well.
+    let (problems, waits, ms) = build_with(5);
+    assert_eq!((problems.len(), waits), (1, 1));
+    assert!(ms > 50.0, "it wasn't waited for: {ms}");
+    let (problems, waits, _) = build_with(usize::MAX);
+    let is_said = "A still had work running when the snapshot was made";
+    assert_eq!((problems.last().unwrap().as_str(), waits), (is_said, 1));
+}
+
+/// With no visit nothing else takes the time that a late plugin gets.
+#[test]
+fn without_a_visit_a_layered_build_settles_for_longer_than_its_recipe_says() {
+    let recipe = bare().replace("prep = false", "prep = false\nwarmup_join = false");
+    let fx = three(CloneFrom::Chunks);
+    let build = || try_build(&fx, &recipe, &BuildOptions::default()).0.unwrap();
+    build();
+    put(&fx, "a", 2);
+    try_base(&fx, &wanted(&build()).unwrap()).unwrap().unwrap();
+    put(&fx, "a", 3);
+    let b = build();
+    assert!(how(&b).used && !b.manifest.stats.contains_key("warmup_join_ms"));
+    // 50 ms less what the load itself and the look at the server take of it.
+    let ms = b.manifest.stats["settle_ms"].as_f64().unwrap();
+    assert!((30.0..500.0).contains(&ms), "{ms}");
 }
 
 /// Each version of A is as bad as the one before it: the next isn't even tried, and one that does is as good
@@ -627,6 +687,11 @@ fn a_cached_snapshot_is_rebuilt_as_it_was_last_asked_for() {
     assert!(again.cached && again.manifest.id == first.manifest.id);
     let m = snapshots::load(&fx.store, &first.manifest.id).unwrap();
     assert!(layering(&m).unwrap().is_disabled() && how(&again).is_disabled());
+    // And back.
+    let (third, _) = build(&fx);
+    assert!(third.cached && third.manifest.id == first.manifest.id);
+    let m = snapshots::load(&fx.store, &first.manifest.id).unwrap();
+    assert!(layering(&m).is_none(), "nobody asks for it to be whole any more");
 }
 
 /// It got into the running server. What went wrong is a line of the recipe's.
@@ -716,11 +781,7 @@ fn a_base_stays_while_a_build_has_it_and_not_a_moment_longer() {
     });
     let l = how(&b);
     assert_eq!(l.reason.as_deref(), Some("no_room"));
-    assert!(
-        l.detail
-            .unwrap()
-            .ends_with("it went, to make room for this build")
-    );
+    assert!(l.detail.unwrap().ends_with("it was removed meanwhile"));
     assert_eq!(wanted(&b).unwrap().without, ["A"]);
     fx.assert_clean();
 }
@@ -1106,7 +1167,7 @@ fn a_layered_snapshot_has_an_image_of_its_own_when_it_is_asked_for() {
 fn a_bases_image_is_called_by_what_is_in_it() {
     let (fx, base) = with_base(CloneFrom::Chunks);
     let image = base.artifacts.server_image().unwrap();
-    let path = fx.store.image(&Store::content_key(&image.sha256));
+    let path = fx.store.base_image(&image.sha256);
     assert_eq!(Path::new(&image.path), path);
     assert_eq!(crate::remote::image_of(&base), Some(image));
     let (layered, _) = build(&fx);

@@ -56,13 +56,15 @@ final class LateStart {
     private final Set<Plugin> earlier;
     /** Those of them that ran. */
     private final List<Plugin> running;
-    /** Whose of them each command is, by label. */
-    private final Map<String, Plugin> theirs = new HashMap<>();
+    /** Whose of them each command is, as {@link Commands#ofPlugins} has it, before anything is changed. */
+    private Map<String, Map.Entry<String, List<Object>>> theirs;
+    /** Whose they were after the last late plugin was enabled, if there are several. */
+    private Map<String, Map.Entry<String, List<Object>>> between;
     /** What each world's new land gets from plugins. */
     private final Map<World, List<BlockPopulator>> populators = new HashMap<>();
     /** The request's plugins, in the order they were enabled in. */
     private final List<Plugin> loaded = new ArrayList<>();
-    /** What a start would have made another server of, and which of the request's plugins does it. */
+    /** What a start would have made another server of, and which of the request's plugins does it, or "". */
     private final Map<String, String> unlike = new LinkedHashMap<>();
     private String shared = "";
 
@@ -78,22 +80,13 @@ final class LateStart {
         running = earlier.stream().filter(Plugin::isEnabled).toList();
     }
 
-    /** What {@link #check} compares with, before anything is changed. */
-    private void rememberCommands() {
-        Commands all = new Commands(server);
-        for (String label : all.labels()) {
-            Plugin p = all.owner(all.get(label));
-            if (earlier.contains(p)) theirs.put(label, p);
-        }
-    }
-
     void run() throws Exception {
         String names = request.jars.stream().map(j -> j.yml.getFullName()).collect(Collectors.joining(", "));
         Loading.LOG.info("Loading into the running server: " + names);
         paper.watchdog(false);
         errors.loadedBy(Thread.currentThread());
         try {
-            rememberCommands();
+            theirs = new Commands(paper).ofPlugins();
             Map<String, HelpTopic> topics = clearHelp();
             Map<String, Command> aliases = unregisterLateCommands();
             List<World> worlds = List.copyOf(server.getWorlds());
@@ -131,7 +124,7 @@ final class LateStart {
     }
 
     /** That all still run a tick later, and so do those from before. What they have come too late for. */
-    void check() throws Failure {
+    void check() throws Exception {
         for (Plugin p : loaded) {
             if (!p.isEnabled()) {
                 throw new Failure(p.getName(), p.getName() + " was disabled within a tick" + errors.about(p.getDescription(), null));
@@ -141,8 +134,10 @@ final class LateStart {
             if (!p.isEnabled()) throw new Failure(p.getName() + ", which ran before, was disabled");
         }
         late().forEach(this::missedAtItsStart);
-        takenCommands();
-        shared = new Commands(server).shared();
+        Commands now = new Commands(paper);
+        now.compare(theirs);
+        shared = now.shared();
+        unlike.putAll(now.unlike());
     }
 
     /**
@@ -174,21 +169,6 @@ final class LateStart {
         }
     }
 
-    /**
-     * The commands that a late plugin has taken from one from before, and nothing else in the server shows that this
-     * one had it: it has it with no prefix. {@link Commands#shared} has all the others.
-     */
-    private void takenCommands() {
-        Commands all = new Commands(server);
-        List<String> labels = all.labels();
-        theirs.forEach((label, p) -> {
-            Plugin now = all.owner(all.get(label));
-            if (now == null || earlier.contains(now)) return;
-            boolean isSeen = labels.stream().anyMatch(l -> l.endsWith(":" + label) && all.owner(all.get(l)) == p);
-            if (!isSeen) unlike.put(now.getName() + " took the command /" + label + " from " + p.getName(), now.getName());
-        });
-    }
-
     private static Stream<RegisteredListener> handlers(HandlerList event) {
         return Arrays.stream(event.getRegisteredListeners());
     }
@@ -216,6 +196,11 @@ final class LateStart {
     /** See {@link Answer#unlike}: what, and whose. Known once {@link #check} is over. */
     Map<String, String> unlike() {
         return unlike;
+    }
+
+    /** What a later {@link Commands#compare} goes by. */
+    Map<String, Map.Entry<String, List<Object>>> theirs() {
+        return theirs;
     }
 
     /** {@link Commands#shared}, as {@link #check} saw it. */
@@ -290,6 +275,12 @@ final class LateStart {
             if (!p.isEnabled()) {
                 throw new Failure(p.getName(), p.getName() + " didn't enable" + errors.about(p.getDescription(), null));
             }
+            if (late().size() < 2) continue;
+            // What one takes from another is gone once all are there.
+            Commands now = new Commands(paper);
+            if (between != null) now.takenSince(between);
+            unlike.putAll(now.unlike());
+            between = now.ofPlugins();
         }
     }
 

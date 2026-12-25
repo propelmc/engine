@@ -42,7 +42,9 @@ final class LoadCheck {
                         "LuckPerms", new TreeSet<>(Set.of("registered-alias", "put")),
                         "My_Plugin", Set.of("declared"))))
                 + Answer.unlike("My_Plugin", "My_Plugin makes land")
+                + Answer.unlike("", "somebody makes land")
                 + Answer.off("Shop")
+                + Answer.busy("Shop")
                 + Answer.problem("[LuckPerms] no database")
                 + Answer.OK
                 + Answer.line(Answer.UNABLE, "this server takes no plugins")

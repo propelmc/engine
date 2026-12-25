@@ -829,9 +829,13 @@ impl Builder<'_> {
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
             snapshots::mark_built(self.store, &m.id);
-            // Whoever rebuilds it reads there that it is to be whole.
-            if !eff.layers && !layers::layering(&m).is_some_and(|l| l.is_disabled()) {
-                m.extra.extend(Layers::disabled(r));
+            // Whoever rebuilds it reads there whether it is to be whole, as was asked for last.
+            let is_disabled = layers::layering(&m).is_some_and(|l| l.is_disabled());
+            if is_disabled == eff.layers {
+                match eff.layers {
+                    true => drop(m.extra.remove(layers::LAYERING)),
+                    false => m.extra.extend(Layers::disabled(r)),
+                }
                 snapshots::write_manifest(self.store, &m)?;
             }
             let want_disk = eff.keep == Keep::HotAndDisk && !snapshots::disk_ready(&m);

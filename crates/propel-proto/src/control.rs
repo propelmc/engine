@@ -977,6 +977,7 @@ mod tests {
             }],
             unlike: vec![],
             off: vec![],
+            busy: vec!["A".into()],
             load_ms: 840,
         }));
         rt(LoadPluginsResult::NotLoaded(NotLoaded {

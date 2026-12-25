@@ -16,6 +16,10 @@ real plugins:
 - `Quits` turns itself off, whatever else is there.
 - `Later` isn't done when it is enabled: something comes 40 ticks later, something else after two seconds.
 - `Takes` has `First`'s in its `plugin.yml`, and registers one like `Second`'s itself.
+- `Lends` has a class of commands, `/lent`, and `Borrows` and `Begs` each register one of it: its class says
+  that it is `Lends`'s.
+- `Grafts` puts a `/lent` into the server's own dispatcher, past Bukkit's map of the commands.
+- `Works` has a task aside for as many seconds as its version says, and `/works` says whether that is done.
 - `Both` is a Paper plugin as well as Bukkit's, and nothing else.
 - `Plants` adds something to new land, and listens to the chunks that load.
 - `Offers` offers a service whose class isn't its own.

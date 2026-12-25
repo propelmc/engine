@@ -3,8 +3,8 @@
 //!
 //! - **The snapshot is the one that a whole build would have made, or the build goes whole and says why.**
 //!   So the late plugins go through all that they would there: the recipe's warmup, a player's visit, the
-//!   ticks and the save after it, and the settle ([`Builder::warm`]). After that the server is looked at. The
-//!   agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a
+//!   ticks and the save after it, and the settle ([`Builder::warm`]). Those that have work running then are waited
+//!   for ([`Builder::await_work`]). After that the server is looked at. The agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a
 //!   bake would have given it, is in the log ([`misses_network`]); and no plugin may be off. Nor may one in a
 //!   base ([`Builder::make_base`]). Which are off after a start, and which of them gets a command that others
 //!   have too ([`look_at_commands`]), each whole build asks its server ([`Builder::see_how_they_ran`]), and only
@@ -159,7 +159,12 @@ const RUNS_FOR: Duration = Duration::from_millis(if cfg!(test) {
 } else {
     crate::recipe::SETTLE_UNVISITED.as_millis()
 });
-/// How much of that is left for the time that the guest's garbage collection takes ([`Builder::prep`]).
+/// How long after the load a late plugin may have work running that the snapshot waits for: as long as the server of
+/// a whole build runs at least, with its visit.
+const WORKS_FOR: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+/// How often it is asked.
+const WORK_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 200 });
+/// How much of [`RUNS_FOR`] is left for the time that the guest's garbage collection takes ([`Builder::prep`]).
 const FOR_PREP: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 
 /// How long the garbage collection of a server that was a base may take. It takes less than a second, but
@@ -245,6 +250,9 @@ enum Of {
     Server,
     /// That of the late plugins, or of the one that is named.
     Late(Fault, Option<String>),
+    /// Nobody's, if the server that starts now shares that command as well. Else it is as [`Of::Late`] of this
+    /// version: the next build would see no more than this one.
+    Unseen(Box<(Shared, Option<String>)>),
 }
 
 /// Whether `e` says nothing of a server or its plugins: the host had no room, a disk failed, or KVM did.
@@ -696,6 +704,18 @@ impl Builder<'_> {
                         let off = ran.map(|r| &r.off);
                         record.failed(&plugins, late, whose, error, *fault, in_the_log, off, now);
                     }
+                    Of::Unseen(it) => {
+                        let (shared, whose) = &**it;
+                        if let Some(ran) = ran.filter(|r| r.gave(shared).is_none()) {
+                            let (late, whose, off) = (&layer.late, whose.as_deref(), Some(&ran.off));
+                            let error = format!(
+                                "no start has the command /{} of {} as a running server has it then",
+                                shared.command,
+                                all_of(shared)
+                            );
+                            record.failed(&plugins, late, whose, &error, Fault::Failed, false, off, now);
+                        }
+                    }
                 }
             } else if let Ok(layer) = &layers.how {
                 record.loaded(&layer.late);
@@ -861,6 +881,10 @@ impl Builder<'_> {
             Failure::snapshot
         };
         self.warm(r, subject, timings, progress).map_err(of_plugins)?;
+        if let Some(loaded) = subject.loaded.as_mut().filter(|_| from.is_some()) {
+            self.await_work(layer, &vsock, loaded, timings, progress)
+                .map_err(Failure::snapshot)?;
+        }
         self.prep(r, subject, PREP_WITHIN, timings, progress)
             .map_err(Failure::snapshot)?;
         let rest = subject
@@ -877,6 +901,44 @@ impl Builder<'_> {
         timings.insert("checks".to_owned(), ms_since(t));
         let layering = subject.loaded.as_ref().map(|l| &l.layering);
         Ok(layering.map_or_else(Map::new, |l| mark(layers::LAYERING, json!(l))))
+    }
+
+    /// Waits until no late plugin in the server at `vsock` has work running, which a snapshot would cut in two: each
+    /// server made of that would have a dead connection, or half a file. One that never ends is waited for as long as
+    /// [`WORKS_FOR`] says, and `loaded` then tells of it.
+    fn await_work(
+        &self,
+        layer: &Layer,
+        vsock: &Path,
+        loaded: &mut Loaded,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<()> {
+        let (t, mut is_said) = (Instant::now(), false);
+        let abort = || boot::stop_checkpoint("while its plugins were at work");
+        loop {
+            let mut busy = late_plugins::running(vsock, abort)?.busy;
+            busy.retain(|p| layer.late.contains(&plugin_key(p)));
+            if busy.is_empty() {
+                break;
+            }
+            let who = busy.join(", ");
+            if loaded.enabled.elapsed() >= WORKS_FOR {
+                let what = format!("{who} still had work running when the snapshot was made");
+                progress(BuildPhase::Settle, format!("late plugins: {what}"));
+                loaded.layering.problems.push(what);
+                break;
+            }
+            if !std::mem::replace(&mut is_said, true) {
+                progress(
+                    BuildPhase::Settle,
+                    format!("waiting for {who}: it has work running"),
+                );
+            }
+            super::sleep_checked(WORK_POLL)?;
+        }
+        *timings.entry("settle".to_owned()).or_default() += ms_since(t);
+        Ok(())
     }
 
     /// Whether all plugins run in the server at `vsock`, which has been through all, and the commands that they
@@ -896,7 +958,7 @@ impl Builder<'_> {
         let running = late_plugins::running(vsock, abort).map_err(Failure::snapshot)?;
         let off = plugins.off(&running.plugins);
         if off.is_empty() {
-            return look_at_commands(&running.shared, server, layer);
+            return look_at_commands(&running, server, layer);
         }
         let what = format!("{} was off before the snapshot", plugins.names(&off).join(", "));
         let late = plugins.names(&off.intersection(&layer.late).cloned().collect());
@@ -936,8 +998,8 @@ impl Builder<'_> {
         let held = held.map_err(Failure::snapshot)?;
         let m = snapshots::load(self.store, id).map_err(|e| match e {
             PropelError::NotFound { .. } => {
-                let went = "it went, to make room for this build".to_owned();
-                Failure::seen(Reason::NoRoom, Of::Host, went)
+                // By this build's own admission, by the daemon's look at the disk, or by somebody's request.
+                Failure::seen(Reason::NoRoom, Of::Host, "it was removed meanwhile".to_owned())
             }
             e => Failure::base(e),
         })?;
@@ -1019,7 +1081,7 @@ impl Builder<'_> {
         loaded.enabled = Instant::now();
         timings.insert("load_plugins".to_owned(), ms_since(t));
 
-        let mut problems = got.problems;
+        let mut problems = got.problems.clone();
         problems.extend(plugins.undeclared(late));
         for p in &problems {
             progress(BuildPhase::Boot, format!("late plugins: {p}"));
@@ -1029,11 +1091,7 @@ impl Builder<'_> {
             let what = format!("{} doesn't run in it any more", got.off.join(", "));
             return Err(Failure::seen(Reason::BaseFailed, Of::Base, what));
         }
-        look_at_commands(&got.shared, server, layer)?;
-        if let Some(u) = got.unlike.into_iter().next() {
-            let of = Of::Late(Fault::Unfit, Some(u.plugin));
-            return Err(Failure::seen(Reason::NeedsStart, of, u.what));
-        }
+        look_at_commands(&got, server, layer)?;
         // Paper has a spark of its own, and then takes no other.
         let is_asked = |k: &&String| *k != "spark";
         let said: BTreeSet<_> = got.plugins.iter().map(|p| plugin_key(&p.name)).collect();
@@ -1181,29 +1239,49 @@ fn takes_none(e: PropelError) -> std::result::Result<String, PropelError> {
     }
 }
 
-/// Whether a start of `server` gives the commands that more than one plugin has to the same ones. Who comes first
-/// has a part in that, and a late plugin never does; so only the last start of these plugins tells. The plugins of
-/// the base alone have started already.
-fn look_at_commands(shared: &[Shared], server: &Server, layer: &Layer) -> std::result::Result<(), Failure> {
-    for s in shared {
+/// The plugins that want it.
+fn all_of(shared: &Shared) -> String {
+    shared
+        .of
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// Whether a start of `server` gives the commands that more than one plugin wants to the same ones, as far as `l`,
+/// which came after a load, tells. Who comes first has a part in that, and a late plugin never does; so only the last
+/// start of these plugins tells. What the load didn't touch isn't in `l`: that was as a start had left it.
+fn look_at_commands(
+    l: &late_plugins::Loaded,
+    server: &Server,
+    layer: &Layer,
+) -> std::result::Result<(), Failure> {
+    if let Some(u) = l.unlike.first() {
+        let whose = Some(u.plugin.clone()).filter(|p| !p.is_empty());
+        let of = Of::Late(Fault::Unfit, whose);
+        return Err(Failure::seen(Reason::NeedsStart, of, u.what.clone()));
+    }
+    for s in &l.shared {
         let is_late = |name: &&String| layer.late.contains(&plugin_key(name));
-        let Some(late) = s.of.keys().find(is_late) else {
-            continue;
-        };
-        let all = s.of.keys().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let late = s.of.keys().find(is_late).cloned();
+        let all = all_of(s);
         let (of, what) = match server.record.gave(&server.plugins, s) {
             Some(to) if to == s.has => continue,
             Some(to) => {
+                let to = match to {
+                    "" => "none of them",
+                    Shared::UNKNOWN => "one that nothing tells",
+                    to => to,
+                };
                 let what = format!("a start gives the command /{} of {all} to {to}", s.command);
-                (Of::Late(Fault::Unfit, Some(late.clone())), what)
+                (Of::Late(Fault::Unfit, late), what)
             }
             // The next one does, and this build needs one now.
             None => {
-                let what = format!(
-                    "only a start shows which of {all} gets the command /{}",
-                    s.command
-                );
-                (Of::Host, what)
+                let which = if s.of.len() > 1 { "which of" } else { "whether" };
+                let what = format!("only a start shows {which} {all} gets the command /{}", s.command);
+                (Of::Unseen(Box::new((s.clone(), late))), what)
             }
         };
         return Err(Failure::seen(Reason::NeedsStart, of, what));

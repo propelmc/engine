@@ -20,8 +20,8 @@
 //! start the server anew ([`Loaded::unlike`]), some only a started server can tell ([`Loaded::shared`]),
 //! some is about plugins from before ([`Loaded::off`]), and the rest are [`Loaded::problems`].
 //!
-//! An empty list of files loads nothing. It asks which plugins run, the [`Loaded::plugins`], and what they
-//! share.
+//! An empty list of files loads nothing. It asks which plugins run, the [`Loaded::plugins`], what is
+//! [`Loaded::shared`] and [`Loaded::unlike`] by now, and who is at work, the [`Loaded::busy`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,8 +73,9 @@ pub struct Loaded {
     /// What may be otherwise than after a start with them, a line each: the errors they logged as they
     /// loaded, orders between plugins that came too late, and what they do that comes too late now.
     pub problems: Vec<String>,
-    /// The commands that more than one plugin has, by their names. Which of them gets one may be otherwise after
-    /// a start: a build compares.
+    /// The commands that more than one plugin wants, by their names. Which of them gets one may be otherwise after
+    /// a start: a build compares. In a server that plugins were loaded into, only those that the last load or what
+    /// came after it has touched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared: Vec<Shared>,
     /// What makes it another server than the one of a start.
@@ -84,25 +85,33 @@ pub struct Loaded {
     /// the new ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub off: Vec<String>,
+    /// The plugins that have work running aside, by name, as far as they gave it to Bukkit's scheduler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy: Vec<String>,
     /// From the last byte received to the tick after the plugins were enabled.
     pub load_ms: u64,
 }
 
-/// A command that more than one plugin has. One gets it, and the others have it with their prefix alone.
+/// A command that more than one plugin wants, or one that doesn't get it. One has it, and the others have it with
+/// their prefix alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shared {
     /// Without its slash.
     pub command: String,
-    /// The plugin that gets it, by name. Empty: the server itself.
+    /// The plugin that gets it, by name. Empty: the server itself, or nobody. [`Shared::UNKNOWN`]: nothing tells.
     pub has: String,
-    /// All that have it, by name, and how each came to it, in the agent's words.
+    /// All that want it, by name, and how each came to it, in the agent's words.
     pub of: BTreeMap<String, String>,
+}
+
+impl Shared {
+    pub const UNKNOWN: &str = "?";
 }
 
 /// Why a server isn't the one that a start with the plugins gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unlike {
-    /// Which of the new ones it is about, by name.
+    /// Which of the new ones it is about, by name. Empty if nobody knows.
     pub plugin: String,
     pub what: String,
 }

@@ -2,6 +2,8 @@ package dev.propel.load;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.Bukkit;
@@ -22,8 +24,11 @@ public final class Loading {
      * Loads the plugins that are in {@code plugins/} of the directory {@code staged}, with their files.
      * Returns the {@link Answer}, which says too what may be otherwise than after a start. Without that
      * directory nothing is loaded, and the answer is which plugins run.
+     *
+     * @param kept what one request leaves for the next, in classes that both have: whose the commands were before
+     *     the last plugins came ({@link Commands#ofPlugins}). Null: all of them came as the server started.
      */
-    public static String load(Path staged) {
+    public static String load(Path staged, Object[] kept) {
         Internals server;
         Staged request;
         Errors errors;
@@ -32,7 +37,7 @@ public final class Loading {
                 throw new Unable("the server is still starting");
             }
             server = Internals.find();
-            if (!Files.exists(staged.resolve("plugins"))) return running(server);
+            if (!Files.exists(staged.resolve("plugins"))) return running(server, before(kept));
             request = Staged.read(staged.resolve("plugins"));
             request.check(server);
             errors = Errors.listen();
@@ -49,6 +54,7 @@ public final class Loading {
             server.onItsThread(start::run);
             letATickPass();
             server.onItsThread(start::check);
+            kept[0] = start.theirs();
             return answer(start);
         } catch (Failure e) {
             return Answer.line(Answer.FAILED, e.getMessage(), e.plugin);
@@ -80,7 +86,12 @@ public final class Loading {
         return answer.append(Answer.OK).toString();
     }
 
-    private static String running(Internals server) {
+    @SuppressWarnings("unchecked")
+    private static Map<String, Map.Entry<String, List<Object>>> before(Object[] kept) {
+        return (Map<String, Map.Entry<String, List<Object>>>) kept[0];
+    }
+
+    private static String running(Internals server, Map<String, Map.Entry<String, List<Object>>> before) {
         StringBuilder answer = new StringBuilder();
         try {
             // Only there nobody changes the commands meanwhile.
@@ -90,7 +101,14 @@ public final class Loading {
                 }
                 // It isn't among them, but whoever has its jar in plugins/ has it.
                 if (Internals.hasOwnSpark()) answer.append(Answer.loaded("spark", "Paper's own"));
-                answer.append(new Commands(server.bukkit).shared());
+                Commands now = new Commands(server);
+                now.compare(before);
+                answer.append(now.shared());
+                now.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
+                server.bukkit.getScheduler().getActiveWorkers().stream()
+                        .map(w -> w.getOwner().getName())
+                        .distinct()
+                        .forEach(p -> answer.append(Answer.busy(p)));
             });
         } catch (Throwable e) {
             return Answer.line(Answer.BROKEN, e.toString());

@@ -55,5 +55,9 @@ plugin Later 'commands:
   later: {description: says what came}'
 plugin Takes 'commands:
   brig: {description: another one}'
-for name in Quits Starts Plants Offers Drops Hunts Misses Breaks Halts Hangs; do plugin "$name"; done
+plugin Works 'commands:
+  works: {description: says whether its work is done}'
+plugin Borrows 'depend: [Lends]'
+plugin Begs 'depend: [Lends]'
+for name in Lends Grafts Quits Starts Plants Offers Drops Hunts Misses Breaks Halts Hangs; do plugin "$name"; done
 echo "built $(cd "$out" && echo *.jar) in $out"

@@ -918,6 +918,24 @@ fn seek(f: &std::fs::File, from: u64, whence: libc::c_int) -> std::io::Result<u6
     u64::try_from(r).map_err(|_| std::io::Error::last_os_error())
 }
 
+/// Whether `f` holds nothing from `from` to `to`, both within it. `false` where the filesystem can't say.
+#[cfg(unix)]
+pub fn is_hole(f: &std::fs::File, from: u64, to: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        match seek(f, from, libc::SEEK_DATA) {
+            Ok(data) => data >= to,
+            // No data past `from`.
+            Err(e) => e.raw_os_error() == Some(libc::ENXIO),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (f, from, to);
+        false
+    }
+}
+
 /// The byte ranges of `f` (`len` bytes) that hold data, ascending and clipped to `len`: the
 /// file without its holes (`SEEK_DATA` / `SEEK_HOLE`). The whole file when the filesystem can't
 /// say.

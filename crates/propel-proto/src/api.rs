@@ -242,8 +242,8 @@ pub struct HostSummary {
 pub struct MemoryBackingInfo {
     pub mode: MemoryBacking,
     pub reason: String,
-    /// What snapshots and servers get at the moment rather than `mode`: the 2 MiB pool couldn't grow for the
-    /// last one that needed it to, and still can't.
+    /// What a snapshot or server gets at the moment rather than `mode` if it needs more 2 MiB pages than the pool
+    /// has: that couldn't grow for the last one that needed it to, and still can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead: Option<MemoryBacking>,
 }
@@ -1538,9 +1538,10 @@ pub struct Instance {
     #[serde(default)]
     pub backend: BackendId,
     pub memory_backing: MemoryBacking,
-    /// Why that isn't the daemon's (`Health.memory_backing.mode`): the 2 MiB pool couldn't grow for it, or
-    /// for its snapshot. Absent when it is, and for a volume-backed instance, whose wakes have a way of
-    /// their own.
+    /// Why that isn't the daemon's (`Health.memory_backing.mode`): the 2 MiB pool couldn't grow for it, for
+    /// its snapshot, or for the server whose place it took. Absent when it is, and for one that is on `uffd-4k`
+    /// by design: a volume-backed instance, whose wakes have a way of their own, and one whose memory is paged
+    /// in from an object store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_backing_reason: Option<String>,
     pub ports: Vec<InstancePort>,

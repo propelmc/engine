@@ -169,9 +169,13 @@ struct Counting {
     created: RefCell<Vec<u64>>,
     released: RefCell<Vec<HotKind>>,
     refuse: bool,
+    falls_back: bool,
 }
 
 impl HotEnv for Counting {
+    fn falls_back(&self) -> bool {
+        self.falls_back
+    }
     fn mount(&self, _: &HotKind) -> Result<()> {
         self.mounts.set(self.mounts.get() + 1);
         Ok(())
@@ -1844,11 +1848,15 @@ fn hot_tiers_of_the_other_kind_go_once_the_disk_has_them() {
     write_manifest(s, &pending).unwrap();
 
     // To file-4k: no server maps one on hugetlbfs.
-    let env = Counting::default();
-    let left = evict_other_kinds(s, &HotKind::Tmpfs, None, &env);
+    let mut left = Leftovers::new(HotKind::Tmpfs, Counting::default());
+    left.evict(s);
     assert_eq!(hot(&huge), None, "it is warmed from the disk tier, on tmpfs");
     assert!(!files[0].exists());
-    assert_eq!(*env.released.borrow(), [HotKind::Hugetlbfs], "its pages go back");
+    assert_eq!(
+        *left.env.released.borrow(),
+        [HotKind::Hugetlbfs],
+        "its pages go back"
+    );
     assert_eq!(
         hot(&pending),
         Some(HotKind::Hugetlbfs),
@@ -1856,20 +1864,21 @@ fn hot_tiers_of_the_other_kind_go_once_the_disk_has_them() {
     );
     assert_eq!(hot(&only), Some(HotKind::Hugetlbfs), "all there is of it");
     assert_eq!(hot(&small), Some(HotKind::Tmpfs), "the kind servers map");
-    assert_eq!(left, [pending.id.clone(), only.id.clone()].into());
+    assert_eq!(left.stayed, Some([pending.id.clone(), only.id.clone()].into()));
 
-    // Once it is written, that one goes too, but none that this daemon made there meanwhile.
+    // Once it is written, that one goes too, but none that this daemon made there meanwhile, as in small pages
+    // for want of 2 MiB ones.
     write_disk_tier(s, &mut pending, &files[1]).unwrap();
     let mut own = fx.with_disk(Some("own"), 6, 6);
     on_hugetlbfs(&fx, &mut own);
-    let left = evict_other_kinds(s, &HotKind::Tmpfs, Some(&left), &env);
+    left.evict(s);
     assert_eq!(hot(&pending), None);
     assert!(!files[1].exists() && files[2].exists());
     assert_eq!(hot(&own), Some(HotKind::Hugetlbfs));
-    assert_eq!(left, [only.id.clone()].into());
+    assert_eq!(left.stayed, Some([only.id.clone()].into()));
 
     // And back to hugetlb.
-    evict_other_kinds(s, &HotKind::Hugetlbfs, None, &env);
+    evict_other_kinds(s, &HotKind::Hugetlbfs, &left.env);
     assert_eq!(hot(&small), None);
     assert_eq!(hot(&only), Some(HotKind::Hugetlbfs));
 }
@@ -2051,6 +2060,49 @@ fn eviction_only_runs_for_a_shortfall_the_idle_hot_tiers_could_cover() {
     assert!(evict_one_for(s, &[], &env, &one_page).is_some());
     assert!(evict_one_for(s, &[], &env, &one_page).is_some());
     assert_eq!(evict_one_for(s, &[], &env, &one_page), None, "nothing left");
+}
+
+/// Where a server is in small pages instead, as fast as that, only 2 MiB pages are worth another snapshot's hot
+/// tier: its own small copy, or that of the snapshot it was in turn with, gives none.
+#[test]
+fn for_want_of_2_mib_pages_alone_no_tier_in_small_ones_goes_where_those_do() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let small = fx.with_disk(Some("small"), 1, 1);
+    let mut huge = fx.with_disk(Some("huge"), 2, 2);
+    on_hugetlbfs(&fx, &mut huge);
+    let mut pending = fx.with_disk(Some("pending"), 3, 3);
+    on_hugetlbfs(&fx, &mut pending);
+    mark_disk_pending(&mut pending);
+    write_manifest(s, &pending).unwrap();
+    let short = |resource: &str| PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: resource.into(),
+        need: 2,
+        available: 1,
+        retry_after_s: 1,
+    };
+    let in_pieces = short("memory (the host could make only 1 of 2 2 MiB pages)");
+    let falls_back = Counting {
+        falls_back: true,
+        ..Counting::default()
+    };
+    let gone = |env: &Counting, e: &PropelError| evict_one_for(s, &[], env, e);
+
+    assert_eq!(gone(&falls_back, &in_pieces), Some(huge.id.clone()));
+    assert_eq!(gone(&falls_back, &in_pieces), None);
+    assert!(load(s, &small.id).unwrap().artifacts.mem.tiers.hot.is_some());
+    // Nor is a disk tier waited for.
+    assert!(evictable_once_written(s, &[], &falls_back, &in_pieces).is_empty());
+    // For a real lack of memory both count, as for every refusal where there are no small pages to go to.
+    let once_written = [pending.id.clone()];
+    assert_eq!(
+        evictable_once_written(s, &[], &falls_back, &short("memory")),
+        once_written
+    );
+    let refuses = Counting::default();
+    assert_eq!(evictable_once_written(s, &[], &refuses, &in_pieces), once_written);
+    assert_eq!(gone(&refuses, &in_pieces), Some(small.id));
 }
 
 /// A re-warm's verifier trusts an image's stamp once a hash recorded it; `snapshots warm`'s
@@ -3274,7 +3326,7 @@ fn a_base_goes_before_the_users_hot_tiers() {
     evict_idle(s, &cold.id, "a test", &env).unwrap();
     cold = load(s, &cold.id).unwrap();
     assert_eq!(
-        (taken_by(s, &cold, Resource::Memory), evict(&[], "RAM", 1)),
+        (taken_by(s, &cold, Resource::Memory.into()), evict(&[], "RAM", 1)),
         (0, None)
     );
     assert_eq!(

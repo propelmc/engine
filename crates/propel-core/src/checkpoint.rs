@@ -35,7 +35,10 @@ use crate::snapshots::{HotStays, Rehomed};
 use crate::store::Store;
 use crate::{PropelError, Result};
 use jiff::{SignedDuration, Timestamp};
-use propel_proto::api::{CheckpointHot, CheckpointMemory, CheckpointRequest, DumpStaging, MAX_SPAWN_COUNT};
+use propel_proto::api::{
+    CheckpointHot, CheckpointMemory, CheckpointRequest, DumpStaging, MAX_SPAWN_COUNT, MemoryBacking,
+    RoomPolicy,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -228,6 +231,32 @@ pub struct PlanCtx<'a> {
     /// What each fork holds, and how many.
     pub fork: &'a Claim,
     pub forks: u32,
+    /// Refused for want of 2 MiB pages though the memory is there, it is tried in small ones, so that is waited
+    /// for by nobody ([`crate::backing::BackingDecision::first_or`]).
+    pub falls_back: bool,
+}
+
+/// What a server of `mem_mib` on `backing` holds that is restored from hot file `hot_path`, which isn't made yet:
+/// how much of its memory isn't zero is known once that is dumped.
+pub fn claim(room: RoomPolicy, backing: MemoryBacking, mem_mib: u32, hot_path: &Path) -> Claim {
+    let loads = crate::room::Loads::of_restore(backing, 0);
+    Claim::restoring(
+        crate::room::of_server(room, backing, mem_mib, loads),
+        backing,
+        hot_path,
+    )
+}
+
+/// Whether the 2 MiB pages of a server on `was` become the RAM of its successor on `on`: that one needs none, so the
+/// old server's go back to the kernel once it is gone, and before it starts.
+pub fn leaves_the_pool(was: MemoryBacking, on: MemoryBacking) -> bool {
+    was == MemoryBacking::Hugetlb2m && on != MemoryBacking::Hugetlb2m
+}
+
+/// Whether such a successor needs room of its own all the same, beside a server of `mem` bytes that still has its
+/// pages: Propel hands back what it `grew` the pool by, never an administrator's pages.
+pub fn needs_room_beside(was: MemoryBacking, on: MemoryBacking, mem: u64, grew: u64) -> bool {
+    leaves_the_pool(was, on) && grew < crate::hugepool::pages_for_bytes(mem)
 }
 
 /// The host [`admit`] runs on: the daemon's, or the host model's.
@@ -303,16 +332,22 @@ impl From<PropelError> for NotAdmitted {
     }
 }
 
-/// Every plan refused: the last capacity refusal, and why the parent's hot tier couldn't be
+/// Every plan refused: the capacity refusal that counts, and why the parent's hot tier couldn't be
 /// handed over (when that was tried).
 #[derive(Debug)]
 struct Refused {
+    /// The last one, but for one [`in_pieces`](crate::hugepool::in_pieces): the last plan may have been short of
+    /// something else than 2 MiB pages, which another had the memory for. In small ones that may fit.
     room: PropelError,
     parent: Option<HotStays>,
 }
 
 impl Refused {
-    /// The refusal a client sees: the last capacity refusal, its resource saying why the
+    fn in_pieces(&self) -> bool {
+        crate::hugepool::in_pieces(&self.room).is_some()
+    }
+
+    /// The refusal a client sees: the capacity refusal, its resource saying why the
     /// parent's hot tier wasn't handed over instead.
     fn into_error(self) -> PropelError {
         match self.parent {
@@ -326,10 +361,11 @@ impl Refused {
 
 /// Admits the first of [`plans`] that fits, the forks beside it; a refusal leaves everything as
 /// it was (but evicted idle tiers). With the parent's disk tier, still being written, all that keeps
-/// its hot tier from being handed over, that is finished and every plan tried once more.
+/// its hot tier from being handed over, that is finished and every plan tried once more (not where
+/// [small pages](PlanCtx::falls_back) do).
 pub fn admit<H: PlanHost>(host: &mut H, c: &PlanCtx<'_>) -> Result<AdmittedBy<H>> {
     let admitted = match try_plans(host, c)? {
-        Err(r) if r.parent == Some(HotStays::DiskPending) => {
+        Err(r) if r.parent == Some(HotStays::DiskPending) && !(c.falls_back && r.in_pieces()) => {
             host.finish_disk_tier(c.parent)?;
             try_plans(host, c)?
         }
@@ -342,6 +378,7 @@ fn try_plans<H: PlanHost>(
     host: &mut H,
     c: &PlanCtx<'_>,
 ) -> Result<std::result::Result<AdmittedBy<H>, Refused>> {
+    let in_pieces = |e: &PropelError| crate::hugepool::in_pieces(e).is_some();
     let mut room = None;
     let mut parent = None;
     for &plan in plans(c.kind) {
@@ -351,7 +388,11 @@ fn try_plans<H: PlanHost>(
         }
         match try_plan(host, plan, c) {
             Ok(a) => return Ok(Ok(a)),
-            Err(NotAdmitted::Room(e)) => room = Some(e),
+            Err(NotAdmitted::Room(e)) => {
+                if in_pieces(&e) || !room.as_ref().is_some_and(in_pieces) {
+                    room = Some(e);
+                }
+            }
             Err(NotAdmitted::Parent(why)) => parent = Some(why),
             Err(NotAdmitted::Failed(e)) => return Err(e),
         }

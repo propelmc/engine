@@ -218,9 +218,17 @@ fn a_pool_that_cant_grow_is_shown_as_long_as_it_cant() {
     h.memory_backing.instead = Some(propel_proto::api::MemoryBacking::Uffd4k);
     let c = pool_check(&h).unwrap();
     assert_eq!((c.id.as_str(), c.status), ("huge_page_pool", Status::Warn));
-    assert!(c.summary.contains("in 4 KiB pages (uffd-4k)"), "{}", c.summary);
+    assert!(
+        c.summary.contains(
+            "the last server or snapshot that needed more than there were is in 4 KiB pages (uffd-4k)"
+        ),
+        "{}",
+        c.summary
+    );
     assert!(c.summary.ends_with(backing::IN_SMALL_PAGES), "{}", c.summary);
-    assert!(c.fix.unwrap().contains("--hugepages static"));
+    let fix = c.fix.unwrap();
+    assert!(fix.contains("If it stays so for hours, reboot the host"), "{fix}");
+    assert!(fix.contains("--hugepages static"), "{fix}");
 }
 
 #[test]

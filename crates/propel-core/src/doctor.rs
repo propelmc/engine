@@ -375,24 +375,26 @@ pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
     })
 }
 
-/// That new servers and snapshots of the daemon whose health is `h` get 4 KiB pages at the moment, as the host
-/// can't make enough of the 2 MiB ones it is on. `None` as long as it can, or isn't on those.
+/// That the last request of the daemon whose health is `h` for more 2 MiB pages than its pool had is in 4 KiB pages
+/// instead, as the host couldn't make them, nor can now. `None` if it can, or the daemon isn't on those. Smaller
+/// requests may well get theirs.
 pub fn pool_check(h: &propel_proto::api::Health) -> Option<Check> {
     let on = h.memory_backing.instead?;
     let what = format!(
-        "the host has the memory, but can't make enough 2 MiB pages of it: new servers and snapshots are in 4 KiB \
-         pages ({on}); {}",
+        "the host has the memory, but can't make enough 2 MiB pages of it: the last server or snapshot that needed \
+         more than there were is in 4 KiB pages ({on}); {}",
         backing::IN_SMALL_PAGES
     );
     Some(
         check("huge_page_pool", "2 MiB pages", Status::Warn, what)
             .detail(
                 "its free memory is in small pieces, most of them around pages of the kernel's own, which don't \
-                 move; each new server and snapshot tries again",
+                 move; each new server and snapshot tries again, and a smaller one may get its pages",
             )
             .fix(
-                "reboot the host; for good, set the pages aside at its boot (`hugepages=<number>` on the kernel's \
-                 command line, and `serve --hugepages static`)",
+                "nothing at first: it often passes. If it stays so for hours, reboot the host; for good, set the \
+                 pages aside at its boot (`hugepages=<number>` on the kernel's command line, and `serve --hugepages \
+                 static`)",
             ),
     )
 }

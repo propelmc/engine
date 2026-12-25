@@ -44,6 +44,7 @@ pub(super) fn spec() -> SpawnSpec {
         backing_reason: None,
         mem_mib: 2048,
         loads: Loads::Bytes(830 << 20),
+        nonzero_bytes: 830 << 20,
         ports: vec![25565, 8100],
         egress: propel_proto::guest::LaunchEgress::Nat,
         slot: None,
@@ -69,6 +70,120 @@ pub(super) fn spec() -> SpawnSpec {
         pages: None,
         gvisor: None,
     }
+}
+
+/// A daemon that has small pages to go to, and the refusal it goes to them for.
+fn falling_back() -> (crate::backing::BackingDecision, PropelError) {
+    let backing = crate::backing::BackingDecision {
+        fallback: Some(MemoryBacking::Uffd4k),
+        ..crate::backing::BackingDecision::only(MemoryBacking::Hugetlb2m, "")
+    };
+    let refused = PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: "memory (the host could make only 5 of 1024 2 MiB pages)".into(),
+        need: 1024,
+        available: 5,
+        retry_after_s: 1,
+    };
+    (backing, refused)
+}
+
+/// What a server is let in on is what it is counted as and restored from, with all that its start loads there.
+#[test]
+fn a_server_that_falls_back_takes_what_one_on_small_pages_needs() {
+    use crate::manifest::HotKind;
+    let (backing, refused) = falling_back();
+    let huge = SpawnSpec {
+        memory_backing: MemoryBacking::Hugetlb2m,
+        loads: Loads::of_restore(MemoryBacking::Hugetlb2m, 830 << 20),
+        ..spec()
+    };
+    let small = spec();
+    assert_ne!(huge.loads, small.loads);
+    let mut s = huge.clone();
+    let mut asked = Vec::new();
+    let got = s.take(&backing, None, &mut |s| {
+        asked.push((s.memory_backing, s.loads, s.reservation(RoomPolicy::Expected)));
+        match s.memory_backing {
+            MemoryBacking::Hugetlb2m => Err(refused.clone()),
+            _ => Ok(7),
+        }
+    });
+    assert_eq!(got, Ok(7));
+    let of = |s: &SpawnSpec| (s.memory_backing, s.loads, s.reservation(RoomPolicy::Expected));
+    assert_eq!(asked, [of(&huge), of(&small)]);
+    assert!(matches!(asked[1].2, Reservation::Server { loads, .. } if loads == 830 << 20));
+    let why = "the host could make only 5 of 1024 2 MiB pages";
+    assert_eq!((of(&s), s.backing_reason.as_deref()), (of(&small), Some(why)));
+
+    // In 2 MiB pages, or on small ones since its plan: as it is.
+    let mut s = huge.clone();
+    assert_eq!(s.take(&backing, None, &mut |_| Ok(())), Ok(()));
+    assert_eq!(s, huge);
+    let mut its = SpawnSpec {
+        backing_reason: Some(crate::backing::ITS_SNAPSHOT.into()),
+        ..small
+    };
+    let before = its.clone();
+    assert_eq!(its.take(&backing, None, &mut |_| Ok(())), Ok(()));
+    assert_eq!(its, before);
+
+    // Refused there too: it waits, and is tried on 2 MiB pages again.
+    let mut s = huge.clone();
+    let short = PropelError::internal("short");
+    let got = s.take(&backing, None, &mut |s| {
+        Err::<(), _>(match s.memory_backing {
+            MemoryBacking::Hugetlb2m => refused.clone(),
+            _ => short.clone(),
+        })
+    });
+    assert_eq!((got, s), (Err(short), huge.clone()));
+
+    // Its snapshot went to small pages as it waited, and there isn't the memory to copy that.
+    let short = PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: "memory".into(),
+        need: 2048,
+        available: 1500,
+        retry_after_s: 1,
+    };
+    for (hot, want) in [
+        (Some(HotKind::file()), Ok(())),
+        (Some(HotKind::Hugetlbfs), Err(short.clone())),
+    ] {
+        let mut s = huge.clone();
+        let got = s.take(&backing, hot.as_ref(), &mut |s| match s.memory_backing {
+            MemoryBacking::Hugetlb2m => Err(short.clone()),
+            _ => Ok(()),
+        });
+        assert_eq!(got, want);
+        assert_eq!(of(&s), of(if want.is_ok() { &its } else { &huge }));
+    }
+}
+
+/// Its record says what it is on, not what it was planned on.
+#[test]
+fn an_admitted_servers_record_says_what_it_is_on() {
+    let mut r = testing::record(A, None, InstanceState::Starting);
+    r.queued = true;
+    r.instance.memory_backing = MemoryBacking::Hugetlb2m;
+    let s = SpawnSpec {
+        backing_reason: Some("in pieces".into()),
+        ..spec()
+    };
+    r.admitted(&s);
+    assert!(!r.queued);
+    let of = crate::backing::On::of(&r.instance);
+    assert_eq!(
+        (of.backing, of.reason.as_deref()),
+        (MemoryBacking::Uffd4k, Some("in pieces"))
+    );
+    r.admitted(&SpawnSpec {
+        memory_backing: MemoryBacking::Hugetlb2m,
+        ..spec()
+    });
+    let of = crate::backing::On::of(&r.instance);
+    assert_eq!((of.backing, of.reason), (MemoryBacking::Hugetlb2m, None));
 }
 
 #[test]

@@ -549,6 +549,8 @@ impl Inner {
             backing_reason: None,
             mem_mib: u32::try_from(mem >> 20).unwrap_or(u32::MAX),
             loads: path.loads(),
+            // It has only this backing.
+            nonzero_bytes: 0,
             ports: durable::ports(&b.vol),
             egress: durable::egress(&b.vol),
             slot: b.want_slot,
@@ -1499,6 +1501,7 @@ impl Inner {
             backing_reason: None,
             mem_mib: 0,
             loads: Default::default(),
+            nonzero_bytes: 0,
             ports: Vec::new(),
             egress: durable::egress(vol),
             slot: None,

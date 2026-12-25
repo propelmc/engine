@@ -933,6 +933,13 @@ pub fn hot_ready_as(m: &Manifest, want: Option<&HotKind>) -> bool {
             .is_some_and(|h| want.is_none_or(|k| *k == h.kind))
 }
 
+/// What `m`'s hot tier is on, if that is present.
+pub fn hot_there(m: &Manifest) -> Option<HotKind> {
+    let hot = m.artifacts.mem.tiers.hot.as_ref();
+    hot.filter(|_| hot_state(m) == HotState::Present)
+        .map(|h| h.kind.clone())
+}
+
 /// How many times [`ensure_hot`] prepares a tier that is gone again before it holds it.
 const PREPARE_TRIES: u32 = 3;
 
@@ -1481,11 +1488,43 @@ pub fn evict_idle(store: &Store, id: &str, why: impl std::fmt::Display, env: &dy
 /// it is (call it again then); a memory-only one until a restore moves it there ([`convert_hot`]), as
 /// that file is all there is of its memory. The caller holds the store lock (shared).
 ///
-/// Returns the snapshots of those that stay. Given again as `of`, they are the only ones looked at: this
-/// daemon may have put others there itself ([`BackingDecision::fallback`]).
-///
-/// [`BackingDecision::fallback`]: crate::backing::BackingDecision::fallback
-pub fn evict_other_kinds(
+/// Returns the snapshots of those that stay.
+pub fn evict_other_kinds(store: &Store, kind: &HotKind, env: &dyn HotEnv) -> BTreeSet<String> {
+    evict_other_kinds_of(store, kind, None, env)
+}
+
+/// The hot tiers that a daemon finds as it starts and that its servers can't map ([`evict_other_kinds`]): those
+/// that go at once, and those that can only later.
+#[derive(Debug)]
+pub struct Leftovers<E> {
+    kind: HotKind,
+    env: E,
+    /// The snapshots of those that stayed so far. `None`: nobody has looked yet.
+    stayed: Option<BTreeSet<String>>,
+}
+
+impl<E: HotEnv> Leftovers<E> {
+    /// Of a daemon whose servers map hot tiers of `kind`.
+    pub fn new(kind: HotKind, env: E) -> Leftovers<E> {
+        Leftovers {
+            kind,
+            env,
+            stayed: None,
+        }
+    }
+
+    /// Drops those that can go now: as the daemon starts, and as each disk tier is written. What is there after
+    /// the first time and wasn't before, this daemon put there itself, for servers that
+    /// [fall back](crate::backing::BackingDecision::fallback) to it. That stays. The caller holds the store lock
+    /// (shared).
+    pub fn evict(&mut self, store: &Store) {
+        let of = self.stayed.as_ref();
+        self.stayed = Some(evict_other_kinds_of(store, &self.kind, of, &self.env));
+    }
+}
+
+/// [`evict_other_kinds`], of the snapshots `of` alone if they are given.
+fn evict_other_kinds_of(
     store: &Store,
     kind: &HotKind,
     of: Option<&BTreeSet<String>>,
@@ -1534,7 +1573,17 @@ pub fn cool(store: &Store, m: &Manifest, evict: impl FnOnce() -> bool) -> Cooled
 /// restores from or a restore holds, never a memory-only one. The caller holds the store lock
 /// (shared). Returns what went, `None` when nothing can.
 pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evictable> {
-    for c in evictable_as(store, None, env) {
+    evict_one_as(store, None, except, env)
+}
+
+/// [`evict_one`], of `kind` alone if it is given.
+fn evict_one_as(
+    store: &Store,
+    kind: Option<&HotKind>,
+    except: &[&str],
+    env: &dyn HotEnv,
+) -> Option<Evictable> {
+    for c in evictable_as(store, kind, env) {
         if except.contains(&c.id.as_str()) {
             continue;
         }
@@ -1545,21 +1594,48 @@ pub fn evict_one(store: &Store, except: &[&str], env: &dyn HotEnv) -> Option<Evi
     None
 }
 
-/// What a capacity refusal is short of: a dump that isn't in RAM goes to the store's disk.
-fn short_of(short: &PropelError) -> Resource {
-    match short {
-        PropelError::CapacityExhausted { resource, .. } if resource.starts_with(hot::DUMP_SPACE) => {
-            Resource::Disk
-        }
-        _ => Resource::Memory,
+/// What a capacity refusal is short of.
+#[derive(Debug, Clone, Copy)]
+struct Short {
+    of: Resource,
+    /// The kind of hot tier that gives it back, if not either.
+    kind: Option<&'static HotKind>,
+}
+
+impl From<Resource> for Short {
+    fn from(of: Resource) -> Short {
+        Short { of, kind: None }
     }
 }
 
+/// What refusal `short` is short of: a dump that isn't in RAM goes to the store's disk.
+fn short_of(short: &PropelError, env: &dyn HotEnv) -> Short {
+    match short {
+        PropelError::CapacityExhausted { resource, .. } if resource.starts_with(hot::DUMP_SPACE) => {
+            Resource::Disk.into()
+        }
+        _ => Short {
+            of: Resource::Memory,
+            kind: kind_for(short, env),
+        },
+    }
+}
+
+/// The kind of hot tier that goes for refusal `short`, if not either: where what the 2 MiB pool can't grow for is in
+/// small pages instead ([`HotEnv::falls_back`]), only what gives such pages back. RAM in small pages is what there is
+/// enough of, and the other snapshot's next start would have to load its memory again.
+fn kind_for(short: &PropelError, env: &dyn HotEnv) -> Option<&'static HotKind> {
+    let in_pieces = env.falls_back() && crate::hugepool::in_pieces(short).is_some();
+    in_pieces.then_some(&HotKind::Hugetlbfs)
+}
+
 /// How much of `what` snapshot `m`, which nobody uses, takes in bytes.
-fn taken_by(store: &Store, m: &Manifest, what: Resource) -> u64 {
+fn taken_by(store: &Store, m: &Manifest, what: Short) -> u64 {
     let in_ram = m.artifacts.mem.tiers.hot.as_ref().filter(|h| h.kind.takes_ram());
-    match what {
-        Resource::Memory => in_ram.map_or(0, given_back_by),
+    match what.of {
+        Resource::Memory => in_ram
+            .filter(|h| what.kind.is_none_or(|k| h.kind == *k))
+            .map_or(0, given_back_by),
         Resource::Disk => snapshot_bytes(store, m) - in_ram.map_or(0, hot_bytes),
     }
 }
@@ -1571,7 +1647,7 @@ fn idle_bases(
     store: &Store,
     host: Option<&HostFacts>,
     now: Timestamp,
-    short_of: Option<Resource>,
+    short_of: Option<Short>,
 ) -> Result<Vec<(Manifest, &'static str, u64)>> {
     let all = list(store)?;
     let mut going = surplus_bases(store, &all, host, now, short_of.is_some());
@@ -1588,7 +1664,7 @@ fn idle_bases(
         .filter_map(|(id, why)| Some((bases.remove(&id)?, why)));
     Ok(going
         .map(|(m, why)| {
-            let frees = taken_by(store, &m, short_of.unwrap_or(Resource::Disk));
+            let frees = taken_by(store, &m, short_of.unwrap_or(Resource::Disk.into()));
             (m, why, frees)
         })
         .filter(|(_, _, frees)| short_of.is_none() || *frees > 0)
@@ -1607,6 +1683,17 @@ pub fn drop_a_base(
     short_of: Option<Resource>,
     env: &dyn HotEnv,
 ) -> Option<String> {
+    drop_a_base_for(store, except, host, now, short_of.map(Short::from), env)
+}
+
+fn drop_a_base_for(
+    store: &Store,
+    except: &[&str],
+    host: Option<&HostFacts>,
+    now: Timestamp,
+    short_of: Option<Short>,
+    env: &dyn HotEnv,
+) -> Option<String> {
     let drop_it = |m: &Manifest, why: &str, frees: u64| -> Result<bool> {
         let id = &m.id;
         // A build holds it while its VM is there.
@@ -1616,7 +1703,7 @@ pub fn drop_a_base(
         if !crate::instance::dependents(&store.instances(), id).is_empty() {
             return Ok(false);
         }
-        let what = short_of.unwrap_or(Resource::Disk);
+        let what = short_of.map_or(Resource::Disk, |s| s.of);
         with_room_back(store, what, frees, || remove(store, id, Some(m), env))?;
         crate::logln!(
             "propel-engine serve: removed the base {id} ({} MiB): {why}",
@@ -1651,12 +1738,13 @@ pub fn evict_one_for(
     if !eviction_could_help(store, except, env, short) {
         return None;
     }
-    let (what, now) = (short_of(short), Timestamp::now());
-    if let Some(id) = drop_a_base(store, except, None, now, Some(what), env) {
+    let (what, now) = (short_of(short, env), Timestamp::now());
+    if let Some(id) = drop_a_base_for(store, except, None, now, Some(what), env) {
         return Some(id);
     }
     let bytes = shortfall_mib(short).unwrap_or(0) << 20;
-    with_room_back(store, what, bytes, || evict_one(store, except, env)).map(|e| e.id)
+    let evict = || evict_one_as(store, what.kind, except, env);
+    with_room_back(store, what.of, bytes, evict).map(|e| e.id)
 }
 
 /// Runs `attempt`, which takes space for a dump on the store's disk, again for as long as that is refused for
@@ -1669,8 +1757,8 @@ pub fn with_space_of_bases<T>(
 ) -> Result<T> {
     crate::instance::with_eviction(attempt, |short| {
         let disk = Resource::Disk;
-        let is_enough = shortfall_mib(short).is_some_and(|mib| bases_mib(store, &[], disk) >= mib);
-        short_of(short) == disk
+        let is_enough = shortfall_mib(short).is_some_and(|mib| bases_mib(store, &[], disk.into()) >= mib);
+        short_of(short, env).of == disk
             && is_enough
             && drop_a_base(store, &[], None, Timestamp::now(), Some(disk), env).is_some()
     })
@@ -1705,11 +1793,12 @@ pub fn eviction_could_help(store: &Store, except: &[&str], env: &dyn HotEnv, sho
 
 /// What of the room that refusal `short` names can be had now, in MiB.
 fn can_go_mib(store: &Store, except: &[&str], env: &dyn HotEnv, short: &PropelError) -> u64 {
-    bases_mib(store, except, short_of(short)) + mib_of(&evictable_as(store, None, env), except)
+    let what = short_of(short, env);
+    bases_mib(store, except, what) + mib_of(&evictable_as(store, what.kind, env), except)
 }
 
 /// How much of `what` the bases take that can go now, in MiB.
-fn bases_mib(store: &Store, except: &[&str], what: Resource) -> u64 {
+fn bases_mib(store: &Store, except: &[&str], what: Short) -> u64 {
     let bases = idle_bases(store, None, Timestamp::now(), Some(what)).unwrap_or_default();
     let taken = bases
         .iter()
@@ -1721,14 +1810,14 @@ fn bases_mib(store: &Store, except: &[&str], what: Resource) -> u64 {
 /// The idle hot tiers (but `except`'s) whose disk tier is still to be written, when evicting
 /// them once it is — with every idle tier evictable now — could cover refusal `short`: what a
 /// request short of room has finished ([`crate::daemon::disk::DiskJobs::rush`]) before it is
-/// refused. Empty when they couldn't, or there are none.
+/// refused. Empty when they couldn't, or there are none, or where small pages do at once ([`HotEnv::falls_back`]).
 pub fn evictable_once_written(
     store: &Store,
     except: &[&str],
     env: &dyn HotEnv,
     short: &PropelError,
 ) -> Vec<String> {
-    let Some(short_mib) = shortfall_mib(short) else {
+    let Some(short_mib) = shortfall_mib(short).filter(|_| kind_for(short, env).is_none()) else {
         return Vec::new();
     };
     let pending: Vec<Evictable> = idle_hot(store, None, &Err(HotStays::DiskPending), env)

@@ -8,21 +8,46 @@
 
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// `propel-engine serve --hugepages static`: the pool is the host's boot-time reservation; Propel
-/// never writes `nr_hugepages` and admits against what is free.
-static STATIC: AtomicBool = AtomicBool::new(false);
-
-/// Sets the process's pool policy (the daemon, once at startup).
-pub fn set_static(on: bool) {
-    STATIC.store(on, Ordering::SeqCst);
+/// How a process treats the host's pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// `propel-engine serve --hugepages static`: the pool is the host's boot-time reservation; Propel
+    /// never writes `nr_hugepages` and admits against what is free.
+    pub fixed: bool,
+    /// Requests that the pool can't grow for take small pages instead
+    /// ([`BackingDecision::fallback`](crate::backing::BackingDecision::fallback)).
+    pub does_without: bool,
 }
 
-pub fn is_static() -> bool {
-    STATIC.load(Ordering::SeqCst)
+impl Policy {
+    /// Of a daemon that decided on `backing`.
+    pub fn of(fixed: bool, backing: &crate::backing::BackingDecision) -> Policy {
+        Policy {
+            fixed,
+            does_without: backing.fallback.is_some(),
+        }
+    }
+
+    /// How often to defragment at most.
+    fn defragment_every(self) -> Duration {
+        match self.does_without {
+            true => DEFRAGMENT_SELDOM,
+            false => DEFRAGMENT_EVERY,
+        }
+    }
+}
+
+static POLICY: Mutex<Policy> = Mutex::new(Policy {
+    fixed: false,
+    does_without: false,
+});
+
+/// Sets this process's (the daemon, once at startup).
+pub fn set_policy(p: Policy) {
+    *POLICY.lock().unwrap_or_else(PoisonError::into_inner) = p;
 }
 
 /// One hugetlb page.
@@ -130,33 +155,17 @@ pub fn defragment(vm: &Path, how: Defragment) -> bool {
 /// room, would ask again each time with little to gain.
 pub const DEFRAGMENT_EVERY: Duration = Duration::from_secs(30);
 
-/// The same where a request that isn't granted them does without ([`set_does_without`]). Each start would
+/// The same where a request that isn't granted them does without ([`Policy::does_without`]). Each start would
 /// have all of the host's memory moved about, and its caches dropped, for pages that weren't to be had
 /// a moment ago. Pages that are there meanwhile are granted without it.
 pub const DEFRAGMENT_SELDOM: Duration = Duration::from_secs(300);
-
-/// Whether requests that the pool can't grow for take small pages instead
-/// ([`BackingDecision::fallback`](crate::backing::BackingDecision::fallback)).
-static DOES_WITHOUT: AtomicBool = AtomicBool::new(false);
-
-/// Sets [`DOES_WITHOUT`] (the daemon, once at startup).
-pub fn set_does_without(on: bool) {
-    DOES_WITHOUT.store(on, Ordering::SeqCst);
-}
-
-/// How often to defragment at most, by [`DOES_WITHOUT`].
-const fn defragment_every(does_without: bool) -> Duration {
-    match does_without {
-        true => DEFRAGMENT_SELDOM,
-        false => DEFRAGMENT_EVERY,
-    }
-}
 
 /// The pages that the last grow was short of ([`PoolSys::ended`]).
 static SHORT_OF: Mutex<Option<u64>> = Mutex::new(None);
 
 /// Whether the host's pool still can't grow as far as it was last asked to: that failed, and the host has
-/// no more free pieces of 2 MiB now.
+/// no more free pieces of 2 MiB now. Of what the pool has the pages for it says nothing: a smaller request may get
+/// them all the while.
 pub fn cannot_grow(pool: &Pool) -> bool {
     let need = *SHORT_OF.lock().unwrap_or_else(PoisonError::into_inner);
     need.is_some_and(|need| short_still(need, pool.usable().unwrap_or(0), free_pieces()))
@@ -453,7 +462,7 @@ pub fn release_up_to(sys: &dyn PoolSys, keep: u64, most: u64) {
 pub struct Pool {
     pub sysfs: PathBuf,
     pub grown_file: PathBuf,
-    /// The static policy ([`set_static`]): never grown or shrunk.
+    /// The static policy ([`Policy::fixed`]): never grown or shrunk.
     pub fixed: bool,
     /// Where `MemAvailable` is read (`/proc/meminfo`); `None`: unknown, never checked.
     pub meminfo: Option<PathBuf>,
@@ -464,15 +473,19 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// The host's 2 MiB pool, with Propel's record under `run_dir`.
+    /// The host's 2 MiB pool, with Propel's record under `run_dir`, treated as [`set_policy`] says.
     pub fn host(run_dir: &Path) -> Pool {
+        Pool::treated(run_dir, *POLICY.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn treated(run_dir: &Path, how: Policy) -> Pool {
         Pool {
             sysfs: PathBuf::from(crate::probe::HUGEPAGES_2M_SYSFS),
             grown_file: run_dir.join("hugepages.grown"),
-            fixed: is_static(),
+            fixed: how.fixed,
             meminfo: Some(PathBuf::from("/proc/meminfo")),
             vm: Some(PathBuf::from(PROC_VM)),
-            defragment_every: defragment_every(DOES_WITHOUT.load(Ordering::SeqCst)),
+            defragment_every: how.defragment_every(),
         }
     }
 
@@ -765,7 +778,7 @@ mod tests {
         std::fs::write(&p.grown_file, "50").unwrap();
         p.release(0);
         assert_eq!(p.total().unwrap(), 100, "nor shrunk");
-        assert!(!is_static());
+        assert!(!Pool::host(Path::new("/run/propel")).fixed);
         assert!(!Pool::host(Path::new("/run/propel")).fixed);
     }
 
@@ -1117,8 +1130,21 @@ mod tests {
     fn an_admission_defragments_at_most_once_per_interval() {
         let last = Mutex::new(None);
         let t = Instant::now();
-        assert_eq!(defragment_every(false), DEFRAGMENT_EVERY);
-        assert_eq!(defragment_every(true), DEFRAGMENT_SELDOM);
+        // As the daemon decided ([`Policy::of`]).
+        use crate::backing::BackingDecision;
+        use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+        let only = BackingDecision::only(Hugetlb2m, "");
+        let auto = BackingDecision {
+            fallback: Some(Uffd4k),
+            ..only.clone()
+        };
+        let of = |fixed, backing| {
+            let p = Pool::treated(Path::new("/run/propel"), Policy::of(fixed, backing));
+            (p.fixed, p.defragment_every)
+        };
+        assert_eq!(of(false, &only), (false, DEFRAGMENT_EVERY));
+        assert_eq!(of(false, &auto), (false, DEFRAGMENT_SELDOM));
+        assert_eq!(of(true, &only), (true, DEFRAGMENT_EVERY));
         let due = |after| defragment_due(&last, t + after, DEFRAGMENT_EVERY);
         assert!(due(Duration::ZERO));
         assert!(!due(Duration::ZERO));

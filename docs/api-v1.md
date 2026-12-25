@@ -176,12 +176,17 @@ pages or `capacity_exhausted`.
 - **How to see it:** the output of the build, the start or `snapshots warm` says so (`in 4 KiB pages, which is
   slower: the host could make only 1776 of 2112 2 MiB pages`), and the daemon's log too. `propel-engine ls -v` lists
   what each server is on; over the API that is its `memory_backing`, with the reason in `memory_backing_reason`.
-  As long as the pool can't grow, `propel-engine doctor` warns (`2 MiB pages`) and Health has a
-  `memory_backing.instead`.
-- **What brings it back:** a running server stays on what it is on, resets included. Each new one is tried in 2 MiB
-  pages again, unless others of its snapshot run on small ones. So once the host has large pieces again, stop the
-  snapshot's servers and start them anew. If it doesn't get any, as `doctor` goes on warning, reboot it. For good, set
-  the pages aside as the host boots: `hugepages=<number>` on the kernel's command line, and `--hugepages static`.
+  Once a request couldn't have more of them than the pool had, `propel-engine doctor` warns (`2 MiB pages`) and Health
+  has a `memory_backing.instead`, until one can or the host has enough large pieces again. Smaller requests may get
+  theirs meanwhile.
+- **What brings it back:** a running server stays on what it is on, and so does one that takes its place: after a
+  reset, after a `snap`, and after `spawn --replace` unless there is room for its 2 MiB pages beside the old one. Each
+  other new one is tried in 2 MiB pages again, unless servers of its snapshot run on small ones. So once the host has
+  large pieces again, stop the snapshot's servers and start them anew. Its memory is copied to 2 MiB pages then, if
+  there is room for that, and otherwise used as it is. If `doctor` still warns after hours, reboot the host. For good,
+  set the pages aside as it boots: `hugepages=<number>` on the kernel's command line, and `--hugepages static`.
+- **What it costs others:** for want of 2 MiB pages only idle snapshots that are in such pages leave RAM. Those in
+  small ones would bring none, and stay for their next start.
 
 How much memory has to be free for a server is told under [How servers are counted](#how-servers-are-counted).
 The daemon can start with another backing than
@@ -583,7 +588,7 @@ stderr, and a failure is the [error body](#error-body) on stderr with its exit c
 | `propel-engine connect --json [--no-start]` | where to reach the daemon (below) |
 | `propel-engine uninstall [--force] [--purge] [--json]` | the reverse of `setup` (below) |
 | `propel-engine setup --json [--ci]` | installs the runtime and the daemon (Linux), the runtime alone (macOS; no `system` in the answer, as nothing of the system is touched, but [`old_vm`](#propel-engine-uninstall---force---purge---json) where there is one), or the WSL2 distro with this build's daemon (Windows). On Linux, `system.daemon_exe` is the binary the service runs (the one setup ran as when it is root's alone in `/usr/local/bin` or `/usr/bin`, else setup's root-owned copy in `/usr/local/lib/propel`), `system.daemon_copy` is that copy's change (`created`, `updated`, `unchanged`; `null` without one), and `system.restart_pending` is `true` while the running daemon has yet to pick up a changed unit or runs another build than setup's (every setup run says so until it has): setup never restarts a busy daemon, or one it can't ask (`sudo systemctl restart propel.service` once it is idle) |
-| `propel-engine doctor --json` | the host's readiness report |
+| `propel-engine doctor --json` | the host's readiness report. Its `memory_backing` is what a daemon started now would decide on: `mode`, `reason`, `warnings` and, where there is one, `fallback`, what a server or snapshot gets if the host has the memory but [can't make 2 MiB pages of it](#what-memory-is-made-of) |
 | `propel-engine version --json` | this binary's version, build id and embedded digests; on a Mac that is set up also `e2fsprogs`, the directory of the programs that servers' disks are made with (absent if there are none) |
 | `propel-engine vm config --json [--idle-timeout DUR\|off]` | the WSL2 distro, and how long it stays up unused (Windows, where one that isn't set up is `not_found`, exit 5; elsewhere `env_unsupported`, exit 8) |
 
@@ -2090,7 +2095,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the daemon's [backend](#backends). Open vocabulary |
 | `memory_backing` | `"hugetlb-2m"` \| `"uffd-4k"` \| `"file-4k"` \| `"memfd"` | [decided once](#what-memory-is-made-of), at daemon start, but for what `memory_backing_reason` tells (`memfd`: the [gVisor backend](#backends)) |
-| `memory_backing_reason` | string, optional | why `memory_backing` isn't the daemon's: the host has the memory, but can't make enough 2 MiB pages of it (`the host could make only 1776 of 2112 2 MiB pages`), or couldn't for the instance's snapshot. Absent for a volume-backed one, whose wakes have [a way of their own](#post-v1instancesidwake) |
+| `memory_backing_reason` | string, optional | why `memory_backing` isn't the daemon's: the host has the memory, but can't make enough 2 MiB pages of it (`the host could make only 1776 of 2112 2 MiB pages`), or couldn't for the instance's snapshot, or for the server whose place it took. Absent for one that is on `uffd-4k` by design: a volume-backed one, whose wakes have [a way of their own](#post-v1instancesidwake), and one whose memory is paged in from an object store |
 | `ports` | `[Port]` | empty until the restore's clock step |
 | `clock` | object, optional | present after the clock step |
 | `timings_ms` | object | each field optional |
@@ -2407,7 +2412,7 @@ matched.
 | `api` | integer | `1` |
 | `backend` | `"firecracker"` \| `"gvisor"` \| `"hvf"` | the [backend](#backends) every VM runs on, decided at startup. Open vocabulary |
 | `host` | `{arch, env, kernel, cpu, kvm}` | `env`: `bare-metal`, `hyperv-nested`, `kvm-nested`, `other-nested`, `apple-vz-nested`, `arm-nested` |
-| `memory_backing` | `{mode, reason, instead?}` | the [backing](#what-memory-is-made-of) restores use, decided at startup. `instead` is what new servers and snapshots get at the moment, as the host has the memory but can't make enough 2 MiB pages of it (absent when it can). `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
+| `memory_backing` | `{mode, reason, instead?}` | the [backing](#what-memory-is-made-of) restores use, decided at startup. `instead` is what a server or snapshot gets that needs more 2 MiB pages than the pool has: the last one that did couldn't have them, as the host has the memory but not in pieces that large, and it still hasn't (absent otherwise). `reason` is a sentence for people; it also says when KVM is nested and this kernel gives guests only small pages, with which boots and wakes can take minutes (`propel-engine doctor` says what helps) |
 | `hugepages` | `{policy, total, free, reserved, baseline}` | the pool of 2 MiB pages, which only `hugetlb-2m` takes from. `policy`: `dynamic` \| `static` (`--hugepages`). `total`: the pool (`nr_hugepages`). `free`: usable now (free minus kernel-reserved). `reserved`: promised to live instances and not yet faulted in. `baseline`: the pool size the daemon returns to |
 | `memory` | `{room, available_mib?, promised_mib, short, uncounted?}`, optional | the host's memory and [how servers are counted](#how-servers-are-counted) against it. `room`: `expected` \| `full` (`--room`; always `full` on gVisor). `available_mib`: what the kernel says can still be used, absent on a Mac. `promised_mib`: of that, promised to what runs and not taken yet. `short`: it was below 256 MiB, and hasn't been at 512 since: stop a server, or the kernel may end one. `uncounted`: why the kernel doesn't count each server's memory by itself here, where it doesn't (a container, mostly). Absent from a daemon that predates it |
 | `slots` | `{total, used, asleep?}` | the network slots the daemon holds (`--max-instances`, plus the asleep instances' beyond it), those a VM uses, and those kept as [wake-on-join](#wake-on-join) gateways |

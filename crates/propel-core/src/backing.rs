@@ -315,14 +315,48 @@ pub struct BackingDecision {
     /// is there ([`BackingDecision::first_or`]). `None`: it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<MemoryBacking>,
-    /// What to do about such a refusal, for whom it is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// What to do about such a refusal, for whom it is one: the end of its message, for nobody else.
+    #[serde(skip)]
     pub way_out: Option<String>,
 }
 
 /// What it costs a server to be in small pages where the daemon has 2 MiB ones, which `auto` chooses in VMs
 /// and on old kernels (measured: docs/v0.1-spec.md §6.2).
 pub const IN_SMALL_PAGES: &str = "in a VM each start takes about 0.3 s longer then";
+
+/// What a server is on, or is to be, and if that isn't the daemon's backing for want of 2 MiB pages, why
+/// ([`propel_proto::api::Instance::memory_backing_reason`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct On {
+    pub backing: MemoryBacking,
+    pub reason: Option<String>,
+}
+
+impl On {
+    /// What server `i` is on.
+    pub fn of(i: &propel_proto::api::Instance) -> On {
+        On {
+            backing: i.memory_backing,
+            reason: i.memory_backing_reason.clone(),
+        }
+    }
+}
+
+/// Whom a restore is for, by which the backing is chosen that it is tried on first
+/// ([`BackingDecision::first`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum For<'a> {
+    /// New servers. `in_use`: others run from the snapshot.
+    New { in_use: bool },
+    /// Servers for which room is held on this backing, before the server ends that has it: one that starts
+    /// over, a checkpoint's successor and its forks.
+    Held(&'a On),
+}
+
+/// Why a server is in small pages whose snapshot is.
+pub const ITS_SNAPSHOT: &str = "the host could make too few 2 MiB pages for its snapshot";
+/// The same of one in the place of a server that was, which didn't say why.
+pub const AS_BEFORE: &str = "the server it follows was in them";
 
 /// Something that has its memory: on which backing, and if that isn't the one it was asked for on, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,14 +390,88 @@ impl BackingDecision {
         }
     }
 
-    /// The backing that a restore is tried on first: this one, but for a snapshot whose hot tier (`hot`, if there
-    /// is one) was made in small pages for want of others. To have that in 2 MiB pages it is copied, which takes
-    /// its memory once more: not while it is `in_use`.
-    pub fn first(&self, hot: Option<&crate::manifest::HotKind>, in_use: &dyn Fn() -> bool) -> MemoryBacking {
-        match self.fallback {
-            Some(other) if hot.is_some_and(|h| *h != self.hot_kind()) && in_use() => other,
-            _ => self.mode,
+    /// What a restore is tried on first, from a snapshot whose hot tier is `hot` (if there is one): on this
+    /// decision's backing, but for two that are on the [fallback](BackingDecision::fallback) at once.
+    ///
+    /// - A server that follows one on it. What that one had is all that is sure to be there for it, and in 2 MiB
+    ///   pages it counts whole: they may be refused, for a real lack of memory, once the old server is gone.
+    /// - One of a snapshot whose hot tier was made in small pages for want of others. To have that in 2 MiB pages
+    ///   it is copied, which takes its memory once more: not while it is in use, nor while players wait.
+    pub fn first(&self, hot: Option<&crate::manifest::HotKind>, whose: For<'_>) -> On {
+        let small = self.moves(hot, self.mode);
+        let why = match whose {
+            For::Held(was) if Some(was.backing) == self.fallback => {
+                Some(was.reason.as_deref().unwrap_or(AS_BEFORE))
+            }
+            For::Held(_) | For::New { in_use: true } if small => Some(ITS_SNAPSHOT),
+            _ => None,
+        };
+        match self.fallback.zip(why) {
+            Some((backing, why)) => On {
+                backing,
+                reason: Some(why.to_owned()),
+            },
+            None => On {
+                backing: self.mode,
+                reason: None,
+            },
         }
+    }
+
+    /// What servers are tried on first in the place of one on `was`, which ends before they start
+    /// (`spawn --replace`), where it would be `first` for others: if that one was on the fallback for want of 2 MiB
+    /// pages, they are only for them if there is room for them now (`beside`), beside it. What it leaves may not do.
+    pub fn in_place_of(
+        &self,
+        was: &On,
+        first: On,
+        beside: &mut dyn FnMut(MemoryBacking) -> crate::Result<()>,
+    ) -> crate::Result<On> {
+        if was.reason.is_none() || Some(was.backing) != self.fallback || first.backing == was.backing {
+            return Ok(first);
+        }
+        match beside(first.backing) {
+            Ok(()) => Ok(first),
+            Err(e) if e.code() == propel_proto::ErrorCode::CapacityExhausted => Ok(was.clone()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a restore on `on` moves the snapshot's hot tier `hot` out of the small pages that it was made in for
+    /// want of others. It is copied, which takes its memory once more, and a server on the
+    /// [fallback](BackingDecision::fallback) can have it as it is: nothing is evicted or waited for to do so.
+    pub fn moves(&self, hot: Option<&crate::manifest::HotKind>, on: MemoryBacking) -> bool {
+        self.fallback.is_some_and(|other| other != on) && hot.is_some_and(|h| *h != hot_kind(on))
+    }
+
+    /// [`BackingDecision::first_or`] for the hot tier that `count` servers restore from and those servers with it.
+    ///
+    /// - Where there aren't 2 MiB pages for all of that, it is enough that there are for one: each of the others is
+    ///   let in by itself later, on small pages if need be.
+    /// - Where one that is there (`hot`) would be [moved](BackingDecision::moves), any lack of room for that will do
+    ///   to leave it: beside it the servers may well fit.
+    pub fn first_or_for<T>(
+        &self,
+        first: MemoryBacking,
+        hot: Option<&crate::manifest::HotKind>,
+        count: u32,
+        take: &mut dyn FnMut(MemoryBacking, u32) -> crate::Result<T>,
+    ) -> crate::Result<Got<T>> {
+        let falls_back = self.fallback.is_some_and(|on| on != first);
+        let moves = self.moves(hot, first);
+        self.first_or_if(
+            first,
+            &|e| match crate::hugepool::in_pieces(e) {
+                None if moves && e.code() == propel_proto::ErrorCode::CapacityExhausted => {
+                    Some(ITS_SNAPSHOT.to_owned())
+                }
+                why => why,
+            },
+            &mut |on| match take(on, count) {
+                Err(e) if falls_back && count > 1 && crate::hugepool::in_pieces(&e).is_some() => take(on, 1),
+                r => r,
+            },
+        )
     }
 
     /// What `take` gets on `first`, or where the 2 MiB pool can't grow for that although the memory is
@@ -377,6 +485,16 @@ impl BackingDecision {
         first: MemoryBacking,
         take: &mut dyn FnMut(MemoryBacking) -> crate::Result<T>,
     ) -> crate::Result<Got<T>> {
+        self.first_or_if(first, &crate::hugepool::in_pieces, take)
+    }
+
+    /// [`BackingDecision::first_or`] for the refusals that `why` says one falls back for, and why that is.
+    fn first_or_if<T>(
+        &self,
+        first: MemoryBacking,
+        why: &dyn Fn(&crate::PropelError) -> Option<String>,
+        take: &mut dyn FnMut(MemoryBacking) -> crate::Result<T>,
+    ) -> crate::Result<Got<T>> {
         let e = match take(first) {
             Err(e) => e,
             Ok(it) => {
@@ -387,7 +505,7 @@ impl BackingDecision {
                 });
             }
         };
-        let Some(why) = crate::hugepool::in_pieces(&e) else {
+        let Some(why) = why(&e) else {
             return Err(e);
         };
         match self.fallback.filter(|on| *on != first) {

@@ -175,7 +175,7 @@ fn drop_unmapped(ctx: &Ctx, _: &DaemonLock) -> u64 {
     let store = ctx.store();
     let env = evicting(&store);
     if let Ok(_store) = store.try_lock_shared() {
-        propel_core::snapshots::evict_other_kinds(&store, &HotKind::Hugetlbfs, None, &env);
+        propel_core::snapshots::evict_other_kinds(&store, &HotKind::Hugetlbfs, &env);
     }
     propel_core::hugepool::files_pages(&store.hot_dir(&HotKind::Tmpfs))
 }
@@ -188,6 +188,7 @@ fn evicting(store: &propel_core::store::Store) -> propel_core::snapshots::hot::S
         admit_ram: false,
         evict: true,
         lingering: false,
+        falls_back: false,
     }
 }
 

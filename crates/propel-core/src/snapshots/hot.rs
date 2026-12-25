@@ -1802,6 +1802,11 @@ pub trait HotEnv {
     }
     /// A hot file of `kind` and `bytes` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind, bytes: u64);
+    /// Whether what the 2 MiB pool can't grow for though the memory is there gets small pages instead
+    /// ([`BackingDecision::fallback`](crate::backing::BackingDecision::fallback)).
+    fn falls_back(&self) -> bool {
+        false
+    }
     /// What comes back once the idle hot file that `hot` records goes.
     fn given_back_by(&self, hot: &crate::manifest::HotTier) -> u64 {
         super::given_back_by(hot)
@@ -1876,6 +1881,8 @@ pub struct SystemHot {
     /// A hot file that goes takes only its own pages out of the pool: the others nothing holds
     /// stay for the next instance (the daemon's own cleanup). `false`: all of them go back.
     pub lingering: bool,
+    /// [`HotEnv::falls_back`].
+    pub falls_back: bool,
 }
 
 /// What a hot file of `kind` and `bytes` takes: `(2 MiB pages, RAM bytes)`.
@@ -1920,6 +1927,18 @@ pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
 
 #[cfg(unix)]
 impl SystemHot {
+    /// The hot tier of a daemon that decided on `backing`.
+    pub fn of_daemon(store: &crate::store::Store, backing: &crate::backing::BackingDecision) -> SystemHot {
+        SystemHot {
+            store: store.clone(),
+            // A tmpfs hot file is RAM on either backend: admitted like a guest, never overcommitted.
+            admit_ram: true,
+            evict: true,
+            lingering: false,
+            falls_back: backing.fallback.is_some(),
+        }
+    }
+
     /// [`HotEnv::room`], short of room evicting with `evict` (the daemon's own eviction, which
     /// finishes pending disk tiers first) until it frees nothing more.
     pub fn room_evicting(
@@ -2078,6 +2097,9 @@ impl HotEnv for SystemHot {
             u64::MAX
         };
         crate::instance::host::release_up_to(&self.store.run, most);
+    }
+    fn falls_back(&self) -> bool {
+        self.falls_back
     }
     fn stage(&self, to: &StagingDir, bytes: u64) -> Result<bool> {
         self.stage_evicting(to, bytes, &mut |e| {
@@ -2820,6 +2842,7 @@ garbage
             admit_ram: false,
             evict: true,
             lingering: false,
+            falls_back: false,
         };
         env.mount(&HotKind::Hugetlbfs).unwrap();
         let nr = format!("{}/nr_hugepages", crate::probe::HUGEPAGES_2M_SYSFS);
@@ -2855,6 +2878,22 @@ garbage
         }
     }
 
+    /// By which it leaves other snapshots' small hot tiers alone ([`HotEnv::falls_back`]).
+    #[cfg(unix)]
+    #[test]
+    fn a_daemons_hot_tier_knows_whether_there_are_small_pages_to_go_to() {
+        use crate::backing::BackingDecision;
+        use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+        let store = crate::store::Store::new(Path::new("/var/lib/propel"), Path::new("/run/propel"));
+        let only = BackingDecision::only(Hugetlb2m, "");
+        assert!(!SystemHot::of_daemon(&store, &only).falls_back());
+        let auto = BackingDecision {
+            fallback: Some(Uffd4k),
+            ..only
+        };
+        assert!(SystemHot::of_daemon(&store, &auto).falls_back());
+    }
+
     /// The real thing: both tier filesystems mounted under a temp run dir, the 2 MiB pool grown
     /// for the file, a hugetlbfs copy through the shared mapping, and the pool handed back.
     #[cfg(target_os = "linux")]
@@ -2868,6 +2907,7 @@ garbage
             admit_ram: false,
             evict: true,
             lingering: false,
+            falls_back: false,
         };
         let pool = || {
             let r = |f: &str| {
@@ -2964,6 +3004,7 @@ garbage
             admit_ram: true,
             evict: false,
             lingering: false,
+            falls_back: false,
         };
         let options = || linux::shm_mount(&store.shm()).unwrap().options;
         let taken = |p: &Path| taken(&std::fs::metadata(p).unwrap());
@@ -3586,6 +3627,7 @@ garbage
             admit_ram: true,
             evict: true,
             lingering: false,
+            falls_back: false,
         };
         let to = StagingDir::beside(&HotKind::Disk, d.path());
         let mut asked = 0;

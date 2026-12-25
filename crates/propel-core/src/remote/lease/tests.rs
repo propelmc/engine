@@ -2,8 +2,10 @@ use super::*;
 use crate::remote::mem::MemStore;
 use crate::remote::testkit;
 use propel_proto::ErrorCode;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 const SNAP: &str = "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4W";
+const OTHER: &str = "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4X";
 
 fn key(host: &str) -> String {
     lease_key(&testkit::cfg(), SNAP, host)
@@ -51,11 +53,7 @@ fn put_and_read_report_each_hosts_lease() {
     let mut got = read(&cfg, &m, SNAP, now).unwrap();
     got.sort();
     assert_eq!(got, [("h_00".to_owned(), true), ("h_01".to_owned(), false)]);
-    assert!(
-        read(&cfg, &m, "snp_01JF7Q3XKZ8T2M4N6P8R0S2V4X", now)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(read(&cfg, &m, OTHER, now).unwrap().is_empty());
     m.set_outage(true);
     assert!(read(&cfg, &m, SNAP, now).is_err());
 }
@@ -114,7 +112,7 @@ fn release_all_deletes_every_held_lease() {
     let m = Arc::new(MemStore::new());
     let l = Arc::new(Leases::new(testkit::cfg(), m.clone(), "h_00".into()));
     let g = l.acquire(SNAP).unwrap();
-    let h = l.acquire("snp_01JF7Q3XKZ8T2M4N6P8R0S2V4X").unwrap();
+    let h = l.acquire(OTHER).unwrap();
     l.release_all();
     assert!(m.keys().is_empty());
     drop((g, h));
@@ -122,6 +120,52 @@ fn release_all_deletes_every_held_lease() {
         m.keys().is_empty(),
         "a guard dropped after release_all is a no-op"
     );
+}
+
+/// A release counts, and then waits for its turn at the store. What it finds then may have changed.
+#[test]
+fn a_release_whose_turn_comes_late_leaves_what_others_hold() {
+    let m = Arc::new(MemStore::new());
+    let l = Arc::new(Leases::new(testkit::cfg(), m.clone(), "h_00".into()));
+    let first = l.acquire(SNAP).unwrap();
+    let stored = l.guard()[SNAP].stored.clone();
+    // Somebody holds it again.
+    l.delete_unheld(SNAP, &stored);
+    assert!(m.object(&key("h_00")).is_some());
+    assert_eq!(l.held(), [SNAP]);
+    // It was given back altogether, and a later holder's release is under way.
+    drop(first);
+    let second = l.acquire(SNAP).unwrap();
+    l.guard().get_mut(SNAP).unwrap().holders = 0;
+    l.delete_unheld(SNAP, &stored);
+    assert!(l.guard().contains_key(SNAP), "not this release's to forget");
+    l.guard().get_mut(SNAP).unwrap().holders = 1;
+    drop(second);
+    assert!(m.keys().is_empty());
+}
+
+/// Many holders come and go at once, so every step of a release meets every step of an acquire.
+#[test]
+fn a_held_lease_is_in_the_store_whoever_else_comes_and_goes() {
+    let m = Arc::new(MemStore::new());
+    let l = Arc::new(Leases::new(testkit::cfg(), m.clone(), "h_00".into()));
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..500 {
+                    let _held = l.acquire(SNAP).unwrap();
+                    assert!(m.get(&key("h_00")).is_ok(), "the held lease is in the store");
+                }
+            });
+        }
+        s.spawn(|| {
+            for _ in 0..500 {
+                l.renew();
+            }
+        });
+    });
+    assert!(m.keys().is_empty(), "nobody holds it any more");
+    assert!(l.guard().is_empty(), "nothing is kept of it");
 }
 
 /// A release's DELETE and a concurrent first acquire's PUT are ordered by the lock: whichever
@@ -144,14 +188,16 @@ fn a_release_racing_an_acquire_never_deletes_the_new_lease() {
     }
 }
 
-/// A [`MemStore`] whose lease PUTs take a while, so a release can land in the middle of one.
+/// A [`MemStore`] whose lease PUTs take a while, so a release can land in the middle of one, and
+/// whose DELETEs, if `hang` is set, say that they began and hang until it says to go on.
 #[derive(Debug)]
-struct SlowPuts {
+struct SlowStore {
     inner: Arc<MemStore>,
-    putting: std::sync::mpsc::SyncSender<()>,
+    putting: SyncSender<()>,
+    hang: Option<(SyncSender<()>, Mutex<Receiver<()>>)>,
 }
 
-impl crate::remote::RangeGet for SlowPuts {
+impl crate::remote::RangeGet for SlowStore {
     fn get_range(
         &self,
         key: &str,
@@ -162,7 +208,7 @@ impl crate::remote::RangeGet for SlowPuts {
     }
 }
 
-impl ObjectStore for SlowPuts {
+impl ObjectStore for SlowStore {
     fn get(&self, key: &str) -> std::result::Result<Vec<u8>, crate::remote::StoreError> {
         self.inner.get(key)
     }
@@ -181,13 +227,17 @@ impl ObjectStore for SlowPuts {
         sha256: &crate::digest::Sha256Hex,
     ) -> std::result::Result<(), crate::remote::StoreError> {
         let _ = self.putting.try_send(());
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(150));
         self.inner.put(key, body, len, sha256)
     }
     fn head(&self, key: &str) -> std::result::Result<Option<u64>, crate::remote::StoreError> {
         self.inner.head(key)
     }
     fn delete(&self, key: &str) -> std::result::Result<(), crate::remote::StoreError> {
+        if let Some((began, go_on)) = &self.hang {
+            began.send(()).unwrap();
+            go_on.lock().unwrap().recv().unwrap();
+        }
         self.inner.delete(key)
     }
     fn list(
@@ -201,10 +251,11 @@ impl ObjectStore for SlowPuts {
 #[test]
 fn a_release_during_a_renewal_leaves_no_lease_behind() {
     let inner = Arc::new(MemStore::new());
-    let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    let slow = SlowPuts {
+    let (tx, rx) = sync_channel(8);
+    let slow = SlowStore {
         inner: inner.clone(),
         putting: tx,
+        hang: None,
     };
     let l = Arc::new(Leases::new(testkit::cfg(), Arc::new(slow), "h_00".into()));
     let g = l.acquire(SNAP).unwrap();
@@ -222,4 +273,47 @@ fn a_release_during_a_renewal_leaves_no_lease_behind() {
     // Released before the renewal: nothing to rewrite.
     assert_eq!(l.renew(), 0);
     assert_eq!(inner.head(&key("h_00")).unwrap(), None);
+}
+
+#[test]
+fn a_store_that_hangs_holds_up_no_other_snapshots_servers() {
+    let inner = Arc::new(MemStore::new());
+    let (began_tx, began) = sync_channel(1);
+    let (go_on, go_on_rx) = sync_channel(1);
+    let slow = SlowStore {
+        inner: inner.clone(),
+        putting: sync_channel(8).0,
+        hang: Some((began_tx, Mutex::new(go_on_rx))),
+    };
+    let l = Arc::new(Leases::new(testkit::cfg(), Arc::new(slow), "h_00".into()));
+    let g = l.acquire(SNAP).unwrap();
+    let release = std::thread::spawn(move || drop(g));
+    began.recv().unwrap();
+    // The DELETE hangs. In a thread of its own, or a lock held too long would hang the test.
+    let (tx, rx) = sync_channel(1);
+    let other = {
+        let l = l.clone();
+        std::thread::spawn(move || {
+            let g = l.acquire(OTHER).unwrap();
+            tx.send(l.held()).unwrap();
+            std::mem::forget(g);
+        })
+    };
+    let held = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("neither the other lease nor the list waits");
+    assert_eq!(held, [OTHER]);
+    // A new holder of the same one waits for the DELETE, then writes it again.
+    let again = {
+        let l = l.clone();
+        std::thread::spawn(move || l.acquire(SNAP).unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!again.is_finished());
+    go_on.send(()).unwrap();
+    release.join().unwrap();
+    other.join().unwrap();
+    let g = again.join().unwrap();
+    assert!(inner.object(&key("h_00")).is_some());
+    std::mem::forget(g);
 }

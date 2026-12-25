@@ -22,10 +22,10 @@
 #                      snapped (`--prep`) or put to sleep → that fails with it within 20 s, what was
 #                      saved before still there; a server that is saved over a link of 100 Mbit, from a
 #                      store that goes away for 5 s once its VM is gone → saved, with memory that it
-#                      never asked for since its restore; a missing chunk file or index → refused before the fork
-#                      (asleep, generation kept); the lease while an instance pages from the store,
-#                      gone after; remote GC keeps leased and committed snapshots and removes expired
-#                      and superseded ones.
+#                      never asked for since its restore, on disk too, and pushed; a missing chunk
+#                      file or index → refused before the fork (asleep, generation kept); the lease
+#                      while an instance pages from the store, gone after; remote GC keeps leased and
+#                      committed snapshots and removes expired and superseded ones.
 #   run.sh it19c [N]   a store that isn't near: N lazy wakes each with 50 and with 120 ms added to every
 #                      request, with 120 ms and no list of what the server asks for first, from 120 ms
 #                      away (60 each way: a new connection takes several times that), and over a
@@ -418,8 +418,7 @@ cmd_it19b() {
   trap 'it19_down it19b-world' EXIT
   hid=$(health | jq -r .remote.host_id)
   sid=$(snap_json "$SNAP" | jq -r .id)
-  # For (7), a snapshot whose server has random bytes in its memory, made while the IT snapshot has a disk tier:
-  # without one there is none for its checkpoints, and a push needs it.
+  # For (7), a snapshot whose server has random bytes in its memory.
   f=$IT/it19b-snapped.json
   h=$IT/it19b-snap.json
   spawn_into "$f" "$SNAP" || die "IT-19b (7): spawn"
@@ -474,7 +473,18 @@ cmd_it19b() {
   [ "$(noise_sum "$id")" = "$sum" ] || die "IT-19b (7) snap: the successor lost memory that its parent never asked for"
   log "IT-19b (7) snap: made in $(($(mono_ms) - t0)) ms over 100 Mbit, without the store for 5 s of it"
   sp kill "$id" > /dev/null
-  sp snapshots rm --force "$(jq -r .snapshot.id "$h")" > /dev/null
+  # It is kept like any other, though its parent is only in the store: it gets a disk tier, starts from that
+  # once its memory is gone, as after a reboot, and can be pushed.
+  s2=$(jq -r .snapshot.id "$h")
+  disk_ready "$s2"
+  sudo rm -f "$(snap_json "$s2" | jq -r .artifacts.mem.tiers.hot.path)"
+  spawn_into "$f" "$s2" || die "IT-19b (7) snap: it doesn't start without its hot tier"
+  jq -e '.timings_ms.warm > 0' "$f" > /dev/null || { jq . "$f" >&2; die "IT-19b (7) snap: it didn't start from its disk tier"; }
+  [ "$(noise_sum "$(id_of "$f")")" = "$sum" ] || die "IT-19b (7) snap: its disk tier isn't what was saved"
+  kill_inst "$f"
+  drop_local "$s2"
+  log "IT-19b (7) snap: started from its disk tier, and pushed"
+  sp snapshots rm --force "$s2" > /dev/null
   sp snapshots rm --force "$s1" > /dev/null
 
   # The store goes away before the garbage collection of `--prep`, which asks for much of it. The snapshot that

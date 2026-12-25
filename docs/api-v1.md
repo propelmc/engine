@@ -1560,9 +1560,10 @@ and the instance is left `ready`, its held reconnects let back in), the guest is
 tier is filled, the manifest committed, and the successor restored from the new snapshot into the
 same slot and ports; the held reconnects are spliced into it. The forks come next, and only then
 does the snapshot's disk tier start being written in the background (as for a build) — or at
-once, should the successor or the forks fail after the commit. With `restore_successor: false` nobody
-is transferred: the players are disconnected, connections held meanwhile are closed, and the slot is
-free before the forks start.
+once, should the successor or the forks fail after the commit. Only a checkpoint of a memory-only
+snapshot (`store: "memory"`) has none; one of a snapshot that is only in the object store has.
+With `restore_successor: false` nobody is transferred: the players are disconnected, connections
+held meanwhile are closed, and the slot is free before the forks start.
 
 **Response:** `201` and
 

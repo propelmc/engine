@@ -503,8 +503,9 @@ fn stats_of(m: CheckpointMemory) -> [(String, Value); 3] {
 }
 
 /// The (sealed) manifest of a checkpoint of `parent`: its identity, guest and images, the new
-/// memory and vmstate, `lineage`, and a fresh `created_at` with the parent's `max_age`. The disk
-/// tier, if the parent had one, is marked pending: the daemon writes it in the background.
+/// memory and vmstate, `lineage`, and a fresh `created_at` with the parent's `max_age`. Its disk
+/// tier is marked pending, for the daemon to write in the background, unless the parent is
+/// memory-only.
 pub fn manifest(parent: &Manifest, c: Captured<'_>) -> Result<Manifest> {
     let mut m = parent.clone();
     m.id = c.id;
@@ -521,7 +522,9 @@ pub fn manifest(parent: &Manifest, c: Captured<'_>) -> Result<Manifest> {
     m.artifacts.vmstate = c.vmstate;
     m.artifacts.mem.bytes = c.mem_bytes;
     m.artifacts.mem.nonzero_bytes = c.nonzero_bytes;
-    let had_disk = m.artifacts.mem.tiers.disk.is_some();
+    // One that is only in the object store has no disk tier here either, but is no memory-only one.
+    let tiers = &m.artifacts.mem.tiers;
+    let memory_only = tiers.disk.is_none() && tiers.remote.is_none();
     m.artifacts.mem.tiers.hot = Some(HotTier {
         kind: c.hot_kind,
         path: c.hot_path.to_string_lossy().into_owned(),
@@ -551,7 +554,7 @@ pub fn manifest(parent: &Manifest, c: Captured<'_>) -> Result<Manifest> {
     );
     // Of a base it is somebody's snapshot like any other, not one of Propel's own.
     crate::layers::BaseOf::unmark(&mut m);
-    if had_disk {
+    if !memory_only {
         crate::snapshots::mark_disk_pending(&mut m);
     }
     m.seal()?;

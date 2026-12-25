@@ -492,6 +492,24 @@ fn a_checkpoint_never_inherits_its_parents_remote_tier() {
     assert!(m.artifacts.mem.tiers.remote.is_none());
 }
 
+/// Pulled, or pushed with `--drop-local`, its parent has no disk tier here, but it isn't memory-only.
+/// The checkpoint's memory is nowhere else: hot alone, a reboot would lose it and no push would take it.
+#[test]
+fn a_checkpoint_of_a_snapshot_only_in_the_store_gets_a_disk_tier() {
+    let mut parent = crate::manifest::tests::sample();
+    parent.artifacts.mem.tiers = crate::manifest::Tiers {
+        hot: None,
+        disk: None,
+        remote: Some(crate::snapshots::tests::remote_tier(
+            crate::manifest::RemoteTierState::Ready,
+        )),
+        ..parent.artifacts.mem.tiers
+    };
+    let m = manifest(&parent, captured(Path::new("/x"), BTreeMap::new())).unwrap();
+    assert!(crate::snapshots::disk_pending(&m));
+    assert!(m.artifacts.mem.tiers.remote.is_none());
+}
+
 #[test]
 fn a_checkpoint_manifest_records_its_memory_plan() {
     let parent = crate::manifest::tests::sample();

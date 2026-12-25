@@ -135,6 +135,7 @@ fn how_servers_are_counted_and_how_much_is_left() {
             available_mib,
             promised_mib: 1024,
             short,
+            uncounted: None,
         });
         h
     };
@@ -183,6 +184,18 @@ fn how_servers_are_counted_and_how_much_is_left() {
     assert_eq!(c.status, Status::Warn);
     assert_eq!(c.summary, "nearly out of memory: 200 MiB available");
     assert!(c.fix.unwrap().contains("stop a server"));
+    // Where the kernel doesn't say which server it ended, and why.
+    for (left, short) in [(9000, false), (200, true)] {
+        let mut h = health(fc, small, expected, Some(left), short);
+        h.memory.as_mut().unwrap().uncounted = Some("/a/cgroup has processes in it".into());
+        let detail = row(&h).detail.unwrap();
+        assert!(
+            detail.contains("1024 MiB promised")
+                && detail.contains("told as a crash")
+                && detail.ends_with("(/a/cgroup has processes in it)"),
+            "{detail}"
+        );
+    }
     // A Mac refuses nothing, however servers are to be counted, and doesn't say how much there is; an older
     // daemon says nothing.
     let mut h = health(BackendId::Hvf, small, expected, None, false);

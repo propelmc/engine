@@ -1047,10 +1047,14 @@ impl Inner {
         }
         drop(held);
         crate::logln!(
-            "propel-engine serve: hibernate {id}: asleep as {} (generation {}) in {:.1} ms",
+            "propel-engine serve: hibernate {id}: asleep as {} (generation {}) in {:.1} ms{}",
             m.id,
             v.generation,
-            r.instance.timings_ms.hibernate.unwrap_or_default()
+            r.instance.timings_ms.hibernate.unwrap_or_default(),
+            match files.never_loaded >> 20 {
+                0 => String::new(),
+                n => format!(", {n} MiB of it as they were in the snapshot before: it never asked for them"),
+            }
         );
         if let Some(remote) = &self.cfg.remote {
             remote.cancel_push(&previous);

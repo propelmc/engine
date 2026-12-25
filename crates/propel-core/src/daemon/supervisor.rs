@@ -324,6 +324,8 @@ struct Inner {
     keeper_stop: Stop,
     /// Whether the host is nearly out of memory ([`Inner::start_watch`]).
     watch: Mutex<crate::room::Watch>,
+    /// `MemoryInfo.uncounted`.
+    uncounted: Option<String>,
     /// When an instance or a build last ended ([`Inner::quiet`]).
     last_work_ended: Mutex<Instant>,
     _daemon_lock: crate::store::DaemonLock,
@@ -638,6 +640,14 @@ impl Supervisor {
             sleeping: sleeping.into_iter().map(|r| (r.instance.id.clone(), r)).collect(),
             ..Table::default()
         };
+        #[cfg(target_os = "linux")]
+        let uncounted = cfg
+            .cgroup
+            .then(|| crate::fc::cgroup::memory_uncounted(Path::new(crate::fc::cgroup::CGROUP_ROOT)))
+            .flatten()
+            .inspect(|why| crate::logln!("propel-engine serve: {} ({why})", crate::doctor::UNCOUNTED));
+        #[cfg(not(target_os = "linux"))]
+        let uncounted = None;
         let inner = Arc::new(Inner {
             features: super::features(cfg.backend),
             cfg,
@@ -665,6 +675,7 @@ impl Supervisor {
             keeper: Mutex::new(None),
             keeper_stop: Stop::default(),
             watch: Mutex::default(),
+            uncounted,
             last_work_ended: Mutex::new(Instant::now()),
             _daemon_lock: daemon_lock,
         });

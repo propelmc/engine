@@ -1753,7 +1753,9 @@ mod tests {
         let before = src.reads.lock().unwrap().len();
         let mem = d.path().join("mem");
         // (Read here: these faults are user mode's only.)
-        std::fs::write(&mem, vm.slice().to_vec()).unwrap();
+        // Read here first: the handler gets no fault that the kernel itself runs into, as in a `write`.
+        let dump = vm.slice().to_vec();
+        std::fs::write(&mem, dump).unwrap();
         assert_eq!(
             src.reads.lock().unwrap().len(),
             before,

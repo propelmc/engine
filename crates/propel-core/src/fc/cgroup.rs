@@ -77,6 +77,32 @@ fn enable(controller: &str, dir: &Path) -> io::Result<()> {
     std::fs::write(&ctl, format!("+{controller}"))
 }
 
+/// Lets the kernel count the memory of each instance's cgroup by itself: for what is read and set there
+/// ([`InstanceCgroup::out_of_memory`], [`InstanceCgroup::slowed`], a sandbox's memory).
+fn count_memory(root: &Path) -> io::Result<()> {
+    if !root.join("cgroup.controllers").is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let instances = root.join(BASE);
+    std::fs::create_dir_all(&instances)?;
+    [root, &root.join("propel"), &instances]
+        .into_iter()
+        .try_for_each(|dir| enable("memory", dir))
+}
+
+/// Why the kernel doesn't count the memory of each instance's cgroup here, if it doesn't.
+pub fn memory_uncounted(root: &Path) -> Option<String> {
+    count_memory(root).err().map(|e| match e.kind() {
+        // cgroup v2: one with processes in it can't share out its memory (but for the machine's own).
+        io::ErrorKind::ResourceBusy => format!(
+            "{} has processes in it, as a container's has; only one without any can share out its memory",
+            root.display()
+        ),
+        io::ErrorKind::NotFound => format!("{} has no memory controller of cgroup v2", root.display()),
+        _ => format!("{}: {e}", root.display()),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCgroup {
     pub path: PathBuf,
@@ -94,13 +120,8 @@ impl InstanceCgroup {
             ));
         }
         let cg = InstanceCgroup::of(root, id);
-        let instances = root.join(BASE);
-        std::fs::create_dir_all(&instances)?;
-        // For what is counted there ([`InstanceCgroup::out_of_memory`], a sandbox's memory). Without it a VM
-        // runs as well.
-        let _ = [root, &root.join("propel"), &instances]
-            .into_iter()
-            .try_for_each(|dir| enable("memory", dir));
+        // Without it a VM runs as well.
+        let _ = count_memory(root);
         std::fs::create_dir_all(&cg.path)?;
         Ok(cg)
     }
@@ -356,6 +377,30 @@ mod tests {
         cg.destroy(Duration::from_secs(1)).unwrap(); // already gone
         assert_eq!(leftovers(d.path()).len(), 1);
         assert!(leftovers(&d.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn it_says_why_memory_is_not_counted() {
+        let d = tempfile::tempdir().unwrap();
+        // No cgroup2 mount.
+        let why = memory_uncounted(d.path()).unwrap();
+        assert!(why.ends_with("has no memory controller of cgroup v2"), "{why}");
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            0,
+            "and nothing made"
+        );
+        std::fs::write(d.path().join("cgroup.controllers"), "memory").unwrap();
+        for dir in ["", "propel", BASE] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+            std::fs::write(d.path().join(dir).join("cgroup.subtree_control"), "memory pids").unwrap();
+        }
+        assert_eq!(memory_uncounted(d.path()), None);
+        // One on the way down that can't be told to is enough.
+        let control = d.path().join("propel/cgroup.subtree_control");
+        std::fs::remove_file(&control).unwrap();
+        std::fs::create_dir(&control).unwrap();
+        assert!(memory_uncounted(d.path()).is_some());
     }
 
     #[test]

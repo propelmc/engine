@@ -74,6 +74,7 @@ impl Inner {
             available_mib: available().map(|b| b >> 20),
             promised_mib: promised.div_ceil(1 << 20),
             short: guard(&self.watch).is_short(),
+            uncounted: self.uncounted.clone(),
         }
     }
 }

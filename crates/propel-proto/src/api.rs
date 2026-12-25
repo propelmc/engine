@@ -210,7 +210,7 @@ impl std::fmt::Display for RoomPolicy {
 }
 
 /// The host's RAM as the daemon counts with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryInfo {
     /// How servers in ordinary memory are counted. (Those in 2 MiB pages, `hugetlb-2m`, count whole
     /// either way; so do gVisor's, whose daemon says `full`.)
@@ -222,6 +222,11 @@ pub struct MemoryInfo {
     pub promised_mib: u64,
     /// So little is available that the kernel may soon end a server. `true` until it is over.
     pub short: bool,
+    /// Why the kernel doesn't count each server's memory by itself here (in a container, mostly). A server
+    /// that it ends for want of memory is then told as any other crash, and the dump of one isn't slowed
+    /// down when little is left. Absent where it does, and where there is nothing of the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncounted: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

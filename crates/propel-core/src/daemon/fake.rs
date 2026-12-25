@@ -421,6 +421,7 @@ impl Backend for FakeBackend {
                 available_mib: Some(8192),
                 promised_mib: 0,
                 short: s.memory_short,
+                uncounted: None,
             }),
             hugepages: HugepageInfo {
                 policy: HugepagePolicy::Dynamic,

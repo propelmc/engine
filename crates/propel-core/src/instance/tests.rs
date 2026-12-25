@@ -342,6 +342,7 @@ fn a_refusal_says_why_a_server_counts_with_less_than_its_memory() {
 /// Each server on a hot file may fill other holes of it than the rest; while it is written, anything may.
 #[test]
 fn the_holes_of_a_hot_file_are_promised_to_each_server_on_it() {
+    use std::slice::from_ref;
     let file = |name: &str| match name {
         "a.mem" => Some((2048 * MIB, 1200 * MIB)),
         "b.mem" => Some((2048 * MIB, 100 * MIB)),
@@ -355,7 +356,7 @@ fn the_holes_of_a_hot_file_are_promised_to_each_server_on_it() {
     let share = |held: &[Claim], new: &Claim| share_of_holes(held, new, &file) / MIB;
     let (a, b, woken) = (on("a.mem"), on("b.mem"), Claim::from(server(830, None)));
     assert_eq!(promised(&[]), 0);
-    assert_eq!(promised(&[a.clone()]), 512);
+    assert_eq!(promised(from_ref(&a)), 512);
     assert_eq!(
         promised(&[a.clone(), b.clone(), woken.clone(), a.clone()]),
         1024 + 100
@@ -367,18 +368,18 @@ fn the_holes_of_a_hot_file_are_promised_to_each_server_on_it() {
     assert_eq!(share(&[a.clone(), a.clone()], &a), 176);
     assert_eq!(share(&vec![a.clone(); 3], &a), 0);
     assert_eq!(share(&vec![a.clone(); 3], &b), 100);
-    assert_eq!(share(&[a.clone()], &woken), 0, "it maps none");
+    assert_eq!(share(from_ref(&a), &woken), 0, "it maps none");
     // A file that isn't there yet, or not in RAM.
     assert_eq!((promised(&[on("c.mem")]), share(&[], &on("c.mem"))), (0, 0));
     // One being written: all it lacks, whoever waits for it.
     let filling = Claim::filling("a.mem");
     assert_eq!(filling.res.need(), (0, 0));
-    assert_eq!(promised(&[filling.clone()]), 1200);
+    assert_eq!(promised(from_ref(&filling)), 1200);
     assert_eq!(promised(&[a.clone(), filling]), 1200);
     // Counted whole, one server may fill all of it.
     let whole = whole(MemoryBacking::File4k, 2048);
     let whole = Claim::restoring(whole, MemoryBacking::File4k, Path::new("a.mem"));
-    assert_eq!(promised(&[whole.clone()]), 1200);
+    assert_eq!(promised(from_ref(&whole)), 1200);
     assert_eq!(share(&[], &whole), 1200);
     // Another backing's servers don't map it.
     let uffd = Claim::restoring(server(830, None), MemoryBacking::Uffd4k, Path::new("a.mem"));

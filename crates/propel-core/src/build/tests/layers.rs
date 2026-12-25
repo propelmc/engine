@@ -949,6 +949,52 @@ fn neither_a_cancel_nor_a_full_host_is_worth_a_whole_build() {
     assert!(how(&build(&fx).0).used, "neither says anything of the plugins");
 }
 
+/// The kernel ends a build's VM before any server when the machine's memory runs out, whatever that does just then.
+/// None is left for a whole build, and neither a plugin nor the base has a part in it.
+#[test]
+fn a_vm_that_was_ended_for_want_of_memory_is_nobodys_fault() {
+    let (fx, base) = with_base(CloneFrom::Chunks);
+    let ends_with = |fail, says| {
+        fx.hv.fail.set(fail);
+        fx.hv.load_says.set(says);
+        fx.hv.out_of_memory.set(true);
+        let (boots, clones, _) = counts(&fx);
+        let (r, events) = try_build(&fx, THREE, &BuildOptions::default());
+        assert!(!events.iter().any(|m| m.contains("whole build")), "{events:?}");
+        assert_eq!((counts(&fx).0, counts(&fx).1), (boots, clones + 1));
+        fx.assert_clean();
+        fx.hv.fail.set(Fail::None);
+        fx.hv.load_says.set(None);
+        fx.hv.out_of_memory.set(false);
+        r.unwrap_err().to_string()
+    };
+    for (fail, says, error) in [
+        (Fail::Restore, None, "snapshot/load: 400 boom"),
+        (Fail::None, Some("refused\tno\n"), "no"),
+        (Fail::MemoryAtLoad, None, "chunk 7"),
+        (Fail::PauseClone, None, "pause: 400 boom"),
+    ] {
+        let e = ends_with(fail, says);
+        assert!(e.contains(error), "{e}");
+    }
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).base, Some(base.id), "nothing of that is remembered");
+
+    // Nor of the VM that was to become a base.
+    std::fs::remove_dir_all(fx.store.snapshot_dir(how(&b).base.as_ref().unwrap())).unwrap();
+    put(&fx, "a", 4);
+    let want = wanted(&build(&fx).0).unwrap();
+    fx.hv.fail.set(Fail::Pause);
+    fx.hv.out_of_memory.set(true);
+    try_base(&fx, &want).unwrap_err();
+    fx.hv.fail.set(Fail::None);
+    fx.hv.out_of_memory.set(false);
+    put(&fx, "a", 5);
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
+    try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
+}
+
 /// The daemon writes other snapshots' disk tiers afterwards. A base that can't be read is of no use.
 #[test]
 fn a_base_is_there_with_the_memory_that_a_build_reads() {

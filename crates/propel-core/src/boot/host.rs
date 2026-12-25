@@ -121,7 +121,7 @@ pub(crate) struct Held {
     /// down, once everything that used it is gone.
     pub(crate) release: Option<SlotRelease>,
     /// Told if the kernel ended its VM for want of memory.
-    noted: crate::oom::Noted,
+    pub(crate) noted: crate::oom::Noted,
 }
 
 impl std::fmt::Debug for Held {

@@ -115,6 +115,8 @@ struct FakeHv {
     asks_first: Cell<Option<u64>>,
     /// What each VM's `jcmd` does (a shell script).
     jcmd: Cell<Option<&'static str>>,
+    /// Whatever fails did because the kernel ended the VM for want of memory.
+    out_of_memory: Cell<bool>,
     /// Who may end the VMs from outside.
     behind: RefCell<Option<Arc<crate::behind::Behind>>>,
 }
@@ -187,6 +189,7 @@ impl FakeHv {
             works: Cell::new(0),
             asks_first: Cell::new(None),
             jcmd: Cell::new(None),
+            out_of_memory: Cell::new(false),
             behind: RefCell::new(None),
         }
     }
@@ -315,6 +318,10 @@ impl Hypervisor for FakeHv {
         } else {
             propel_proto::api::BackendId::Firecracker
         }
+    }
+
+    fn out_of_memory(&self) -> bool {
+        self.out_of_memory.get()
     }
 
     fn boot(&self, spec: &VmSpec) -> Result<Box<dyn RunningVm>> {

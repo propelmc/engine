@@ -14,8 +14,8 @@
 //!   base's start, and those of the late plugins' loading.
 //! - **No build is lost to this, and none is slower for its want of a base.** Whatever goes wrong here,
 //!   the build goes on whole and its result is that one's, an error too. The exceptions are a cancel, and
-//!   a want of room: a whole build needs as much. A base is made afterwards ([`Builder::make_base`]), when
-//!   the caller has their snapshot.
+//!   a want of room, be it that the kernel ended the VM for it ([`crate::oom`]): a whole build needs as much. A
+//!   base is made afterwards ([`Builder::make_base`]), when the caller has their snapshot.
 //! - **What is there is the recipe's**: its fingerprint, its recorded recipe, its warmup lines and settle
 //!   after the plugins came. Only the server image is the base's, as the guest has it open: whoever wants a
 //!   server directory with every plugin makes the recipe's own ([`Builder::own_image`]).
@@ -786,7 +786,8 @@ impl Builder<'_> {
             Err(why) => why,
         };
         boot::stop_checkpoint("while the plugins were loaded into a base")?;
-        if matches!(why.of, Of::Room) {
+        // A host whose memory ran out has none for a whole build either, and nobody else has a part in that.
+        if matches!(why.of, Of::Room) || self.hv.out_of_memory() {
             return Err(why.error);
         }
         let whole = Whole::new(
@@ -1198,7 +1199,10 @@ impl Builder<'_> {
             remember(&|record| record.takes_none(why, now))?;
         } else if is_unknown
             // It gives way to all others: what took too long did because of them.
-            || !(boot::stop_requested() || is_the_hosts(&error) || boot::took_too_long(&error))
+            || !(boot::stop_requested()
+                || is_the_hosts(&error)
+                || self.hv.out_of_memory()
+                || boot::took_too_long(&error))
         {
             remember(&|record| record.broken(&hash, why, false, now))?;
         }

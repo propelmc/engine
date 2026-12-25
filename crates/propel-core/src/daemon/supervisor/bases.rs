@@ -118,8 +118,8 @@ impl Inner {
             compress: &|mem, out, cancel| self.disk.compress(mem, out, cancel),
             ..self.builder(&http, &hv, &env, None)
         };
-        let made = builder.make_base(want, &mut |_, _| ())?;
-        Ok(made.map(|m| m.id))
+        let made = builder.make_base(want, &mut |_, _| ());
+        Ok(made.map_err(|e| hv.noted.explain(e))?.map(|m| m.id))
     }
 
     /// The free space on the store's disk, and how much of it is to stay free.

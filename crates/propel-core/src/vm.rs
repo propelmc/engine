@@ -382,6 +382,11 @@ pub trait Hypervisor {
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
     /// kills the VM and fails the bake. The image is left for the caller to fsck.
     fn bake(&self, spec: &VmSpec, during: &mut dyn FnMut(&VmHandle) -> Result<()>) -> Result<BakeReport>;
+    /// Whether the kernel ended one of its VMs, which are all gone by now, for want of memory
+    /// ([`crate::oom::Noted`]). Whatever failed with it did because of that.
+    fn out_of_memory(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(all(test, unix))]

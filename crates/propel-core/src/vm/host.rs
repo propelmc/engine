@@ -116,6 +116,7 @@ impl HostVms {
         let dir = self.instances.join(&s.id);
         std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
         let mut held = Held::new(slot, dir.clone(), lock);
+        held.noted = self.noted.clone();
         let slots = SlotManager {
             net: self.net,
             runner: &RealRunner,
@@ -323,6 +324,10 @@ impl Hypervisor for HostVms {
         let inst = self.boot_any(spec, GuestMode::Run, g)?;
         let handle = handle(&inst);
         Ok(Box::new(inst.into_vm(handle, spec.mem_mib)))
+    }
+
+    fn out_of_memory(&self) -> bool {
+        self.noted.is_noted()
     }
 
     fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>> {

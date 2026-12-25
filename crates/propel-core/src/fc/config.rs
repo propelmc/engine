@@ -47,9 +47,9 @@ fn put(path: &'static str, body: Value) -> Call {
 /// paravirtual spinlocks. With those a CPU that waits for a lock halts, interrupts off, until the lock's owner has KVM
 /// wake it, and a host kernel from 6.15 on forgets that when a page arrives for the same CPU just then: it sleeps for
 /// good, and the server with it. (`kvm_arch_async_page_present` goes through `kvm_set_mp_state`, which clears
-/// `pv_unhalted`.) A restore through userfaultfd has thousands of pages arrive: up to one in seven never answered. The
-/// guest kernel then takes its lock for virtual machines, which only spins; `nopvspin` would give it the one for real
-/// ones, whose queue stands still when the host takes the CPU from the next in line.
+/// `pv_unhalted`.) A restore through userfaultfd has thousands of pages arrive: on some hosts one in five never
+/// answered. The guest's kernel then takes the lock it has for virtual machines. (`nopvspin` gives it the one for real
+/// machines, which it avoids where a CPU can be taken from it.)
 fn cpu_call(arch: &str) -> Option<Call> {
     (arch == "x86_64").then(|| {
         let bitmap = format!("0b{}0{}", "x".repeat(24), "x".repeat(7));

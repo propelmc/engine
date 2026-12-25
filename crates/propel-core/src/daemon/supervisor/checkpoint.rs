@@ -540,8 +540,13 @@ impl Inner {
             ..mem_plan
         };
         // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play: a server
-        // too busy for it is refused before anyone is drained.
-        if req.prep {
+        // too busy for it is refused before anyone is drained. It goes through all of the server's memory, so
+        // without room for that it is left out: it only makes the snapshot smaller.
+        let all_of_it = req.prep.then(|| instance::host::hold_all_of(self.run(), &l.id));
+        if let Some(Err(e)) = &all_of_it {
+            crate::logln!("propel-engine serve: snap {}: without its `prep`: {e}", l.id);
+        }
+        if let Some(Ok(_all_of_it)) = all_of_it {
             let t = Instant::now();
             let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
             Control::connect(&uds, CONTROL_TIMEOUT)

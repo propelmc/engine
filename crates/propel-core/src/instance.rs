@@ -1220,6 +1220,26 @@ pub fn room_on(
     Ok(())
 }
 
+/// Checks on `sys` that the live server that holds `res`, with `used` bytes taken, may touch all of its memory
+/// and fill `holes` bytes of its hot file: that what it isn't promised of that fits too, beside what every live
+/// one is (`live()`, as in [`admit_on`], this one's with it). Returns how much that is, to be held meanwhile.
+pub fn all_of_on(
+    sys: &dyn crate::hugepool::PoolSys,
+    live: &dyn Fn() -> (u64, u64),
+    res: &Reservation,
+    used: u64,
+    holes: u64,
+) -> Result<u64> {
+    let (Reservation::Server { bytes, .. } | Reservation::Ram { bytes, .. }) = *res else {
+        // It has had all of it since its start.
+        return Ok(0);
+    };
+    let rest = bytes.saturating_sub(used).saturating_sub(res.left(used).1) + holes;
+    let (pages, promised) = live();
+    admit_ram(sys, pages, promised, rest, RamUse::Guest4k)?;
+    Ok(rest)
+}
+
 /// Runs `attempt`; while it is refused for capacity and `evict` frees something for that
 /// refusal (an idle hot tier whose disk tier is ready, never the one being restored; nothing
 /// when even all of them couldn't cover it), tries again. Propel's own cache never refuses

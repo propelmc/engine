@@ -436,6 +436,8 @@ struct Room {
     op: String,
     /// Where guest memory is staged until it is compressed.
     admitted: Admitted<Hold, Staged>,
+    /// Whether it tidied up its memory: only then has it loaded all that dropping its caches touches.
+    tidied: bool,
 }
 
 /// What a hibernate learns of the VM right before its pause.
@@ -950,7 +952,9 @@ impl Inner {
             Ok(r) => r,
             Err(e) => return Err((Some(Box::new(live)), e)),
         };
-        let last = with_cancel(lost, || self.to_the_pause(&mut live, job, deadline, &mut timings));
+        let last = with_cancel(lost, || {
+            self.to_the_pause(&mut live, job, deadline, room.tidied, &mut timings)
+        });
         let last = match last.and_then(|l| ctl.pausing().map(|()| l)) {
             Ok(l) => l,
             Err(e) => return Err((Some(self.back_to_ready(live)), e)),
@@ -959,6 +963,7 @@ impl Inner {
             _store: held,
             op,
             admitted,
+            tidied: _,
         } = room;
         let staged = admitted.staged;
         let short = staged.for_want_of_ram();
@@ -1100,12 +1105,23 @@ impl Inner {
             volume::nobody_online(id, players()?)?;
         }
 
-        // 1. Prep: fewer live pages to compress, and a server too busy for it stays up.
+        // 1. Prep: fewer live pages to compress, and a server too busy for it stays up. It goes through all of
+        // the server's memory, though, and a woken one hasn't loaded much of that: without room for the rest it
+        // is saved as it is.
         job.phase(HibernatePhase::Prep, None);
         let t = Instant::now();
-        let (mut c, _) = Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested)?;
-        let within = deadline.saturating_duration_since(t).clamp(LEAST, PREP_TIMEOUT);
-        crate::vm::settle(id, &mut c, self.cfg.backend, within)?;
+        let tidied = match instance::host::hold_all_of(self.run(), id) {
+            Ok(_all_of_it) => {
+                let (mut c, _) = Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested)?;
+                let within = deadline.saturating_duration_since(t).clamp(LEAST, PREP_TIMEOUT);
+                crate::vm::settle(id, &mut c, self.cfg.backend, within)?;
+                true
+            }
+            Err(e) => {
+                crate::logln!("propel-engine serve: hibernate {id}: saved without a garbage collection: {e}");
+                false
+            }
+        };
         live.answer(ANSWER)?;
         timings.prep = Some(ms(t.elapsed()));
 
@@ -1157,6 +1173,7 @@ impl Inner {
             _store: held,
             op,
             admitted,
+            tidied,
         })
     }
 
@@ -1167,6 +1184,7 @@ impl Inner {
         live: &mut Vm,
         job: &Job,
         deadline: Instant,
+        tidied: bool,
         timings: &mut Timings,
     ) -> Result<Last> {
         let id = live.record().instance.id.clone();
@@ -1210,7 +1228,9 @@ impl Inner {
 
         // What that read and wrote is in the page cache again.
         let t = Instant::now();
-        crate::vm::drop_caches(&id, &mut c)?;
+        if tidied {
+            crate::vm::drop_caches(&id, &mut c)?;
+        }
         let status = live.answer(ANSWER)?;
         // One who came through a network group's proxy meanwhile.
         nobody(&status)?;

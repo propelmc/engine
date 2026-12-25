@@ -962,6 +962,29 @@ fn a_ram_admission_takes_idle_hugepages_only_when_short() {
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
     assert_eq!(h.pool.get(), pages);
     // Short even without the pool: refused.
+    // A live server touches all of its memory where what it isn't promised of it fits too.
+    let used = 300 * MIB;
+    let expected = Reservation::Server {
+        bytes: 2 * gib,
+        loads: 0,
+        fc_pid: None,
+    };
+    let full = Reservation::Ram {
+        bytes: 2 * gib,
+        fc_pid: None,
+    };
+    for (res, rest) in [(expected, 2 * gib - used - 512 * MIB), (full, 0)] {
+        let promised = res.left(used).1;
+        assert_eq!(rest + promised, 2 * gib - used);
+        for holes in [0, 100 * MIB] {
+            let all = |left| all_of_on(&host(left), &|| (0, promised), &res, used, holes);
+            let enough = 2 * gib - used + holes + (RAM_HEADROOM_MIB << 20);
+            assert_eq!(all(enough), Ok(rest + holes));
+            assert!(all(enough - 1).is_err());
+        }
+    }
+    let pooled = Reservation::Hugepages { pages, fc_pid: None };
+    assert_eq!(all_of_on(&host(0), &none, &pooled, 0, 0), Ok(0), "it has it");
     let e = room_on(&host(4 * gib), &none, 0, 4 * gib, RamUse::Build).unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::CapacityExhausted, "{e}");
     // A host that can't be read isn't short: the pool stays.

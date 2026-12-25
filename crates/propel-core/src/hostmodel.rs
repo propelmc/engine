@@ -1396,6 +1396,15 @@ impl Model {
     /// `propel-engine hibernate` of a 4 KiB instance: where its memory is staged admitted before the
     /// pause.
     pub fn hibernate(&mut self, i: usize) -> Result<()> {
+        // It tidies up first, which may touch all of its memory, if there is room for that.
+        let (res, used) = (self.holders[i].res, self.holders[i].consumed);
+        if crate::instance::all_of_on(&self.host, &|| self.live(), &res, used, 0).is_ok() {
+            self.counted();
+            self.holders[i].credit.set(self.mem - used);
+            self.check("hibernate: may tidy up");
+            assert!(self.fault_holder(i, self.mem - used));
+            self.check("hibernate: tidied up");
+        }
         let a = self.admit_dump(DumpOf::Hibernate { disk: true })?;
         if a.staged == DumpStaging::Ram {
             let copy = self.hold(a.copy.expect("a copy in RAM is held"));
@@ -1636,13 +1645,11 @@ impl Model {
         out
     }
 
-    /// What a refusal must leave as it was.
+    /// What a refusal must leave as it was. (A server that starts may have answered meanwhile.)
     fn state(&self) -> (Vec<(Option<String>, Reservation)>, u64) {
+        let id = |h: &Holder| h.instance.as_ref().map(|(id, _, _)| id.clone());
         (
-            self.holders
-                .iter()
-                .map(|h| (h.instance.as_ref().map(|(id, _, _)| id.clone()), h.res))
-                .collect(),
+            self.holders.iter().map(|h| (id(h), h.res.started())).collect(),
             self.host.grown.get(),
         )
     }

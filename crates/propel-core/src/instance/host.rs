@@ -67,8 +67,13 @@ fn live(root: &Path, except: &[&str]) -> Vec<Claim> {
         })
         .map(|e| e.path())
         .filter(|d| lock_held(d))
-        .filter_map(|d| serde_json::from_slice(&std::fs::read(d.join(RESERVED)).ok()?).ok())
+        .filter_map(|d| claim_in(&d))
         .collect()
+}
+
+/// What the instance in `dir` holds.
+fn claim_in(dir: &Path) -> Option<Claim> {
+    serde_json::from_slice(&std::fs::read(dir.join(RESERVED)).ok()?).ok()
 }
 
 /// `(hugepages, ram bytes)` live instances under `root` (but those in `except`) are promised and
@@ -263,6 +268,32 @@ pub fn check_room(
     let pool = crate::hugepool::Pool::host(run_dir);
     super::room_on(&pool, &|| outstanding_here(&root, &[]), pages, ram, what)?;
     hold.iter().map(|h| placeholder(&root, h.clone())).collect()
+}
+
+/// Holds room for all of its memory that the live server `id` doesn't have yet, so that it may touch any of
+/// it until the answer is dropped, or says that there isn't as much ([`super::all_of_on`]).
+pub fn hold_all_of(run_dir: &Path, id: &str) -> Result<Placeholder> {
+    let _l = hot_lock(run_dir)?;
+    let root = instances_dir(run_dir);
+    let claim = claim_in(&root.join(id)).ok_or_else(|| PropelError::NotFound {
+        kind: "instance".into(),
+        id: id.to_owned(),
+    })?;
+    let holes = match &claim.hot {
+        Some(hot) => {
+            let promised = super::promised_to_holes(&live(&root, &[]), &hot_file(&root));
+            hot_file(&root)(hot.file()).map_or(0, |(_, holes)| holes.saturating_sub(promised))
+        }
+        None => 0,
+    };
+    let pool = crate::hugepool::Pool::host(run_dir);
+    let promised = || outstanding_here(&root, &[]);
+    let rest = super::all_of_on(&pool, &promised, &claim.res, consumed(&claim.res), holes)?;
+    let rest = Reservation::Ram {
+        bytes: rest,
+        fc_pid: None,
+    };
+    placeholder(&root, rest.into())
 }
 
 /// Records `what` for the instance that replaces a live one (a reset's or a checkpoint's

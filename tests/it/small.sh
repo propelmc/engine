@@ -38,7 +38,7 @@ short_of() {
 }
 
 cmd_it27() {
-  local payload=${1:?usage: run.sh it27 PAYLOAD} f=$IT/it27-server.json c=$IT/it27.client b t0 ms free again
+  local payload=${1:?usage: run.sh it27 PAYLOAD} f=$IT/it27-server.json c=$IT/it27.client b t0 ms free again s
   daemon_flags
   trap 'sp kill --all > /dev/null 2>&1; true' EXIT
   small it27-old 1024 'type = "paper@1.21.11"'
@@ -76,6 +76,6 @@ cmd_it27() {
   log "IT-27: 512 MiB: refused after $ms ms: $(tail -n 1 "$b.err" | jq -r .error.message)"
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson ms "$ms" --argjson free "$free" \
     '{it: "it27", runner: $runner, available_mib: $free, told_after_ms: $ms}' >> "$IT/results.jsonl"
-  sp snapshots rm it27-old it27-new > /dev/null || die "IT-27: snapshots rm"
+  for s in it27-old it27-new; do sp snapshots rm "$s" > /dev/null || die "IT-27: snapshots rm $s"; done
   trap - EXIT
 }

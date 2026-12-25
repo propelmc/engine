@@ -5,7 +5,7 @@
 //! clock set `expires_at`), so a host that dies keeps it pinned for at most `TTL + SKEW`.
 
 use super::{ObjectStore, RemoteConfig, StoreError, lease_key, lease_prefix, put_bytes};
-use crate::Result;
+use crate::{PropelError, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -102,10 +102,11 @@ pub struct Leases {
 
 #[derive(Debug, Default)]
 struct Held {
-    /// 0 while the last holder's release deletes the lease.
+    /// 0 while the last holder's release, or [`Leases::release_all`], deletes the lease.
     holders: u32,
-    /// Whether the lease is in the store. Locked while it is written or deleted, so that the two
-    /// never overtake each other. Taken before `Leases::held`, never the other way round.
+    /// Whether we wrote the lease and haven't tried to delete it since. Locked while it is written
+    /// or deleted, so that the two never overtake each other. Taken before `Leases::held`, never
+    /// the other way round.
     stored: Arc<Mutex<bool>>,
 }
 
@@ -159,13 +160,24 @@ impl Leases {
             h.holders += 1;
             h.stored.clone()
         };
-        // From here on a failure drops it, which takes the holder back (after `in_store`, the
-        // later of the two, is unlocked).
+        // If the PUT fails, `in_store` is unlocked first, then `guard` drops and takes the holder
+        // back.
         let guard = LeaseGuard {
             leases: self.clone(),
             snapshot: snapshot.to_owned(),
         };
         let mut in_store = lock(&stored);
+        // `release_all` came while we waited: the lease would be nobody's to delete.
+        if !self
+            .guard()
+            .get(snapshot)
+            .is_some_and(|h| h.holders > 0 && Arc::ptr_eq(&h.stored, &stored))
+        {
+            return Err(PropelError::DaemonUnreachable {
+                host: "this daemon".into(),
+                message: "it is shutting down".into(),
+            });
+        }
         if !*in_store {
             put(&self.cfg, &*self.os, snapshot, &self.host, Timestamp::now())
                 .map_err(|e| e.store_failed(&format!("leasing {snapshot}")))?;
@@ -178,7 +190,7 @@ impl Leases {
     fn release(&self, snapshot: &str) {
         let stored = {
             let mut held = self.guard();
-            // Neither after `release_all`.
+            // After `release_all` there is no entry, or nobody is counted in it.
             let Some(h) = held.get_mut(snapshot).filter(|h| h.holders > 0) else {
                 return;
             };
@@ -222,7 +234,6 @@ impl Leases {
     /// deletes it after this PUT, never before it (which would leave a lease nobody holds pinning
     /// the snapshot for a whole TTL).
     pub fn renew(&self) -> usize {
-        let now = Timestamp::now();
         let mut ok = 0;
         for s in self.held() {
             let Some(stored) = self.guard().get(&s).map(|h| h.stored.clone()) else {
@@ -232,7 +243,7 @@ impl Leases {
             if !*in_store {
                 continue;
             }
-            match put(&self.cfg, &*self.os, &s, &self.host, now) {
+            match put(&self.cfg, &*self.os, &s, &self.host, Timestamp::now()) {
                 Ok(()) => ok += 1,
                 Err(e) => crate::logln!("propel-engine serve: warning: renewing the lease on {s}: {e}"),
             }

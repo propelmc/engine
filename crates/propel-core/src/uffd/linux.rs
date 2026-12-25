@@ -46,6 +46,15 @@ struct Counters {
 }
 
 impl Counters {
+    /// How often a range was removed from the guest's address space, and how often that was about to happen:
+    /// a block may have been placed in part then.
+    fn changes(&self) -> (u64, u64) {
+        (
+            self.removes.load(Ordering::Relaxed),
+            self.eagain.load(Ordering::Relaxed),
+        )
+    }
+
     /// One of `small` is a huge page now.
     fn became_huge(&self) {
         self.huge.fetch_add(1, Ordering::Relaxed);
@@ -313,6 +322,13 @@ impl UffdServer {
     /// That gets zeros for what the guest never had, which are to be replaced in the dump
     /// ([`UffdServer::unloaded`]).
     pub fn dumping(&self, vmstate: &Path) {
+        let (removes, eagain) = self.shared.counters.changes();
+        if removes + eagain > 0 {
+            crate::logln!(
+                "uffd: {}: this guest's address space changed ({removes} range(s) removed, {eagain} time(s) EAGAIN): its dump loads all that it never asked for",
+                self.path.display()
+            );
+        }
         if !vmstate.exists() {
             let _ = self.shared.dump.set(Dump {
                 vmstate: vmstate.to_path_buf(),
@@ -909,12 +925,11 @@ impl<'a> Server<'a> {
         Ok(Served::Yes)
     }
 
-    /// The dump, if it alone still reads the guest's memory. (Not of a guest whose address space changed: a
-    /// block of it may have been placed in part.)
+    /// The dump, if it alone still reads the guest's memory. (Not of a guest whose address space changed.)
     fn only_the_dump_reads(&self) -> Option<&Dump> {
-        let c = &self.shared.counters;
-        let changed = c.removes.load(Ordering::Relaxed) + c.eagain.load(Ordering::Relaxed) > 0;
-        self.shared.dump.get().filter(|d| !changed && d.is_alone())
+        let (removes, eagain) = self.shared.counters.changes();
+        let dump = self.shared.dump.get();
+        dump.filter(|d| removes + eagain == 0 && d.is_alone())
     }
 
     /// Gives `dump` zeros for block `at` of region `i`, which nobody asked for before: `len` bytes at `dst`,

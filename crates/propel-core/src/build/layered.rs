@@ -514,6 +514,14 @@ fn mark(key: &str, value: Value) -> Map<String, Value> {
     Map::from_iter([(key.to_owned(), value)])
 }
 
+/// Has `m` say that a base `without` these is made next ([`Layering::next_late`]).
+fn says_next(m: &mut Manifest, without: &[String]) {
+    if let Some(mut l) = layers::layering(m) {
+        l.next_late = without.to_vec();
+        m.extra.extend(mark(layers::LAYERING, json!(l)));
+    }
+}
+
 impl BakedImage {
     /// The one that `m`'s guest has open.
     fn of(m: &Manifest) -> Result<BakedImage> {
@@ -744,13 +752,15 @@ impl Builder<'_> {
         timings.insert("checks".to_owned(), ms_since(t));
     }
 
-    /// The build of `r` has succeeded, as `layers` says: remembers that, and what went wrong on the way.
+    /// The build of `r` has succeeded, as `layers` says, with the snapshot `m`: remembers that, and what went
+    /// wrong on the way. `m` then says what base comes next.
     pub(super) fn built(
         &self,
         layers: Layers,
         r: &ResolvedRecipe,
         lock: &Lock,
         eff: &Effective,
+        m: &mut Manifest,
     ) -> Option<Wish> {
         let Server { key, plugins, .. } = layers.server?;
         let (now, ran) = (Timestamp::now(), layers.ran.as_ref());
@@ -827,8 +837,17 @@ impl Builder<'_> {
             let hash = b.recipe.recipe_hash().to_string();
             record.is_broken(&hash, now).is_none()
         };
+        let base = base.filter(is_sound);
+        // Without room it is made when there is some, whenever that is.
+        let has_room = !matches!(&layers.how, Err(w) if w.reason == Reason::NoRoom);
+        if let Some(base) = base.as_ref().filter(|_| has_room) {
+            match snapshots::amend(self.store, &m.id, |m| says_next(m, &base.without)) {
+                Ok(amended) => *m = amended,
+                Err(e) => crate::logln!("layers: {} doesn't say which base comes next: {e}", m.id),
+            }
+        }
         Some(Wish {
-            base: base.filter(is_sound),
+            base,
             server: key,
             plugins,
         })

@@ -2264,7 +2264,7 @@ instance whose hibernate snapshot is ineligible for that reason alone (a daemon 
 `--remote-url`) is refused its wake (`invalid_argument`, naming the flag) and stays asleep, rather
 than cold-booting without the RAM it slept with.
 
-**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, reason?, detail?}`. With
+**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, reason?, detail?, next_late?}`. With
 `used: true` this is a [layered build](recipe.md#layered-builds): the plugins `late` (their names, in the
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
@@ -2274,8 +2274,16 @@ base that a late one uses and doesn't name, work that one still had running), a 
 
 ```json
 "layering": {"used": true, "base": "snp_01MAKAGPJMXAMDFY902NNYZPTH", "late": ["MyPlugin"]}
-"layering": {"used": false, "reason": "no_base", "detail": "there is no base without MyPlugin yet"}
+"layering": {"used": false, "reason": "no_base", "detail": "there is no base without MyPlugin yet", "next_late": ["MyPlugin"]}
 ```
+
+`next_late` are the names of the plugins that the next builds load late: the daemon makes a base without them as
+soon as this build is over. It is there only where that is so. `no_base` can come without it (this start has shown
+that one of them can't be loaded late), other reasons and `used: true` can come with it (another base suits the
+next builds better), and `no_room` never does, as nobody knows when there will be some. Take the names from here,
+not out of `detail`. Like `reason` it tells of the build that made the snapshot, so a cached answer
+(`cached: true`) repeats it. Whether the base is there by now, `GET /v1/snapshots?bases=true` says, and if it
+couldn't be made, the next build has the reason `base_not_made`.
 
 **`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
 store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?,

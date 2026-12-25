@@ -79,8 +79,15 @@ fn with_base(clones: CloneFrom) -> (Fx, Manifest) {
     (fx, base)
 }
 
+/// What `b` says of itself. What it says of the next base is true of any build.
 fn how(b: &Built) -> Layering {
-    layering(&b.manifest).unwrap()
+    let l = layering(&b.manifest).unwrap();
+    let has_room = l.reason.as_deref() != Some("no_room");
+    let next = wanted(b).filter(|_| has_room).map(|base| base.without);
+    if !b.cached {
+        assert_eq!(l.next_late, next.unwrap_or_default(), "{l:?}");
+    }
+    l
 }
 
 fn counts(fx: &Fx) -> (usize, usize, usize) {
@@ -128,6 +135,9 @@ fn a_changed_plugin_is_loaded_into_a_base() {
             events.contains(&"whole build: there is no base without A yet".into()),
             "{events:?}"
         );
+        assert_eq!(how(&second).next_late, ["A"]);
+        let stored = snapshots::load(&fx.store, &second.manifest.id).unwrap();
+        assert_eq!(stored, second.manifest);
         assert_eq!(scans(), 3, "of each jar one");
         let want = wanted(&second).unwrap();
         assert_eq!(want.without, ["A"]);
@@ -753,6 +763,15 @@ fn a_server_that_takes_no_plugins_once_it_runs_gets_no_base() {
         (Some("server_type"), Some(why))
     );
     assert!(wanted(&b).is_none() && !events.iter().any(|m| m.contains("whole build")));
+
+    // A start that shows it after the build has said that there is no base yet.
+    let fx = three(CloneFrom::Chunks);
+    build(&fx);
+    put(&fx, "a", 2);
+    fx.hv.load_says.set(Some("unable\tit has no CraftServer\n"));
+    let l = how(&build(&fx).0);
+    assert_eq!(l.detail.as_deref(), Some("there is no base without A yet"));
+    assert!(l.next_late.is_empty(), "none is made");
 
     // One that a build wanted before anybody knew.
     let fx = three(CloneFrom::Chunks);
@@ -1688,7 +1707,8 @@ fn a_build_says_when_there_is_no_room_for_the_base_that_it_lacks() {
         (Some("no_room"), Some(says))
     );
     assert!(events.contains(&format!("whole build: {says}")), "{events:?}");
-    // Room may come.
+    // Room may come, but nobody knows when.
+    assert!(l.next_late.is_empty());
     let want = wanted(&b).unwrap();
     try_base(&fx, &want).unwrap().unwrap();
     put(&fx, "a", 3);

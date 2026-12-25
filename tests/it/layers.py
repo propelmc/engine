@@ -190,8 +190,9 @@ class Project:
         return [b for b in self.e.json("snapshots", "ls", "--bases") if "base" in b and b["id"] not in self.others]
 
     def await_base(self, *without):
-        """Until there is a new base without these."""
+        """Until there is a new base without these, as the last build says."""
         began, want = time.monotonic(), sorted(without)
+        ok(sorted(self.how.get("next_late", [])) == want, f"it doesn't say that a base without {want} comes", self.how)
         is_it = lambda b: b["id"] not in self.awaited and sorted(b["base"]["without"]) == want
         # As any build, but behind everything else that the host does.
         until(lambda: any(map(is_it, self.bases())), f"a base without {want}", 600, every=1)

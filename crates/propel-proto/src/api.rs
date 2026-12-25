@@ -503,6 +503,10 @@ pub struct Layering {
     /// The same in a sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The plugins that the next builds load late, once the daemon has made the base without them that this
+    /// build asked it for. Empty where it asked for none, or there was no room for one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_late: Vec<String>,
 }
 
 impl Layering {

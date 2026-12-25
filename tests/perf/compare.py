@@ -9,14 +9,17 @@ home of its own below DIR (default: `/tmp/propel-perf`; its downloads are used a
 plain Paper server, and is measured in turns, each round in the other order, so that a machine that gets
 slower or busier meanwhile does so for both.
 
-  speed    building the snapshot, starting a server from it, `reset`, a first player's join, 256 new
-           chunks, ticks with 320 cows, and putting a server with a world of its own to sleep and waking it
+  speed    building the snapshot, building one again whose plugin changed, starting a server, `reset`, a
+           first player's join, 256 new chunks, ticks with 320 cows, and putting a server with a world of
+           its own to sleep and waking it
   memory   what an idle server has of its own, and what its CPU does, so many `--minutes` after its
            start: a server each from three snapshots, as two builds of one recipe differ too
 
 Each round gives one difference between the two, from the medians of what it measured. Something got
 worse when the median of those is over its limit (`LIMITS`) and two rounds in three agree. Exit 3 then;
 any other failure means that it couldn't be measured. Ticks are only judged after `TICK_ROUNDS` rounds.
+A changed plugin has to be loaded into the base that Propel made (`build::layered`): when HEAD starts the
+whole server for it instead, that is a failure too, with the reason that the build gives.
 `mac.sh` builds both and runs this on a Mac; `perf.yml` does so on a Linux runner.
 
 On Linux it runs each daemon as root, one at a time, as only one can own a host. An installed Propel must
@@ -27,6 +30,7 @@ out in one of them, tells what the change would do.
 """
 
 import argparse
+import io
 import json
 import os
 import platform
@@ -37,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 IT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "it")
 MCJOIN = os.path.join(IT, "mcjoin.py")
@@ -45,9 +50,11 @@ import macusage  # noqa: E402
 
 MAC = platform.system() == "Darwin"
 SNAPSHOT = "perf"
+CHANGED = "perf-changed"
 WORSE = 3
 LATE = 4  # what the engine exits with when something didn't come in time
 CHUNKS_WITHIN = 180  # seconds
+BASE_WITHIN = 300
 RECIPE = """\
 [server]
 type = "paper@26.3#273"
@@ -56,11 +63,30 @@ eula = true
 level-seed = "propel"
 online-mode = false
 """
+# What the recipe of a server with a plugin has besides: it, and what makes it another server in each run, as an
+# engine remembers how a server's last builds went.
+PLUGIN_RECIPE = """
+[[plugins]]
+source = "path"
+path = "Changes.jar"
+[[files]]
+src = "run.txt"
+dest = "run.txt"
+"""
+PLUGIN_YML = """\
+name: Changes
+version: "{}"
+main: perf.Changes
+api-version: "1.21"
+commands:
+  changes: {{description: does nothing}}
+"""
 
 # Metric: (what the report calls it, unit, how much worse is too much: at least this, and this share).
-# Above what pairs of the same build gave, on an M3 Pro and on GitHub's runners.
+# Above what pairs of the same build gave, on an M3 Pro (`change`: not measured there) and on GitHub's runners.
 LIMITS = {
     "build": ("Build a snapshot (the server image is there)", "s", 1.5, 0.08),
+    "change": ("Build it again after a plugin changed", "s", 0.5, 0.10),
     "start": ("Start a server", "ms", 20, 0.15),
     "reset": ("Reset a server", "ms", 25, 0.15),
     "join": ("First join of a server", "ms", 40, 0.30),
@@ -91,6 +117,32 @@ def sudo(*argv):
     return list(argv) if os.geteuid() == 0 else ["sudo", "-n", *argv]
 
 
+def plugin(version):
+    """The jar of a plugin that has a command and does nothing: `public class Changes extends JavaPlugin {}`,
+    put together here, as neither a Mac nor a runner has to have a JDK."""
+
+    def utf8(text):
+        return b"\x01" + len(text).to_bytes(2, "big") + text.encode()
+
+    constants = [
+        utf8("perf/Changes"), b"\x07\0\x01",  # 2: this class
+        utf8("org/bukkit/plugin/java/JavaPlugin"), b"\x07\0\x03",  # 4: what it extends
+        utf8("<init>"), utf8("()V"), b"\x0c\0\x05\0\x06", b"\x0a\0\x04\0\x07",  # 8: that one's constructor
+        utf8("Code"),
+    ]
+    code = b"\0\x01\0\x01" + b"\0\0\0\x05" + b"\x2a\xb7\0\x08\xb1" + b"\0\0\0\0"  # aload_0, invokespecial 8, return
+    constructor = b"\0\x01\0\x05\0\x06\0\x01" + b"\0\x09" + len(code).to_bytes(4, "big") + code
+    body = b"".join([
+        b"\xca\xfe\xba\xbe\0\0\0\x34", (len(constants) + 1).to_bytes(2, "big"), *constants,
+        b"\0\x21\0\x02\0\x04", b"\0\0\0\0", b"\0\x01", constructor, b"\0\0",
+    ])
+    jar = io.BytesIO()
+    with zipfile.ZipFile(jar, "w") as z:
+        z.writestr("plugin.yml", PLUGIN_YML.format(version))
+        z.writestr("perf/Changes.class", body)
+    return jar.getvalue()
+
+
 class Engine:
     """One of the two, with a home of its own and, on Linux, a daemon that runs only while it is measured."""
 
@@ -99,6 +151,7 @@ class Engine:
         self.home = os.path.join(home, side)
         self.run_dir = os.path.join("/run", f"propel-perf-{side}")
         self.server = None
+        self.run, self.version = f"{time.time_ns()}\n", 0  # of the server with a plugin, and of that
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("PROPEL_")}
         if MAC:
             self.env["PROPEL_HOME"] = self.home
@@ -169,21 +222,71 @@ class Engine:
         return (got if isinstance(got, list) else [got])[0], took
 
     def build(self, name=SNAPSHOT):
-        """Builds the snapshot anew, whatever is there: seconds. Its predecessor goes, once its disk tier is written."""
+        """Builds the snapshot anew, whatever is there: seconds."""
+        return self.made_from({"propel.toml": self.recipe.encode()}, name, "--force")[1]
+
+    def made_from(self, files, name, *args):
+        """The snapshot that a build makes of a directory with these files, and in how many seconds. Its predecessor
+        goes, once its disk tier is written."""
         old = [s["id"] for s in self.call("snapshots", "ls")[0] if s.get("name") == name]
         with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "propel.toml"), "w") as f:
-                f.write(self.recipe)
-            got, took = self.call("build", os.path.join(d, "propel.toml"), "--name", name, "--force")
+            for file, body in files.items():
+                with open(os.path.join(d, file), "wb") as f:
+                    f.write(body)
+            got, took = self.call("build", os.path.join(d, "propel.toml"), "--name", name, *args)
         phases = [(what[:-3], ms) for what, ms in got["stats"].items() if what.endswith("_ms") and ms >= 100]
         log(self.side, f"build {took:.1f} s:", *(f"{what} {ms / 1000:.1f}" for what, ms in sorted(phases)))
-        end = time.monotonic() + 120
-        while self.call("snapshots", "inspect", name)[0]["artifacts"]["mem"]["tiers"]["disk"]["state"] != "ready":
-            if time.monotonic() > end:
-                give_up(f"{self.side}: the disk tier of {name} was not written in 120 s")
-            time.sleep(0.2)
+        self.await_disk(name)
         for s in old:
             self.call("snapshots", "rm", s)
+        return got, took
+
+    def await_disk(self, snapshot):
+        end = time.monotonic() + 120
+        while self.call("snapshots", "inspect", snapshot)[0]["artifacts"]["mem"]["tiers"]["disk"]["state"] != "ready":
+            if time.monotonic() > end:
+                give_up(f"{self.side}: the disk tier of {snapshot} was not written in 120 s")
+            time.sleep(0.2)
+
+    def change(self):
+        """Builds the server with a plugin, which is a new version each time: how it was made, and in how many seconds."""
+        self.version += 1
+        files = {"propel.toml": (self.recipe + PLUGIN_RECIPE).encode(), "run.txt": self.run.encode(), "Changes.jar": plugin(self.version)}
+        got, took = self.made_from(files, CHANGED)
+        return got.get("layering") or {"used": False, "reason": "this engine has no layered builds"}, took
+
+    def bases(self):
+        """Those that lack this plugin, of earlier runs too."""
+        bases = self.call("snapshots", "ls", "--bases")[0]
+        return {s["id"] for s in bases if s.get("base", {}).get("without") == ["Changes"]}
+
+    def await_base(self):
+        """Has Propel make the base that the plugin is loaded into from now on. It does so by itself, after the first
+        build that finds a plugin changed: that one is whole, as the server's first one is."""
+        self.change()
+        how, _ = self.change()
+        if how["reason"] != "no_base":
+            return self.not_layered(how)
+        before, started = self.bases(), time.monotonic()
+        while not (made := self.bases() - before):
+            if time.monotonic() - started > BASE_WITHIN:
+                return self.not_layered({"reason": f"no base was made in {BASE_WITHIN} s"})
+            time.sleep(0.5)
+        log(self.side, f"base {time.monotonic() - started:.1f} s")
+        self.await_disk(made.pop())
+
+    def not_layered(self, how):
+        """HEAD has to load what changed into a base. BASE may be from before that, or what HEAD repairs."""
+        said = f"{self.side}: one plugin changed, and the whole server was started for it: {how['reason']}: {how.get('detail', '')}"
+        if self.side == "head":
+            give_up(said)
+        log(said)
+
+    def rebuild(self):
+        """Seconds for a build that finds one plugin changed."""
+        how, took = self.change()
+        if not how["used"]:
+            self.not_layered(how)
         return took
 
     def own_memory(self, server):
@@ -272,6 +375,8 @@ def speed(engine, samples):
         found.setdefault(metric, []).append(value)
 
     add("build", engine.build())
+    for _ in range(2):
+        add("change", engine.rebuild())
     engine.spawn()  # the first one reads the snapshot in
     engine.call("kill", "--all")
     for _ in range(6):
@@ -405,6 +510,8 @@ def main():
         e.setup()
         with e:
             log(e.side, f"first build {e.build():.1f} s")
+            if a.only != "memory":
+                e.await_base()
     if a.only != "memory":
         for k in range(a.rounds):
             for e in (base, head) if k % 2 == 0 else (head, base):

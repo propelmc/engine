@@ -63,7 +63,8 @@
 # not do right by: one that only a start can load, a Paper one, one that is off without another or always,
 # one that does something later, one whose command another one has. Then two recipes of one server in turn,
 # with a warmup line, and a server with LuckPerms, WorldEdit, EssentialsX and ViaVersion, of which
-# EssentialsX changes.
+# EssentialsX changes. What is registered in three of the layered servers is compared with that in two built
+# whole of the same content.
 #
 # The `remote` job is IT-19a, IT-19b and IT-19c (remote paging) on the same snapshot, against an
 # S3-compatible store with SigV4 (tests/it/objstore.py) in its own network namespace behind `tc

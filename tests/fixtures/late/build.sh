@@ -39,8 +39,14 @@ commands:
   help: {description: instead of the server'"'"'s}
 permissions:
   second.use: {default: op}'
-plugin Mine 'commands:
-  mine: {description: says which one it is}'
+plugin Mine 'softdepend: [LuckPerms]
+commands:
+  mine: {description: says which one it is}
+permissions:
+  mine.use: {default: op, children: {mine.look: true}}
+  mine.look: {default: op}'
+plugin Lists 'commands:
+  lists: {description: writes down what is registered}'
 plugin Leans 'commands:
   leans: {description: says that it runs}'
 plugin Whispers 'commands:

@@ -8,17 +8,27 @@ the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/bu
 built over and over, as somebody would who works on a plugin: a new version of it, another config, one
 that others need, one that another's code asks for, one less. Another one has plugins that a running server
 may not do right by: each time it has to have what a start gives, however it was built. A third is built
-from two recipes in turn, whose snapshots run a command first. Then one with four plugins from Modrinth, of which one changes as well.
-The last line is JSON: how long the builds took, in seconds.
+from two recipes in turn, whose snapshots run a command first. Then one with four plugins from Modrinth, of
+which one changes as well.
+
+Of the first server and the last one, the same content is built layered and twice whole, and a plugin of a
+server of each lists what is registered there: plugins, tasks, channels, handlers, commands, permissions,
+services, recipes, and the files in plugins/. What two starts have in common a layered one has to have too
+(`compare`).
+
+The last line is JSON: how long the builds took, in seconds, and how much was compared.
 
 `shared` is a part of IT-24 (shared.sh), for a daemon whose servers share memory: two at once of a layered
 snapshot. Its JSON has that one's id.
 """
 
+import base64
 import glob
+import gzip
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -64,6 +74,20 @@ CONFIG = """
 src = "mine.yml"
 dest = "plugins/Mine/config.yml"
 """
+
+
+# What isn't compared, and why: files in plugins/ that are others after each start,
+VARIES = {
+    r"bStats/config\.yml": "the server's random id",
+    r"spark/tmp/.*": "random names",
+    r"LuckPerms/libs/.*-remapped\.jar": "written at the first start, with the time",
+    r"LuckPerms/.*\.db": "its database",
+    r"LuckPerms/translations/repository/status\.json": "when it looked for new ones",
+    r"Essentials/userdata/.*": "when the warmup's player was there",
+}
+# and handlers that take themselves out at their first event, as EssentialsX comes with no signs turned on. It is
+# chance whether there was one before the snapshot, of sand that falls or a sheep that eats.
+GONE_AT_ONCE = "com.earth2me.essentials.signs."
 
 
 class Project:
@@ -201,6 +225,71 @@ class Project:
             self.e.run("snapshots", "rm", base["id"], code=None)  # Propel may be about to do the same
 
 
+def listed(p, after=0):
+    """What is registered in a server of the last snapshot, so many seconds after it is there, as the fixture Lists
+    has it: by kind and name, all that is said of it. The plugins whose handlers an event has are a kind of their
+    own, `order`: by priority, in the order in which they run."""
+    e, name = p.e, p.name
+    e.spawn(name, name)
+    time.sleep(after)
+    e.run("exec", name, "lists lists.txt", "--expect", "listed", "--timeout", "60s")
+    text = gzip.decompress(base64.b64decode(e.shell(name, "gzip -c lists.txt | base64 -w0"))).decode()
+    e.run("kill", name)
+    return parsed(text)
+
+
+def parsed(text):
+    all = {}
+    for line in text.splitlines():
+        kind, what, *said = line.split("\t")
+        if kind == "event" and said[2].startswith(GONE_AT_ONCE):
+            continue
+        all.setdefault((kind, what), []).append(" ".join(said))
+        if kind == "event":
+            plugins = all.setdefault(("order", f"{what} {said[0].split()[0]}"), [])
+            plugins += [] if said[1] in plugins else [said[1]]
+    return {what: sorted(said) if what[0] == "event" else said for what, said in all.items()}
+
+
+def whole_twice(p):
+    """What is registered in two servers that started with all of the last build's plugins."""
+    both = []
+    for _ in range(2):
+        before = p.built[-1]
+        p.whole("disabled", "--no-layers", "--force")
+        ok(p.built[-1] != before, "nothing was built")
+        both.append(listed(p))
+    return both
+
+
+def compare(name, layered, whole):
+    """Where the two servers that were built whole agree, the layered one has to be the same. One thing may be
+    otherwise (docs/recipe.md): whose handlers of an event run first, of those with the same priority. Each new
+    server image has an order of its own there. All that differs is printed."""
+    one, two = whole
+    varies, order, wrong, counts = [], [], [], {}
+    for key in sorted({*one, *two, *layered}):
+        kind, what = key
+        counts[kind] = counts.get(kind, 0) + 1
+        a, b, c = (one.get(key, []), two.get(key, []), layered.get(key, []))
+        if a == b == c:
+            continue
+        why = next((why for path, why in VARIES.items() if kind == "file" and re.fullmatch(path, what)), None)
+        if a != b or why:
+            varies.append(f"{kind} {what}" + (f" ({why})" if why else ""))
+        else:
+            (order if kind == "order" else wrong).append(f"{kind} {what}: {', '.join(a)} | {', '.join(c)}")
+    print(f"{name}: compared {counts}", flush=True)
+    for title, all in (
+        ("not the same after two starts", varies),
+        ("in another order, after a start | layered", order),
+        ("wrong, after a start | layered", wrong),
+    ):
+        print(f"{name}: {len(all)} {title}", *all, sep="\n    ", flush=True)
+    ok(not wrong, "a layered server isn't what a start gives", wrong[:20])
+    return {"compared": sum(counts.values()), "vary": len(varies), "order": len(order)}
+
+
 def world(p):
     """A world made of a layered snapshot is that server's, from its disk alone too."""
     run, name = p.e.run, p.name
@@ -223,6 +312,7 @@ def real(e, scratch, jars):
     which a start gives to the same ones as a late load of the first does."""
     p, took = Project(e, scratch, jars, "layers-real-it", "nat"), {"layered": []}
     alone = p.recipe
+    p.put("Lists")
 
     def change(own, essentials):
         p.put("Mine", own)
@@ -246,15 +336,24 @@ def real(e, scratch, jars):
     change(3, "2.22.0")
     took["layered"].append(p.layered("Mine"))
     works(3, "2.22.0")
+    own_alone, whole = listed(p), whole_twice(p)
+    took["same"] = [compare(p.name, own_alone, whole)]
     # And one of the others.
+    first = p.bases()
     change(4, "2.22.1")
     p.whole("no_base")
     works(4, "2.22.1")
     p.await_base("Essentials", "Mine")
-    for own, essentials in ((5, "2.22.1"), (6, "2.22.0")):
+    # The last one is what was built whole before. The first base has that version of Essentials, so a build would
+    # take it, and load less.
+    for base in first:
+        e.run("snapshots", "rm", base["id"])
+    for own, essentials in ((5, "2.22.1"), (3, "2.22.0")):
         change(own, essentials)
         took["layered"].append(p.layered("Essentials", "Mine"))
         works(own, essentials)
+    # EssentialsX writes down who was there every 5 s. It has run for 3 s before the snapshot.
+    took["same"].append(compare(p.name, listed(p, after=8), whole))
     p.clear()
     return took
 
@@ -262,7 +361,7 @@ def real(e, scratch, jars):
 def layers(e, scratch, jars):
     """One server, over and over; the times."""
     p, took = Project(e, scratch, jars), {}
-    for name in ("First", "Second", "Leans", "Mine"):
+    for name in ("First", "Second", "Leans", "Mine", "Lists"):
         p.put(name)
     p.whole("first_build")
 
@@ -293,6 +392,7 @@ def layers(e, scratch, jars):
         if greeting:
             took["layered"].append(secs)
     world(p)
+    took["same"] = compare(p.name, listed(p), whole_twice(p))
 
     # One more that changes, and who needs it. A build doesn't wait for the base that is being made.
     p.put("Second", "2")

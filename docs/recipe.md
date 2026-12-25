@@ -798,7 +798,7 @@ image has a bake key of its own.
 
 When only a few plugins changed since the last build of a server, Propel doesn't start the whole server
 again. It restores a *base*, a snapshot of the server without these plugins, loads them into it while it
-runs, and makes the new snapshot of that: some 6 s instead of 45 for Paper 26.3 with a few plugins on a cloud
+runs, and makes the new snapshot of that: some 5 s instead of 30 for Paper 26.3 with a few plugins on a cloud
 machine with 4 CPUs. This needs nothing in the recipe, and works for Paper and Purpur on every backend but
 gVisor.
 
@@ -872,9 +872,13 @@ What is different, and only told if it can be seen:
   then it is late too, and comes after it. One that turns itself off for want of another needs neither: Propel
   sees that when it makes the base, and leaves both out of the next. The other way round, a late plugin whose
   code asks for one of the base finds it, though a start might not have had it yet; the build says so.
-- **Handlers of one event with the same priority** run in the order in which they were registered, so a late
-  plugin's come last. Nothing says that two of them mind. If two of yours do, give them other priorities, or
-  name one in the other's `softdepend`.
+- **Handlers of one event with the same priority** run in the order in which their plugins came up, so a late
+  plugin's come last. A start may do that too: plugins that don't name each other come up in no particular
+  order, which is another one with each server image. If it matters whether yours or EssentialsX hears of a
+  message first, give yours another priority, or name the other one in its `softdepend` or `loadbefore`.
+- **A late plugin has run for some three seconds** when the snapshot is made, and for about ten after a start. What
+  it does by the clock and later than that comes in each server that is made of the snapshot, as EssentialsX
+  writes down every five seconds who was there. What goes by ticks has had its 300 in both.
 - **Some more ticks pass before the first warmup command**, those in which the plugins load. A recipe that
   stops the clock or the mobs by its first command gets a world that is a few seconds older.
 - **A plugin from the recipe's own directory has no network and one start.** A build that bakes gives it both a

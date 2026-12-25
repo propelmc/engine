@@ -26,7 +26,7 @@ small_build() {
   t0=$(mono_ms)
   sp --json build "$IT/it27/$1" > "$b" 2> "$b.err" || { cat "$b.err" >&2; die "IT-27 $1: build"; }
   jq -e '.state == "ready"' "$b" > /dev/null || { jq . "$b" >&2; die "IT-27 $1: not ready"; }
-  if grep -E 'may still|may not|ran out of memory' "$b.err" >&2; then die "IT-27 $1: the build gave up a step"; fi
+  if grep -E 'may still|may not|ran out of memory|may run out' "$b.err" >&2; then die "IT-27 $1: the build gave up a step"; fi
   log "IT-27 $1: built in $(($(mono_ms) - t0)) ms, $(jq -c '.stats | {boot_to_ready_ms, warmup_join_ms, prep_gc_ms}' "$b")"
 }
 
@@ -70,10 +70,10 @@ cmd_it27() {
   t0=$(mono_ms)
   if sp --json build "$IT/it27/it27-tiny" > "$b" 2> "$b.err"; then die "IT-27: 512 MiB are enough for Paper now?"; fi
   ms=$(($(mono_ms) - t0))
-  jq -e -s 'last | .error.code == "boot_failed" and (.error.message | contains("ran out of memory: ") and contains("`memory_mib` under [vm] in propel.toml"))' \
-    "$b.err" > /dev/null || { cat "$b.err" >&2; die "IT-27: 512 MiB: not told that the memory is what it lacks"; }
+  tail -n 1 "$b.err" | jq -e '.error.code == "boot_failed" and (.error.message | contains("ran out of memory: ") and contains("`memory_mib` under [vm] in propel.toml"))' \
+    > /dev/null || { cat "$b.err" >&2; die "IT-27: 512 MiB: not told that the memory is what it lacks"; }
   [ "$ms" -le 120000 ] || die "IT-27: 512 MiB: told only after $ms ms"
-  log "IT-27: 512 MiB: refused after $ms ms: $(jq -r -s 'last | .error.message' "$b.err" | head -n 1 | cut -c1-300)"
+  log "IT-27: 512 MiB: refused after $ms ms: $(tail -n 1 "$b.err" | jq -r .error.message)"
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --argjson ms "$ms" --argjson free "$free" \
     '{it: "it27", runner: $runner, available_mib: $free, told_after_ms: $ms}' >> "$IT/results.jsonl"
   sp snapshots rm it27-old it27-new > /dev/null || die "IT-27: snapshots rm"

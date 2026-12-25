@@ -246,6 +246,16 @@ This repository and its full history are public. Tracked files and commits must 
 types as in `scripts/check-commit-msg.sh`, which the commit-msg hook and the `pr-title` workflow
 (a PR title is its squash commit) run.
 
+**The subject says literally what the commit changes**, and so does a PR's title: a verb first (add,
+remove, fix, rename, reduce), then the command, setting or part that changed, in at most 72
+characters. Someone who doesn't know the reason must still see what was done. The problem behind it,
+what users notice and what was measured go into the body.
+
+| Not | But |
+|---|---|
+| `fix: a server with 1 GiB gets through its first start` | `fix: reduce memory use of Minecraft servers below 1536 MiB` |
+| `feat: a build loads the plugins that changed into a running server` | `feat(build): reuse a base snapshot and load only changed plugins` |
+
 ## Testing Standards
 
 **Aim for 100% coverage on every new module.** Before claiming completion, walk every public

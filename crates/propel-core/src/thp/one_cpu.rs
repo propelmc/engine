@@ -301,14 +301,62 @@ mod tests {
         seen.set(1);
         drop(on);
         assert_eq!(p.cpus(), had);
+    }
 
-        // Nor can it be read at all.
+    /// Then it stays on one, and the log says so.
+    #[test]
+    fn a_process_whose_cpus_cant_be_given_back_is_tried_for_a_while() {
+        let p = Many::start();
+        let huge = Huge::open(p.child.id()).unwrap();
+        let had = p.cpus();
+        let (readable, tries) = (Cell::new(true), Cell::new(0));
+        let told = |pid| {
+            tries.set(tries.get() + 1);
+            // One of them ended just now: that is no failure.
+            match readable.get() {
+                true => threads(pid).map(|all| [vec![libc::pid_t::MAX], all].concat()),
+                false => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            }
+        };
+        let why = |on: &OneCpu| on.give_back().unwrap_err().raw_os_error();
+        let mut on = OneCpu::told_by(&told, "test", &huge).unwrap();
+        // The kernel refuses it: this host has no such CPU.
+        let cpus = std::mem::replace(&mut on.had, Cpus::only(libc::CPU_SETSIZE as usize - 1));
+        assert_eq!(why(&on), Some(libc::EINVAL));
+        on.had = cpus;
+        drop(on);
+        assert_eq!(p.cpus(), had);
+
+        // Which threads there are can't be read any more.
         let on = OneCpu::told_by(&told, "test", &huge).unwrap();
-        fails.set(u32::MAX);
-        assert_eq!(on.give_back().unwrap_err().raw_os_error(), Some(libc::EMFILE));
-        assert!(p.cpus().iter().all(|c| c.len() == 1));
-        // Not said of a process that is gone.
+        readable.set(false);
+        tries.set(0);
+        assert_eq!((why(&on), tries.get()), (Some(libc::EMFILE), GIVE_BACK_TIMES));
+        drop(on);
+        assert_eq!(tries.get(), 2 * GIVE_BACK_TIMES);
+        assert!(p.cpus().iter().all(|c| c.len() == 1), "{:?}", p.cpus());
+    }
+
+    /// Its threads' ids may be another's by then: nothing is done to those, nor said.
+    #[test]
+    fn a_process_that_is_gone_gets_nothing_back() {
+        let p = Many::start();
+        let huge = Huge::open(p.child.id()).unwrap();
+        let mine = std::process::id();
+        let on = OneCpu::of("test", &huge).unwrap();
         drop(p);
+        on.give_back().unwrap();
+        let another = |_| threads(mine);
+        let on = OneCpu {
+            threads: &another,
+            id: on.id,
+            process: on.process,
+            had: on.had,
+        };
+        let had = Cpus::of(mine).unwrap();
+        let e = on.give(&Cpus::only(had.first().unwrap())).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(format!("{:?}", Cpus::of(mine).unwrap()), format!("{had:?}"));
         on.give_back().unwrap();
     }
 

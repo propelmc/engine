@@ -51,8 +51,8 @@ cmd_it27() {
   small_build it27-new
 
   spawn_into "$f" it27-new --name it27 --timeout 180s || die "IT-27: spawn"
-  host=$(game_host "$f")
-  pids=()
+  # shellcheck disable=SC2034 # read by run.sh's `client`
+  host=$(game_host "$f") pids=()
   client Small "$c" --no-transfer
   client_event "$c" '.event == "play"' 60
   sleep 20

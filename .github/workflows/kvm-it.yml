@@ -109,6 +109,10 @@
 # MemAvailable, sampled every 100 ms, never falls below 256 MiB, the kernel OOM-kills nothing, and
 # at the end the pool holds only the boot's pages and what Propel's hot files need.
 #
+# Before it, on the same runner with all of its memory, IT-28 (tests/it/pieces.sh): free memory in pieces too small for
+# the pool of 2 MiB pages (tests/it/pin.c holds a page of each block). A server and a checkpoint fall back to 4 KiB
+# pages, a reset and a successor stay on them where there is too little memory for others, and it goes back to 2 MiB.
+#
 # The `gvisor-x64` and `gvisor-arm64` jobs are IT-21a and IT-21b (M10b): the gVisor (`runsc`)
 # backend for hosts without KVM, forced with `setup --backend gvisor` on an x64 runner (which has
 # KVM) and picked by `auto` on an arm64 runner (which has none). Each builds the IT snapshot in a
@@ -175,7 +179,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
-          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it25 it26 it27 upgrade tight "
+          known=" it2 it3 it4 it5 it6 it7 it8 it9 it10 it11 it12 it13 it14 it15 it15w it16 it17 it18 it22 it22net it14fabric it19a it19b it19c it21 it23 it24 it25 it26 it27 it28 upgrade tight "
           if [[ ! $ONLY =~ ^[a-z0-9\ ]*$ ]]; then
             echo "::error::only: \"$ONLY\" must be IT names separated by spaces (e.g. \"it2 it8\")"
             exit 1
@@ -1834,7 +1838,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' tight ') }}
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' tight ') || contains(format(' {0} ', inputs.only), ' it28 ') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
@@ -1883,7 +1887,12 @@ jobs:
       - name: build the IT snapshot (mock DNS + TLS up)
         run: tests/it/run.sh build work/it
 
+      - name: IT-28 free memory in small pieces (falls back to 4 KiB pages; reset, snap, starts there and back)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it28 ') }}
+        run: tests/it/run.sh it28
+
       - name: IT-tight a 6 GiB host; 7 snapshots (2 at once), volumes, snap, a reboot; no OOM
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' tight ') }}
         run: tests/it/run.sh tight
 
       - name: nothing left
@@ -1898,7 +1907,7 @@ jobs:
           systemctl status propel.socket propel.service --no-pager
           sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
           cat /run/systemd/system/propel.service.d/it.conf
-          tail -n 20 "$IT"/itt*.err
+          tail -n 20 "$IT"/itt*.err "$IT"/it28-*.err
           cat "$IT/ramwatch.min"
           sudo dmesg | grep -iE -A20 'out of memory|oom-kill|invoked oom-killer' | tail -80
           sudo ls -la /run/propel/hugetlbfs /run/propel/shm

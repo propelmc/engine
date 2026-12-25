@@ -16,6 +16,23 @@ fn instance(n: u32, name: Option<&str>) -> Value {
     serde_json::to_value(fake::instance(n, name.map(str::to_owned), SNAPSHOT_ID)).unwrap()
 }
 
+#[test]
+fn ls_warns_a_person_while_the_machine_is_nearly_out_of_memory() {
+    let d = with_instances(1);
+    assert!(!d.run(&["ls"]).out.contains("warning"));
+    d.fake.state().memory_short = true;
+    let r = d.run(&["ls"]);
+    let last = r.out.lines().last().unwrap();
+    assert!(
+        last.starts_with("warning: this machine is nearly out of memory (8192 MiB available)"),
+        "{last}"
+    );
+    assert!(last.contains("stop a server"), "{last}");
+    // What a program reads stays what it was: it has `health`.
+    assert_eq!(d.run(&["-q", "ls"]).out, format!("{I1}\n"));
+    assert_eq!(d.run(&["--json", "ls"]).json().as_array().unwrap().len(), 1);
+}
+
 /// The uptime `ls` shows for the fake's instances (created 2026-12-09).
 fn uptime() -> String {
     crate::ui::since("2026-12-09T00:00:00Z", jiff::Timestamp::now())

@@ -68,6 +68,7 @@ pub struct BootSpec {
     /// [`crate::vm::VmSpec::fail_on_log`].
     pub fail_on_log: regex::RegexSet,
     pub started: crate::vm::Started,
+    pub noted: crate::oom::Noted,
     /// A gVisor sandbox instead of a VM (`program`, `kernel`, `rootfs` and
     /// `server_image` unused).
     pub gvisor: Option<GvisorBoot>,
@@ -119,6 +120,8 @@ pub(crate) struct Held {
     /// A slot leased from the daemon's pool: handed back (with its forwarder) instead of torn
     /// down, once everything that used it is gone.
     pub(crate) release: Option<SlotRelease>,
+    /// Told if the kernel ended its VM for want of memory.
+    noted: crate::oom::Noted,
 }
 
 impl std::fmt::Debug for Held {
@@ -143,6 +146,7 @@ impl Held {
             dir,
             lock: Some(lock),
             release: None,
+            noted: Default::default(),
         }
     }
 
@@ -156,6 +160,7 @@ impl Held {
             dir,
             lock: None,
             release: Some(release),
+            noted: Default::default(),
         }
     }
 
@@ -176,6 +181,9 @@ impl Drop for Held {
         let forwarder = self.forwarder.take();
         if let Some(f) = &forwarder {
             f.release();
+        }
+        if self.vm.as_ref().is_some_and(Vm::out_of_memory) {
+            self.noted.note();
         }
         self.vm.take();
         self.admission.take();
@@ -215,6 +223,7 @@ impl Instance {
         let dir = spec.dir.clone();
         std::fs::create_dir_all(&dir).map_err(|e| PropelError::io("create", &dir, e))?;
         let mut held = Held::new(slot, dir.clone(), lock);
+        held.noted = spec.noted.clone();
         let mgr = SlotManager {
             net: spec.net,
             runner: &RealRunner,
@@ -405,10 +414,8 @@ impl Instance {
 
     /// A failure report for an instance that died after it was ready.
     pub fn crashed(&self, status: std::process::ExitStatus) -> PropelError {
-        let what = format!("{} exited ({status})", self.held.vm().name());
-        crate::vmm::relabel(boot_failure(what, &self.booted.dir, &[]), |message, log_tail| {
-            PropelError::GuestCrashed { message, log_tail }
-        })
+        let vm = self.held.vm();
+        vm.crashed(format!("{} exited ({status})", vm.name()))
     }
 }
 

@@ -31,8 +31,9 @@ use crate::boot::{stop_checkpoint, stop_requested, with_cancel};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::host::{Live as Vm, Placeholder, check_room};
-use crate::instance::{self, Listed, Reservation, SpawnSpec};
+use crate::instance::{self, Claim, Listed, SpawnSpec};
 use crate::manifest::HotKind;
+use crate::room::{self, Loads};
 use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
 use crate::snapshots::{self, Rehomed};
 use crate::staging::{self, Staged};
@@ -51,8 +52,7 @@ use std::time::{Duration, Instant};
 /// How long the server gets to list nobody once its players were drained.
 const PLAYERS_GONE: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the request waits for its instance's report beyond what the report's own waits may
-/// take (the server listing nobody, the control socket, the snapshot).
+/// How long the request waits for its instance's thread to take it, beyond what a snapshot may take.
 const REPORT_MARGIN: Duration = Duration::from_secs(60);
 
 /// A checkpoint handed to an instance's thread.
@@ -121,6 +121,22 @@ impl Slot {
     /// The waiting job, if any (the thread's side, or a request that gave up).
     pub(super) fn take(&self) -> Option<Job> {
         guard(&self.0).job.take()
+    }
+
+    /// What the thread reports for the job that `rx` belongs to, if it takes it `within` that time. From then on
+    /// giving up would lose the server for nothing, and all that is waited for has an end of its own: the guest,
+    /// the dump, and for what the guest never had a store that gives nothing more.
+    fn report(
+        &self,
+        rx: &mpsc::Receiver<std::result::Result<Capture, PropelError>>,
+        within: Duration,
+    ) -> std::result::Result<std::result::Result<Capture, PropelError>, mpsc::RecvTimeoutError> {
+        match rx.recv_timeout(within) {
+            Err(mpsc::RecvTimeoutError::Timeout) if self.take().is_none() => {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            }
+            r => r,
+        }
     }
 
     /// What a checkpoint of `l` is told once no job is taken any more: what its server crashed of, or that
@@ -205,7 +221,7 @@ impl PlanHost for Host<'_> {
     fn store(&self) -> &crate::store::Store {
         &self.inner.cfg.store
     }
-    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<Placeholder>> {
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<Placeholder>> {
         let what = instance::RamUse::CheckpointStaging;
         check_room(self.inner.run(), pages, ram, what, holds)
     }
@@ -483,14 +499,19 @@ impl Inner {
         }
         let kind = self.cfg.backing.hot_kind();
         let hot_path = store.hot_path(&kind, &id);
-        let fork = Reservation::for_backing(self.cfg.backing.mode, mem_mib);
+        // How much of its memory isn't zero is known once it is dumped.
+        let backing = self.cfg.backing.mode;
+        let loads = Loads::of_restore(backing, 0);
+        let fork = room::of_server(self.cfg.room, backing, mem_mib, loads);
+        // The new hot file is theirs, its successor's and each fork's.
+        let fork = Claim::restoring(fork, backing, &hot_path);
         let ctx = PlanCtx {
             parent: &parent.id,
             source: &l.id,
             kind: &kind,
             hot_path: &hot_path,
             mem: mem_bytes,
-            fork,
+            fork: &fork,
             forks: req.spawn,
         };
         let mut host = Host {
@@ -535,8 +556,13 @@ impl Inner {
             ..mem_plan
         };
         // 1b. `prep` (GC, dropped caches) only when asked, and while the players still play: a server
-        // too busy for it is refused before anyone is drained.
-        if req.prep {
+        // too busy for it is refused before anyone is drained. It goes through all of the server's memory, so
+        // without room for that it is left out: it only makes the snapshot smaller.
+        let all_of_it = req.prep.then(|| instance::host::hold_all_of(self.run(), &l.id));
+        if let Some(Err(e)) = &all_of_it {
+            crate::logln!("propel-engine serve: snap {}: without its `prep`: {e}", l.id);
+        }
+        if let Some(Ok(_all_of_it)) = all_of_it {
             let t = Instant::now();
             let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
             Control::connect(&uds, CONTROL_TIMEOUT)
@@ -588,7 +614,7 @@ impl Inner {
         // The instance's own room, held for its successor from before the pause: what its VM's
         // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
         let room = carry_on
-            .then(|| crate::instance::host::hold_room(self.run(), fork))
+            .then(|| crate::instance::host::hold_room(self.run(), fork.clone()))
             .and_then(|r| {
                 r.inspect_err(|e| crate::logln!("propel-engine serve: {succ_id}: its room isn't held: {e}"))
                     .ok()
@@ -602,7 +628,7 @@ impl Inner {
         };
         job_slot.offer(job).map_err(|_| over())?;
         let wait = snapshot_limit + REPORT_MARGIN;
-        let cap = match rx.recv_timeout(wait) {
+        let cap = match job_slot.report(&rx, wait) {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
                 // Refused before the pause, it is `ready` again (or it failed after, and is gone).
@@ -611,9 +637,6 @@ impl Inner {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(over()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Taken back unless its thread already runs it (then that thread lists it failed
-                // once it finds nobody waiting).
-                job_slot.take();
                 self.thaw_mds(&l.id);
                 return Err(PropelError::Internal(format!(
                     "{}: the checkpoint didn't report within {} s",
@@ -913,6 +936,40 @@ mod tests {
         // A job offered after it ended is given back, never left for nobody.
         let (j, _rx) = job();
         assert!(slot.offer(j).is_err());
+        assert!(!slot.offered());
+    }
+
+    /// What a slow store still has of its memory may take longer than any dump.
+    #[test]
+    fn a_checkpoint_that_its_thread_works_on_is_waited_for() {
+        let within = Duration::from_millis(20);
+        let slot = Slot::default();
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        let taken = slot.take().unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(within * 5);
+            taken.finish(Err(PropelError::Internal("done".into())))
+        });
+        let r = slot.report(&rx, within).unwrap();
+        assert!(r.unwrap_err().to_string().contains("done"));
+        assert!(late.join().unwrap(), "somebody waited for it");
+
+        // One that is dropped is over, and one that nobody took is taken back.
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        let taken = slot.take();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(within * 5);
+            drop(taken);
+        });
+        let r = slot.report(&rx, within);
+        assert_eq!(r.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
+        late.join().unwrap();
+        let (j, rx) = job();
+        slot.offer(j).unwrap();
+        let r = slot.report(&rx, within);
+        assert_eq!(r.unwrap_err(), mpsc::RecvTimeoutError::Timeout);
         assert!(!slot.offered());
     }
 

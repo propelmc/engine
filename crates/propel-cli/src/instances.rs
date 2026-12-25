@@ -19,9 +19,9 @@ use propel_core::{PropelError, Result};
 use propel_proto::ErrorCode;
 use propel_proto::api::{
     CheckpointHot, CheckpointMemory, CheckpointRequest, CheckpointResponse, ClockFrom, CreateInstanceRequest,
-    DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, DumpStaging, ExecRequest, ExecResponse, HibernateEvent,
-    HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, MetadataVersion, ResetRequest,
-    ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
+    DEFAULT_WAKE_HOLD_MS, DeleteInstanceResponse, DumpStaging, ExecRequest, ExecResponse, Health,
+    HibernateEvent, HibernatePlayers, HibernateRequest, Instance, InstanceState, LogEvent, MemoryInfo,
+    MetadataVersion, ResetRequest, ShellExecResponse, Snapshot, WaitMode, WakePolicy, WakeRequest,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -612,7 +612,26 @@ pub fn ls(c: &Client, a: &LsArgs, o: Out, out: &mut dyn Write) -> Result<()> {
         let ids = snapshot_ids(c, s)?;
         v.retain(|i| ids.contains(&i.snapshot));
     }
-    emit_ls(&v, o, out)
+    emit_ls(&v, o, out)?;
+    if !o.json
+        && !o.quiet
+        && let Ok(h) = c.get::<Health>("/v1/health")
+        && let Some(m) = h.memory.filter(|m| m.short)
+    {
+        line(
+            out,
+            format!("{} {}", o.style().warn("warning:"), nearly_out_of_memory(&m)),
+        )?;
+    }
+    Ok(())
+}
+
+/// What `ls` says while the machine is nearly out of memory.
+fn nearly_out_of_memory(m: &MemoryInfo) -> String {
+    let left = m.available_mib.unwrap_or_default();
+    format!(
+        "this machine is nearly out of memory ({left} MiB available): stop a server, or the kernel may end one"
+    )
 }
 
 /// What `ls` prints for `v` (also with the WSL2 distro asleep, where `v` is empty).

@@ -425,6 +425,7 @@ pub mod helper {
             })
             .transpose()?;
         let fd = procs.as_ref().map(AsRawFd::as_raw_fd);
+        let mark = crate::oom::marking(crate::oom::Who::Writer);
         let mut cmd = std::process::Command::new(exe);
         cmd.arg0("propel-engine")
             .args(["debug", "compress", "--src"])
@@ -448,6 +449,7 @@ pub mod helper {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
+                mark();
                 Ok(())
             });
         }

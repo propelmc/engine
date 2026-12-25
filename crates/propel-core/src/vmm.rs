@@ -128,13 +128,24 @@ pub fn restore_failure(message: String, dir: &Path) -> PropelError {
 impl Vm {
     /// Fails the boot once the VM is gone or a stop was requested. `tail`: Paper's log so far.
     pub fn check(&self, what: &str, tail: &[String]) -> Result<()> {
-        check(self.running(), self.name(), self.dir(), what, tail)
+        let ended = (!self.running()).then(|| self.why(format!("{} exited", self.name())));
+        check(ended, self.dir(), what, tail)
+    }
+
+    /// `why` it ended, unless the kernel ended it for want of memory.
+    fn why(&self, why: String) -> String {
+        match self.out_of_memory() {
+            true => crate::oom::ENDED.into(),
+            false => why,
+        }
     }
 
     /// Why a server that was in use ended, `why` as far as its VM shows it: `guest_crashed` with the logs'
     /// tails, unless something else is known to have caused it ([`Vm::cause`]).
     pub fn crashed(&self, why: String) -> PropelError {
-        let e = self.cause().unwrap_or_else(|| boot_failure(why, self.dir(), &[]));
+        let e = self
+            .cause()
+            .unwrap_or_else(|| boot_failure(self.why(why), self.dir(), &[]));
         relabel(e, guest_crashed)
     }
 
@@ -168,9 +179,10 @@ impl Vm {
     }
 }
 
-fn check(running: bool, name: &str, dir: &Path, what: &str, tail: &[String]) -> Result<()> {
-    if !running {
-        return Err(boot_failure(format!("{name} exited {what}"), dir, tail));
+/// `ended`: why the VM ended, where it did.
+fn check(ended: Option<String>, dir: &Path, what: &str, tail: &[String]) -> Result<()> {
+    if let Some(why) = ended {
+        return Err(boot_failure(format!("{why} {what}"), dir, tail));
     }
     if stop_requested() {
         return Err(boot_failure(stop_message(what), dir, tail));
@@ -185,14 +197,15 @@ mod tests {
     #[test]
     fn a_dead_boot_fails_with_the_reason() {
         let d = tempfile::tempdir().unwrap();
-        let check = |running| check(running, "firecracker", d.path(), "during boot", &["a".into()]);
-        check(true).unwrap();
-        let e = check(false).unwrap_err();
+        let ended = || Some("firecracker exited".into());
+        let check = |ended| check(ended, d.path(), "during boot", &["a".into()]);
+        check(None).unwrap();
+        let e = check(ended()).unwrap_err();
         assert!(e.to_string().contains("firecracker exited during boot"), "{e}");
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let e = crate::boot::with_cancel(stop, || check(true)).unwrap_err();
+        let e = crate::boot::with_cancel(stop, || check(None)).unwrap_err();
         assert!(e.to_string().contains("stopped (cancelled) during boot"), "{e}");
-        let e = relabel(check(false).unwrap_err(), restore_failed);
+        let e = relabel(check(ended()).unwrap_err(), restore_failed);
         assert!(
             matches!(&e, PropelError::RestoreFailed { log_tail, .. } if log_tail == &["paper: a"]),
             "{e:?}"

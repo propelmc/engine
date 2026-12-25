@@ -310,8 +310,10 @@ pub struct SnapshotFiles {
     pub mem: PathBuf,
     /// gVisor's `pages_meta.img`, kept beside the vmstate.
     pub pages_meta: Option<PathBuf>,
-    /// `PUT /snapshot/create`.
+    /// The dump: `PUT /snapshot/create`, and to add `never_loaded` to it.
     pub create_ms: f64,
+    /// How many bytes of the memory the VM never had: copied from the snapshot it was restored from.
+    pub never_loaded: u64,
 }
 
 /// A running VM. There is no way back from [`RunningVm::pause`] except through a snapshot.

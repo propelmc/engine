@@ -43,6 +43,8 @@ pub struct HostVms {
     /// gVisor instead: sandboxes from this runtime (`program`, `kernel` and `rootfs`
     /// unused).
     pub gvisor: Option<crate::gvisor::Runtime>,
+    /// Whether the kernel ended one of its VMs for want of memory.
+    pub noted: crate::oom::Noted,
 }
 
 impl HostVms {
@@ -73,6 +75,7 @@ impl HostVms {
             },
             fail_on_log: s.fail_on_log.clone(),
             started: s.started.clone(),
+            noted: self.noted.clone(),
         }
     }
 
@@ -174,6 +177,7 @@ impl HostVms {
                 MemoryBacking::File4k
             },
             mem_mib: s.mem_mib,
+            loads: Default::default(), // of a server; the build holds room for all of it
             ports: std::iter::once(GAME_PORT)
                 .chain(s.extra_ports.iter().copied())
                 .collect(),
@@ -433,8 +437,19 @@ impl PausedVm for HeldPaused {
         let created = created
             .inspect(|_| dumped())
             .map_err(|e| vm.failure("snapshot", e));
+        let unloaded = vm.held.vm().unloaded();
+        let dir = vm.handle.dir.clone();
         let ended = vm.end();
-        Ok((created?, ended))
+        let mut files = created?;
+        // With the VM gone its memory is free again, for the file pages this takes.
+        if let Some(u) = unloaded {
+            let t = Instant::now();
+            u.copy_into(&files.mem, dst.is_on_disk())
+                .map_err(|e| failure("snapshot", e, &dir))?;
+            files.never_loaded = u.bytes();
+            files.create_ms += ms(t.elapsed());
+        }
+        Ok((files, ended))
     }
 
     fn kill(self: Box<Self>) -> Result<Exited> {
@@ -474,6 +489,7 @@ mod tests {
             cgroup: true,
             behind: None,
             gvisor: None,
+            noted: Default::default(),
         };
         let spec = VmSpec {
             id: "bld-1".into(),

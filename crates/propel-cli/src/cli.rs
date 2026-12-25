@@ -906,6 +906,12 @@ pub enum HugepagesArg {
     Static,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RoomArg {
+    Expected,
+    Full,
+}
+
 /// `--http ADDR|off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpListen {
@@ -955,7 +961,13 @@ pub struct ServeArgs {
     /// it, or set aside for Propel by you (`static`), which `auto` then uses.
     #[arg(long, value_enum, default_value_t = HugepagesArg::Dynamic)]
     pub hugepages: HugepagesArg,
-    /// Instances (and pre-built slots) at once [default: min(--slots, 8)].
+    /// How much of its memory a server needs free to start: what its start loads and a quarter of it to
+    /// grow (at least 256 MiB; `expected`), or all of it (`full`), so that all servers can use all of
+    /// theirs at once. With 2 MiB pages and on gVisor it is always all of it.
+    #[arg(long, value_enum, default_value_t = RoomArg::Expected)]
+    pub room: RoomArg,
+    /// Instances (and pre-built slots) at once, also when there is memory for more
+    /// [default: min(--slots, 8)].
     #[arg(long, value_name = "N")]
     pub max_instances: Option<u32>,
     #[arg(long, value_name = "N", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SLOTS)))]

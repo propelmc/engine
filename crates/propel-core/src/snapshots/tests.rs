@@ -1932,7 +1932,7 @@ fn a_hot_tier_on_disk_is_in_use_for_as_long_as_that_is_noted() {
     assert_eq!(now(&m.id).last_in_use, now(&m.id).used);
     restored_ago(s, &m.id, 3600);
     restored_ago(s, &other.id, 60);
-    let first = |s| idle_hot(s, None, &Ok(())).remove(0).id;
+    let first = |s| idle_hot(s, None, &Ok(()), &PlainDirs).remove(0).id;
     assert_eq!(first(s), m.id);
     let used = now(&m.id).used;
     note_in_use(s, &m.id);
@@ -2000,8 +2000,11 @@ fn eviction_only_runs_for_a_shortfall_the_idle_hot_tiers_could_cover() {
     let a = fx.with_disk(Some("a"), 1, 1);
     let b = fx.with_disk(Some("b"), 2, 2);
     let env = Counting::default();
-    let mib =
-        |m: &Manifest| crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes) * crate::backing::HUGEPAGE_MIB;
+    // What a file has data in: its holes give nothing back.
+    let mib = |m: &Manifest| {
+        let back = given_back_by(m.artifacts.mem.tiers.hot.as_ref().unwrap());
+        crate::hugepool::pages_for_bytes(back) * crate::backing::HUGEPAGE_MIB
+    };
     let all = mib(&a) + mib(&b);
     let short = |unit: &str, need: u64, available: u64| PropelError::CapacityExhausted {
         unit: unit.into(),
@@ -2012,15 +2015,30 @@ fn eviction_only_runs_for_a_shortfall_the_idle_hot_tiers_could_cover() {
     };
     // More than every idle tier together frees: the cache is left alone.
     let too_big = short("MiB", 100 + all + 1, 100);
-    assert!(!eviction_could_help(s, &[], &too_big));
+    assert!(!eviction_could_help(s, &[], &PlainDirs, &too_big));
     assert_eq!(evict_one_for(s, &[], &env, &too_big), None);
     // Slots, queued spawns or another error: never.
-    assert!(!eviction_could_help(s, &[], &short("slots", 2, 1)));
-    assert!(!eviction_could_help(s, &[], &short("instances", 1, 0)));
-    assert!(!eviction_could_help(s, &[], &PropelError::Internal("x".into())));
+    assert!(!eviction_could_help(s, &[], &PlainDirs, &short("slots", 2, 1)));
+    assert!(!eviction_could_help(
+        s,
+        &[],
+        &PlainDirs,
+        &short("instances", 1, 0)
+    ));
+    assert!(!eviction_could_help(
+        s,
+        &[],
+        &PlainDirs,
+        &PropelError::Internal("x".into())
+    ));
     // What the operation restores from doesn't count.
-    assert!(eviction_could_help(s, &[], &short("MiB", all, 0)));
-    assert!(!eviction_could_help(s, &[a.id.as_str()], &short("MiB", all, 0)));
+    assert!(eviction_could_help(s, &[], &PlainDirs, &short("MiB", all, 0)));
+    assert!(!eviction_could_help(
+        s,
+        &[a.id.as_str()],
+        &PlainDirs,
+        &short("MiB", all, 0)
+    ));
     assert!(load(s, &a.id).unwrap().artifacts.mem.tiers.hot.is_some());
     assert!(load(s, &b.id).unwrap().artifacts.mem.tiers.hot.is_some());
     // A shortfall they can cover (in pages too): one goes per call.
@@ -2280,8 +2298,11 @@ fn pending_disk_tiers_are_finished_for_a_shortfall_they_could_cover() {
     let only = fx.snapshot(Some("m"), 3, 3);
     assert!(disk_pending(&p) && hot_state(&p) == HotState::Present);
     assert!(!disk_pending(&only));
-    let mib =
-        |m: &Manifest| crate::hugepool::pages_for_bytes(m.artifacts.mem.bytes) * crate::backing::HUGEPAGE_MIB;
+    // What a file has data in: its holes give nothing back.
+    let mib = |m: &Manifest| {
+        let back = given_back_by(m.artifacts.mem.tiers.hot.as_ref().unwrap());
+        crate::hugepool::pages_for_bytes(back) * crate::backing::HUGEPAGE_MIB
+    };
     let short = |unit: &str, need: u64, available: u64| PropelError::CapacityExhausted {
         unit: unit.into(),
         resource: "x".into(),
@@ -2291,30 +2312,30 @@ fn pending_disk_tiers_are_finished_for_a_shortfall_they_could_cover() {
     };
     let both = mib(&a) + mib(&p);
     assert_eq!(
-        evictable_once_written(s, &[], &short("MiB", both, 0)),
+        evictable_once_written(s, &[], &PlainDirs, &short("MiB", both, 0)),
         [p.id.clone()]
     );
     let pages = both / crate::backing::HUGEPAGE_MIB;
     assert_eq!(
-        evictable_once_written(s, &[], &short("pages", pages, 0)),
+        evictable_once_written(s, &[], &PlainDirs, &short("pages", pages, 0)),
         [p.id.clone()]
     );
     // More than both together: nothing is rushed for nothing.
-    assert!(evictable_once_written(s, &[], &short("MiB", both + 1, 0)).is_empty());
+    assert!(evictable_once_written(s, &[], &PlainDirs, &short("MiB", both + 1, 0)).is_empty());
     // Not what the request restores from, not slots, not another error.
-    assert!(evictable_once_written(s, &[p.id.as_str()], &short("MiB", 1, 0)).is_empty());
-    assert!(evictable_once_written(s, &[], &short("slots", 2, 1)).is_empty());
-    assert!(evictable_once_written(s, &[], &PropelError::Internal("x".into())).is_empty());
+    assert!(evictable_once_written(s, &[p.id.as_str()], &PlainDirs, &short("MiB", 1, 0)).is_empty());
+    assert!(evictable_once_written(s, &[], &PlainDirs, &short("slots", 2, 1)).is_empty());
+    assert!(evictable_once_written(s, &[], &PlainDirs, &PropelError::Internal("x".into())).is_empty());
     // A live instance restores from it: never.
     let live = live_instance(s, &p);
-    assert!(evictable_once_written(s, &[], &short("MiB", 1, 0)).is_empty());
+    assert!(evictable_once_written(s, &[], &PlainDirs, &short("MiB", 1, 0)).is_empty());
     drop(live);
     // Once written, it is plainly evictable instead.
     let mut p = load(s, &p.id).unwrap();
     let hot = PathBuf::from(&p.artifacts.mem.tiers.hot.as_ref().unwrap().path);
     write_disk_tier(s, &mut p, &hot).unwrap();
-    assert!(evictable_once_written(s, &[], &short("MiB", 1, 0)).is_empty());
-    assert!(eviction_could_help(s, &[], &short("MiB", both, 0)));
+    assert!(evictable_once_written(s, &[], &PlainDirs, &short("MiB", 1, 0)).is_empty());
+    assert!(eviction_could_help(s, &[], &PlainDirs, &short("MiB", both, 0)));
 }
 
 // prune runs in the Linux daemon (its report names `/`-separated paths).
@@ -3213,11 +3234,18 @@ fn a_base_goes_before_the_users_hot_tiers() {
     let evict =
         |except: &[&str], resource: &str, need| evict_one_for(s, except, &env, &short(resource, need));
 
-    // Beside the 8 MiB of the user's. Of the disk a hot tier in RAM is no part.
+    // Beside what the user's takes. Of the disk a hot tier in RAM is no part.
+    let users = given_back_by(user.artifacts.mem.tiers.hot.as_ref().unwrap());
+    let users = crate::hugepool::pages_for_bytes(users) * crate::backing::HUGEPAGE_MIB;
     let first = base(2, 1024);
-    for (resource, all) in [("RAM", 8 + 6), (disk.as_str(), 8 + 4)] {
-        assert!(eviction_could_help(s, &[], &short(resource, all)));
-        assert!(!eviction_could_help(s, &[&*first.id], &short(resource, all)));
+    for (resource, all) in [("RAM", users + 6), (disk.as_str(), users + 4)] {
+        assert!(eviction_could_help(s, &[], &env, &short(resource, all)));
+        assert!(!eviction_could_help(
+            s,
+            &[&*first.id],
+            &env,
+            &short(resource, all)
+        ));
         assert_eq!(evict(&[], resource, all + 1), None, "all of it wouldn't do");
     }
     // Two bases: the longer unused first, but not the one that the request starts from.

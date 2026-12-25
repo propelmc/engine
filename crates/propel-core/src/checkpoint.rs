@@ -29,7 +29,7 @@
 //! `max_age`, and `lineage: {kind: "checkpoint", parent_snapshot, instance, metadata_version}`
 //! among the manifest's open fields.
 
-use crate::instance::Reservation;
+use crate::instance::{Claim, Reservation};
 use crate::manifest::{FileDigest, HotKind, HotTier, Lifecycle, Manifest, SnapshotState};
 use crate::snapshots::{HotStays, Rehomed};
 use crate::store::Store;
@@ -225,8 +225,8 @@ pub struct PlanCtx<'a> {
     pub hot_path: &'a Path,
     /// The guest memory's size.
     pub mem: u64,
-    /// Each fork's reservation, and how many.
-    pub fork: Reservation,
+    /// What each fork holds, and how many.
+    pub fork: &'a Claim,
     pub forks: u32,
 }
 
@@ -243,7 +243,7 @@ pub trait PlanHost {
     /// One attempt to admit `pages` 2 MiB pages and `ram` bytes, each of `holds` (part of them)
     /// held from then on, under the same lock: only checked, they'd be free for a build, a
     /// hibernate or a warm to take meanwhile.
-    fn hold(&mut self, pages: u64, ram: u64, holds: &[Reservation]) -> Result<Vec<Self::Room>>;
+    fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<Self::Room>>;
     /// The rooms of a plan that was refused later.
     fn let_go(&mut self, rooms: Vec<Self::Room>) {
         drop(rooms);
@@ -379,14 +379,16 @@ fn try_plan<H: PlanHost>(
         DumpStaging::Disk => Some(host.dump_on_disk(need.disk)?),
         DumpStaging::Ram => None,
     };
-    let (fork_pages, fork_ram) = room(c.fork, c.forks, 0);
+    let (fork_pages, fork_ram) = room(c.fork.res, c.forks, 0);
     let staging = (need.ram > 0).then_some(Reservation::Ram {
         bytes: need.ram,
         fc_pid: None,
     });
-    let holds: Vec<Reservation> = staging
+    // (The copy covers what the forks may fill of its zeros, once it is their hot file.)
+    let holds: Vec<Claim> = staging
         .into_iter()
-        .chain(std::iter::repeat_n(c.fork, c.forks as usize))
+        .map(Claim::from)
+        .chain(std::iter::repeat_n(c.fork.clone(), c.forks as usize))
         .collect();
     // Propel's cache never refuses: idle hot tiers go first. Never the parent's: its VM maps it,
     // and an eviction would be a hand-over without the hand-over's rules.
@@ -431,11 +433,8 @@ fn try_plan<H: PlanHost>(
 /// `forks` instances of reservation `fork` each, plus `extra_ram` (a tmpfs hot tier to re-warm).
 /// A checkpoint's successor needs nothing: it takes over its predecessor's.
 pub fn room(fork: Reservation, forks: u32, extra_ram: u64) -> (u64, u64) {
-    let n = u64::from(forks);
-    match fork {
-        Reservation::Hugepages { pages, .. } => (pages * n, extra_ram),
-        Reservation::Ram { bytes, .. } | Reservation::Sandbox { bytes, .. } => (0, extra_ram + bytes * n),
-    }
+    let (n, (pages, bytes)) = (u64::from(forks), fork.need());
+    (pages * n, extra_ram + bytes * n)
 }
 
 /// Whether a server's status JSON (as SLP answers it) says nobody is online: the server saw

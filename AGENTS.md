@@ -120,8 +120,17 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   `kvm-nested` without Hyper-V remote TLB flush (else 10–44 s TLB-flush stalls [CF]). hugetlb-2m stays the
   backing in VMs; there is no `uffd-2m`. On macOS (`hvf`) `file-4k` is the only one: a restore maps the
   snapshot's file.
-- **A hot file that servers map (`file-4k`) counts whole from the moment it is made,** its holes as RAM still
-  promised (`hot::unfilled`): a server that touches one fills it, and on a full tmpfs that kills its VM.
+- **How much a server counts with is decided in one place** (`room.rs`, for `serve --room`): in ordinary memory
+  what its start loads and a quarter to grow, in 2 MiB pages and sandboxes all of it. What must hold is that all that
+  runs can take what it was counted with at once; `hostmodel` checks it. A new way to use memory is promised first.
+- **A hot file that servers map (`file-4k`) counts whole until it is written,** and then its holes, for each server
+  on it as much as it may grow by (`room::of_holes`): a server that touches one fills it, a read too. So a dump gives
+  back what it filled (`hot::Mapped`). The tmpfs has all of the RAM: on a full one that kills the VM.
+- **A dump never loads memory** that the VM hasn't: nobody is promised that. The dump gets zeros there, and what
+  belongs there is copied from its source afterwards (`uffd::unloaded`).
+- **Out of memory, the kernel ends builds and helpers first, then servers, never the daemon:** whatever the daemon
+  starts that may take much memory says what it is (`oom::Who`), or it had the daemon's -1000. That the kernel did it is
+  read from the VM's cgroup, never guessed from the signal.
 - **Guest memory that is ordinary memory gets its 2 MiB pages one way** (`thp::Huge`: a cold boot, a
   wake, `uffd-4k` on nested hosts but Hyper-V's), before the guest touches it: afterwards costs more
   than it saves.
@@ -139,7 +148,7 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   writer holds it); a build, hibernate or checkpoint admits everything it will need before it acts,
   and a refusal leaves the instance `ready`. Growing the pool never takes RAM promised to 4 KiB
   guests or sandboxes, and grown pages are recorded before the kernel is asked. A reset's or
-  checkpoint's successor takes over its predecessor's held room.
+  checkpoint's successor takes over its predecessor's held room, its RAM unchecked: it was there.
 - **A request waiting in the gate holds nothing the head of the queue needs** (`daemon::gate`): no
   room (a build waits before each VM's admission), no hot-tier pin, and its `queued` record uses no
   tier (`instance::hot_users_in`). The exception waits outside the queue and goes before it: a
@@ -254,6 +263,16 @@ This repository and its full history are public. Tracked files and commits must 
 [Conventional Commits](https://www.conventionalcommits.org/): `<type>[(scope)][!]: <description>`,
 types as in `scripts/check-commit-msg.sh`, which the commit-msg hook and the `pr-title` workflow
 (a PR title is its squash commit) run.
+
+**The subject says literally what the commit changes**, and so does a PR's title: a verb first (add,
+remove, fix, rename, reduce), then the command, setting or part that changed, in at most 72
+characters. Someone who doesn't know the reason must still see what was done. The problem behind it,
+what users notice and what was measured go into the body.
+
+| Not | But |
+|---|---|
+| `fix: a server with 1 GiB gets through its first start` | `fix: reduce memory use of Minecraft servers below 1536 MiB` |
+| `feat: a build loads the plugins that changed into a running server` | `feat(build): reuse a base snapshot and load only changed plugins` |
 
 ## Testing Standards
 

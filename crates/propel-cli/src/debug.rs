@@ -342,6 +342,7 @@ fn hold(
         ready_log: None,
         fail_on_log: Default::default(),
         started: Default::default(),
+        noted: Default::default(),
         // A debug boot is Firecracker's (its STEP and image tooling are).
         gvisor: None,
     };

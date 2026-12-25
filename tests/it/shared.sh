@@ -25,8 +25,8 @@ shm_options() { findmnt -n -o OPTIONS /run/propel/shm; }
 # `backed_by MODE`: the daemon runs on MODE.
 backed_by() {
   health | jq -e --arg m "$1" '.memory_backing.mode == $m' > /dev/null \
-    || { health | jq -c .memory_backing >&2; die "IT-24: the daemon isn't on $1"; }
-  log "IT-24: $(health | jq -r '"\(.memory_backing.mode): \(.memory_backing.reason)"')"
+    || { health | jq -c .memory_backing >&2; die "the daemon isn't on $1"; }
+  log "$(health | jq -r '"\(.memory_backing.mode): \(.memory_backing.reason)"')"
 }
 
 # `up24 TAG FILE BUMP MODE`: the instance in FILE runs on MODE and is the server it should be: its game port
@@ -44,6 +44,9 @@ up24() {
 
 # What the VM in FILE has of its own, in MiB.
 anon_mib() { sudo awk '$1 == "RssAnon:" { print int($2 / 1024) }' "/proc/$(jq .pid "$1")/status"; }
+
+# The RAM that file takes, in MiB.
+file_mib() { echo $(($(sudo stat -c %b "$1") / 2048)); }
 
 # `snap24 FILE ID [ARGS…]`: a checkpoint of ID into FILE. A guest that stalls is refused before anyone is
 # touched, and asked again.
@@ -73,7 +76,7 @@ says_pages() {
 
 # `cmd_it24 DIR`: DIR is what tests/fixtures/late/build.sh made.
 cmd_it24() {
-  local a b c hot_a hot_b f g id vol=it24-world snap t probe=$IT/it24-probe.json row
+  local a b c hot_a hot_b f g id vol=it24-world snap t took probe=$IT/it24-probe.json row
   daemon_flags
   trap 'sp kill --all > /dev/null 2>&1; sp volumes rm --force it24-world > /dev/null 2>&1; true' EXIT
   metal_probe "$probe"
@@ -124,7 +127,11 @@ cmd_it24() {
   kill_inst "$IT/it24-3.json"
 
   # 4. A checkpoint goes on where the server was, and a second one starts from there.
+  # (The dump reads the whole file: what is zero there takes no RAM for it.)
+  took=$(file_mib "$hot_a")
   snap24 "$IT/it24-snap.json" "$(id_of "$f")" --fork 1
+  [ "$(file_mib "$hot_a")" -le $((took + 64)) ] \
+    || die "IT-24: the checkpoint made $a's hot file take $(file_mib "$hot_a") MiB, not $took"
   jq -e '.memory.hot == "fresh" and .memory.staging == "ram"' "$IT/it24-snap.json" > /dev/null \
     || { jq -c .memory "$IT/it24-snap.json" >&2; die "IT-24: the checkpoint's memory"; }
   jq .instance "$IT/it24-snap.json" > "$IT/it24-4.json"
@@ -175,6 +182,8 @@ cmd_it24() {
   f=$IT/it24-8.json
   spawn_into "$f" "$b" || die "IT-24: the spawn after the way back"
   up24 after "$f" 1 hugetlb-2m
+  # Its end would give back nothing that is missing when the machine runs out of memory.
+  [ "$(cat "/proc/$(jq .pid "$f")/oom_score_adj")" = 0 ] || die "IT-24: a server in 2 MiB pages goes as early as others"
   [[ "$(hot_of "$b")" == /run/propel/hugetlbfs/* ]] || die "IT-24: $b's hot file is $(hot_of "$b")"
   [ -z "$(sudo find /run/propel/shm/hot -type f)" ] || { sudo ls -la /run/propel/shm/hot >&2; die "IT-24: hot files stay on the tmpfs"; }
   [[ "$(shm_options)" != *huge=* ]] || die "IT-24: /run/propel/shm stays mounted $(shm_options)"

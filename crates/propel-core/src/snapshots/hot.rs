@@ -36,12 +36,16 @@
 //! stall every spawn for the whole build).
 
 mod ahead;
+#[cfg(target_os = "linux")]
+mod holes;
 mod huge;
 
 use crate::chunks::is_zero;
 use crate::manifest::HotKind;
 use crate::vm::StagingDir;
 use crate::{PropelError, Result};
+#[cfg(target_os = "linux")]
+pub use holes::Mapped;
 pub use huge::Share;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -85,8 +89,7 @@ static MAPPED: AtomicBool = AtomicBool::new(false);
 
 /// Says whether servers map the tmpfs hot files of this process themselves (`file-4k`), or something else
 /// only reads them (the UFFD handler, gVisor). The daemon says so once, as it starts. Mapped files
-/// belong in 2 MiB pages ([`SHM_MAPPED`], [`HotEnv::settle`]), and all of each is promised to them for as
-/// long as it is there ([`unfilled`]).
+/// belong in 2 MiB pages ([`SHM_MAPPED`], [`HotEnv::settle`]).
 pub fn set_mapped(on: bool) {
     MAPPED.store(on, Ordering::SeqCst);
 }
@@ -96,23 +99,20 @@ pub fn mapped() -> bool {
     MAPPED.load(Ordering::SeqCst)
 }
 
-/// The RAM that the hot files in `dir` may still take: their holes, which a server that maps one fills as
-/// it reads or writes there. Every file counts from the moment it is made, one still being written too.
-pub fn unfilled(dir: &Path) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        files
-            .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()))
-            .map(|m| m.len().saturating_sub(m.blocks() * 512))
-            .sum()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        0
-    }
+/// How long hot file `name` in the run directory `run` is, and how much of that are holes: RAM that it
+/// takes once something is written there, or a server that maps it uses it. `None` where there is no such
+/// file in RAM.
+#[cfg(unix)]
+pub fn len_and_holes(run: &Path, name: &str) -> Option<(u64, u64)> {
+    let store = crate::store::Store::new(Path::new(""), run);
+    let m = std::fs::metadata(store.shm_hot_dir().join(name)).ok()?;
+    Some((m.len(), m.len().saturating_sub(taken(&m))))
+}
+
+/// What a file takes up.
+#[cfg(unix)]
+pub(super) fn taken(m: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::blocks(m) * 512
 }
 
 /// The ranges written so far, as `(start, end)`, in no order.
@@ -929,6 +929,33 @@ impl Drop for View {
     }
 }
 
+/// `lseek`: where the next data (`SEEK_DATA`) or hole (`SEEK_HOLE`) of `f` starts, at `from` or after it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn seek(f: &std::fs::File, from: u64, whence: libc::c_int) -> std::io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: lseek on an open descriptor; it only moves the file offset.
+    let r = unsafe { libc::lseek(f.as_raw_fd(), from as libc::off_t, whence) };
+    u64::try_from(r).map_err(|_| std::io::Error::last_os_error())
+}
+
+/// Whether `f` holds nothing from `from` to `to`, both within it. `false` where the filesystem can't say.
+#[cfg(unix)]
+pub fn is_hole(f: &std::fs::File, from: u64, to: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        match seek(f, from, libc::SEEK_DATA) {
+            Ok(data) => data >= to,
+            // No data past `from`.
+            Err(e) => e.raw_os_error() == Some(libc::ENXIO),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (f, from, to);
+        false
+    }
+}
+
 /// The byte ranges of `f` (`len` bytes) that hold data, ascending and clipped to `len`: the
 /// file without its holes (`SEEK_DATA` / `SEEK_HOLE`). The whole file when the filesystem can't
 /// say.
@@ -936,26 +963,16 @@ pub fn data_extents(f: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
     let all = || if len == 0 { Vec::new() } else { vec![(0, len)] };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use std::os::fd::AsRawFd;
-        let seek = |from: u64, whence| {
-            // SAFETY: lseek on an open descriptor; it only moves the file offset.
-            let r = unsafe { libc::lseek(f.as_raw_fd(), from as libc::off_t, whence) };
-            if r < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(r as u64)
-            }
-        };
         let mut extents = Vec::new();
         let mut at = 0;
         while at < len {
-            let data = match seek(at, libc::SEEK_DATA) {
+            let data = match seek(f, at, libc::SEEK_DATA) {
                 Ok(d) => d,
                 // No data past `at`.
                 Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
                 Err(_) => return all(),
             };
-            let Ok(hole) = seek(data, libc::SEEK_HOLE) else {
+            let Ok(hole) = seek(f, data, libc::SEEK_HOLE) else {
                 return all();
             };
             let end = hole.min(len);
@@ -1141,15 +1158,19 @@ fn install_as(
             if let Some(dir) = dst.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| PropelError::io("create", dir, e))?;
             }
-            let counted = count_pages(mem, *kind == HotKind::Tmpfs)?;
+            // In its place before its zeros go back: from then on what servers may fill of its holes is
+            // promised to it there ([`crate::room::of_holes`]), so nobody is let in on that.
+            std::fs::rename(mem, dst).map_err(|e| PropelError::io("rename", mem, e))?;
+            let guard = Unfinished::new(dst);
+            let counted = count_pages(dst, *kind == HotKind::Tmpfs)?;
             if *kind == HotKind::Disk {
                 // It outlives a crash of the host, so it must be whole after one.
-                std::fs::File::open(mem)
+                std::fs::File::open(dst)
                     .and_then(|f| crate::fsx::fsync(&f))
-                    .map_err(|e| PropelError::io("sync", mem, e))?;
+                    .map_err(|e| PropelError::io("sync", dst, e))?;
             }
-            env.settle(kind, mem, &id_of(dst), waits);
-            std::fs::rename(mem, dst).map_err(|e| PropelError::io("rename", mem, e))?;
+            env.settle(kind, dst, &id_of(dst), waits);
+            guard.disarm();
             counted
         }
         _ => {
@@ -1563,7 +1584,7 @@ const SHM_READ_AGAIN: [&str; 2] = ["size=50%,huge=never", "huge=never"];
 ///
 /// Its size is all of the RAM, because a server that reads a hole of the file fills it: on a full tmpfs
 /// that is a `SIGBUS`, the server's end. What may go there is admitted against the RAM instead
-/// ([`unfilled`]).
+/// ([`crate::room::of_holes`]).
 pub const SHM_MAPPED: [&str; 2] = ["size=100%,huge=within_size", "size=100%"];
 
 /// The change a mounted `/run/propel/shm` needs, whose options are `options` ([`Mount::options`]), to be
@@ -1772,6 +1793,10 @@ pub trait HotEnv {
     }
     /// A hot file of `kind` and `bytes` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind, bytes: u64);
+    /// What comes back once the idle hot file that `hot` records goes.
+    fn given_back_by(&self, hot: &crate::manifest::HotTier) -> u64 {
+        super::given_back_by(hot)
+    }
     /// Allocates the staging file a VM's memory is about to be dumped to (`bytes`, the guest's
     /// memory: [`preallocate`]) in `to`. In RAM its room is held already, and the file, once
     /// allocated (`true`), holds that itself; on disk this is what admits it, idle hot tiers
@@ -1896,7 +1921,7 @@ impl SystemHot {
     ) -> Result<Vec<Hold>> {
         let holds: Vec<_> = parts
             .iter()
-            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None })
+            .map(|&bytes| crate::instance::Reservation::Ram { bytes, fc_pid: None }.into())
             .collect();
         let placeholders = crate::instance::with_eviction(
             || crate::instance::host::check_room(&self.store.run, 0, parts.iter().sum(), what, &holds),
@@ -1963,15 +1988,14 @@ impl SystemHot {
             )?;
             let f = HotFile::create(kind, path, bytes)?;
             *over = None;
-            if *kind == HotKind::Hugetlbfs || mapped() {
-                // Its shared mapping reserved its pages already; what a mapped one lacks is counted by
-                // every admission ([`unfilled`]).
+            if *kind == HotKind::Hugetlbfs {
+                // Its shared mapping reserved its pages already.
                 return Ok(f);
             }
-            // Sparse until filled: its RAM held, under the same lock, until then.
-            let res = crate::instance::Reservation::Ram { bytes, fc_pid: None };
-            let p = crate::instance::host::hold_room_locked(&self.store.run, res)?;
-            Ok(f.holding(Hold::new(bytes, p)))
+            // Sparse until filled: under the same lock, what it lacks is promised to it until then.
+            let filling = crate::instance::Claim::filling(&super::file_name(path));
+            let p = crate::instance::host::hold_room_locked(&self.store.run, filling)?;
+            Ok(f.holding(Hold::new(0, p)))
         };
         crate::instance::with_eviction(attempt, evict)
     }
@@ -2914,7 +2938,6 @@ garbage
     #[test]
     #[ignore = "needs root and a kernel with huge pages on tmpfs"]
     fn a_tmpfs_hot_tier_that_servers_map_on_the_real_host() {
-        use std::os::unix::fs::MetadataExt;
         struct Undo(PathBuf);
         impl Drop for Undo {
             fn drop(&mut self) {
@@ -2934,7 +2957,7 @@ garbage
             lingering: false,
         };
         let options = || linux::shm_mount(&store.shm()).unwrap().options;
-        let taken = |p: &Path| std::fs::metadata(p).unwrap().blocks() * 512;
+        let taken = |p: &Path| taken(&std::fs::metadata(p).unwrap());
         let id = |c: &str| format!("snp_{}", c.repeat(26));
         // Data in the first and the fourth of five blocks, in pieces a guest's memory comes in.
         let write = |id: &str| {
@@ -2962,11 +2985,18 @@ garbage
         let p = write(&id("B"));
         assert_eq!(taken(&p), 2 * PAGE, "whole blocks, and holes between them");
         assert_eq!(std::fs::read(&p).unwrap(), bytes);
-        // What is missing of both is promised, for as long as the files are there.
-        let missing = 10 * PAGE - 2 * PAGE - 3 * 4096;
-        assert_eq!(unfilled(&store.shm_hot_dir()), missing);
+        // What is missing of one is promised while it is written, no more and no less, and then nothing:
+        // nobody is there to fill it.
         let promised = || crate::instance::host::outstanding_here(&store.instances(), &[]);
-        assert_eq!(promised(), (0, missing));
+        assert_eq!(promised(), (0, 0));
+        let big = store.shm_hot(&id("E"));
+        let mut h = env.create(&HotKind::Tmpfs, &big, 1 << 30, &mut None).unwrap();
+        assert_eq!(promised(), (0, 1 << 30));
+        h.write_at(3 * PAGE, &[1; 4096]).unwrap();
+        assert_eq!(promised(), (0, (1 << 30) - PAGE));
+        h.finish().unwrap();
+        assert_eq!(promised(), (0, 0));
+        std::fs::remove_file(&big).unwrap();
         for (p, id) in [(&old, id("A")), (&p, id("B"))] {
             env.settle(&HotKind::Tmpfs, p, &id, false);
             assert_eq!(std::fs::read(p).unwrap(), bytes);
@@ -3053,20 +3083,19 @@ garbage
 
     #[cfg(unix)]
     #[test]
-    fn what_hot_files_lack_is_counted_from_the_start() {
-        use std::os::unix::fs::MetadataExt;
+    fn a_hot_file_lacks_its_holes() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(unfilled(&d.path().join("none")), 0);
-        std::fs::create_dir(d.path().join("dir")).unwrap();
-        std::fs::File::create(d.path().join("a.mem"))
-            .unwrap()
-            .set_len(4 * PAGE)
-            .unwrap();
-        assert_eq!(unfilled(d.path()), 4 * PAGE);
+        let hot = crate::store::Store::new(Path::new(""), d.path()).shm_hot_dir();
+        let of = |name: &str| len_and_holes(d.path(), name);
+        assert_eq!(of("none.mem"), None);
+        std::fs::create_dir_all(&hot).unwrap();
+        let f = std::fs::File::create(hot.join("a.mem")).unwrap();
+        f.set_len(4 * PAGE).unwrap();
+        assert_eq!(of("a.mem"), Some((4 * PAGE, 4 * PAGE)));
         // One full, and more than its length on this filesystem: it lacks nothing.
-        std::fs::write(d.path().join("b.mem"), [1; 5]).unwrap();
-        assert!(std::fs::metadata(d.path().join("b.mem")).unwrap().blocks() * 512 >= 5);
-        assert_eq!(unfilled(d.path()), 4 * PAGE);
+        std::fs::write(hot.join("b.mem"), [1; 5]).unwrap();
+        assert!(taken(&std::fs::metadata(hot.join("b.mem")).unwrap()) >= 5);
+        assert_eq!(of("b.mem"), Some((5, 0)));
     }
 
     #[cfg(unix)]

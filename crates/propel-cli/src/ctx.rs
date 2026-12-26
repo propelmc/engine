@@ -44,7 +44,7 @@ pub struct Ctx {
     pub fake_probe: Option<HostSnapshot>,
     pub propel_home: PathBuf,
     pub system: SystemPaths,
-    pub runner: Box<dyn Runner>,
+    pub runner: Arc<dyn Runner + Send + Sync>,
     pub transport: Arc<dyn Transport>,
     pub is_root: bool,
     /// The binary the systemd unit runs.
@@ -184,7 +184,7 @@ impl Ctx {
             local_http: None,
             propel_home,
             system: SystemPaths::default(),
-            runner: Box::new(RealRunner),
+            runner: Arc::new(RealRunner),
             transport: Arc::new(UreqTransport::default()),
             is_root: propel_core::is_root(),
             exe: std::env::current_exe()
@@ -210,7 +210,7 @@ impl Ctx {
             system: SystemPaths {
                 sysroot: dir.join("sys"),
             },
-            runner: Box::new(RealRunner),
+            runner: Arc::new(RealRunner),
             transport: Arc::new(UreqTransport::default()),
             is_root: false,
             exe: PathBuf::from("/usr/local/bin/propel-engine"),

@@ -15,6 +15,7 @@ pub mod mac;
 pub(crate) mod networks;
 pub(crate) mod ping;
 pub(crate) mod serve;
+pub(crate) mod service;
 pub(crate) mod snapshots;
 #[cfg(test)]
 pub(crate) mod testkit;

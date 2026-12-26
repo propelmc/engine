@@ -8,6 +8,7 @@
 use crate::cli::Host;
 use crate::ctx::{Ctx, Platform};
 use crate::handshake::Policy;
+use crate::service::Service;
 #[cfg(unix)]
 use propel_core::store::{OLD_LOG, SESSION_LOG};
 use propel_core::{PropelError, Result};
@@ -152,13 +153,25 @@ fn where_to_look(host: &str) -> String {
 fn last_error(log: &Path) -> String {
     let text = std::fs::read(log).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let from = lines.iter().rposition(|l| l.starts_with("error"));
-    let said = &lines[from.unwrap_or(lines.len().saturating_sub(1))..];
-    if said.is_empty() {
-        return format!("see {}", log.display());
+    let last = || text.lines().map(str::trim).rfind(|l| !l.is_empty());
+    match from_error(&text).or_else(|| last().map(str::to_owned)) {
+        Some(said) => format!("{said} (its log: {})", log.display()),
+        None => format!("see {}", log.display()),
     }
-    format!("{} (its log: {})", said.join("; "), log.display())
+}
+
+/// The last error in a daemon's log, with the lines after it.
+fn from_error(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let from = lines.iter().rposition(|l| l.starts_with("error"))?;
+    Some(lines[from..].join("; "))
+}
+
+/// [`from_error`] without the `error[CODE]: ` before it.
+pub fn after_error(log: &str) -> Option<String> {
+    let said = from_error(log)?;
+    let message = said.split_once(": ").map(|(_, m)| m.to_owned());
+    Some(message.unwrap_or(said))
 }
 
 /// The error for a read or write of `what` that failed with `e`: a timeout is the daemon not
@@ -319,6 +332,8 @@ pub struct Client {
     timeout: Duration,
     /// The read timeout of an NDJSON stream ([`STREAM_IDLE`]).
     stream_idle: Duration,
+    /// This host's own service, if the target is its socket: it can say why it doesn't answer.
+    service: Option<Service>,
 }
 
 /// The API token for a TCP target: `$PROPEL_API_TOKEN`, else the one in [`token_file`].
@@ -402,6 +417,13 @@ impl Client {
     /// The client for this command: `--host`/`PROPEL_HOST`, else the daemon socket in the run
     /// dir (or [`Ctx::local_http`]).
     pub fn new(ctx: &Ctx, host: Option<&Host>) -> Client {
+        Client {
+            service: Service::of(ctx, host),
+            ..Client::to(ctx, host)
+        }
+    }
+
+    fn to(ctx: &Ctx, host: Option<&Host>) -> Client {
         if host.is_none()
             && let Some(addr) = &ctx.local_http
         {
@@ -440,6 +462,7 @@ impl Client {
             autostart,
             timeout: CALL_TIMEOUT,
             stream_idle: STREAM_IDLE,
+            service: None,
         }
     }
 
@@ -486,9 +509,12 @@ impl Client {
         c
     }
 
-    fn unreachable(&self, e: &std::io::Error) -> PropelError {
+    pub fn unreachable(&self, e: &std::io::Error) -> PropelError {
         use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+        // Who may not use the socket needs that right, whatever the service does.
+        let failed = self.service.as_ref().filter(|_| e.kind() != PermissionDenied);
         let message = match (&self.target, e.kind()) {
+            _ if let Some(why) = failed.and_then(Service::failure) => why,
             // The distro's own daemon: nothing to start or join by hand.
             _ if self.bridged => format!(
                 "{e}: the daemon in WSL doesn't answer; see `propel-engine vm status`, its log with `propel-engine vm shell -- journalctl -u propel.service`, or reinstall it with `propel-engine vm upgrade --force`"
@@ -702,7 +728,10 @@ impl Client {
         let io = |e: std::io::Error| {
             io_error(&host, &what, timeout, &e, || PropelError::DaemonUnreachable {
                 host: host.clone(),
-                message: format!("{what}: {e}"),
+                message: match self.service.as_ref().and_then(Service::failure) {
+                    Some(why) => why,
+                    None => format!("{what}: {e}"),
+                },
             })
         };
         let mut head = format!(

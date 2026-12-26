@@ -145,7 +145,7 @@ fn the_only_instance_needs_no_name_in_the_next_commands() {
 #[test]
 fn a_spawn_says_once_that_it_started_an_older_snapshot() {
     let mut two = [1, 2].map(|n| propel_core::daemon::fake::instance(n, Some(format!("w-{n}")), "snp"));
-    let lines = |v: &[Instance]| crate::instances::spawned_lines(v, crate::ui::Style::PLAIN, false, false);
+    let lines = |v: &[Instance]| crate::instances::spawned_lines(v, crate::ui::Style::PLAIN, false, None);
     assert_eq!(lines(&two).len(), 2);
     for i in &mut two {
         i.older_snapshot_reason = Some("the newest w lost its memory".into());
@@ -172,7 +172,7 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
     extra.guest = 9000;
     extra.host = None;
     i.ports.push(extra);
-    let lines = crate::instances::spawned_lines(&[i], crate::ui::Style::PLAIN, false, false);
+    let lines = crate::instances::spawned_lines(&[i], crate::ui::Style::PLAIN, false, None);
     assert!(
         lines.contains(&"  port 8123 → 127.0.0.1:25601".to_owned()),
         "{lines:?}"
@@ -182,12 +182,17 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
     let mut r: propel_proto::api::Instance = serde_json::from_value(instance(2, Some("a"))).unwrap();
     for (n, want) in [(None, ""), (Some(0), ""), (Some(1), " · 1 player transferred")] {
         r.transferred = n;
-        let lines = crate::instances::spawned_lines(&[r.clone()], crate::ui::Style::PLAIN, false, true);
+        let lines = crate::instances::spawned_lines(
+            &[r.clone()],
+            crate::ui::Style::PLAIN,
+            false,
+            Some("rolled back"),
+        );
         assert!(lines[0].ends_with(&format!("rolled back{want}")), "{lines:?}");
     }
     r.transferred = Some(2);
     r.timings_ms.drain = Some(61.4);
-    let lines = crate::instances::spawned_lines(&[r], crate::ui::Style::PLAIN, true, true);
+    let lines = crate::instances::spawned_lines(&[r], crate::ui::Style::PLAIN, true, Some("rolled back"));
     assert!(
         lines[0].ends_with("rolled back · 2 players transferred"),
         "{lines:?}"
@@ -199,7 +204,7 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
         players: 2,
         why: "this server software has no `transfer` command".into(),
     });
-    let lines = crate::instances::spawned_lines(&[r], crate::ui::Style::PLAIN, false, true);
+    let lines = crate::instances::spawned_lines(&[r], crate::ui::Style::PLAIN, false, Some("rolled back"));
     let want = "  2 players cut off: this server software has no `transfer` command";
     assert_eq!(lines[1], want, "{lines:?}");
 
@@ -562,6 +567,20 @@ fn reset_restores_in_the_same_slot() {
     assert!(r.out.starts_with("\x1b[38;5;105m⟳\x1b[0m "), "{:?}", r.out);
     assert!(r.out.ends_with("\x1b[2mrolled back\x1b[0m\n"), "{:?}", r.out);
 
+    // Into another snapshot; one that isn't there changes nothing.
+    let mut other = d.fake.state().snapshots[0].clone();
+    other.manifest["id"] = json!("snp_01JQ7Z0000000000000000000B");
+    other.manifest["name"] = json!("other");
+    d.fake.state().snapshots.push(other);
+    let r = d.run(&["--json", "reset", "a", "--snapshot", "nope"]);
+    assert_eq!((r.code, r.error().error.code), (5, ErrorCode::NotFound));
+    let r = d.run(&["reset", "a", "--snapshot", "other"]);
+    assert_eq!(r.out, "⟳ a   127.0.0.1:25600   80 ms   now other\n", "{}", r.err);
+    let r = d.run(&["--json", "reset", "a"]);
+    assert_eq!(r.json()["snapshot_name"], "other", "its own from now on");
+    let last = d.calls().into_iter().rfind(|c| c.contains("snapshot="));
+    assert_eq!(last.unwrap(), "reset a timeout_ms=30000 snapshot=other");
+
     d.run(&["spawn", "lp-demo"]);
     let r = d.run(&["--json", "reset"]);
     assert_eq!(r.code, 2, "{}", r.err);
@@ -885,7 +904,7 @@ fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
 fn a_server_in_small_pages_for_want_of_big_ones_says_so() {
     let plain = crate::ui::Style::PLAIN;
     let mut i = fake::instance(1, Some("a".into()), SNAPSHOT_ID);
-    let lines = |i: &Instance| crate::instances::spawned_lines(std::slice::from_ref(i), plain, false, false);
+    let lines = |i: &Instance| crate::instances::spawned_lines(std::slice::from_ref(i), plain, false, None);
     let usual = lines(&i);
     i.memory_backing_reason = Some("the host could make only 1776 of 2112 2 MiB pages".into());
     let told = lines(&i);
@@ -901,10 +920,10 @@ fn a_spawn_that_rewarmed_its_snapshot_says_so() {
     let mut i = fake::instance(1, Some("a".into()), SNAPSHOT_ID);
     i.timings_ms.warm = Some(1830.0);
     let plain = crate::ui::Style::PLAIN;
-    let lines = crate::instances::spawned_lines(std::slice::from_ref(&i), plain, false, false);
+    let lines = crate::instances::spawned_lines(std::slice::from_ref(&i), plain, false, None);
     assert!(lines[0].ends_with("memory warmed in 1830 ms"), "{lines:?}");
     // Verbose shows it among the timings instead.
-    let lines = crate::instances::spawned_lines(&[i], plain, true, false);
+    let lines = crate::instances::spawned_lines(&[i], plain, true, None);
     assert!(!lines[0].contains("warmed"), "{lines:?}");
     assert!(lines.iter().any(|l| l.contains(" · warm 1830 ms")), "{lines:?}");
 

@@ -571,6 +571,7 @@ as an empty list).
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes | yes |
 | `instances.plugins` | [`POST /v1/instances/{id}/plugins`](#post-v1instancesidplugins): plugins for a server that runs already | yes | no | yes |
+| `instances.reset_snapshot` | `snapshot` on [`POST /v1/instances/{id}/reset`](#post-v1instancesidreset): another snapshot at the same address | yes | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
 | `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |
@@ -657,8 +658,8 @@ resident agent). On a Linux host with `--host http://127.0.0.1:7171`:
   "backend": "firecracker",
   "features": ["blobs", "guest.renew_entropy", "instances.checkpoint", "instances.checkpoint_lean",
                "instances.clock_from", "instances.clock_offset", "instances.metadata",
-               "instances.owner", "instances.plugins", "networks", "plugins.resolve",
-               "snapshots.cool", "snapshots.fail_on_log", "snapshots.layers",
+               "instances.owner", "instances.plugins", "instances.reset_snapshot", "networks",
+               "plugins.resolve", "snapshots.cool", "snapshots.fail_on_log", "snapshots.layers",
                "snapshots.prune_grace", "snapshots.remote", "snapshots.wait_capacity", "volumes"]
 }
 ```
@@ -783,7 +784,7 @@ world and snapshot in it**: show it with those words, and never run it unasked.
 | `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` / `flush_failed` (a `replace` whose holder's world couldn't be saved) / `internal` (a `volume` looked up while a volume record is unreadable) |
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
-| `POST /v1/instances/{id}/reset` | `{"timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock)), `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/reset` | `{"snapshot"?, "timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock), or an extra port [another snapshot](#a-reset-into-another-snapshot) needs), `409 snapshot_stale` / `unsupported_snapshot`, `503 capacity_exhausted`, `500 restore_failed` |
 | `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy` / `remote_fetch_failed`, `500 restore_failed` / `guest_crashed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
@@ -1533,7 +1534,7 @@ when `count > 1`.
 
 #### `POST /v1/instances/{id}/reset`
 
-Kills a live instance and restores a fresh one from the same snapshot **in the same slot**, so it
+Kills a live instance and restores a fresh one from the same snapshot, or [another](#a-reset-into-another-snapshot), **in the same slot**, so it
 gets the same host ports. A Minecraft client never has to change server address. The clock offset,
 `clock_from` and `inject_entropy` carry over. The successor's capacity turn goes to the front of the
 queue and its slot is reserved before the old instance is killed, so nothing else can take what the
@@ -1543,6 +1544,7 @@ kill frees.
 
 | field | type | default | |
 |---|---|---|---|
+| `snapshot` | string | the instance's own | start [another one](#a-reset-into-another-snapshot) in its place: an id, a unique prefix of one, or a name, found as `POST /v1/instances` does |
 | `timeout_ms` | integer | `30000` | bounds both the wait for capacity and the wait for the first SLP answer |
 
 A volume-backed instance can't be reset (`409 durable_ineligible`): its world is the volume, not
@@ -1574,6 +1576,30 @@ A player who isn't transferred is cut off, and the response says so: `cut_off` i
 client that is too old, a server software without that command, and one that seems not to know it: its players are still
 there 500 ms later. There is no other way to keep them; they can join again once the new instance is ready. Players of a
 [network group](#network-groups) who come through its proxy aren't counted.
+
+##### A reset into another snapshot
+
+With `snapshot` (`propel-engine reset ID --snapshot SNAPSHOT`) the new instance is of that one: another plugin, more memory,
+another version or server software. The players' address stays as it is, and they are handed over as at any reset. The new
+instance's `snapshot` is the one that a later plain reset rolls back to.
+
+**A refusal comes before anyone is touched:** the snapshot isn't there (`404`), can't start on this host (`409 snapshot_stale`)
+or is a hibernate snapshot, there is too little room, or a port is taken. The old server then runs on with its players on it.
+
+- **Room.** What the old server leaves is the new one's. What it needs beyond that has to be free while the old one still
+  runs: snapshots that nothing uses leave RAM for it, then it is waited for, `timeout_ms` at most, then it is
+  `503 capacity_exhausted`. The start gets a `timeout_ms` of its own after that.
+- **Ports.** Host ports go by their place in the snapshot's list, so the game port is the same, and the second extra
+  port of the new snapshot has the host port that the second one of the old had. Ports that the old one didn't have are
+  opened first; one that another program has is `409 in_use`. If the new one has fewer, the rest refuse connections.
+- **Another Minecraft version.** The old server's software sends its players over, whatever the new one is. Whom the new
+  server lets in, it says itself: a proxy, or a plugin for other versions, may let in more than one. Propel asks it
+  once it is ready, as each client's server list would. Whom it turns away reads there which version it wants, and counts in
+  `cut_off`, not in `transferred`. The reset takes place all the same.
+- **Online mode** is the new snapshot's. A player who came to a server without it, and has no account, is turned away by one with it.
+- **Network groups.** The new instance takes the old one's place, as at any reset. Whether its software fits that place
+  isn't checked, as it isn't when a group is made.
+- **Volumes.** An instance with one is refused, as at any reset: its world is the volume, which no snapshot has.
 
 #### `POST /v1/instances/{id}/checkpoint`
 
@@ -2119,7 +2145,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `name` | string \| null | |
 | `snapshot` | string | the snapshot id it was restored from |
 | `snapshot_name` | string, optional | that snapshot's name, absent for an unnamed snapshot |
-| `older_snapshot_reason` | string, optional | only in the answer to a spawn by the snapshot's name: why it isn't the newest one of that name, if that one lost its memory (`the newest w, snp_…, lost its memory, which was only in RAM when the machine went off …`). For people |
+| `older_snapshot_reason` | string, optional | only in the answer to a spawn, or a reset into another snapshot, by the snapshot's name: why it isn't the newest one of that name, if that one lost its memory (`the newest w, snp_…, lost its memory, which was only in RAM when the machine went off …`). For people |
 | `owner` | string, optional | the spawn's `owner` |
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |
@@ -2138,7 +2164,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `volume_name` | string, optional | that volume's name |
 | `cold_boot_reason` | string, optional | volume-backed: why its VM booted the world on the volume rather than restore the server's saved memory (`hibernate snapshot snp_… is not eligible (fingerprint.host_kernel.release)`, `the restore failed: …`, `the instance stopped without a hibernate snapshot`): the world is the one last saved, whatever else the server had in memory is gone. For people. Absent when the memory was restored, on the volume's first start and while there is no VM |
 | `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; a Velocity proxy transfers nobody), and who left for it within 500 ms |
-| `cut_off` | object, optional | a `reset`'s response, and a checkpoint's successor: `players`, how many were on the old instance and weren't transferred, and `why` |
+| `cut_off` | object, optional | a `reset`'s response, and a checkpoint's successor: `players`, how many were on the old instance and weren't transferred, or not let in by a new one of [another version](#a-reset-into-another-snapshot), and `why` |
 | `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once, since the daemon started or the instance last took its slot (letting it go — `on_join: false`, past `--max-asleep` — zeroes them); `gateway` is the address the gateway answers on while the instance has no VM |
 
 **Port:**

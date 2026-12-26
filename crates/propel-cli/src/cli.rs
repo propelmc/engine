@@ -558,6 +558,9 @@ fn parse_gib(s: &str) -> Result<u32, String> {
 pub struct ResetArgs {
     /// Instance id/name (default: the only running instance).
     pub instance: Option<String>,
+    /// Start this snapshot (id or name) in its place, at the same address, instead of its own.
+    #[arg(long, value_name = "SNAPSHOT")]
+    pub snapshot: Option<String>,
     #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,
 }

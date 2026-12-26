@@ -635,3 +635,31 @@ fn the_first_join_is_remembered_until_the_next_instance_starts() {
     f.starting(Instant::now() + Duration::from_secs(5));
     assert_eq!(h.first_joined(), None);
 }
+
+#[test]
+fn ports_are_added_with_the_others_open_and_whom_the_gate_holds_kept() {
+    let mut f = game(1);
+    f.starting(Instant::now() + Duration::from_secs(30));
+    let game_port = f.addrs()[0];
+    let mut held = connect_with(game_port, &login(777, "localhost", game_port.port(), 2, "Steve"));
+    wait_until(|| f.sessions() == 1);
+    let more = Listener::open_all(Ipv4Addr::LOCALHOST, &[0]).unwrap();
+    let extra = more[0].local_addr().unwrap();
+    // Open already: who comes before it is accepted on waits.
+    let mut early = connect_with(extra, b"x");
+    f.add(more).unwrap();
+    assert_eq!(f.addrs(), [game_port, extra]);
+    assert_eq!(f.gate(), f.handle().gate());
+    let paper = FakePaper::start();
+    f.live(vec![Some(paper.addr), Some(echo("X:"))]);
+    expect_welcome(&mut held);
+    paper.prefix();
+    let mut buf = [0u8; 3];
+    early.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"X:x");
+    // Both are accepted on from now on, and closed with it.
+    let _alex = join(&f, &paper, 777, "localhost", "Alex");
+    assert_eq!(roundtrip(extra, "y").unwrap(), "X:y");
+    drop(f);
+    wait_until(|| [game_port, extra].iter().all(|a| TcpStream::connect(a).is_err()));
+}

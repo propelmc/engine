@@ -1255,6 +1255,64 @@ impl Model {
         Ok(())
     }
 
+    /// `propel-engine reset --snapshot` of instance `i` into `snap`: what that needs beyond what the old server
+    /// leaves is admitted while it runs ([`crate::instance::host::hold_room_after`]), and a refusal leaves it be.
+    /// With `more` memory than the old one, it is killed again at once: all others here have the same.
+    pub fn reset_into(&mut self, i: usize, snap: &str, more: u64) -> Result<()> {
+        let was = self.holders[i].on.clone();
+        let mut m = crate::snapshots::load(&self.store, snap)?;
+        let first = self.first(&m, Some(&was));
+        if !self.ensure_warm(&mut m, first.backing)? {
+            return Ok(());
+        }
+        self.mem += more;
+        let r = self.replace(i, snap, first);
+        self.mem -= more;
+        if more > 0 && r.is_ok() {
+            self.kill(self.holders.len() - 1);
+        }
+        r
+    }
+
+    /// Instance `i` ends for one of `snap`, on `first` at best.
+    fn replace(&mut self, i: usize, snap: &str, first: On) -> Result<()> {
+        let was = self.holders[i].on.clone();
+        let _plan =
+            crate::fsx::lock_file_shared(&crate::snapshots::tier_lock_path(&self.store, snap)).unwrap();
+        let maps = self.hot_file_of(snap);
+        let old = (self.holders[i].res, self.holders[i].consumed);
+        let first = self.on_first_or(first, &mut |on| {
+            let each = self.on(on);
+            let new = self.claim(each, maps.as_deref());
+            let go_back = crate::checkpoint::leaves_the_pool(was.backing, on)
+                && !crate::checkpoint::needs_room_beside(was.backing, on, &self.host);
+            let (pages, ram) = old.0.lacks_for(old.1, &each, go_back);
+            let what = RamUse::of(&each).unwrap_or(RamUse::Guest4k);
+            crate::instance::with_eviction(
+                || {
+                    let holes =
+                        crate::instance::share_of_holes(&self.claims(), &new, &|name| self.file(name));
+                    crate::instance::room_on(&self.host, &|| self.live(), pages, ram + holes, what)
+                },
+                |e| self.evict(&[snap], e),
+            )
+        })?;
+        self.counted();
+        let each = self.on(first.backing);
+        let held = self.hold_on(each, maps);
+        self.kill(i);
+        self.hand_over_ram(was.backing, first.backing);
+        self.end_hold(held);
+        let on = (self.on_first_or(first, &mut |on| self.take_over(each, snap, on))).unwrap_or_else(|e| {
+            panic!(
+                "a reset into {snap} was let in, and refused once the old server was gone: {e}\n{}",
+                self.log.join("\n")
+            )
+        });
+        self.start_instance(snap, on);
+        Ok(())
+    }
+
     /// An instance of `snapshot` admitted on `backing` in the room `held` for it, as the daemon does
     /// ([`crate::instance::host::admit_over`]).
     fn take_over(&self, held: Reservation, snapshot: &str, backing: MemoryBacking) -> Result<()> {
@@ -1729,6 +1787,16 @@ impl Model {
             }
             // (A server with a volume isn't reset, nor checkpointed.)
             52..60 => match pick_inst(rng).filter(|&i| self.holders[i].snapshot() != Some(WOKEN)) {
+                Some(i) if rng.chance(30) => match pick_snap(rng) {
+                    Some(s) => {
+                        let more = if rng.chance(50) { self.mem / 4 } else { 0 };
+                        (
+                            format!("reset into {s} (+{} MiB)", more / MIB),
+                            self.reset_into(i, &s, more),
+                        )
+                    }
+                    None => return Outcome::Skipped,
+                },
                 Some(i) => {
                     let build = rng.chance(60).then(|| rng.chance(85));
                     (

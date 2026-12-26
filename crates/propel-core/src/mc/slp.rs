@@ -107,7 +107,12 @@ pub(crate) fn handshake_payload(protocol: i32, host: &str, port: u16, next_state
 
 /// Handshake (id 0) with next state 1 (status), followed by the empty status request (id 0).
 pub fn handshake_and_status_request(host: &str, port: u16) -> Vec<u8> {
-    let mut out = frame(0, &handshake_payload(PING_PROTOCOL, host, port, 1));
+    status_request_of(PING_PROTOCOL, host, port)
+}
+
+/// [`handshake_and_status_request`] of a client that speaks `protocol`.
+fn status_request_of(protocol: i32, host: &str, port: u16) -> Vec<u8> {
+    let mut out = frame(0, &handshake_payload(protocol, host, port, 1));
     out.extend(frame(0, &[]));
     out
 }
@@ -321,6 +326,20 @@ pub fn status_json(addr: SocketAddr, timeout: Duration) -> Result<Value, SlpErro
     let (status, _) = exchange(&mut r, &mut w, &addr.ip().to_string(), addr.port())?;
     summarize(&status)?;
     Ok(status)
+}
+
+/// The protocol that the server at `addr` offers a client of `protocol`: that one if it lets it in (a proxy
+/// does, and a server with a plugin for other versions), else its own.
+pub fn protocol_for(addr: SocketAddr, protocol: i32, timeout: Duration) -> Result<i64, SlpError> {
+    let until = Instant::now() + timeout;
+    let s = TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_nodelay(true)?;
+    Deadline { s: &s, until }.write_all(&status_request_of(protocol, &addr.ip().to_string(), addr.port()))?;
+    let (id, payload) = read_packet(&mut BufReader::new(Deadline { s: &s, until }))?;
+    if id != 0 {
+        return proto(format!("expected status response (0x00), got 0x{id:02x}"));
+    }
+    Ok(summarize(&decode_status(&payload)?)?.0.protocol)
 }
 
 /// Pings each address in turn until one answers (a name may resolve to an IPv6 address the

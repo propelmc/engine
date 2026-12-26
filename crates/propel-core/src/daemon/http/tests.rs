@@ -718,6 +718,28 @@ async fn instance_routes_spawn_list_reset_exec_and_kill() {
             .calls
             .contains(&"reset a timeout_ms=30000".to_owned())
     );
+    // Into another snapshot, which the next plain reset keeps; an unknown one changes nothing.
+    let mut other = fake.state().snapshots[0].clone();
+    other.manifest["id"] = json!("snp_01JQ7Z0000000000000000000B");
+    other.manifest["name"] = json!("other");
+    fake.state().snapshots.push(other);
+    let into = |body: Value| send(&r, "POST", "/v1/instances/a/reset", Some(body), &[]);
+    let g = into(json!({"snapshot": "nope"})).await;
+    assert_eq!(
+        (g.status, g.code().as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    assert_eq!(
+        send(&r, "GET", "/v1/instances/a", None, &[]).await.json()["id"],
+        new["id"]
+    );
+    for body in [json!({"snapshot": "other"}), json!({})] {
+        let i = into(body).await.json();
+        assert_eq!(i["snapshot"], "snp_01JQ7Z0000000000000000000B");
+        assert_eq!(i["snapshot_name"], "other");
+        assert_eq!((&i["slot"], &i["ports"]), (&old["slot"], &old["ports"]));
+    }
+    assert_eq!(into(json!({"snap": "other"})).await.code(), "invalid_argument");
 
     // Exec: a console line, an unmatched expectation (422), a shell command, a bad body.
     let exec = |body: Value| send(&r, "POST", "/v1/instances/a/exec", Some(body), &[]);

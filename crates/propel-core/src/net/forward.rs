@@ -372,7 +372,7 @@ pub struct Forwarder {
     stop: Arc<AtomicBool>,
     /// Written on drop to wake the accept thread's `poll`.
     wake: UnixStream,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Vec<Listener>>>,
 }
 
 impl std::fmt::Debug for Forwarder {
@@ -413,12 +413,14 @@ fn closed() -> MutexGuard<'static, Vec<(SocketAddr, Instant)>> {
 }
 
 /// A listener of ours. Once it is closed, its port still counts as ours for a moment ([`COPY_LIVES`]).
-struct Listener {
+#[derive(Debug)]
+pub struct Listener {
     // Dropped in this order: the port is closed before that is noted.
     socket: TcpListener,
     _noted: NoteClosed,
 }
 
+#[derive(Debug)]
 struct NoteClosed(SocketAddr);
 
 impl Drop for NoteClosed {
@@ -436,6 +438,12 @@ impl std::ops::Deref for Listener {
 }
 
 impl Listener {
+    /// All of `ports`, or none of them.
+    pub fn open_all(ip: Ipv4Addr, ports: &[u16]) -> io::Result<Vec<Listener>> {
+        let open = |&p| Listener::open(SocketAddrV4::new(ip, p));
+        ports.iter().map(open).collect()
+    }
+
     /// A port that is taken is waited for if this process had it a moment ago; somebody else's never is.
     fn open(at: SocketAddrV4) -> io::Result<Listener> {
         let copy_until = closed()
@@ -498,27 +506,51 @@ impl Forwarder {
 
     /// Listens on `ports` for `gate`, until it is dropped: that idles the gate and closes them.
     pub fn listen(gate: &GateHandle, ip: Ipv4Addr, ports: &[u16]) -> io::Result<Forwarder> {
-        let listeners = ports
-            .iter()
-            .map(|&p| Listener::open(SocketAddrV4::new(ip, p)))
-            .collect::<io::Result<Vec<_>>>()?;
-        let addrs = listeners
+        let listeners = Listener::open_all(ip, ports)?;
+        let mut f = Forwarder {
+            handle: gate.clone(),
+            addrs: Vec::new(),
+            stop: Arc::default(),
+            wake: UnixStream::pair()?.0,
+            thread: None,
+        };
+        f.accept(listeners)?;
+        Ok(f)
+    }
+
+    /// Accepts on `listeners`, from a thread of its own.
+    fn accept(&mut self, listeners: Vec<Listener>) -> io::Result<()> {
+        self.addrs = listeners
             .iter()
             .map(|l| l.local_addr())
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<_>>()?;
         let (wake, woken) = UnixStream::pair()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (sh, stopped) = (gate.shared.clone(), stop.clone());
+        let (sh, stopped) = (self.handle.shared.clone(), stop.clone());
         let thread = std::thread::Builder::new()
-            .name(format!("fwd-{}", addrs.first().map_or(0, SocketAddr::port)))
-            .spawn(move || accept_loop(&sh, &stopped, &listeners, &woken))?;
-        Ok(Forwarder {
-            handle: gate.clone(),
-            addrs,
-            stop,
-            wake,
-            thread: Some(thread),
-        })
+            .name(format!("fwd-{}", self.addrs.first().map_or(0, SocketAddr::port)))
+            .spawn(move || {
+                accept_loop(&sh, &stopped, &listeners, &woken);
+                listeners
+            })?;
+        (self.stop, self.wake, self.thread) = (stop, wake, Some(thread));
+        Ok(())
+    }
+
+    /// Ends the thread, and gives back what it accepted on, still open.
+    fn halt(&mut self) -> Vec<Listener> {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = (&self.wake).write_all(b"x");
+        let ended = self.thread.take().map(JoinHandle::join);
+        ended.and_then(std::thread::Result::ok).unwrap_or_default()
+    }
+
+    /// Listens on `more` as well, which come after those it has. None of those closes meanwhile, and the gate
+    /// keeps whom it holds.
+    pub fn add(&mut self, more: Vec<Listener>) -> io::Result<()> {
+        let mut all = self.halt();
+        all.extend(more);
+        self.accept(all)
     }
 
     pub fn addrs(&self) -> &[SocketAddr] {
@@ -740,11 +772,7 @@ impl GateHandle {
 
 impl Drop for Forwarder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = (&self.wake).write_all(b"x");
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        drop(self.halt());
         // Whoever came until now, came before this.
         self.idle();
     }

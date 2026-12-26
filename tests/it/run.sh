@@ -34,6 +34,8 @@
 #                                #   into the new instance, N times; then N 0-player resets; then
 #                                #   IT13_JOINS (20) restores' first joins (SLP → Play median
 #                                #   ≤ 250 ms, p95 < 1 s)
+#   run.sh it13into              # a reset into another snapshot and back: other plugins, more memory,
+#                                #   one more port, the same address; what it refuses touches nobody
 #   run.sh it6 RECIPE_DIR        # daemon crash & cleanup (a)–(e); RECIPE_DIR is the IT recipe's
 #   run.sh it14 [N]              # volumes: a cold boot and a restore in another instance dir write
 #                                #   the volume (G-DRV); N mutate → hibernate → wake cycles (+7d
@@ -680,6 +682,107 @@ cmd_it13() {
   awk -v p="$(sed -n 's/.* p95=\([0-9.]*\).*/\1/p' <<< "$jp")" -v w="${warm%% *}" -v r="$wmed" \
     'BEGIN { exit !(p != "" && p < 1000 && w <= 250 && r <= 420) }' \
     || die "IT-13: the warmed first joins ($jp; limits p95 1000, median 250 ms) or reconnects (median $wmed, limit 420 ms) are slow"
+}
+
+# `into_refused TAG CODE SNAPSHOT`: a reset of the instance in $f into SNAPSHOT is refused as CODE, and
+# Alice (whose client writes $a) goes on where she is.
+into_refused() {
+  local tag=$1 code=$2 snapshot=$3 err=$IT/it13i-refused.err
+  if sp --json reset "$(id_of "$f")" --snapshot "$snapshot" --timeout 3s > /dev/null 2> "$err"; then
+    die "IT-13 into: $tag: the reset went through"
+  fi
+  tail -n 1 "$err" | jq -e --arg code "$code" '.error.code == $code' > /dev/null \
+    || { cat "$err" >&2; die "IT-13 into: $tag: not $code"; }
+  sp exec "$(id_of "$f")" "list" --expect "Alice" > /dev/null || die "IT-13 into: $tag: Alice isn't on the server any more"
+  jq -e -s 'all(.[]; .event != "transfer")' "$a" > /dev/null || die "IT-13 into: $tag: Alice was sent away"
+  log "IT-13 into: $tag: $(tail -n 1 "$err" | jq -r .error.message)"
+}
+
+# `into SNAPSHOT FILE WANT`: Alice joins the instance in $f, whose reset into SNAPSHOT (written to FILE) takes
+# her along at the same address, and jq WANT is true of the new instance.
+into() {
+  local snapshot=$1 r=$2 want=$3
+  sp --json reset "$(id_of "$f")" --snapshot "$snapshot" > "$r" 2> "$r.err" || { cat "$r.err" >&2; die "IT-13 into $snapshot: the reset failed"; }
+  jq -e --arg host "$host" ".state == \"ready\" and .ports[0].host == \$host and .transferred == 1
+    and (has(\"cut_off\") | not) and ($want)" "$r" > /dev/null || { jq . "$r" >&2; die "IT-13 into $snapshot: the new instance"; }
+  client_event "$a" '.event == "play" and .n == 2' 60
+  sp exec "$(id_of "$r")" "list" --expect "Alice" > /dev/null || die "IT-13 into $snapshot: Alice isn't listed"
+  log "IT-13 into $snapshot: transfer → Play $(since "$a" '.event == "transfer"' '.event == "play" and .n == 2') ms, api→ready $(jq .timings_ms.api_to_ready "$r") ms"
+  stop_clients "$a"
+  f=$r
+}
+
+# `reset --snapshot`: a server and its player from `it` into `it-next` (without LuckPerms, with 512 MiB more
+# and a port more) and back. Before that, each refusal, with Alice online.
+cmd_it13into() {
+  local f=$IT/it13i-0.json a=$IT/it13i-1.client dir=$IT/it13-next r host port taken='' next
+  local -a pids=()
+  trap 'balloon_down; for p in "${pids[@]}" $taken; do kill "$p" 2> /dev/null; done
+    sp kill --all > /dev/null 2>&1; sp volumes rm --force it13i-world > /dev/null 2>&1
+    sp snapshots rm --force it-next > /dev/null 2>&1; true' EXIT
+  daemon_flags
+  sudo rm -rf "$dir"
+  cp -R "$(cat "$IT/recipe-dir")" "$dir"
+  rm -f "$dir/propel.lock"
+  sed -i -e 's/^name = "it"$/name = "it-next"/' -e 's/^plugins = .*/plugins = ["PropelProbe.jar"]/' \
+    -e 's/^ports = .*/ports = [8123, 8124]/' -e '/lp creategroup/d' "$dir/propel.toml"
+  printf '\n[vm]\nmemory_mib = 2560\n' >> "$dir/propel.toml"
+  sp --json build "$dir" > "$IT/build-next.json" 2> "$IT/build-next.err" || { cat "$IT/build-next.err" >&2; die "IT-13 into: the it-next build"; }
+  next=$(jq -r .id "$IT/build-next.json")
+
+  spawn_it "IT-13 into" "$f"
+  host=$(game_host "$f")
+  client Alice "$a"
+  client_event "$a" '.event == "play" and .n == 1' 60
+  into_refused "no such snapshot" not_found it-nope
+  # The host port that the third one of the new snapshot goes to, after those of the game and the probe.
+  port=$((${host##*:} + 2))
+  python3 -I -c 'import socket, sys, time
+s = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+print("ready", flush=True)
+time.sleep(600)' "$port" > "$IT/it13i-port.out" &
+  taken=$!
+  for _ in $(seq 1 100); do [ ! -s "$IT/it13i-port.out" ] || break; sleep 0.1; done
+  into_refused "another program has port $port" in_use it-next
+  kill "$taken"
+  wait "$taken" 2> /dev/null || true
+  taken=
+  # It fits into what `it` leaves, but for the 512 MiB more.
+  balloon_up 700
+  into_refused "no memory for it" capacity_exhausted it-next
+  balloon_down
+
+  into it-next "$IT/it13i-1.json" ".snapshot == \"$next\" and .snapshot_name == \"it-next\"
+    and [.ports[] | .guest] == [25565, 8123, 8124] and .ports[2].host == \"127.0.0.1:$port\""
+  sp exec "$(id_of "$f")" --shell -- sh -c '! ls /srv/server/plugins | grep -i luckperms' > /dev/null || die "IT-13 into: LuckPerms is still there"
+  probe "$f" /bump | jq -e '.mem == 1' > /dev/null || die "IT-13 into: not the new snapshot's state"
+  # Plain resets stay on it.
+  r=$IT/it13i-2.json
+  sp --json reset "$(id_of "$f")" > "$r" || die "IT-13 into: a plain reset"
+  jq -e --arg next "$next" '.snapshot == $next' "$r" > /dev/null || { jq . "$r" >&2; die "IT-13 into: the plain reset left the snapshot"; }
+  f=$r
+  # Back: less memory, fewer ports.
+  a=$IT/it13i-2.client
+  client Alice "$a"
+  client_event "$a" '.event == "play" and .n == 1' 60
+  into it "$IT/it13i-3.json" '.snapshot_name == "it" and [.ports[] | .guest] == [25565, 8123]'
+  sp exec "$(id_of "$f")" --shell -- sh -c 'ls /srv/server/plugins | grep -i luckperms' > /dev/null || die "IT-13 into: LuckPerms isn't back"
+  kill_checked "$f"
+
+  # One with a volume, whose world no snapshot has.
+  f=$IT/it13i-vol.json
+  spawn_into "$f" "$SNAP" --volume it13i-world || die "IT-13 into: spawn --volume"
+  host=$(game_host "$f")
+  a=$IT/it13i-3.client
+  client Alice "$a" --no-transfer
+  client_event "$a" '.event == "play" and .n == 1' 60
+  into_refused "a server with a volume" durable_ineligible it-next
+  stop_clients "$a"
+  sp kill --all > /dev/null
+  sp volumes rm --force it13i-world > /dev/null
+  sp snapshots rm --force it-next > /dev/null
+  trap - EXIT
+  log "IT-13 into: into another snapshot and back with the player, at the same address; the refusals touched nobody"
 }
 
 # The mock zone after the snapshot: both answers flipped, the TLS names added.
@@ -3103,7 +3206,7 @@ deadline() {
     it4) echo $((180 + ${3:-3} * (${4:-20} + 60))) ;;
     it8) echo $((300 + ${n:-20} * 30)) ;;
     it9) echo $((300 + ${n:-1} * 180)) ;;
-    it5 | it10) echo 900 ;;
+    it5 | it10 | it13into) echo 900 ;;
     it13) echo $((480 + ${n:-3} * 60 + ${IT13_JOINS:-20} * 30)) ;;
     it14) echo $((900 + ${n:-5} * 240)) ;;
     it15) echo 1800 ;;
@@ -3148,7 +3251,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | it27 | it28 | it29 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it13into | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | it27 | it28 | it29 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

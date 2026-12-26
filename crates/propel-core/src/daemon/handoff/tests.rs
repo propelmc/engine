@@ -48,13 +48,13 @@ fn no_transferable_player_takes_the_fast_path() {
     let d = drain(&f.handle(), Some(NS), &mut send, T, hold());
     assert!(d.handoff.is_none());
     let older = "their Minecraft is older than 1.20.5, or their name or the address they used can't be sent";
-    assert_eq!(d.cut_off, cut(1, older));
+    assert_eq!(d.cuts.said(), cut(1, older));
     // Nor is anyone on a server that has no such command.
     let _new = join(&f, &paper, 777, "localhost", "Newbie");
     let d = drain(&f.handle(), None, &mut send, T, hold());
     assert!(d.handoff.is_none());
     assert_eq!(
-        d.cut_off,
+        d.cuts.said(),
         cut(2, "this server software has no `transfer` command")
     );
     assert!(!sent);
@@ -88,7 +88,7 @@ fn players_are_transferred_held_and_released_to_the_next_instance() {
         Duration::from_secs(5),
         hold(),
     );
-    assert_eq!(h.cut_off, None);
+    assert_eq!(h.cuts.said(), None);
     let h = h.handoff.expect("players to transfer");
     assert_eq!(
         lines,
@@ -127,11 +127,11 @@ fn a_failed_reset_idles_the_gate_and_an_ignored_transfer_is_cut() {
     let port = f.addrs()[0].port();
     let mut stuck = join(&f, &paper, 777, "localhost", "Stuck");
     let t = Instant::now();
-    let Drain { handoff, cut_off } = drain(&f.handle(), Some(NS), |l| l.len(), T, hold());
+    let Drain { handoff, cuts, .. } = drain(&f.handle(), Some(NS), |l| l.len(), T, hold());
     let h = handoff.unwrap();
     assert!(t.elapsed() >= T);
     let why = "they were still there 150 ms after `minecraft:transfer`, which this server may not know";
-    assert_eq!(cut_off, cut(1, why));
+    assert_eq!(cuts.said(), cut(1, why));
     assert_eq!(h.drained.transferred, 0, "nobody left for it");
     assert!(h.drained.drain_ms >= 140.0);
     assert!(eof(&mut stuck));
@@ -204,7 +204,7 @@ fn a_drain_whose_lines_all_failed_is_a_plain_reset() {
     let d = drain(&f.handle(), Some(NS), |_| 0, LONG, hold());
     assert!(d.handoff.is_none());
     assert_eq!(
-        d.cut_off,
+        d.cuts.said(),
         cut(1, "the server's console didn't take `minecraft:transfer`")
     );
     assert!(t.elapsed() < LONG, "nobody to wait for: {:?}", t.elapsed());
@@ -237,7 +237,7 @@ fn a_name_two_sessions_claim_is_never_sent() {
     assert_eq!(d.handoff.unwrap().drained.transferred, 0);
     let twice = "their name is on two connections, so nobody can say whose it is";
     let stayed = "they were still there 150 ms after `minecraft:transfer`, which this server may not know";
-    assert_eq!(d.cut_off, cut(4, &format!("3: {twice}; 1: {stayed}")));
+    assert_eq!(d.cuts.said(), cut(4, &format!("3: {twice}; 1: {stayed}")));
     // Nothing but duplicates: nothing sent, a plain reset.
     let (f, paper) = live_game();
     let _a = join(&f, &paper, 777, "localhost", "Steve");
@@ -249,7 +249,7 @@ fn a_name_two_sessions_claim_is_never_sent() {
     };
     let d = drain(&f.handle(), Some(NS), send, T, hold());
     assert!(d.handoff.is_none());
-    assert_eq!(d.cut_off, cut(2, twice));
+    assert_eq!(d.cuts.said(), cut(2, twice));
     assert!(!called);
     assert_eq!(f.gate(), Gate::Idle);
 }
@@ -265,4 +265,43 @@ fn only_a_minecraft_server_transfers_its_players() {
         assert_eq!(super::transfer_verb(&k), Some("transfer"), "{k}");
     }
     assert_eq!(super::transfer_verb(&ServerType::Velocity), None);
+}
+
+#[test]
+fn whom_the_next_server_doesnt_let_in_is_asked_for_once_per_version() {
+    let asked = Mutex::new(Vec::new());
+    let own = |p: i32| {
+        asked.lock().unwrap().push(p);
+        Some(777)
+    };
+    // Its own version, twice, and two others: three players it turns away.
+    assert_eq!(strangers(&[776, 777, 776, 775, 777], own), 3);
+    asked.lock().unwrap().sort_unstable();
+    assert_eq!(*asked.lock().unwrap(), [775, 776, 777]);
+    // A proxy, or a server with a plugin for other versions, offers each its own.
+    assert_eq!(strangers(&[776, 777], |p| Some(i64::from(p))), 0);
+    // Nobody is said to be cut off by a guess.
+    assert_eq!(strangers(&[776, 777], |_| None), 0);
+    assert_eq!(strangers(&[], |_| Some(777)), 0);
+}
+
+#[test]
+fn a_drain_says_which_versions_it_sent() {
+    let (f, paper) = live_game();
+    let _players = [
+        join(&f, &paper, 777, "localhost", "Steve"),
+        join(&f, &paper, 776, "localhost", "Alex"),
+        join(&f, &paper, 765, "localhost", "Oldie"),
+    ];
+    let mut d = drain(&f.handle(), Some(NS), <[String]>::len, T, hold());
+    d.sent.sort_unstable();
+    assert_eq!(d.sent, [776, 777]);
+    // Whom the next server turns away counts beside those that couldn't be sent.
+    let server = crate::manifest::tests::sample().guest.server;
+    let before = d.cuts.said().unwrap().players;
+    d.cuts.add(1, another_version(&server));
+    let c = d.cuts.said().unwrap();
+    assert_eq!(c.players, before + 1);
+    let its = format!("({} {})", server.kind.as_str(), server.version);
+    assert!(c.why.contains(&its), "{}", c.why);
 }

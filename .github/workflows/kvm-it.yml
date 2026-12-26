@@ -904,6 +904,10 @@ jobs:
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it13 ') }}
         run: tests/it/run.sh it13 "$([ -n "$FULL" ] && echo 10 || echo 3)"
 
+      - name: IT-13 a reset into another snapshot and back (the player, the address, what is refused)
+        if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it13 ') }}
+        run: tests/it/run.sh it13into
+
       - name: IT-9 clone entropy
         if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' it9 ') }}
         run: tests/it/run.sh it9 "$([ -n "$FULL" ] && echo 3 || echo 1)"

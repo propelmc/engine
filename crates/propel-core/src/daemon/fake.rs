@@ -967,7 +967,11 @@ impl Backend for FakeBackend {
     }
 
     fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance> {
-        let mut s = self.enter("reset", format!("reset {arg} timeout_ms={}", req.timeout_ms))?;
+        let mut s = self.enter("reset", {
+            let into = req.snapshot.iter().map(|s| format!(" snapshot={s}"));
+            let into: String = into.collect();
+            format!("reset {arg} timeout_ms={}{into}", req.timeout_ms)
+        })?;
         let old = find_instance(&s.instances, arg)
             .cloned()
             .ok_or_else(|| not_found("instance", arg))?;
@@ -977,10 +981,19 @@ impl Backend for FakeBackend {
                 old.volume_name.as_deref().unwrap_or(v),
             ));
         }
+        let (snap, snap_name) = match &req.snapshot {
+            Some(arg) => {
+                let found = s.snapshots.iter().find(|x| snapshot_matches(x, arg));
+                let m = &found.ok_or_else(|| not_found("snapshot", arg))?.manifest;
+                let field = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_owned);
+                (field("id").unwrap_or_default(), field("name"))
+            }
+            None => (old.snapshot.clone(), old.snapshot_name.clone()),
+        };
         let n = s.next;
         s.next += 1;
-        let mut i = instance(n, old.name.clone(), &old.snapshot);
-        i.snapshot_name.clone_from(&old.snapshot_name);
+        let mut i = instance(n, old.name.clone(), &snap);
+        i.snapshot_name = snap_name;
         i.owner.clone_from(&old.owner);
         // Same slot, same ports.
         i.slot = old.slot;

@@ -553,6 +553,16 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// How many of the players that were sent to `i`, whose clients speak `protocols`, it doesn't let in
+/// ([`handoff::strangers`]).
+fn strangers(i: &Instance, protocols: &[i32]) -> u32 {
+    let Some(at) = i.ports.first().and_then(|p| p.host.as_deref()?.parse().ok()) else {
+        return 0;
+    };
+    let offers = |p| crate::mc::slp::protocol_for(at, p, crate::mc::slp::ANSWER_TIMEOUT).ok();
+    u32::try_from(handoff::strangers(protocols, offers)).unwrap_or(u32::MAX)
+}
+
 /// An instance being replaced ([`Inner::replacing`]); dropping it ends that.
 struct Replacing<'a> {
     inner: &'a Inner,
@@ -2175,6 +2185,28 @@ impl Inner {
             .ok()
     }
 
+    /// The same for a `spec` of another snapshot than the server that it follows, `old`, on `was`. That one may
+    /// leave less than it needs: what is missing is waited for until `deadline`, and a refusal leaves `old` as it is.
+    fn hold_for_other(
+        &self,
+        spec: &mut SpawnSpec,
+        old: &str,
+        was: MemoryBacking,
+        deadline: Option<Instant>,
+    ) -> Result<Placeholder> {
+        let from = spec.snapshot.clone();
+        let hot = || snapshots::hot_now(&self.cfg.store, &from);
+        self.gate.turn(deadline, Order::First)?.admit(|| {
+            spec.take(&self.cfg.backing, &hot, &mut |spec| {
+                let what = (spec.claim(self.cfg.room), spec.memory_backing);
+                instance::with_eviction(
+                    || crate::instance::host::hold_room_after(self.run(), (old, was), what.clone()),
+                    |e| self.evict_idle_hot(&[from.as_str()], e),
+                )
+            })
+        })
+    }
+
     /// Short of room (refusal `short`): drops the least recently used idle hot tier
     /// ([`snapshots::evict_one_for`]) but those in `except` (what the operation restores from).
     /// Whether one went. Sooner than that a base that is being made gives way, unless small pages do
@@ -2969,21 +3001,40 @@ impl Backend for Supervisor {
         // The store (the plan's hold of it is then at once), waited for before the deadline
         // starts: the players' handoff gets all of it.
         let _store = inner.cfg.store.lock_shared()?;
-        let k = Knobs {
+        let within = || Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1)));
+        let mut k = Knobs {
             clock_offset_ms: r.clock_offset_ms,
             clock_from: r.clock_from,
             inject_entropy: r.inject_entropy,
             wait_ready: true,
             timeout_ms: req.timeout_ms,
             started_mono_ns: started,
-            deadline: Some(Instant::now() + Duration::from_millis(req.timeout_ms.max(1))),
+            deadline: within(),
         };
         // No pre-check: the old instance's reservation goes to its successor, which is on what that one is.
         let was = On::of(&r.instance);
-        let mut plan = inner.plan(&r.instance.snapshot, false, k.deadline, Whose::Held(&was))?;
+        let own = &r.instance.snapshot;
+        let mut plan = inner.plan(
+            req.snapshot.as_deref().unwrap_or(own),
+            false,
+            k.deadline,
+            Whose::Held(&was),
+        )?;
+        let other = plan.m.id != *own;
+        // Its players are sent by the old server, which may be another software than the new one.
+        let verb = match other {
+            true => handoff::transfer_verb(&snapshots::load(&inner.cfg.store, own)?.guest.server.kind),
+            false => handoff::transfer_verb(&plan.m.guest.server.kind),
+        };
         let mut spec = inner.spec(&plan, r.instance.name.clone(), Some(slot), &k);
         spec.owner.clone_from(&r.instance.owner);
         spec.pages = inner.pages(&plan)?;
+        let mut held = None;
+        if other {
+            held = Some(inner.hold_for_other(&mut spec, &l.id, was.backing, k.deadline)?);
+            // That may have waited for memory. The players' handoff and the start get their time all the same.
+            k.deadline = within();
+        }
         // Its metadata frozen for the successor before the gate is taken: a push in flight to
         // this guest is waited for here, never while every other spawn queues behind the
         // turn. A PUT from now on is refused (`in_use`) rather than lost.
@@ -3001,30 +3052,29 @@ impl Backend for Supervisor {
         spec.queued_ms = Some(spec.queued_ms.unwrap_or_default() + crate::boot::ms(asked.elapsed()));
         // Refused if the old instance no longer holds the slot (it died, and a spawn took it).
         let reserved = inner.pool.reserve(slot, &spec.id, &l.id).map_err(thaw)?;
+        if other {
+            (inner.pool.prepare(&reserved, spec.ports.len(), spec.egress)).map_err(thaw)?;
+        }
         // Players connected: transfer them, and hold their reconnects for the new instance until
         // the reset's deadline. No lock is held meanwhile (vsock round trips, then the drain).
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
         // A proxy has no `transfer` to send: a plain reset, its players kicked with the old VM.
-        let handoff::Drain { handoff, cut_off } = handoff::drain(
+        let handoff::Drain {
+            handoff,
+            mut cuts,
+            sent,
+        } = handoff::drain(
             &reserved.gate,
-            handoff::transfer_verb(&plan.m.guest.server.kind),
+            verb,
             |lines| send_transfers(&l.id, &uds, lines),
             handoff::DRAIN_TIMEOUT,
             k.deadline.unwrap_or_else(Instant::now),
         );
-        if let Some(c) = &cut_off {
-            crate::logln!(
-                "propel-engine serve: reset {}: {} player(s) cut off: {}",
-                l.id,
-                c.players,
-                c.why
-            );
-        }
         spec.metadata = metadata;
         spec.metadata_version = spec.metadata_version.max(version + 1);
         // Its network group's member is the successor from now on, whose links go up once it is ready.
         inner.groups.rename(&l.id, &spec.id);
-        let held = inner.hold_for_successor(&spec);
+        let held = held.or_else(|| inner.hold_for_successor(&spec));
         let _replacing = inner.replacing(&l);
         inner.kill_id(&l.id);
         inner.hand_over_ram(was.backing, spec.memory_backing);
@@ -3045,9 +3095,15 @@ impl Backend for Supervisor {
                 "the reset's thread ended without a report".into(),
             ))
         });
+        let (older, server) = (plan.older.take(), plan.m.guest.server.clone());
         drop(plan);
         if let (Ok(inst), Some(h)) = (&mut i, handoff) {
-            let d = h.done();
+            let mut d = h.done();
+            if other {
+                let refused = strangers(inst, &sent).min(d.transferred);
+                d.transferred -= refused;
+                cuts.add(refused as usize, handoff::another_version(&server));
+            }
             crate::logln!(
                 "propel-engine serve: reset {} → {}: {} player(s) transferred, drained in {:.1} ms, ready {:.1} ms after the request",
                 l.id,
@@ -3059,8 +3115,18 @@ impl Backend for Supervisor {
             inst.transferred = Some(d.transferred);
             inst.timings_ms.drain = Some(d.drain_ms);
         }
+        let cut_off = cuts.said();
+        if let Some(c) = &cut_off {
+            crate::logln!(
+                "propel-engine serve: reset {}: {} player(s) cut off: {}",
+                l.id,
+                c.players,
+                c.why
+            );
+        }
         if let Ok(inst) = &mut i {
             inst.cut_off = cut_off;
+            inst.older_snapshot_reason = older;
         }
         i
     }
@@ -3597,6 +3663,94 @@ mod tests {
         sv.delete_snapshot(B, false).unwrap();
         sv.inner.disk.wait();
         assert_eq!(state(&sv.list_snapshots(false).unwrap()[0]), "ready");
+    }
+
+    /// Every refusal of a reset into another snapshot comes before a player is told to move.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reset_into_a_snapshot_that_cant_start_leaves_the_server_alone() {
+        use super::super::disk::tests::{A, B, Fx};
+        let fx = Fx::new();
+        fx.pending(A, 2);
+        let d = tempfile::tempdir().unwrap();
+        let sv = idle_daemon(d.path(), &fx.store);
+        let id = instance::instance_id();
+        let dir = instance::dir_of(sv.inner.run(), &id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = instance::Reservation::Ram {
+            bytes: 2 << 20,
+            fc_pid: None,
+        };
+        crate::fsx::write_json(&dir.join("reserved.json"), &old, 0o644).unwrap();
+        let entry = |volume: Option<&str>| {
+            let mut r = instance::testing::record(&id, Some("dev"), InstanceState::Ready);
+            r.instance.snapshot = A.into();
+            r.instance.slot = Some(0);
+            r.instance.volume = volume.map(str::to_owned);
+            Live {
+                recorder: Recorder::new(&dir, r),
+                ..live(&dir, &id)
+            }
+        };
+        guard(&sv.inner.table).live.insert(id.clone(), entry(None));
+        let refused = |snapshot: &str| {
+            let req = ResetRequest {
+                snapshot: Some(snapshot.into()),
+                timeout_ms: 1,
+            };
+            let e = sv.reset("dev", req).unwrap_err();
+            // Still there, thawed, with nobody's room held beside it.
+            let i = sv.get_instance("dev").unwrap();
+            assert_eq!((i.id.as_str(), i.snapshot.as_str()), (id.as_str(), A), "{e}");
+            assert!(!guard(&sv.inner.table).live[&id].mds_frozen, "{e}");
+            let dirs = std::fs::read_dir(dir.parent().unwrap()).unwrap();
+            assert_eq!(dirs.count(), 1, "{e}");
+            e
+        };
+        use propel_proto::ErrorCode as Code;
+        assert_eq!(refused("nope").code(), Code::NotFound);
+
+        let other = |change: &dyn Fn(&mut Manifest)| {
+            let mut m = fx.pending(B, 2);
+            m.expires_at = jiff::Timestamp::MAX;
+            for image in &m.artifacts.images {
+                let file = Path::new(&image.path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::File::create(file).unwrap().set_len(image.bytes).unwrap();
+            }
+            change(&mut m);
+            snapshots::write_manifest(&fx.store, &m).unwrap();
+        };
+        other(&|m| {
+            m.fingerprint.host_kernel.version = "another".into();
+            m.fingerprint_hash = m.fingerprint.hash().unwrap();
+        });
+        let e = refused(B);
+        assert_eq!(e.code(), Code::SnapshotStale, "{e}");
+        // A hibernated server's own snapshot, which goes with its volume.
+        other(&|m| m.lifecycle = crate::manifest::Lifecycle::Durable);
+        refused(B);
+        // More memory than there is on any host.
+        other(&|m| {
+            m.artifacts.mem.bytes = 4 << 40;
+            let hot = &m.artifacts.mem.tiers.hot.as_ref().unwrap().path;
+            let hot = std::fs::File::options().write(true).open(hot).unwrap();
+            hot.set_len(m.artifacts.mem.bytes).unwrap();
+        });
+        let e = refused(B);
+        assert_eq!(e.code(), Code::CapacityExhausted, "{e}");
+        assert!(
+            e.to_string().contains("the server leaves that it replaces"),
+            "{e}"
+        );
+
+        // A server with a volume, whose world the other snapshot doesn't have.
+        other(&|_| ());
+        guard(&sv.inner.table)
+            .live
+            .insert(id.clone(), entry(Some("vol_x")));
+        let e = refused(B).to_string();
+        assert!(e.contains("volume"), "{e}");
     }
 
     #[test]

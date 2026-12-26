@@ -66,6 +66,7 @@ fn a_running_daemon_on_its_socket_needs_no_token() {
             "guest.renew_entropy",
             "instances.metadata",
             "instances.owner",
+            "instances.reset_snapshot",
             "networks",
             "plugins.resolve",
             "snapshots.cool",

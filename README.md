@@ -35,6 +35,7 @@ propel-engine build                        # boot, warm up, snapshot → propel.
 propel-engine spawn                        # ✓ my-server-1   127.0.0.1:25600   74 ms
 propel-engine exec "say hi" --expect hi    # targets the sole running instance automatically
 propel-engine reset                        # ⟳ rolled back on the same port · players transferred
+propel-engine reset --snapshot other       # another snapshot on the same port
 propel-engine kill                         # ✓ stopped & discarded
 ```
 

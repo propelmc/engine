@@ -446,6 +446,9 @@ Notes on where codes come from:
 
 - `daemon_unreachable` is mostly produced by the client, when it can't connect. The daemon itself
   returns it while it shuts down.
+  Where `propel.service` on this Linux host has ended by itself, the client's message has the service's
+  own last error (if the caller may read the journal, else systemd's result), where its log is, and how to
+  start it again.
 - `version_mismatch` is produced by the client: the build-id handshake of the macOS and Windows clients. The daemon
   returns it only when a guest speaks another control protocol.
 - `unauthorized` comes only from the TCP listener.

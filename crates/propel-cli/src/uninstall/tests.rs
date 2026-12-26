@@ -63,7 +63,7 @@ mod unix {
     fn root_ctx_bare(d: &Daemon, sd: &Systemd) -> Ctx {
         Ctx {
             is_root: true,
-            runner: Box::new(sd.clone()),
+            runner: std::sync::Arc::new(sd.clone()),
             ..d.ctx()
         }
     }
@@ -250,7 +250,7 @@ mod unix {
         let ctx = || {
             Ok(Ctx {
                 is_root: true,
-                runner: Box::new(Systemd::new(Some("inactive"))),
+                runner: std::sync::Arc::new(Systemd::new(Some("inactive"))),
                 ..Ctx::for_tests(dir.path())
             })
         };

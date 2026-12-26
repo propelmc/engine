@@ -124,7 +124,7 @@ impl Host {
     fn ctx(&self) -> Ctx {
         Ctx {
             fake_probe: Some(self.probe.clone()),
-            runner: Box::new(self.runner.clone()),
+            runner: std::sync::Arc::new(self.runner.clone()),
             transport: Arc::new(NoNetwork),
             is_root: self.root,
             sudo_user: Some("dev".into()),

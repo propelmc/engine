@@ -71,7 +71,7 @@ impl Spent {
     fn line(&self, missing: usize) -> Option<String> {
         (self.host >= SLOW).then(|| {
             format!(
-                "a slow start, for {missing} blocks of 2 MiB on small pages: in its first {} s its CPUs ran the guest \
+                "slow, with {missing} blocks of 2 MiB on small pages: in its first {} s its CPUs ran the guest \
                  for {} s and were in this host's kernel for {} s, which moved {} pages meanwhile",
                 self.time.as_secs(),
                 self.guest.as_secs(),
@@ -122,7 +122,7 @@ mod tests {
         };
         assert_eq!(
             slow.line(350).unwrap(),
-            "a slow start, for 350 blocks of 2 MiB on small pages: in its first 204 s its CPUs ran the guest for \
+            "slow, with 350 blocks of 2 MiB on small pages: in its first 204 s its CPUs ran the guest for \
              105 s and were in this host's kernel for 524 s, which moved 741850 pages meanwhile"
         );
         // A server that has much to do.

@@ -518,6 +518,8 @@ struct Around<'a> {
 /// A guest that starts on small pages, where they are slow.
 struct Start<'a> {
     toll: Toll<'a>,
+    /// How many of its blocks are.
+    missing: usize,
     /// The host's kernel moves no memory unasked as long as this lives. `None`: that can't be had.
     stopped: Option<Stopped<'static>>,
 }
@@ -546,12 +548,14 @@ fn runs(
     free: &dyn Fn() -> Option<u64>,
     orders: &Orders,
 ) {
+    // They come one by one: the first ones say nothing of how many there are.
+    let still = Cell::new(start.as_ref().map_or(0, |s| s.missing));
     let (missing, stopped) = match start.map(|s| s.answers(orders)) {
         None => (vec![], None),
         Some(Some(up)) => up,
         Some(None) => return,
     };
-    let (still, stopped) = (Cell::new(missing.len()), Cell::new(stopped));
+    let stopped = Cell::new(stopped);
     let became = || {
         still.set(still.get().saturating_sub(1));
         if still.get() == 0 {
@@ -586,12 +590,13 @@ fn while_held<'a>(
     let slow = worth == Worth::SLOW && !left.is_empty();
     let one_cpu = slow.then(|| OneCpu::of(id, huge)).flatten();
     let (took, missing) = (t.elapsed(), left.len());
-    let _ = told.set((cost, left));
-    drop(held);
     let start = slow.then(|| Start {
         toll: Toll::begins(id, huge.pid, missing),
+        missing,
         stopped: (around.stop_tidying)(),
     });
+    let _ = told.set((cost, left));
+    drop(held);
     if took >= HELD_LONG || missing > 0 {
         crate::logln!(
             "{id}: the guest was held for {:.1} s while the host made room for its memory in 2 MiB pages, \
@@ -1336,7 +1341,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let setting = d.path().join("setting");
         let is = || std::fs::read_to_string(&setting).unwrap();
-        // A guest that started without two blocks, on a host with so many free pieces.
+        // A guest that started without two blocks, on a host with so many free pieces. Two are enough for both.
         let guest = |free: &Arc<AtomicU64>| {
             std::fs::write(&setting, "20").unwrap();
             let stopped = tidying::stopped(&setting);
@@ -1346,11 +1351,14 @@ mod tests {
             let pages = Pages::start(Arc::default(), move |orders| {
                 let start = Start {
                     toll: Toll::begins("test", std::process::id(), 2),
+                    missing: 2,
                     stopped: Some(stopped),
                 };
                 let ask = |at| {
+                    // Read first: whoever hears of it may change it.
+                    let has = has.load(Ordering::Relaxed);
                     tell.send(at).unwrap();
-                    match has.load(Ordering::Relaxed) {
+                    match has {
                         0..=1 => Answer::NoRoom,
                         _ => Answer::Huge,
                     }
@@ -1391,13 +1399,26 @@ mod tests {
         free.store(2, Ordering::Relaxed);
         asked.recv_timeout(long).unwrap();
         asked.recv_timeout(long).unwrap();
-        let t = Instant::now();
-        while is() != "20" && t.elapsed() < long {
-            std::thread::sleep(UP_POLL);
-        }
-        assert_eq!(is(), "20");
+        let becomes_20 = || {
+            let t = Instant::now();
+            while is() != "20" && t.elapsed() < long {
+                std::thread::sleep(UP_POLL);
+            }
+            assert_eq!(is(), "20");
+        };
+        becomes_20();
         drop(pages);
         assert_eq!(is(), "20");
+
+        // One of its two blocks is a huge page before the thread hears of the other.
+        let (pages, asked) = guest(&free);
+        pages.add(HUGE);
+        asked.recv_timeout(long).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(is(), "0", "one is still missing");
+        pages.add(2 * HUGE);
+        asked.recv_timeout(long).unwrap();
+        becomes_20();
     }
 
     #[test]

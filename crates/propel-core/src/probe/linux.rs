@@ -87,6 +87,10 @@ pub fn collect(opts: CollectOptions) -> HostFacts {
         thp_shmem: read_trim(THP_SHMEM_SYSFS),
         dmesg_remote_tlb_flush,
         kvm_report_ignored_msrs: kvm_report_ignored_msrs(),
+        compaction_paused_from: opts
+            .run_dir
+            .as_deref()
+            .and_then(crate::thp::tidying::stopped_from),
     }
 }
 

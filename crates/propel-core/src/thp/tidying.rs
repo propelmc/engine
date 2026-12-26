@@ -12,8 +12,9 @@
 //! series of 2 to 11 starts with it stopped, the last one lacked fewer blocks than the first, and where it went on
 //! beside a server, no free piece of 2 MiB came of it.
 //!
-//! What another program asks for is moved all the same: `MADV_COLLAPSE`, a larger pool of huge pages, or a large
-//! file that is written (ext4 asks for 2 MiB at once, and wakes the same thread of the kernel).
+//! The rest is moved all the same: what a program asks for (`MADV_COLLAPSE`, a larger pool of huge pages, or a large
+//! file that is written: ext4 asks for 2 MiB at once, and wakes the same thread of the kernel), and what
+//! `khugepaged` does by itself, which has a setting of its own.
 //!
 //! Set to 0, the kernel ends a round that it is in, and begins no other. Any other value that is written begins
 //! one at once if it finds the memory in pieces (since Linux 5.15; it looks every half second anyway).
@@ -41,6 +42,11 @@ pub fn may_be_stopped(run: &Path) {
 /// `host` says where the host's files are.
 pub fn goes_on_without(run: &Path, host: impl Fn(&Path) -> PathBuf) {
     Tidying::on_host(run, host).go_on();
+}
+
+/// What it was, if a runtime whose run directory is `run` has it stopped, or was killed while it had.
+pub fn stopped_from(run: &Path) -> Option<String> {
+    Tidying::on_host(run, |p| p.into()).was()
 }
 
 /// It goes on, whoever has it stopped: the runtime ends.
@@ -130,7 +136,8 @@ impl Tidying {
             return Err(failed(e));
         }
         crate::logln!(
-            "the kernel moves no memory unasked while a guest that booted on small pages runs: {} is {OFF}, it was {was}",
+            "the kernel's proactive compaction is off while a guest that booted on small pages runs: {} is {OFF}, \
+             it was {was}",
             self.setting.display()
         );
         Ok(true)
@@ -140,20 +147,22 @@ impl Tidying {
         Ok(std::fs::read_to_string(&self.setting)?.trim().to_owned())
     }
 
-    /// As it was, if it was stopped since the host booted: unless somebody else has set it meanwhile.
+    /// What it was, if it was stopped since the host booted, and nobody else has set it since.
+    fn was(&self) -> Option<String> {
+        let record = std::fs::read_to_string(&self.record).ok()?;
+        let (boot, was) = record.split_once(' ')?;
+        (boot == self.boot && self.is().is_ok_and(|is| is == OFF)).then(|| was.to_owned())
+    }
+
     fn go_on(&self) {
-        let Ok(record) = std::fs::read_to_string(&self.record) else {
-            return;
-        };
-        let was = record.split_once(' ').filter(|(boot, _)| *boot == self.boot);
-        if let Some((_, was)) = was
-            && self.is().is_ok_and(|is| is == OFF)
-        {
+        if let Some(was) = self.was() {
             let what = self.setting.display();
-            match std::fs::write(&self.setting, was) {
-                Ok(()) => crate::logln!("{what} is {was} again"),
-                Err(e) => crate::logln!("{what} stays {OFF}, it was {was}: {e}"),
+            if let Err(e) = std::fs::write(&self.setting, &was) {
+                // The record stays, for the next one to try.
+                crate::logln!("{what} stays {OFF}, it was {was}: {e}");
+                return;
             }
+            crate::logln!("{what} is {was} again");
         }
         let _ = std::fs::remove_file(&self.record);
     }
@@ -253,6 +262,27 @@ mod tests {
         std::mem::forget(h.runtime("b1").stop().unwrap());
         h.runtime("b2").go_on();
         assert_eq!(h.is(), ("0".into(), false));
+    }
+
+    #[test]
+    fn what_cant_be_set_back_is_left_to_the_next_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Host::new();
+        h.set("35");
+        let mode = |m| std::fs::set_permissions(h.setting(), std::fs::Permissions::from_mode(m)).unwrap();
+        let one = h.runtime("b1");
+        let stopped = one.stop().unwrap();
+        assert_eq!(one.was().as_deref(), Some("35"));
+        mode(0o444);
+        drop(stopped);
+        // Root ignores the mode.
+        if !crate::is_root() {
+            assert_eq!(h.is(), ("0".into(), true));
+        }
+        mode(0o644);
+        h.runtime("b1").go_on();
+        assert_eq!(h.is(), ("35".into(), false));
+        assert_eq!(h.runtime("b1").was(), None);
     }
 
     #[test]

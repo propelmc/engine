@@ -610,6 +610,19 @@ fn uffd_check(f: &HostFacts, shares_snapshots: bool) -> Check {
     }
 }
 
+/// The daemon has set the owner's `vm.compaction_proactiveness` to 0, which was `was`: that can stay so for days,
+/// so there has to be more to find about it than an old line in the log.
+fn compaction_check(was: &str) -> Check {
+    let summary = format!(
+        "vm.compaction_proactiveness is 0 while a server that booted on small pages runs, it was {was}: set back \
+         once the last such server is gone"
+    );
+    check("compaction", "Memory compaction", Status::Pass, summary).detail(
+        "the kernel would take those pages from the server to move them, and its ticks would stall for seconds; after \
+         a crash the next start of the daemon sets it back",
+    )
+}
+
 /// KVM's ignored-MSR reports (an x86 KVM parameter). Nested KVM logs two per restore, and once
 /// they fill the framebuffer console each one scrolls it on a host CPU: a warning there. On bare
 /// metal the reports were never seen, so "on" only notes the value, like the THP row off Apple.
@@ -705,6 +718,7 @@ pub fn linux_report_for(
     if let Some(t) = thp_check(f, c.env) {
         checks.push(t);
     }
+    checks.extend(f.compaction_paused_from.as_deref().map(compaction_check));
     if f.arch == Arch::X86_64 {
         checks.push(msr_reports_check(f, c.env));
     }

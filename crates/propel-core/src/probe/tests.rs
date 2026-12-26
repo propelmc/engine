@@ -48,6 +48,7 @@ pub(crate) fn facts(arch: Arch) -> HostFacts {
         thp_shmem: None,
         dmesg_remote_tlb_flush: None,
         kvm_report_ignored_msrs: None,
+        compaction_paused_from: None,
     }
 }
 

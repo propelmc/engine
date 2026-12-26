@@ -967,9 +967,13 @@ What is different, and only told if it can be seen:
   case), or by one that a class hands on, as in `new Hook("Vault")`, whose base class then looks for the plugin.
   Name such a plugin in your `softdepend`.
 - **Handlers of one event with the same priority** run in the order in which their plugins came up, so a late
-  plugin's come last. A start may do that too: there the [names of the jars](#the-order-in-which-plugins-start)
-  decide. If it matters whether yours or EssentialsX hears of a message first, give yours another priority, or
-  name the other one in its `softdepend` or `loadbefore`.
+  plugin's come after those of all others. At a start the [names of the jars](#the-order-in-which-plugins-start)
+  decide, so there they may come before. The build doesn't say so, as it is like that with nearly every plugin and
+  hardly one minds. If it matters whether yours or EssentialsX hears of a message first, name EssentialsX in your
+  `softdepend`: yours comes after it then, however the server was built. With `loadbefore` it comes before it: the
+  other one is loaded late too then. Or give your handler another priority. Of the plugins in the base, too, another
+  one may come first at a start if a late plugin names one of them, as [that one then starts
+  earlier](#the-order-in-which-plugins-start).
 - **A late plugin has run for some three seconds** when the snapshot is made, and for about ten after a start. What
   it does by the clock and later than that comes in each server that is made of the snapshot, as EssentialsX
   writes down every five seconds who was there. What goes by ticks has had its 300 in both.

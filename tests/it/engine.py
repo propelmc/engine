@@ -7,7 +7,12 @@ import os
 import signal
 import socket
 import subprocess
+import sys
+import tempfile
+import threading
 import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 class Failed(Exception):
@@ -112,3 +117,38 @@ class Engine:
                     return True
 
             until(gone, "the daemon ends", 60)
+
+
+def game(i):
+    """The address of the server `i` for players on this host."""
+    return next(p["host"] for p in i["ports"] if p.get("role") == "game")
+
+
+class Player:
+    """mcjoin.py in the background, with the events it has told so far."""
+
+    def __init__(self, addr, name, *args):
+        self.stop = tempfile.mktemp(prefix="propel-it-")
+        cmd = [sys.executable, os.path.join(HERE, "mcjoin.py"), "--addr", addr, "--name", name]
+        self.p = subprocess.Popen([*cmd, "--stop", self.stop, *args], stdout=subprocess.PIPE, text=True)
+        self.events = []
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        for line in self.p.stdout:
+            self.events.append(json.loads(line))
+
+    def event(self, kind, n=None, secs=60):
+        def there():
+            for e in list(self.events):
+                if e["event"] == kind and (n is None or e.get("n") == n):
+                    return e
+                ok(e["event"] not in ("error", "kicked") or e["event"] == kind, f"waiting for {kind}", e)
+
+        return until(there, f"{kind} of {self.p.args[5]}", secs)
+
+    def leave(self):
+        open(self.stop, "w").close()
+        self.p.wait(20)
+        os.remove(self.stop)

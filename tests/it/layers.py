@@ -308,10 +308,20 @@ def is_right(kind, one, two, layered):
     return kind == "file" and one != two or a & b <= c <= a | b
 
 
-def compare(name, layered, whole):
+def comes_late(what, start, layered, late):
+    """Whether the plugins in `layered` have the order that they have in `start`, but for the `late` ones, which are
+    behind all others. A late one that names some of the others may have them come up in another order at a start: that
+    may differ, but not whose handlers run first."""
+    before = [p for p in start if p not in late]
+    after = [p for p in layered if p in late]
+    has_moved = what == "of the plugins" and sorted(layered[: len(before)]) == sorted(before)
+    return layered == before + after or has_moved and layered[len(before) :] == after
+
+
+def compare(name, layered, whole, late):
     """What `whole`, two servers that were built so, agree on the layered one has to have too (`is_right`). One thing
-    may be otherwise (docs/recipe.md): in which order the plugins came up, and so whose handlers of an event run first,
-    of those with the same priority. In the two that is the same. All that differs is printed.
+    is otherwise (docs/recipe.md): the `late` plugins came up after all others, and so their handlers of an event run
+    after those of the others with the same priority (`comes_late`). All that differs is printed.
 
     This doesn't look at all that a server has: not at the help, a command's aliases and permission, the tree of
     commands that a player gets, Minecraft's own recipes, worlds and their rules, files elsewhere than in plugins/,
@@ -327,7 +337,7 @@ def compare(name, layered, whole):
         why = next((why for path, why in VARIES.items() if kind == "file" and re.fullmatch(path, what)), None)
         said = f"{kind} {what}: {', '.join(a)} | {', '.join(b)} | {', '.join(c)}"
         if kind == "order":
-            (order if a == b else wrong).append(said)
+            (order if a == b and comes_late(what, a, c, late) else wrong).append(said)
         elif is_right(kind, a, b, c) or why and (c or not (a and b)):
             varies.append(f"{kind} {what} ({why})" if why else said)
         else:
@@ -339,8 +349,9 @@ def compare(name, layered, whole):
         ("wrong, after a start | another | layered", wrong),
     ):
         print(f"{name}: {len(all)} {title}", *all, sep="\n    ", flush=True)
+    handlers = sum(not said.startswith("order of the plugins:") for said in order)
     ok(not wrong, "a layered server isn't what a start gives, or two starts give another order", wrong[:20])
-    return {"compared": sum(counts.values()), "vary": len(varies), "order": len(order)}
+    return {"compared": sum(counts.values()), "vary": len(varies), "order": len(order), "handlers": handlers}
 
 
 def world(p):
@@ -366,9 +377,11 @@ def real(e, scratch, jars):
     p, took = Project(e, scratch, jars, "layers-real-it", "nat"), {"layered": []}
     alone = p.recipe
     p.put("Lists")
+    # Mine names all others, so it comes after them at a start too.
+    after_all = {"was": "[LuckPerms]", "now": "[LuckPerms, WorldEdit, ViaVersion, Essentials, Lists]"}
 
     def change(own, essentials):
-        p.put("Mine", own)
+        p.put("Mine", own, **after_all)
         versions = {**{name: which for name, (which, *_) in REAL.items()}, "essentialsx": ESSENTIALS[essentials]}
         p.recipe = alone + "".join(MODRINTH % one for one in versions.items())
         p.config(None)
@@ -390,7 +403,8 @@ def real(e, scratch, jars):
     took["layered"].append(p.layered("Mine"))
     works(3, "2.22.0")
     own_alone, whole = listed(p), whole_twice(p)
-    took["same"] = [compare(p.name, own_alone, whole)]
+    took["same"] = [compare(p.name, own_alone, whole, ["Mine"])]
+    ok(took["same"][0]["handlers"] == 0, "a plugin that names all others doesn't come after them at a start")
     # And one of the others.
     first = p.bases()
     change(4, "2.22.1")
@@ -406,7 +420,7 @@ def real(e, scratch, jars):
         took["layered"].append(p.layered("Essentials", "Mine"))
         works(own, essentials)
     # EssentialsX writes down who was there every 5 s. It has run for 3 s before the snapshot.
-    took["same"].append(compare(p.name, listed(p, after=8), whole))
+    took["same"].append(compare(p.name, listed(p, after=8), whole, ["Essentials", "Mine"]))
     p.clear()
     return took
 
@@ -445,7 +459,7 @@ def layers(e, scratch, jars):
         if greeting:
             took["layered"].append(secs)
     world(p)
-    took["same"] = compare(p.name, listed(p), whole_twice(p))
+    took["same"] = compare(p.name, listed(p), whole_twice(p), ["Mine"])
 
     # One more that changes, and who needs it. A build doesn't wait for the base that is being made.
     p.put("Second", "2")

@@ -41,9 +41,8 @@ import traceback
 import late
 import layers as layered
 import macusage
-from engine import Engine, Failed, ok, until
+from engine import Engine, Failed, Player, game, ok, until
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 PLAIN, ONLINE = "mac-it", "mac-it-nat"
 RECIPE = '[server]\ntype = "paper@26.3#273"\neula = true\n\n[network]\n%s\n'
 # A group's two kinds of server. They know each other by a secret of their own.
@@ -109,10 +108,6 @@ def kept(e, name):
     e.run("exec", name, found, "--expect", "KEPT")
 
 
-def game(i):
-    return next(p["host"] for p in i["ports"] if p.get("role") == "game")
-
-
 def listens(addr):
     host, port = addr.rsplit(":", 1)
     try:
@@ -120,36 +115,6 @@ def listens(addr):
         return True
     except ConnectionRefusedError:
         return False
-
-
-class Player:
-    """mcjoin.py in the background, with the events it has told so far."""
-
-    def __init__(self, addr, name, *args):
-        self.stop = tempfile.mktemp(prefix="mac-it-")
-        cmd = [sys.executable, os.path.join(HERE, "mcjoin.py"), "--addr", addr, "--name", name]
-        self.p = subprocess.Popen([*cmd, "--stop", self.stop, *args], stdout=subprocess.PIPE, text=True)
-        self.events = []
-        self.reader = threading.Thread(target=self.read, daemon=True)
-        self.reader.start()
-
-    def read(self):
-        for line in self.p.stdout:
-            self.events.append(json.loads(line))
-
-    def event(self, kind, n=None, secs=60):
-        def there():
-            for e in list(self.events):
-                if e["event"] == kind and (n is None or e.get("n") == n):
-                    return e
-                ok(e["event"] not in ("error", "kicked") or e["event"] == kind, f"waiting for {kind}", e)
-
-        return until(there, f"{kind} of {self.p.args[5]}", secs)
-
-    def leave(self):
-        open(self.stop, "w").close()
-        self.p.wait(20)
-        os.remove(self.stop)
 
 
 # ---- the tests ----

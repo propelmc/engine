@@ -120,12 +120,12 @@ fn exec_expect_matches_the_real_luckperms_line_after_stripping_ansi() {
         &dir,
         "--idle",
         "100ms",
-        "list",
+        "hello",
     ]);
     assert_eq!(r.code, 0, "{}", r.err);
     let v: Value = serde_json::from_str(r.out.trim()).unwrap();
     assert_eq!(v["matched"], false);
-    assert_eq!(v["lines"][0], "[12:00:01 INFO]: > list");
+    assert_eq!(v["lines"][0], "[12:00:01 INFO]: > hello");
 
     let r = propel(&[
         "--json",

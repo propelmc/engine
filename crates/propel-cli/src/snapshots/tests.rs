@@ -233,8 +233,11 @@ fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
     assert!(l[1].contains(" 2.0 GiB "), "what it takes in RAM: {}", l[1]);
     assert_eq!(
         l[2],
-        "! lp-demo: No space left on device. Its copy on disk couldn't be written, so it is lost when the machine \
-         goes off. Free some space if the disk is full; `propel-engine snapshots prune` tries again"
+        format!(
+            "! lp-demo: No space left on device. Its copy on disk couldn't be written{}. Free some space if the \
+             disk is full; `propel-engine snapshots prune` tries again",
+            lost_when(None, cfg!(windows))
+        )
     );
     let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, true, now());
     assert!(
@@ -242,6 +245,7 @@ fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
         "{}",
         l[2]
     );
+    assert!(lost_when(Some(&HotKind::Tmpfs), false).ends_with("when the machine goes off"));
     assert!(lost_when(Some(&HotKind::Tmpfs), true).contains("when the `propel` distro stops"));
     // A Mac's are in the store as they are.
     let on_disk = Row {

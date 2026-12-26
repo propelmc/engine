@@ -639,3 +639,35 @@ fn a_tcp_request_without_the_token_closes_its_connection() {
     assert_eq!(r.status(), axum::http::StatusCode::UNAUTHORIZED);
     assert_eq!(r.headers()[axum::http::header::CONNECTION], "close");
 }
+
+/// In a process of its own (this test again): the signal is for all of it.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_came_before_the_daemon_listened_is_seen() {
+    const CHILD: &str = "PROPEL_TEST_EARLY_STOP";
+    if std::env::var_os(CHILD).is_none() {
+        let me = "daemon::listen::tests::a_stop_that_came_before_the_daemon_listened_is_seen";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", me])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    crate::boot::install_stop_signals();
+    // SAFETY: this process, which catches it.
+    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    crate::net::forward::testutil::wait_until(crate::boot::stop_requested);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let told = signals();
+        tokio::time::timeout(Duration::from_secs(5), told.stop)
+            .await
+            .unwrap();
+    });
+}

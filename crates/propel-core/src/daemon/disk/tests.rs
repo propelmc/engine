@@ -4,20 +4,20 @@ use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
 
-struct Fx {
-    _dir: tempfile::TempDir,
-    store: Store,
+pub(in crate::daemon) struct Fx {
+    pub dir: tempfile::TempDir,
+    pub store: Store,
 }
 
 impl Fx {
-    fn new() -> Fx {
+    pub fn new() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(&dir.path().join("home"), &dir.path().join("run"));
-        Fx { _dir: dir, store }
+        Fx { dir, store }
     }
 
     /// A committed snapshot with a pending disk tier over a hot file of `mib` MiB.
-    fn pending(&self, id: &str, mib: u64) -> Manifest {
+    pub fn pending(&self, id: &str, mib: u64) -> Manifest {
         let mut m = crate::manifest::tests::sample_in(&self.store);
         m.id = id.into();
         let hot = self.store.hot_path(&crate::manifest::HotKind::Tmpfs, id);
@@ -36,13 +36,13 @@ impl Fx {
         m
     }
 
-    fn load(&self, id: &str) -> Manifest {
+    pub fn load(&self, id: &str) -> Manifest {
         snapshots::load(&self.store, id).unwrap()
     }
 }
 
-const A: &str = "snp_01JQ7Z0000000000000000000A";
-const B: &str = "snp_01JQ7Z0000000000000000000B";
+pub(in crate::daemon) const A: &str = "snp_01JQ7Z0000000000000000000A";
+pub(in crate::daemon) const B: &str = "snp_01JQ7Z0000000000000000000B";
 
 #[test]
 fn a_pending_disk_tier_is_written_in_the_background() {
@@ -166,12 +166,18 @@ fn a_disk_tier_that_cant_be_written_says_why_until_it_is() {
     wait(&jobs).unwrap();
     assert_eq!(jobs.next.load(Ordering::SeqCst), 3, "nothing left to try");
     assert_eq!((shown().state, jobs.failed()), (DiskTierState::Ready, 0));
-    // A snapshot that goes takes its failure along.
+    // A snapshot that goes takes its failure along, and a prune that of all it doesn't keep.
     std::fs::remove_file(&fx.pending(B, 2).artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
     jobs.start(B);
     jobs.wait();
     assert_eq!(jobs.failed(), 1);
     jobs.cancel(B);
+    assert_eq!(jobs.failed(), 0);
+    jobs.start(B);
+    jobs.wait();
+    jobs.cancel_all_but(&[B.to_owned()]);
+    assert_eq!(jobs.failed(), 1);
+    jobs.cancel_all();
     assert_eq!(jobs.failed(), 0);
     // A daemon that stops ends the wait.
     let stops = || Err(PropelError::Internal("stopping".into()));
@@ -179,8 +185,20 @@ fn a_disk_tier_that_cant_be_written_says_why_until_it_is() {
     assert!(e.to_string().contains("stopping"), "{e}");
 }
 
+#[test]
+fn the_cause_of_a_failure_is_shown_without_the_file() {
+    let full = "writing /s/.mem.chunks.1-0.tmp: chunk i/o: No space left on device (os error 28)";
+    assert_eq!(in_short(full), "No space left on device");
+    for whole in [
+        "less than 64 MiB left on the disk",
+        "the compression helper exited with signal 9 (SIGKILL)",
+    ] {
+        assert_eq!(in_short(whole), whole);
+    }
+}
+
 /// `m` as a checkpoint.
-fn checkpoint(fx: &Fx, mut m: Manifest) -> Manifest {
+pub(in crate::daemon) fn checkpoint(fx: &Fx, mut m: Manifest) -> Manifest {
     m.extra.insert(
         crate::checkpoint::LINEAGE.into(),
         serde_json::json!({"kind": "checkpoint"}),
@@ -221,6 +239,64 @@ fn a_stop_finishes_the_checkpoints_that_are_only_in_ram() {
     assert!(snapshots::disk_ready(&fx.load(A)));
     assert!(snapshots::disk_pending(&fx.load(B)));
     assert!(ids().is_empty());
+}
+
+#[test]
+fn memories_are_copied_one_after_the_other_the_newest_first() {
+    let fx = Fx::new();
+    fx.pending(A, 2);
+    fx.pending(B, 2);
+    let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: false });
+    let settles = |line: &[&str]| {
+        crate::net::forward::testutil::wait_until(|| {
+            let l = jobs.line();
+            l.taken && l.waiting.keys().eq(line)
+        });
+    };
+    // Whoever has the turn keeps it while something restores.
+    let restoring = jobs.restores().begin();
+    assert_eq!(jobs.resume(), 2);
+    settles(&[A]);
+    // One more is behind the running one, and before the older one.
+    let c = "snp_01JQ7Z0000000000000000000C";
+    fx.pending(c, 2);
+    jobs.start(c);
+    settles(&[A, c]);
+    assert_eq!(jobs.line().next().unwrap(), c);
+    // One that somebody waits for goes before both.
+    jobs.line().rushed.push(A.to_owned());
+    assert_eq!(jobs.line().next().unwrap(), A);
+    jobs.line().rushed.clear();
+    // One that is stopped in line, or has the turn, makes way.
+    jobs.cancel(c);
+    settles(&[A]);
+    jobs.cancel(B);
+    settles(&[]);
+    drop(restoring);
+    jobs.wait();
+    let ready = |id| snapshots::disk_ready(&fx.load(id));
+    assert!(ready(A) && !ready(B) && !ready(c));
+    // One that can't be written doesn't keep the others from it.
+    std::fs::remove_file(&fx.load(c).artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    assert!(jobs.rush(&[c.to_owned(), B.to_owned()], Duration::from_secs(30)));
+    assert!(ready(B) && !ready(c));
+}
+
+#[test]
+fn a_copy_leaves_room_for_the_servers_but_not_at_the_daemons_end() {
+    let fx = Fx::new();
+    let m = checkpoint(&fx, fx.pending(A, 2));
+    let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: false });
+    jobs.keep_free.store(u64::MAX, Ordering::SeqCst);
+    jobs.start(A);
+    jobs.wait();
+    assert!(snapshots::disk_pending(&fx.load(A)));
+    let dir = fx.store.snapshot_dir(A);
+    let e = jobs.room(&dir).unwrap_err().to_string();
+    assert!(e.ends_with("MiB left on the disk"), "{e}");
+    assert!(!dir.join(crate::store::MEM_CHUNKS).exists());
+    jobs.finish(&[m], Instant::now() + Duration::from_secs(30));
+    assert!(snapshots::disk_ready(&fx.load(A)));
 }
 
 #[test]
@@ -397,7 +473,7 @@ mod helper_process {
         );
         let out = d.path().join("out");
         let r = Arc::new(Restores::default());
-        let ix = helper::compress(&exe, None, &mem, &out, &AtomicBool::new(false), &r).unwrap();
+        let ix = helper::compress(&exe, None, &mem, &out, &AtomicBool::new(false), &r, &|| Ok(())).unwrap();
         assert_eq!(ix, want);
         let left: Vec<_> = std::fs::read_dir(d.path())
             .unwrap()
@@ -410,7 +486,16 @@ mod helper_process {
         let (r2, exe2, mem2, out2) = (r.clone(), exe.clone(), mem.clone(), out.clone());
         let t0 = std::time::Instant::now();
         let h = std::thread::spawn(move || {
-            helper::compress(&exe2, None, &mem2, &out2, &AtomicBool::new(false), &r2).map(|_| t0.elapsed())
+            helper::compress(
+                &exe2,
+                None,
+                &mem2,
+                &out2,
+                &AtomicBool::new(false),
+                &r2,
+                &|| Ok(()),
+            )
+            .map(|_| t0.elapsed())
         });
         std::thread::sleep(Duration::from_millis(600));
         assert!(!h.is_finished(), "a stopped helper doesn't finish");
@@ -431,6 +516,7 @@ mod helper_process {
             &out,
             &AtomicBool::new(false),
             &r,
+            &|| Ok(()),
         )
         .unwrap_err();
         assert!(e.to_string().contains("exited with"), "{e}");
@@ -442,6 +528,7 @@ mod helper_process {
             &out,
             &AtomicBool::new(false),
             &r,
+            &|| Ok(()),
         )
         .unwrap_err();
         assert_eq!(e.to_string(), "internal error: write /x: no room");
@@ -453,6 +540,7 @@ mod helper_process {
             &out,
             &AtomicBool::new(false),
             &r,
+            &|| Ok(()),
         )
         .unwrap_err();
         assert!(e.to_string().contains(crate::store::MEM_INDEX), "{e}");
@@ -465,8 +553,9 @@ mod helper_process {
             out.clone(),
         );
         let t0 = std::time::Instant::now();
-        let h =
-            std::thread::spawn(move || helper::compress(&exe, None, &mem2, &out2, &c2, &Restores::default()));
+        let h = std::thread::spawn(move || {
+            helper::compress(&exe, None, &mem2, &out2, &c2, &Restores::default(), &|| Ok(()))
+        });
         std::thread::sleep(Duration::from_millis(100));
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         let e = h.join().unwrap().unwrap_err();
@@ -479,6 +568,7 @@ mod helper_process {
             &out,
             &AtomicBool::new(false),
             &r,
+            &|| Ok(()),
         )
         .unwrap_err();
         assert!(e.to_string().contains("none"), "{e}");
@@ -493,7 +583,8 @@ mod helper_process {
                 &mem,
                 &out,
                 &AtomicBool::new(false),
-                &r
+                &r,
+                &|| Ok(())
             )
             .is_err()
         );
@@ -507,8 +598,30 @@ mod helper_process {
                 d.path().display()
             ),
         );
-        helper::compress(&ok, Some(&cg), &mem, &out, &AtomicBool::new(false), &r).unwrap();
+        helper::compress(
+            &ok,
+            Some(&cg),
+            &mem,
+            &out,
+            &AtomicBool::new(false),
+            &r,
+            &|| Ok(()),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(cg.procs_file()).unwrap(), "0");
+    }
+
+    #[test]
+    fn a_helper_is_stopped_where_the_disk_has_no_room() {
+        let d = tempfile::tempdir().unwrap();
+        let (mem, _) = made(d.path());
+        let exe = script(d.path(), "exec sleep 30");
+        let (t0, no) = (Instant::now(), AtomicBool::new(false));
+        let full = || Err(std::io::Error::other("no room"));
+        let r = Arc::new(Restores::default());
+        let e = helper::compress(&exe, None, &mem, &d.path().join("out"), &no, &r, &full).unwrap_err();
+        assert!(e.to_string().ends_with("no room"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

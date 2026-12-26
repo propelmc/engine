@@ -6,13 +6,15 @@ use crate::client::{Client, seg};
 use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
+use propel_core::daemon::disk::in_short;
 use propel_core::duration::HumanDuration;
 use propel_core::layers;
 use propel_core::manifest::{HotKind, Manifest, SnapshotState};
 use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{
-    PruneRequest, PruneResponse, PullRequest, PushRequest, RemotePruneResponse, RemotePruned, Snapshot,
+    IneligibleKind, PruneRequest, PruneResponse, PullRequest, PushRequest, RemotePruneResponse, RemotePruned,
+    Snapshot,
 };
 use serde_json::Value;
 
@@ -76,6 +78,9 @@ pub fn tier(r: &Row) -> (String, Paint) {
     if r.state != SnapshotState::Ready.as_str() {
         return (r.state.clone(), Paint::Error);
     }
+    if r.lost {
+        return ("lost".into(), Paint::Error);
+    }
     let disk = r.disk.as_ref().is_some_and(|d| d.as_str() == "ready");
     let remote = r.remote.as_ref().is_some_and(|d| d.as_str() == "ready");
     let mut parts = Vec::new();
@@ -135,6 +140,8 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
             };
             let expires = if let Some(e) = &r.error {
                 Cell::new(e, Paint::Error)
+            } else if r.lost {
+                Cell::new("was only in RAM", Paint::Warn)
             } else if r.state == SnapshotState::Ready.as_str() && !r.eligible {
                 Cell::new(format!("stale ({})", r.ineligible.join(", ")), Paint::Warn)
             } else if verbose {
@@ -189,18 +196,27 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
             .name
             .as_deref()
             .unwrap_or_else(|| crate::instances::short_id(&r.id));
-        let lost = match r.hot_kind {
-            Some(HotKind::Disk) => "",
-            _ => ", so it is lost when the machine goes off",
-        };
+        let why = r.disk_error.as_deref()?;
         Some(format!(
-            "{} {name}'s copy on disk couldn't be written{lost}: {}. Free some space if the disk is full; \
+            "{} {name}: {}. Its copy on disk couldn't be written{}. Free some space if the disk is full; \
              `propel-engine snapshots prune` tries again",
             s.warn("!"),
-            r.disk_error.as_deref()?
+            if verbose { why } else { in_short(why) },
+            lost_when(r.hot_kind.as_ref(), cfg!(windows))
         ))
     }));
     v
+}
+
+/// When a snapshot goes whose only memory is a hot tier of `kind`, for a client on Windows or not.
+fn lost_when(kind: Option<&HotKind>, windows: bool) -> &'static str {
+    match kind {
+        Some(HotKind::Disk) => "",
+        _ if windows => {
+            ", so it is lost when the `propel` distro stops, as it does by itself once nobody has used it for a while"
+        }
+        _ => ", so it is lost when the machine goes off",
+    }
 }
 
 /// How the plugins got into `m`, if there is something to say of that, and on further lines what may be
@@ -226,6 +242,9 @@ pub fn layers_lines(m: &Manifest) -> Vec<String> {
     };
     std::iter::once(how).chain(l.problems).collect()
 }
+
+/// What `lost` means, for a person.
+const LOST: &str = "lost: it was only in RAM when the machine went off";
 
 /// `inspect`'s text. Host paths (hot file, images) only with `verbose`.
 pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
@@ -265,7 +284,12 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         m.fingerprint.vcpus,
         human_bytes(mem.nonzero_bytes)
     ));
+    let lost = s
+        .ineligible_reasons
+        .iter()
+        .any(|r| r.kind == IneligibleKind::MemoryLost);
     v.push(match &mem.tiers.hot {
+        _ if lost => format!("  memory    {LOST}"),
         Some(h) => format!(
             "  hot       {}{} ({})",
             h.kind,
@@ -282,9 +306,14 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         ),
         None => "  hot       none".into(),
     });
-    v.push(match &mem.tiers.disk {
+    v.extend((!lost).then(|| match &mem.tiers.disk {
         Some(d) if d.failure().is_some() => {
-            format!("  disk      {} · {}", d.state, d.failure().unwrap_or_default())
+            let why = d.failure().unwrap_or_default();
+            format!(
+                "  disk      {} · {}",
+                d.state,
+                if verbose { why } else { in_short(why) }
+            )
         }
         Some(d) => format!(
             "  disk      {} · {} ({})",
@@ -293,7 +322,7 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
             d.format
         ),
         None => "  disk      none (memory-only)".into(),
-    });
+    }));
     if let Some(r) = &mem.tiers.remote {
         v.push(format!(
             "  remote    {} · {} at {}/{}{}",
@@ -439,12 +468,14 @@ pub fn warm_line(shown: &str, r: &WarmReport, s: Style, verbose: bool) -> String
         String::new()
     };
     let what = if r.rehydrated { "warmed" } else { "already hot" };
+    let small = r.hot_reason.as_ref().map(|why| ui::in_small_pages(why, s));
     format!(
-        "{} {}  {what}  {} chunks verified · {}{at}{warm}",
+        "{} {}  {what}  {} chunks verified · {}{at}{warm}{}",
         s.ok("✓"),
         s.strong(shown),
         r.verified_chunks,
-        r.hot.kind
+        r.hot.kind,
+        small.map(|l| format!("\n{l}")).unwrap_or_default()
     )
 }
 

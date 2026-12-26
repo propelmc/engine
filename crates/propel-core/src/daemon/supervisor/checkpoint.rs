@@ -26,14 +26,14 @@
 //! then the VM is reaped.
 
 use super::plugins::{ClaimedServer, ServerUse};
-use super::{EvictingHot, Inner, Knobs, Order, guard, not_running, send_transfers};
+use super::{EvictingHot, Inner, Knobs, Order, Whose, guard, not_running, send_transfers};
+use crate::backing::{For, On};
 use crate::boot::{stop_checkpoint, stop_requested, with_cancel};
 use crate::checkpoint::{self as rules, Captured, NewHot, PlanCtx, PlanHost};
 use crate::fsx::RemoveOnDrop;
 use crate::instance::host::{Live as Vm, Placeholder, check_room};
 use crate::instance::{self, Claim, Listed, SpawnSpec};
 use crate::manifest::HotKind;
-use crate::room::{self, Loads};
 use crate::snapshots::hot::{Dump, HotEnv, HotFile, Refilled};
 use crate::snapshots::{self, Rehomed};
 use crate::staging::{self, Staged};
@@ -497,23 +497,6 @@ impl Inner {
                 retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
             });
         }
-        let kind = self.cfg.backing.hot_kind();
-        let hot_path = store.hot_path(&kind, &id);
-        // How much of its memory isn't zero is known once it is dumped.
-        let backing = self.cfg.backing.mode;
-        let loads = Loads::of_restore(backing, 0);
-        let fork = room::of_server(self.cfg.room, backing, mem_mib, loads);
-        // The new hot file is theirs, its successor's and each fork's.
-        let fork = Claim::restoring(fork, backing, &hot_path);
-        let ctx = PlanCtx {
-            parent: &parent.id,
-            source: &l.id,
-            kind: &kind,
-            hot_path: &hot_path,
-            mem: mem_bytes,
-            fork: &fork,
-            forks: req.spawn,
-        };
         let mut host = Host {
             inner: self,
             turn: Some(turn),
@@ -521,7 +504,48 @@ impl Inner {
             op: &op,
             id: &l.id,
         };
-        let admitted = rules::admit(&mut host, &ctx)?;
+        // What its successor is on, from a snapshot whose hot tier is of `kind`: on what the server is, or on
+        // small pages with the snapshot. Its forks are on what the snapshot is.
+        let was = On::of(&r.instance);
+        let follows = |kind: &HotKind| self.cfg.backing.first(Some(kind), For::Held(&was));
+        let got = self.cfg.backing.first_or(self.cfg.backing.mode, &mut |backing| {
+            let kind = crate::backing::hot_kind(backing);
+            let hot_path = store.hot_path(&kind, &id);
+            let fork = rules::claim(self.cfg.room, backing, mem_mib, &hot_path);
+            // The successor has its predecessor's room, but for one that needs some of its own: as much as a
+            // fork does, being on small pages with them.
+            let pool = crate::hugepool::Pool::host(self.run());
+            let beside = carry_on && rules::needs_room_beside(was.backing, follows(&kind).backing, &pool);
+            let ctx = PlanCtx {
+                parent: &parent.id,
+                source: &l.id,
+                kind: &kind,
+                hot_path: &hot_path,
+                mem: mem_bytes,
+                fork: &fork,
+                forks: req.spawn + u32::from(beside),
+                falls_back: self.cfg.backing.fallback.is_some_and(|on| on != backing),
+            };
+            let mut admitted = rules::admit(&mut host, &ctx)?;
+            let room = beside.then(|| admitted.fork_rooms.pop()).flatten();
+            Ok((admitted, room, kind, hot_path))
+        })?;
+        if let Some(why) = &got.instead {
+            crate::logln!(
+                "propel-engine serve: checkpoint {}: its snapshot is in 4 KiB pages ({}): {why}",
+                l.id,
+                got.on
+            );
+        }
+        let (admitted, successor_room, kind, hot_path) = got.it;
+        let forks_on = On {
+            backing: got.on,
+            reason: got
+                .instead
+                .is_some()
+                .then(|| crate::backing::ITS_SNAPSHOT.to_owned()),
+        };
+        let successor_on = follows(&kind);
         let mem_plan = admitted.plan;
         let fork_rooms = admitted.fork_rooms;
         let (hot_file, taken) = match admitted.hot {
@@ -613,12 +637,13 @@ impl Inner {
         let _replacing = self.replacing(&l);
         // The instance's own room, held for its successor from before the pause: what its VM's
         // end frees goes to no build, warm or spawn meanwhile. Let go if it is refused.
-        let room = carry_on
-            .then(|| crate::instance::host::hold_room(self.run(), fork.clone()))
-            .and_then(|r| {
-                r.inspect_err(|e| crate::logln!("propel-engine serve: {succ_id}: its room isn't held: {e}"))
-                    .ok()
-            });
+        let room = successor_room.or_else(|| {
+            let its = rules::claim(self.cfg.room, successor_on.backing, mem_mib, &hot_path);
+            carry_on
+                .then(|| crate::instance::host::hold_room(self.run(), its))?
+                .inspect_err(|e| crate::logln!("propel-engine serve: {succ_id}: its room isn't held: {e}"))
+                .ok()
+        });
         let (tx, rx) = mpsc::channel();
         let job = Job {
             staging: staged.dir().clone(),
@@ -647,6 +672,9 @@ impl Inner {
         };
         // Its thread ends right after the report: reaped, its slot left to the reservation.
         self.kill_id(&l.id);
+        if carry_on {
+            self.hand_over_ram(was.backing, successor_on.backing);
+        }
         timings.snapshot = Some(cap.snapshot_ms);
         // From here its VM is gone: a failure before the commit lists it `failed`.
         let failed = |e: PropelError| {
@@ -756,7 +784,8 @@ impl Inner {
         };
         let mut plan = None;
         let successor = if carry_on {
-            let plan = plan.insert(self.plan(&m.id, false, Some(deadline), 0).map_err(&failed)?);
+            let its = Whose::Held(&successor_on);
+            let plan = plan.insert(self.plan(&m.id, false, Some(deadline), its).map_err(&failed)?);
             // `spec` pushes past the snapshot's own version (the frozen one).
             let spec = SpawnSpec {
                 id: succ_id,
@@ -825,8 +854,11 @@ impl Inner {
         let deadline = within();
         let fork = || {
             let mut plan = match plan {
-                Some(p) => p,
-                None => self.plan(&m.id, false, Some(deadline), 0)?,
+                Some(mut p) => {
+                    p.on = forks_on;
+                    p
+                }
+                None => self.plan(&m.id, false, Some(deadline), Whose::Held(&forks_on))?,
             };
             let k = Knobs {
                 wait_ready: true,

@@ -5,8 +5,11 @@
 //! cancel them all — each waits for the job to stop (within one page), and a cancelled job leaves
 //! no chunk file behind. The manifest still says `pending`, so the next start (or the end of a
 //! prune) resumes it. A shutdown after which the hot tier may be gone finishes those of checkpoints
-//! instead ([`super::ending`]); one cut off all the same leaves a checkpoint that can't start, which
-//! [`super::sweep`] removes.
+//! instead ([`super::ending`]); one cut off all the same leaves a checkpoint that can't start.
+//!
+//! The memories are copied one after the other ([`Line`]), the newest snapshot's first: side by side they all
+//! fail together on a disk with room for some, and are all half done where the time is short. A copy also
+//! fails before it takes the last [`KEEP_FREE`] from the servers that run.
 //!
 //! A job is zstd-1 on 4 threads ([`crate::chunks::write_chunks_parallel`]): a 2 GiB guest in
 //! ~0.4 s on an idle host. It never competes with live VMs ([`Placement`]): where an idle cgroup
@@ -45,6 +48,9 @@ use std::time::{Duration, Instant};
 
 /// How often a paused job looks for its cancel (and a helper's job for its exit).
 const POLL: Duration = Duration::from_millis(10);
+
+/// What a copy leaves free on the disk while servers run, which write there too.
+const KEEP_FREE: u64 = 64 << 20;
 
 /// Where a disk tier's compression runs.
 #[derive(Debug, Clone)]
@@ -184,8 +190,43 @@ struct Job {
     handle: Option<JoinHandle<()>>,
 }
 
+/// The jobs whose memory isn't copied yet, and whether somebody's is just now.
+#[derive(Debug, Default)]
+struct Line {
+    taken: bool,
+    /// With the job's generation.
+    waiting: BTreeMap<String, u64>,
+    /// Those that somebody waits for ([`DiskJobs::rush`]) go first.
+    rushed: Vec<String>,
+}
+
+impl Line {
+    /// Whose turn it is. An id begins with the time it was made.
+    fn next(&self) -> Option<&String> {
+        self.waiting
+            .keys()
+            .max_by_key(|id| (self.rushed.contains(id), *id))
+    }
+}
+
+/// The turn to copy a memory; its drop ends it.
+struct Turn<'a>(&'a DiskJobs);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.line().taken = false;
+        self.0.moved_up.notify_all();
+    }
+}
+
+/// The cause alone of why a disk tier couldn't be written ([`DiskJobs::failure`]): not at which file.
+pub fn in_short(why: &str) -> &str {
+    let cause = why.rsplit(": ").next().unwrap_or(why);
+    cause.split(" (os error").next().unwrap_or(cause)
+}
+
 /// Called after each disk tier written.
-type OnWritten = Box<dyn Fn() + Send + Sync>;
+type OnWritten = Box<dyn FnMut() + Send>;
 
 /// The running disk-tier jobs.
 pub struct DiskJobs {
@@ -193,6 +234,10 @@ pub struct DiskJobs {
     jobs: Mutex<BTreeMap<String, Job>>,
     /// Why the last job of a snapshot failed, by id. Noted before the job goes from `jobs`.
     failed: Mutex<BTreeMap<String, String>>,
+    line: Mutex<Line>,
+    moved_up: Condvar,
+    /// [`KEEP_FREE`], until the daemon ends: no server is left then that needs it.
+    keep_free: AtomicU64,
     next: AtomicU64,
     placement: Placement,
     restores: Arc<Restores>,
@@ -215,6 +260,9 @@ impl DiskJobs {
             store,
             jobs: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
+            line: Mutex::default(),
+            moved_up: Condvar::new(),
+            keep_free: AtomicU64::new(KEEP_FREE),
             next: AtomicU64::new(0),
             placement,
             restores: Arc::new(Restores::default()),
@@ -253,9 +301,7 @@ impl DiskJobs {
     /// Tries those again that couldn't be written: there may be room for them now.
     pub fn retry_failed(self: &Arc<Self>) {
         let ids: Vec<String> = self.failures().keys().cloned().collect();
-        for id in ids {
-            self.start(&id);
-        }
+        self.start_newest_first(ids);
     }
 
     /// Whether snapshot `id`'s disk tier is being written.
@@ -280,6 +326,28 @@ impl DiskJobs {
         s
     }
 
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits for `id`'s turn to copy its memory. An error once `cancel` is set.
+    fn turn(&self, id: &str, cancel: &AtomicBool) -> Result<Turn<'_>> {
+        let mut l = self.line();
+        while l.taken || l.next().is_some_and(|first| first != id) {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(PropelError::Internal("cancelled".into()));
+            }
+            l = self
+                .moved_up
+                .wait_timeout(l, POLL)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        l.taken = true;
+        l.waiting.remove(id);
+        Ok(Turn(self))
+    }
+
     /// Starts snapshot `id`'s disk tier, unless it is already being written.
     pub fn start(self: &Arc<Self>, id: &str) {
         let mut g = self.lock();
@@ -288,6 +356,7 @@ impl DiskJobs {
         }
         self.failures().remove(id);
         let generation = self.next.fetch_add(1, Ordering::SeqCst);
+        self.line().waiting.insert(id.to_owned(), generation);
         let cancel = Arc::new(AtomicBool::new(false));
         let (me, owned, flag) = (self.clone(), id.to_owned(), cancel.clone());
         let handle = std::thread::Builder::new()
@@ -308,7 +377,16 @@ impl DiskJobs {
                 crate::logln!("propel-engine serve: {id}: disk tier not started: {e}");
                 self.failures()
                     .insert(id.to_owned(), format!("no thread for it: {e}"));
+                self.leave_line(id, generation);
             }
+        }
+    }
+
+    /// A job that ended before its turn doesn't hold up the others.
+    fn leave_line(&self, id: &str, generation: u64) {
+        let mut l = self.line();
+        if l.waiting.get(id) == Some(&generation) {
+            l.waiting.remove(id);
         }
     }
 
@@ -316,7 +394,13 @@ impl DiskJobs {
         if matches!(self.placement, Placement::Threads { nice: true }) {
             rank(false);
         }
-        let compress = |mem: &Path, out: &Path, c: &AtomicBool| self.compress(mem, out, c);
+        let compress = |mem: &Path, out: &Path, c: &AtomicBool| {
+            let _turn = self.turn(id, c)?;
+            let index = self.compress_while(mem, out, c, &|| self.room(out.parent().unwrap_or(out)))?;
+            // As part of its turn: it is most of the time on a slow disk.
+            crate::fsx::sync_file(out)?;
+            Ok(index)
+        };
         match snapshots::finish_disk_tier(&self.store, id, cancel, &compress) {
             Ok(r) => {
                 crate::logln!(
@@ -324,7 +408,7 @@ impl DiskJobs {
                     r.bytes,
                     r.ms
                 );
-                if let Some(f) = &*self.written.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(f) = &mut *self.written.lock().unwrap_or_else(|p| p.into_inner()) {
                     f();
                 }
             }
@@ -341,6 +425,7 @@ impl DiskJobs {
                 }
             }
         }
+        self.leave_line(id, generation);
         let mut g = self.lock();
         if g.get(id).is_some_and(|j| j.generation == generation) {
             g.remove(id);
@@ -350,6 +435,29 @@ impl DiskJobs {
     /// Compresses as every job does ([`snapshots::Compress`]): behind all other work, and not while a
     /// restore is in flight. Threads have their nice value from the calling one.
     pub fn compress(&self, mem: &Path, out: &Path, cancel: &AtomicBool) -> Result<ChunkIndex> {
+        self.compress_while(mem, out, cancel, &|| Ok(()))
+    }
+
+    /// An error once a copy into `dir` would take what is kept free there.
+    fn room(&self, dir: &Path) -> std::io::Result<()> {
+        let keep = self.keep_free.load(Ordering::SeqCst);
+        if snapshots::hot::fs_space(dir).is_some_and(|s| s.free < keep) {
+            return Err(std::io::Error::other(format!(
+                "less than {} MiB left on the disk",
+                keep >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`DiskJobs::compress`], until `room` is an error.
+    fn compress_while(
+        &self,
+        mem: &Path,
+        out: &Path,
+        cancel: &AtomicBool,
+        room: &(dyn Fn() -> std::io::Result<()> + Sync),
+    ) -> Result<ChunkIndex> {
         match &self.placement {
             Placement::Threads { nice } => {
                 // Called on each compression thread before a page.
@@ -358,12 +466,13 @@ impl DiskJobs {
                     if *nice && cfg!(target_os = "macos") {
                         rank(rushed);
                     }
+                    room()
                 };
                 snapshots::compress_here(mem, out, cancel, &pause)
             }
             #[cfg(target_os = "linux")]
             Placement::Helper { exe, cgroup } => {
-                helper::compress(exe, Some(cgroup), mem, out, cancel, &self.restores)
+                helper::compress(exe, Some(cgroup), mem, out, cancel, &self.restores, room)
             }
         }
     }
@@ -404,6 +513,10 @@ impl DiskJobs {
             *g = kept;
             jobs
         };
+        // All of them first, or the next in line would begin meanwhile.
+        for j in jobs.values() {
+            j.cancel.store(true, Ordering::SeqCst);
+        }
         let ids = jobs.keys().cloned().collect();
         for (_, j) in jobs {
             Self::stop(j);
@@ -427,9 +540,15 @@ impl DiskJobs {
             let g = self.lock();
             ids.iter().any(|id| g.contains_key(id))
         };
-        for id in ids {
-            self.start(id);
-        }
+        self.line().rushed.extend_from_slice(ids);
+        self.start_newest_first(ids.to_vec());
+        let done = self.wait_for(&running, wait);
+        self.line().rushed.retain(|id| !ids.contains(id));
+        done
+    }
+
+    /// Whether `running` came to an end within `wait`, in a hurry.
+    fn wait_for(&self, running: &dyn Fn() -> bool, wait: Duration) -> bool {
         if !running() {
             return true;
         }
@@ -466,8 +585,9 @@ impl DiskJobs {
             }
             if let Some(why) = failure {
                 return Err(PropelError::Internal(format!(
-                    "{shown}'s copy on disk couldn't be written: {why}. Free some space if the disk is full, then \
-                     try again"
+                    "{shown}: {}. Its copy on disk couldn't be written: free some space if the disk is full, then \
+                     try again",
+                    in_short(&why)
                 )));
             }
             if Instant::now() >= until {
@@ -484,6 +604,14 @@ impl DiskJobs {
         }
     }
 
+    /// The newest is first in line before another one can take its turn.
+    fn start_newest_first(self: &Arc<Self>, mut ids: Vec<String>) {
+        ids.sort();
+        for id in ids.iter().rev() {
+            self.start(id);
+        }
+    }
+
     /// Finishes the disk tiers of `left`, checkpoints that are only in RAM, as the daemon stops: until they are
     /// written, or `until`. What isn't written by then is cut off, and the log says what that means.
     pub fn finish(self: &Arc<Self>, left: &[Manifest], until: Instant) {
@@ -494,6 +622,7 @@ impl DiskJobs {
                 shown(m)
             );
         }
+        self.keep_free.store(0, Ordering::SeqCst);
         let ids: Vec<String> = left.iter().map(|m| m.id.clone()).collect();
         self.rush(&ids, until.saturating_duration_since(Instant::now()));
         self.cancel_all();
@@ -516,17 +645,15 @@ impl DiskJobs {
     /// Starts a job for every snapshot whose disk tier is pending and whose hot file is there
     /// (a previous daemon's, or one a prune paused). Returns how many started.
     pub fn resume(self: &Arc<Self>) -> u32 {
-        let mut n = 0;
-        for m in snapshots::list(&self.store)
+        let ids: Vec<String> = snapshots::list(&self.store)
             .unwrap_or_default()
             .into_iter()
             .filter_map(snapshots::Entry::ok)
-        {
-            if snapshots::disk_pending(&m) && snapshots::hot_state(&m) == snapshots::HotState::Present {
-                self.start(&m.id);
-                n += 1;
-            }
-        }
+            .filter(|m| snapshots::disk_pending(m) && snapshots::hot_state(m) == snapshots::HotState::Present)
+            .map(|m| m.id)
+            .collect();
+        let n = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        self.start_newest_first(ids);
         n
     }
 
@@ -553,7 +680,7 @@ pub mod helper {
 
     /// [`crate::snapshots::Compress`] by `exe debug compress --src MEM --out OUT --index …`,
     /// placed in `cgroup` before it runs and killed with the thread that started it (or a
-    /// cancel). Stopped (`SIGSTOP`) while `restores` are in flight, continued after.
+    /// cancel, or once `room` is an error). Stopped (`SIGSTOP`) while `restores` are in flight, continued after.
     pub fn compress(
         exe: &Path,
         cgroup: Option<&IdleCgroup>,
@@ -561,6 +688,7 @@ pub mod helper {
         out: &Path,
         cancel: &AtomicBool,
         restores: &Restores,
+        room: &dyn Fn() -> std::io::Result<()>,
     ) -> Result<ChunkIndex> {
         use std::os::fd::AsRawFd;
         // A temp sibling, so a sweep finds it should the daemon die before it is removed.
@@ -579,6 +707,8 @@ pub mod helper {
         let mark = crate::oom::marking(crate::oom::Who::Writer);
         let mut cmd = std::process::Command::new(exe);
         cmd.arg0("propel-engine")
+            // Ctrl-C in the daemon's terminal is for the daemon.
+            .process_group(0)
             .args(["debug", "compress", "--src"])
             .arg(mem)
             .arg("--out")
@@ -623,6 +753,11 @@ pub mod helper {
                 let _ = child.wait();
                 return Err(PropelError::Internal("the compression was cancelled".into()));
             }
+            if let Err(e) = room() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PropelError::io("write", out, e));
+            }
             let pause = restores.active();
             if pause != stopped {
                 // SAFETY: a signal to our own child, not yet reaped.
@@ -640,7 +775,11 @@ pub mod helper {
             let why = said.lines().rfind(|l| !l.is_empty());
             return Err(PropelError::Internal(match why {
                 Some(why) => why.trim_start_matches("error[internal]: ").to_owned(),
-                None => format!("the compression helper ({}) exited with {status}", exe.display()),
+                // Without a colon, which begins a cause ([`super::in_short`]).
+                None => format!(
+                    "the compression helper exited with {}",
+                    status.to_string().replace(':', "")
+                ),
             }));
         }
         let raw = std::fs::read(&index).map_err(|e| PropelError::io("read", &index, e))?;
@@ -660,4 +799,4 @@ pub fn compress_file(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

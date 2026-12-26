@@ -90,6 +90,32 @@ fn inspect_lists_why_a_snapshot_is_ineligible() {
 }
 
 #[test]
+fn a_snapshot_whose_memory_is_lost_is_shown_as_that() {
+    let mut s = propel_core::daemon::fake::snapshot();
+    s.eligible = false;
+    s.hot_state = Some("missing".into());
+    s.ineligible_reasons = vec![propel_proto::api::IneligibleReason {
+        field: "artifacts.mem.tiers".into(),
+        kind: propel_proto::api::IneligibleKind::MemoryLost,
+        snapshot: None,
+        host: None,
+    }];
+    let l = ls_lines(&[Row::from_api(&s)], Style::PLAIN, false, now());
+    assert!(
+        l[1].contains(" lost ") && l[1].ends_with("was only in RAM"),
+        "{}",
+        l[1]
+    );
+    let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    let l = inspect_lines(&m, false).join("\n");
+    assert!(
+        l.contains("lost: it was only in RAM when the machine went off"),
+        "{l}"
+    );
+    assert!(!l.contains("snapshots warm") && !l.contains("  disk "), "{l}");
+}
+
+#[test]
 fn prune_and_warm_lines() {
     let r = PruneReport {
         dry_run: true,
@@ -118,6 +144,16 @@ fn prune_and_warm_lines() {
     assert_eq!(
         warm_line("x", &w, Style::PLAIN, true),
         "✓ x  already hot  0 chunks verified · tmpfs /run/propel/shm/hot/snp_x.mem"
+    );
+    let small = WarmReport {
+        rehydrated: true,
+        hot_reason: Some("the host could make only 1776 of 2112 2 MiB pages".into()),
+        ..w
+    };
+    assert_eq!(
+        warm_line("x", &small, Style::PLAIN, false),
+        "✓ x  warmed  0 chunks verified · tmpfs\n  \
+         in 4 KiB pages, which is slower: the host could make only 1776 of 2112 2 MiB pages"
     );
 }
 
@@ -189,7 +225,7 @@ fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
     let mut s = propel_core::daemon::fake::snapshot();
     let disk = &mut s.manifest["artifacts"]["mem"]["tiers"]["disk"];
     disk["state"] = "failed".into();
-    disk["error"] = "write /s/mem.chunks: No space left on device".into();
+    disk["error"] = "write /s/mem.chunks: No space left on device (os error 28)".into();
     let r = Row::from_api(&s);
     assert_eq!(tier(&r), ("hot (disk failed)".into(), Paint::Warn));
     let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, false, now());
@@ -197,10 +233,16 @@ fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
     assert!(l[1].contains(" 2.0 GiB "), "what it takes in RAM: {}", l[1]);
     assert_eq!(
         l[2],
-        "! lp-demo's copy on disk couldn't be written, so it is lost when the machine goes off: write \
-         /s/mem.chunks: No space left on device. Free some space if the disk is full; `propel-engine snapshots \
-         prune` tries again"
+        "! lp-demo: No space left on device. Its copy on disk couldn't be written, so it is lost when the machine \
+         goes off. Free some space if the disk is full; `propel-engine snapshots prune` tries again"
     );
+    let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, true, now());
+    assert!(
+        l[2].contains("lp-demo: write /s/mem.chunks: No space left on device"),
+        "{}",
+        l[2]
+    );
+    assert!(lost_when(Some(&HotKind::Tmpfs), true).contains("when the `propel` distro stops"));
     // A Mac's are in the store as they are.
     let on_disk = Row {
         hot_kind: Some(HotKind::Disk),
@@ -210,7 +252,7 @@ fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
     let s: Snapshot<Manifest> = parse(serde_json::to_value(&s).unwrap()).unwrap();
     let i = inspect_lines(&s, false);
     assert!(
-        i.contains(&"  disk      failed · write /s/mem.chunks: No space left on device".to_owned()),
+        i.contains(&"  disk      failed · No space left on device".to_owned()),
         "{i:?}"
     );
 }

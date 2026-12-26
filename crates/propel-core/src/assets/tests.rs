@@ -10,6 +10,26 @@ pub(crate) fn payload() -> GuestPayload {
     }
 }
 
+/// These assets as installed in `store`.
+pub(crate) fn installed(store: &AssetStore) -> installed::InstalledAssets {
+    std::fs::create_dir_all(&store.runtime).unwrap();
+    let f = |n: &str| {
+        let p = store.runtime.join(n);
+        std::fs::write(&p, n).unwrap();
+        installed::InstalledFile::record(&p).unwrap()
+    };
+    let plan = plan(Arch::X86_64);
+    let rt = RuntimeAssets {
+        assets_hash: plan.assets_hash(),
+        firecracker: Some(f("fc")),
+        kernel: Some(f("k")),
+        runsc: None,
+        e2fsprogs: None,
+        rootfs: f("r"),
+    };
+    installed::InstalledAssets::new(&plan, AssetLock::embedded().provider, &rt)
+}
+
 fn plan(arch: Arch) -> AssetPlan {
     AssetPlan::new(&AssetLock::embedded(), arch, payload())
 }

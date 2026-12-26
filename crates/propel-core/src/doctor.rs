@@ -382,9 +382,63 @@ pub fn disk_tiers_check(h: &propel_proto::api::Health) -> Option<Check> {
     Some(
         check("disk_tiers", "Snapshots on disk", Status::Warn, summary)
             .detail(
-                "they are lost when the machine goes off; `propel-engine snapshots ls` says which, and why",
+                "they are only in RAM, and lost with it; `propel-engine snapshots ls` says which, and why",
             )
             .fix("free some space if the disk is full, then `propel-engine snapshots prune` tries again"),
+    )
+}
+
+/// The checkpoints among `all` that lost their memory with the machine's RAM, if there are any.
+pub fn lost_checkpoints_check(all: &[propel_proto::api::Snapshot]) -> Option<Check> {
+    let lost: Vec<&propel_proto::api::Snapshot> = all
+        .iter()
+        .filter(|s| s.manifest.contains_key(crate::checkpoint::LINEAGE))
+        .filter(|s| crate::snapshots::Row::from_api(s).lost)
+        .collect();
+    let field = |s: &propel_proto::api::Snapshot, k| Some(s.manifest.get(k)?.as_str()?.to_owned());
+    let ids: Vec<String> = lost.iter().filter_map(|s| field(s, "id")).collect();
+    let names: Vec<String> = lost
+        .iter()
+        .filter_map(|s| field(s, "name").or_else(|| field(s, "id")))
+        .collect();
+    (!lost.is_empty()).then(|| {
+        check(
+            "lost_checkpoints",
+            "Lost checkpoints",
+            Status::Warn,
+            format!("{}: only in RAM when the machine went off", names.join(", ")),
+        )
+        // By id: a name may mean an older one that still starts.
+        .fix(
+            ids.iter()
+                .map(|id| format!("propel-engine snapshots rm {id}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })
+}
+
+/// That the last request of the daemon whose health is `h` for more 2 MiB pages than its pool had is in 4 KiB pages
+/// instead, as the host couldn't make them, nor can now. `None` if it can, or the daemon isn't on those. Smaller
+/// requests may well get theirs.
+pub fn pool_check(h: &propel_proto::api::Health) -> Option<Check> {
+    let on = h.memory_backing.instead?;
+    let what = format!(
+        "the host has the memory, but can't make enough 2 MiB pages of it: the last server or snapshot that needed \
+         more than there were is in 4 KiB pages ({on}); {}",
+        backing::IN_SMALL_PAGES
+    );
+    Some(
+        check("huge_page_pool", "2 MiB pages", Status::Warn, what)
+            .detail(
+                "its free memory is in small pieces, most of them around pages of the kernel's own, which don't \
+                 move; each new server and snapshot tries again, and a smaller one may get its pages",
+            )
+            .fix(
+                "nothing at first: it often passes. If it stays so for hours, reboot the host; for good, set the \
+                 pages aside at its boot (`hugepages=<number>` on the kernel's command line, and `serve --hugepages \
+                 static`)",
+            ),
     )
 }
 
@@ -747,11 +801,10 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
     };
     DoctorReport {
         backend: Some(propel_proto::api::BackendId::Gvisor),
-        memory_backing: Some(BackingDecision {
-            mode: propel_proto::api::MemoryBacking::Memfd,
-            reason: summary.into(),
-            warnings: Vec::new(),
-        }),
+        memory_backing: Some(BackingDecision::only(
+            propel_proto::api::MemoryBacking::Memfd,
+            summary,
+        )),
         assets: Some(assets),
         facts: Some(f.clone()),
         ..DoctorReport::new(host, checks)

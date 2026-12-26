@@ -13,10 +13,13 @@ use std::time::Duration;
 
 /// The most time all copies get: 30 GB on a disk that writes 100 MB a second.
 pub const MOST: Duration = Duration::from_secs(5 * 60);
-/// Their time where nobody waits longer: `docker stop`, for one, gives 10 s in all.
+/// Their time where nobody waits longer: `docker stop`, for one, gives 10 s in all. What a copy has written by
+/// then still goes to the disk, which takes longer on a slow one.
 pub const SHORT: Duration = Duration::from_secs(5);
-/// What the rest of the stop may take after them.
-const AFTER: Duration = Duration::from_secs(30);
+/// What the rest of the stop may take, before and after them.
+const REST: Duration = Duration::from_secs(60);
+/// The most seconds each of the two questions to systemd takes.
+pub const ASK: u64 = 3;
 
 /// What the daemon stops for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,15 +57,14 @@ fn judge(state: &str, jobs: &str, service: Option<&str>) -> Why {
 
 /// Asks systemd, with this process's `/proc/self/cgroup`. `Unknown` without one.
 pub fn why(run: &dyn Runner, cgroup: &str) -> Why {
-    let Ok(state) = run.output(&["systemctl", "show", "--property=SystemState", "--value"]) else {
+    let limit = ASK.to_string();
+    let ask = |what: &[&str]| run.output(&[&["timeout", limit.as_str(), "systemctl"], what].concat());
+    let Ok(state) = ask(&["show", "--property=SystemState", "--value"]) else {
         return Why::Unknown;
     };
     let service = service(cgroup);
     let jobs = service
-        .and_then(|s| {
-            run.output(&["systemctl", "list-jobs", "--plain", "--no-legend", s])
-                .ok()
-        })
+        .and_then(|s| ask(&["list-jobs", "--plain", "--no-legend", s]).ok())
         .unwrap_or_default();
     judge(&state, &jobs, service)
 }
@@ -71,7 +73,7 @@ pub fn why(run: &dyn Runner, cgroup: &str) -> Why {
 pub fn time_for_copies(why: Why, extend: impl FnOnce(Duration) -> bool) -> Duration {
     match why {
         Why::Restart => Duration::ZERO,
-        Why::Stop if extend(MOST + AFTER) => MOST,
+        Why::Stop if extend(MOST + REST) => MOST,
         Why::Stop | Why::Unknown => SHORT,
     }
 }
@@ -136,8 +138,8 @@ mod tests {
         assert_eq!(
             *r.log.borrow(),
             [
-                "systemctl show --property=SystemState --value",
-                "systemctl list-jobs --plain --no-legend propel.service"
+                "timeout 3 systemctl show --property=SystemState --value",
+                "timeout 3 systemctl list-jobs --plain --no-legend propel.service"
             ]
         );
         let none = RecordingRunner {

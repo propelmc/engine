@@ -277,6 +277,9 @@ fn short(resource: &str) -> PropelError {
     }
 }
 
+/// What a refusal says that [`crate::hugepool::in_pieces`] knows by it.
+const IN_PIECES: &str = "memory (the host could make only 3 of 1024 2 MiB pages)";
+
 /// A host with so many pages, RAM and disk bytes; what was asked of it, in order.
 struct Small<'a> {
     store: &'a Store,
@@ -287,6 +290,10 @@ struct Small<'a> {
     idle: Option<(u64, u64)>,
     /// The parent's disk tier is written when it is asked to be.
     finishes: Option<&'a dyn Fn()>,
+    /// [`PlanCtx::falls_back`].
+    falls_back: bool,
+    /// The pages it hasn't the 2 MiB pool can't grow by, though their memory is there.
+    in_pieces: bool,
     asked: Vec<String>,
     held: usize,
 }
@@ -300,6 +307,9 @@ impl PlanHost for Small<'_> {
     }
     fn hold(&mut self, pages: u64, ram: u64, holds: &[Claim]) -> Result<Vec<u64>> {
         self.asked.push(format!("hold {pages} pages, {} MiB", ram >> 20));
+        if pages > self.pages && self.in_pieces {
+            return Err(short(IN_PIECES));
+        }
         if pages > self.pages || ram > self.ram {
             return Err(short("RAM"));
         }
@@ -355,6 +365,8 @@ fn small(store: &Store, pages: u64, ram: u64, disk: u64) -> Small<'_> {
         disk,
         idle: None,
         finishes: None,
+        falls_back: false,
+        in_pieces: false,
         asked: Vec::new(),
         held: 0,
     }
@@ -374,6 +386,7 @@ fn admit_2_gib(h: &mut Small<'_>, p: &Manifest, kind: &HotKind, forks: u32) -> R
             fc_pid: None,
         }),
         forks,
+        falls_back: h.falls_back,
     };
     admit(h, &c)
 }
@@ -469,6 +482,85 @@ fn a_parents_disk_tier_still_being_written_is_finished_once() {
     h.finishes = Some(&write);
     let a = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap();
     assert_eq!((a.plan, finished(&h)), (PLANS[3], 1));
+}
+
+/// By that refusal it is tried in small pages. The last plan's says something else, which the first had.
+#[test]
+fn a_checkpoint_short_of_2_mib_pages_alone_says_so_whatever_the_last_plan_was_short_of() {
+    let (fx, ready) = parent();
+    let dump = crate::instance::dump_bytes(2 * GIB);
+    let mut h = small(&fx.store, 0, dump, 0);
+    h.in_pieces = true;
+    let mut p = ready.clone();
+    p.artifacts.mem.tiers.disk = None;
+    crate::snapshots::write_manifest(&fx.store, &p).unwrap();
+    let e = admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap_err();
+    assert!(h.asked.last().unwrap().starts_with("disk"), "{:?}", h.asked);
+    assert!(crate::hugepool::in_pieces(&e).is_some(), "{e}");
+    assert_eq!(h.held, 0);
+}
+
+/// Where small pages do, the parent's disk tier isn't waited for to have its 2 MiB ones.
+#[test]
+fn a_disk_tier_is_not_finished_for_2_mib_pages_where_there_are_small_ones() {
+    let (fx, ready) = parent();
+    let mut p = ready.clone();
+    crate::snapshots::mark_disk_pending(&mut p);
+    crate::snapshots::write_manifest(&fx.store, &p).unwrap();
+    let finished = |falls_back, in_pieces| {
+        let mut h = small(&fx.store, 0, 0, 2 * GIB);
+        (h.falls_back, h.in_pieces) = (falls_back, in_pieces);
+        admit_2_gib(&mut h, &p, &HotKind::Hugetlbfs, 0).unwrap_err();
+        h.asked.iter().any(|a| a.starts_with("finish"))
+    };
+    assert!(!finished(true, true));
+    // Nobody makes it in small ones, or what is short is memory of any kind.
+    assert!(finished(false, true));
+    assert!(finished(true, false));
+}
+
+#[test]
+fn a_successor_off_2_mib_pages_counts_on_those_that_go_back() {
+    use MemoryBacking::{File4k, Hugetlb2m, Uffd4k};
+    let d = tempfile::tempdir().unwrap();
+    let pool = |others: u64, grown: u64| {
+        let files = [
+            ("nr_hugepages", others + grown),
+            ("surplus_hugepages", 0),
+            ("grown", grown),
+        ];
+        for (name, pages) in files {
+            std::fs::write(d.path().join(name), pages.to_string()).unwrap();
+        }
+        crate::hugepool::Pool {
+            sysfs: d.path().to_owned(),
+            grown_file: d.path().join("grown"),
+            fixed: false,
+            meminfo: None,
+            vm: None,
+            defragment_every: crate::hugepool::DEFRAGMENT_EVERY,
+        }
+    };
+    assert!(leaves_the_pool(Hugetlb2m, Uffd4k));
+    for (was, on) in [
+        (Hugetlb2m, Hugetlb2m),
+        (Uffd4k, Uffd4k),
+        (Uffd4k, Hugetlb2m),
+        (File4k, File4k),
+    ] {
+        assert!(!leaves_the_pool(was, on), "{was:?} {on:?}");
+        assert!(!needs_room_beside(was, on, &pool(512, 0)));
+    }
+    // Of an administrator's pool nothing goes back, however much larger Propel made it.
+    assert!(needs_room_beside(Hugetlb2m, Uffd4k, &pool(512, 0)));
+    assert!(needs_room_beside(Hugetlb2m, Uffd4k, &pool(512, 4096)));
+    let own = pool(0, 1024);
+    assert!(!needs_room_beside(Hugetlb2m, Uffd4k, &own));
+    std::fs::remove_file(own.sysfs.join("nr_hugepages")).unwrap();
+    assert!(
+        needs_room_beside(Hugetlb2m, Uffd4k, &own),
+        "nobody knows whose they are"
+    );
 }
 
 #[test]

@@ -183,8 +183,10 @@ impl HostVms {
             } else {
                 MemoryBacking::File4k
             },
+            backing_reason: None,
             mem_mib: s.mem_mib,
             loads: Default::default(), // of a server; the build holds room for all of it
+            nonzero_bytes: 0,
             ports: std::iter::once(GAME_PORT)
                 .chain(s.extra_ports.iter().copied())
                 .collect(),

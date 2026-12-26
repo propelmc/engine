@@ -28,6 +28,10 @@
 //!   after servers took more than they were counted with, by more than those 256 MiB, and once a server is
 //!   gone the same holds for the others.
 //!
+//! In 2 MiB pages the servers and snapshots are where the pool grows for them. Where the daemon has a
+//! [fallback](crate::backing::BackingDecision::fallback) ([`Model::falling_back`]), those it can't grow for are in
+//! small ones, each by itself, as in the daemon ([`BackingDecision::first`], [`BackingDecision::first_or`]).
+//!
 //! A checkpoint runs the daemon's own admission ([`crate::checkpoint::admit`], the model being its
 //! [`PlanHost`]): a fresh hot tier or the parent's handed over, the dump staged in RAM (a tmpfs
 //! copy) or on disk (no RAM: its page cache counts as available, written back and dropped as
@@ -41,6 +45,7 @@
 //! room that only the hot tiers of requests queued behind it hold — a queued request holds
 //! nothing the head needs, else both would wait until the later one's deadline.
 
+use crate::backing::{BackingDecision, For, On};
 use crate::checkpoint::{MemPlan, NewHot, PlanCtx, PlanHost};
 use crate::hugepool::{PAGE_BYTES, PoolSys};
 use crate::instance::{Claim, RamUse, Reservation};
@@ -263,6 +268,7 @@ impl PoolSys for Host {
 struct Env<'a> {
     host: &'a Host,
     keep: u64,
+    falls_back: bool,
     /// A hot file a live instance maps, and its pages: removed, they stay taken until it ends.
     mapped: Option<(&'a Path, u64)>,
 }
@@ -288,6 +294,9 @@ impl HotEnv for Env<'_> {
         }
         crate::hugepool::release(self.host, self.keep);
     }
+    fn falls_back(&self) -> bool {
+        self.falls_back
+    }
     fn given_back_by(&self, hot: &HotTier) -> u64 {
         match self.host.tmpfs_hot_file(Path::new(&hot.path)) {
             Some((len, holes)) => len - holes,
@@ -310,6 +319,8 @@ struct Holder {
     holes_credit: Cell<u64>,
     /// An instance: its id, snapshot and record lock (its record makes it live to the store).
     instance: Option<(String, String, crate::fsx::FileLock)>,
+    /// What an instance is on, and why if it fell back.
+    on: On,
     /// The hot file an instance maps (followed when it is handed over).
     maps: Option<PathBuf>,
     /// Pages of a hot file it maps that was removed meanwhile ([`Host::unlinked`]).
@@ -328,6 +339,10 @@ impl Holder {
             credit: res.need().1.into(),
             holes_credit: Cell::new(0),
             instance: None,
+            on: On {
+                backing: MemoryBacking::Uffd4k,
+                reason: None,
+            },
             maps: None,
             unlinked: 0,
             hold: None,
@@ -408,7 +423,7 @@ pub struct Model {
     _dir: tempfile::TempDir,
     pub store: Store,
     pub host: Host,
-    pub backing: MemoryBacking,
+    pub backing: BackingDecision,
     pub room: RoomPolicy,
     /// Every instance's memory.
     pub mem: u64,
@@ -429,7 +444,7 @@ impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Model")
             .field("host", &self.host)
-            .field("backing", &self.backing)
+            .field("backing", &self.backing.mode)
             .finish_non_exhaustive()
     }
 }
@@ -451,7 +466,7 @@ impl Model {
             _dir: d,
             store,
             host,
-            backing,
+            backing: BackingDecision::only(backing, "the model's"),
             room: RoomPolicy::Full,
             mem,
             holders: Vec::new(),
@@ -469,11 +484,41 @@ impl Model {
         Model { room, ..self }
     }
 
-    fn hot_kind(&self) -> HotKind {
-        if self.backing == MemoryBacking::Hugetlb2m {
+    /// This host with something to fall back to where the pool can't grow.
+    pub fn falling_back(mut self) -> Model {
+        self.backing.fallback = Some(MemoryBacking::Uffd4k);
+        self
+    }
+
+    /// The hot tier that `backing` keeps snapshots on.
+    fn kind(backing: MemoryBacking) -> HotKind {
+        if backing == MemoryBacking::Hugetlb2m {
             HotKind::Hugetlbfs
         } else {
             HotKind::Tmpfs
+        }
+    }
+
+    /// The hot tier of the daemon's own backing.
+    fn hot_kind(&self) -> HotKind {
+        Self::kind(self.backing.mode)
+    }
+
+    /// What servers restored from `m` are tried on first, as the daemon's plan does.
+    fn first(&self, m: &Manifest, held: Option<&On>) -> On {
+        let hot = crate::snapshots::hot_there(m);
+        let all = crate::instance::list_here(&self.store.instances());
+        let in_use = crate::instance::dependents_in(&all, &m.id).next().is_some();
+        self.backing
+            .first(hot.as_ref(), held.map_or(For::New { in_use }, For::Held))
+    }
+
+    fn env(&self) -> Env<'_> {
+        Env {
+            host: &self.host,
+            keep: self.live().0,
+            falls_back: self.backing.fallback.is_some(),
+            mapped: None,
         }
     }
 
@@ -482,22 +527,15 @@ impl Model {
         room::of_server(self.room, backing, u32::try_from(self.mem / MIB).unwrap(), loads)
     }
 
+    /// What a server on the daemon's own backing holds.
     fn reservation(&self) -> Reservation {
-        self.on(self.backing)
-    }
-
-    /// What an instance of `snapshot` holds: a wake's memory comes from disk, whatever the backing.
-    fn reservation_of(&self, snapshot: &str) -> Reservation {
-        match snapshot {
-            WOKEN => self.on(MemoryBacking::Uffd4k),
-            _ => self.reservation(),
-        }
+        self.on(self.backing.mode)
     }
 
     /// What an instance or a hold of `res` that restores from hot file `maps` holds.
     fn claim(&self, res: Reservation, maps: Option<&Path>) -> Claim {
         match maps {
-            Some(file) => Claim::restoring(res, self.backing, file),
+            Some(file) => Claim::restoring(res, self.backing.mode, file),
             None => res.into(),
         }
     }
@@ -539,7 +577,7 @@ impl Model {
     fn sure(&self) -> (u64, u64) {
         let files = self.host.tmpfs_hot_files().into_iter();
         let files: u64 = files
-            .filter(|_| self.backing == MemoryBacking::File4k)
+            .filter(|_| self.backing.mode == MemoryBacking::File4k)
             .map(|(p, _, holes)| {
                 let on_it = self.holders.iter().filter(|h| h.maps.as_ref() == Some(&p));
                 on_it.map(|h| h.holes_credit.get()).sum::<u64>().min(holes)
@@ -551,9 +589,9 @@ impl Model {
             .fold((0, files), |(p, b), (pages, bytes)| (p + pages, b + bytes))
     }
 
-    /// Admits an instance of `snapshot`, evicting idle hot tiers but its own.
-    fn let_in(&self, snapshot: &str) -> Result<()> {
-        let res = self.reservation_of(snapshot);
+    /// Admits an instance of `snapshot` on `backing`, evicting idle hot tiers but its own.
+    fn let_in(&self, snapshot: &str, backing: MemoryBacking) -> Result<()> {
+        let res = self.on(backing);
         let new = self.claim(res, self.hot_file_of(snapshot).as_deref());
         crate::instance::with_eviction(
             || {
@@ -589,17 +627,29 @@ impl Model {
     /// Evicts one idle hot tier (never one of `except`'s or a live instance's), checking the
     /// choice.
     fn evict(&self, except: &[&str], short: &PropelError) -> bool {
-        let env = Env {
-            host: &self.host,
-            keep: self.live().0,
-            mapped: None,
+        let env = self.env();
+        let kind = |id: &str| {
+            let m = crate::snapshots::load(&self.store, id).ok()?;
+            Some(m.artifacts.mem.tiers.hot?.kind)
         };
+        let kinds: Vec<_> = self
+            .snapshots()
+            .into_iter()
+            .map(|m| (kind(&m.id), m.id))
+            .collect();
         match crate::snapshots::evict_one_for(&self.store, except, &env, short) {
             Some(id) => {
                 assert!(!except.contains(&&*id), "evicted {id} it was told to keep");
                 assert!(
                     !self.holders.iter().any(|h| h.snapshot() == Some(&*id)),
                     "evicted {id}, which a live instance maps"
+                );
+                assert!(
+                    !env.falls_back
+                        || crate::hugepool::in_pieces(short).is_none()
+                        || kinds.contains(&(Some(HotKind::Hugetlbfs), id.clone())),
+                    "evicted {id}, whose small pages make no 2 MiB ones\n{}",
+                    self.log.join("\n")
                 );
                 true
             }
@@ -617,12 +667,12 @@ impl Model {
 
     /// A new snapshot of the model's memory with its hot file (already admitted) and, when
     /// `durable`, a ready disk tier.
-    fn commit_snapshot(&mut self, durable: bool) -> String {
-        self.commit_snapshot_as(crate::store::snapshot_id(), durable)
+    fn commit_snapshot(&mut self, durable: bool, kind: HotKind) -> String {
+        self.commit_snapshot_as(crate::store::snapshot_id(), durable, kind)
     }
 
     /// [`Model::commit_snapshot`] as `id`, its hot file made unless it is there (handed over).
-    fn commit_snapshot_as(&mut self, id: String, durable: bool) -> String {
+    fn commit_snapshot_as(&mut self, id: String, durable: bool, kind: HotKind) -> String {
         let mut m = crate::manifest::tests::sample_in(&self.store);
         self.clock += 1;
         let now = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(self.clock);
@@ -631,7 +681,6 @@ impl Model {
         m.created_at = now;
         m.expires_at = now + jiff::SignedDuration::from_hours(24 * 7);
         m.artifacts.mem.bytes = self.mem;
-        let kind = self.hot_kind();
         let path = self.store.hot_path(&kind, &m.id);
         if !path.exists() {
             self.make_file(&path);
@@ -654,11 +703,16 @@ impl Model {
         self.host.filled.borrow_mut().remove(path);
     }
 
-    /// Re-warms snapshot `m`'s evicted hot tier from its disk tier (as a spawn does).
-    fn rewarm(&self, m: &mut Manifest) {
-        let kind = self.hot_kind();
+    /// Re-warms snapshot `m`'s evicted hot tier from its disk tier onto `kind` (as a spawn does), or moves it
+    /// there from the other one.
+    fn rewarm(&self, m: &mut Manifest, kind: HotKind) {
+        let before = self.hot_file_of(&m.id);
         let path = self.store.hot_path(&kind, &m.id);
         self.make_file(&path);
+        if let Some(before) = before {
+            self.writes(&before);
+            std::fs::remove_file(&before).unwrap();
+        }
         m.artifacts.mem.tiers.hot = Some(HotTier {
             kind,
             path: path.to_string_lossy().into_owned(),
@@ -689,31 +743,31 @@ impl Model {
         crate::snapshots::hot_state(m) == crate::snapshots::HotState::Present
     }
 
-    fn admit_hot(&self, except: &[&str]) -> Result<()> {
-        let kind = self.hot_kind();
+    fn admit_hot(&self, except: &[&str], kind: &HotKind) -> Result<()> {
         crate::instance::with_eviction(
-            || crate::snapshots::hot::admit_hot(&self.host, &|| self.live(), &kind, self.mem),
+            || crate::snapshots::hot::admit_hot(&self.host, &|| self.live(), kind, self.mem),
             |e| self.evict(except, e),
         )?;
-        if kind != HotKind::Hugetlbfs {
+        if *kind != HotKind::Hugetlbfs {
             self.counted();
         }
         Ok(())
     }
 
-    fn start_instance(&mut self, snapshot: &str) {
+    fn start_instance(&mut self, snapshot: &str, on: On) {
         let id = crate::instance::instance_id();
         let mut r = crate::instance::testing::record(&id, None, propel_proto::api::InstanceState::Ready);
         r.instance.snapshot = snapshot.to_owned();
         let lock = crate::instance::testing::put(&self.store.instances(), &id, Some(&r), true).unwrap();
         crate::snapshots::mark_restored(&self.store, snapshot);
-        self.run_instance(id, snapshot.to_owned(), lock);
+        self.run_instance(id, snapshot.to_owned(), lock, on);
     }
 
     /// Instance `id` (its record there, held by `lock`) maps `snapshot`'s hot file from now on.
-    fn run_instance(&mut self, id: String, snapshot: String, lock: crate::fsx::FileLock) {
-        let (maps, res) = (self.hot_file_of(&snapshot), self.reservation_of(&snapshot));
+    fn run_instance(&mut self, id: String, snapshot: String, lock: crate::fsx::FileLock, on: On) {
+        let (maps, res) = (self.hot_file_of(&snapshot), self.on(on.backing));
         let h = Holder {
+            on,
             maps,
             instance: Some((id, snapshot, lock)),
             ..Holder::new(res)
@@ -884,7 +938,7 @@ impl Model {
         self.vm_dumped(second.vm, "the second build");
         self.vm_off("the second build");
         self.end_hold(second.vm);
-        let refused = self.admit_hot(&[]).is_err();
+        let refused = self.admit_hot(&[], &self.hot_kind()).is_err();
         self.vm_off("the first build");
         self.make_hot(&second, durable)?;
         self.end_hold(first.vm);
@@ -894,7 +948,7 @@ impl Model {
 
     fn start_build(&mut self) -> Result<Building> {
         let a = self.admit_dump(DumpOf::Build {
-            disk: crate::staging::disk_for(&self.hot_kind(), self.backing == MemoryBacking::File4k),
+            disk: crate::staging::disk_for(&self.hot_kind(), self.backing.mode == MemoryBacking::File4k),
         })?;
         let vm = self.hold(a.vm.expect("a build's VM is admitted"));
         // The snapshot VM faults its memory in while the file for its copy is allocated, which
@@ -919,58 +973,98 @@ impl Model {
     fn make_hot(&mut self, b: &Building, durable: bool) -> Result<String> {
         // A copy on tmpfs becomes the hot tier there; any other is filled from the copy.
         let renamed = self.hot_kind() == HotKind::Tmpfs && b.staged == DumpStaging::Ram;
-        let admitted = if renamed { Ok(()) } else { self.admit_hot(&[]) };
+        let admitted = self.backing.first_or(self.backing.mode, &mut |on| match renamed {
+            true => Ok(()),
+            false => self.admit_hot(&[], &Self::kind(on)),
+        });
         if b.staged == DumpStaging::Ram {
             self.host.staging.set(self.host.staging.get() - self.mem);
         }
-        admitted.map(|()| self.commit_snapshot(durable))
+        admitted.map(|got| self.commit_snapshot(durable, Self::kind(got.on)))
     }
 
-    /// `m`'s hot tier made ready, as a spawn's plan does (and a queued spawn again once it has
-    /// its turn): room for it and an instance checked first, then re-warmed if it was evicted.
-    /// `false`: lost (memory-only, its hot tier gone).
-    fn ensure_warm(&self, m: &mut Manifest) -> Result<bool> {
-        if Self::hot_ready(m) {
+    /// `m`'s hot tier made ready for a server on `backing`, as a spawn's plan does (and a queued spawn again
+    /// once it has its turn): room for it and an instance checked first, then re-warmed if it was evicted, or
+    /// is of the other kind than what that maps. `false`: lost (memory-only, its hot tier gone).
+    fn ensure_warm(&self, m: &mut Manifest, backing: MemoryBacking) -> Result<bool> {
+        // As it is by now, as [`snapshots::pin_hot`](crate::snapshots::pin_hot) reads it.
+        *m = crate::snapshots::load(&self.store, &m.id)?;
+        let kind = Self::kind(backing);
+        let there = Self::hot_ready(m);
+        let reads_any = backing == MemoryBacking::Uffd4k;
+        if there && (reads_any || m.artifacts.mem.tiers.hot.as_ref().is_some_and(|h| h.kind == kind)) {
             return Ok(true);
         }
-        if !crate::snapshots::disk_ready(m) {
+        if !there && !crate::snapshots::disk_ready(m) {
             return Ok(false);
         }
+        // Only for a better one than it has, nothing goes.
+        let moves = self
+            .backing
+            .moves(crate::snapshots::hot_there(m).as_ref(), backing);
         let id = m.id.clone();
-        let each = self.reservation();
-        let (hot_pages, hot_ram) = crate::snapshots::hot::hot_room(&self.hot_kind(), self.mem);
+        let evict = |e: &PropelError| !moves && self.evict(&[id.as_str()], e);
+        let each = self.on(backing);
+        let (hot_pages, hot_ram) = crate::snapshots::hot::hot_room(&kind, self.mem);
         let (pages, ram) = crate::checkpoint::room(each, 1, hot_ram);
         let what = RamUse::of(&each).unwrap_or(RamUse::TmpfsHot);
         crate::instance::with_eviction(
             || crate::instance::room_on(&self.host, &|| self.live(), hot_pages + pages, ram, what),
-            |e| self.evict(&[id.as_str()], e),
+            evict,
         )?;
         if ram > 0 {
             self.counted();
         }
-        self.admit_hot(&[id.as_str()])?;
-        self.rewarm(m);
+        self.admit_hot(&[id.as_str()], &kind)?;
+        self.rewarm(m, kind);
         Ok(true)
     }
 
-    /// An instance of snapshot `id` admitted: its hot tier made ready ([`Model::ensure_warm`]),
-    /// then its reservation, evicting idle tiers but `id`'s. `false`: gone or lost.
-    fn warm_and_admit(&self, id: &str) -> Result<bool> {
-        let Ok(mut m) = crate::snapshots::load(&self.store, id) else {
-            return Ok(false);
-        };
-        if !self.ensure_warm(&mut m)? {
-            return Ok(false);
+    /// Snapshot `id`'s hot tier made ready for a server of it ([`Model::ensure_warm`]), and what that one is
+    /// tried on. `None`: gone or lost.
+    fn plan(&self, id: &str) -> Result<Option<On>> {
+        match crate::snapshots::load(&self.store, id) {
+            Ok(m) => self.plan_of(m),
+            Err(_) => Ok(None),
         }
-        self.let_in(id)?;
-        Ok(true)
+    }
+
+    /// [`Model::plan`] of the snapshot whose manifest was read as `m`, a while ago maybe.
+    fn plan_of(&self, mut m: Manifest) -> Result<Option<On>> {
+        let first = self.first(&m, None);
+        let id = m.id.clone();
+        let hot = || crate::snapshots::hot_now(&self.store, &id);
+        let got =
+            (self.backing).first_or_for(first.backing, &hot, 1, &mut |on, _| self.ensure_warm(&mut m, on))?;
+        Ok(got.it.then(|| On {
+            backing: got.on,
+            reason: got.instead.or(first.reason),
+        }))
+    }
+
+    /// An instance of snapshot `id` admitted: its hot tier made ready ([`Model::plan`]),
+    /// then its reservation, evicting idle tiers but `id`'s. What it is on; `None`: gone or lost.
+    fn warm_and_admit(&self, id: &str) -> Result<Option<On>> {
+        match self.plan(id)? {
+            Some(first) => self.on_first_or(first, &mut |on| self.let_in(id, on)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What a server is on that is tried on `first` first, once `take` got it what it needs.
+    fn on_first_or(&self, first: On, take: &mut dyn FnMut(MemoryBacking) -> Result<()>) -> Result<On> {
+        let got = self.backing.first_or(first.backing, take)?;
+        Ok(On {
+            backing: got.on,
+            reason: got.instead.or(first.reason),
+        })
     }
 
     /// `propel-engine spawn`: room for the hot tier and the instance checked first, the hot tier
     /// re-warmed if it was evicted, then the instance admitted.
     pub fn spawn(&mut self, id: &str) -> Result<()> {
-        if self.warm_and_admit(id)? {
-            self.start_instance(id);
+        if let Some(on) = self.warm_and_admit(id)? {
+            self.start_instance(id, on);
         }
         Ok(())
     }
@@ -978,10 +1072,7 @@ impl Model {
     /// `propel-engine spawn --wait-capacity` behind other waiters: planned as [`Model::spawn`]
     /// (its hot tier made ready), then queued, its record `queued` and nothing pinned.
     pub fn enqueue(&mut self, snap: &str) -> Result<()> {
-        let Ok(mut m) = crate::snapshots::load(&self.store, snap) else {
-            return Ok(());
-        };
-        if !self.ensure_warm(&mut m)? {
+        if self.plan(snap)?.is_none() {
             return Ok(());
         }
         let (id, lock) = crate::instance::testing::instance_of(
@@ -1045,11 +1136,11 @@ impl Model {
             }
         };
         match self.warm_and_admit(&snap) {
-            Ok(false) => {
+            Ok(None) => {
                 self.give_up(0);
                 Ok(())
             }
-            Ok(true) => {
+            Ok(Some(on)) => {
                 let Some(Queued::Spawn { id, snapshot, lock }) = self.queue.pop_front() else {
                     unreachable!("the head is a spawn");
                 };
@@ -1057,7 +1148,7 @@ impl Model {
                     r.queued = false;
                     r.instance.state = propel_proto::api::InstanceState::Ready;
                 });
-                self.run_instance(id, snapshot, lock);
+                self.run_instance(id, snapshot, lock, on);
                 Ok(())
             }
             Err(e) => {
@@ -1131,27 +1222,42 @@ impl Model {
     /// successor takes the room over. It is never refused: what its predecessor held is its own.
     pub fn reset(&mut self, i: usize, build: Option<bool>) -> Result<()> {
         let snap = self.holders[i].snapshot().unwrap().to_owned();
-        let each = self.reservation();
+        let was = self.holders[i].on.clone();
+        let m = crate::snapshots::load(&self.store, &snap)?;
+        let first = self.first(&m, Some(&was));
+        let each = self.on(first.backing);
         let _plan =
             crate::fsx::lock_file_shared(&crate::snapshots::tier_lock_path(&self.store, &snap)).unwrap();
         let held = self.hold_on(each, self.hot_file_of(&snap));
         self.kill(i);
+        self.hand_over_ram(was.backing, first.backing);
         if let Some(durable) = build {
             let _ = self.build(durable);
         }
         self.end_hold(held);
-        self.take_over(each, &snap)
-            .unwrap_or_else(|e| panic!("a reset's successor was refused its predecessor's room: {e}"));
-        self.start_instance(&snap);
+        let on = (self.on_first_or(first, &mut |on| self.take_over(each, &snap, on))).unwrap_or_else(|e| {
+            panic!(
+                "a reset's successor was refused its predecessor's room: {e}\n{}",
+                self.log.join("\n")
+            )
+        });
+        self.start_instance(&snap, on);
         Ok(())
     }
 
-    /// An instance of `snapshot` admitted in the room `held` for it, as the daemon does
+    /// An instance of `snapshot` admitted on `backing` in the room `held` for it, as the daemon does
     /// ([`crate::instance::host::admit_over`]).
-    fn take_over(&self, held: Reservation, snapshot: &str) -> Result<()> {
-        match held.has_ram_for(&self.reservation_of(snapshot)) {
+    fn take_over(&self, held: Reservation, snapshot: &str, backing: MemoryBacking) -> Result<()> {
+        match held.has_ram_for(&self.on(backing)) {
             true => Ok(()),
-            false => self.let_in(snapshot),
+            false => self.let_in(snapshot, backing),
+        }
+    }
+
+    /// A server on `was` is gone whose successor is on `on`.
+    fn hand_over_ram(&self, was: MemoryBacking, on: MemoryBacking) {
+        if crate::checkpoint::leaves_the_pool(was, on) {
+            crate::hugepool::release(&self.host, self.live().0);
         }
     }
 
@@ -1251,7 +1357,7 @@ impl Model {
             return;
         }
         let i = live[rng.below(live.len() as u64) as usize];
-        if self.backing == MemoryBacking::File4k && rng.chance(30) {
+        if self.backing.mode == MemoryBacking::File4k && rng.chance(30) {
             self.fill_holes(i, rng.below(self.mem / 2));
         }
         let left = self.holders[i].size() - self.holders[i].consumed;
@@ -1276,24 +1382,37 @@ impl Model {
             Some((id, snap, _)) => (id.clone(), snap.clone()),
             None => unreachable!("a checkpoint of a hold"),
         };
-        let kind = self.hot_kind();
-        let each = self.reservation();
         let new_id = crate::store::snapshot_id();
-        let new_hot = self.store.hot_path(&kind, &new_id);
-        let fork = self.claim(each, Some(&new_hot));
-        let ctx = PlanCtx {
-            parent: &parent,
-            source: &source,
-            kind: &kind,
-            hot_path: &new_hot,
-            mem: self.mem,
-            fork: &fork,
-            forks,
+        let was = self.holders[i].on.clone();
+        let backing = self.backing.clone();
+        let follows = |kind: &HotKind| backing.first(Some(kind), For::Held(&was));
+        let got = backing.first_or(backing.mode, &mut |on| {
+            let kind = Self::kind(on);
+            let new_hot = self.store.hot_path(&kind, &new_id);
+            let fork = self.claim(self.on(on), Some(&new_hot));
+            let its = follows(&kind).backing;
+            let beside = crate::checkpoint::needs_room_beside(was.backing, its, &self.host);
+            let ctx = PlanCtx {
+                parent: &parent,
+                source: &source,
+                kind: &kind,
+                hot_path: &new_hot,
+                mem: self.mem,
+                fork: &fork,
+                forks: forks + u32::from(beside),
+                falls_back: backing.fallback.is_some_and(|other| other != on),
+            };
+            let mut a = crate::checkpoint::admit(&mut PlanModel { model: self }, &ctx)?;
+            let room = beside.then(|| a.fork_rooms.pop()).flatten();
+            Ok((a, room, kind, new_hot))
+        })?;
+        let forks_on = On {
+            backing: got.on,
+            reason: got.instead,
         };
-        let mut host = PlanModel { model: self };
-        let a = crate::checkpoint::admit(&mut host, &ctx)?;
+        let (a, successor_room, kind, new_hot) = got.it;
+        let successor_on = follows(&kind);
         let plan = a.plan;
-        let grown = self.host.grown.get();
         let rehomed = match a.hot {
             NewHot::Fresh(()) => None,
             NewHot::Parent(r) => Some(r),
@@ -1324,14 +1443,20 @@ impl Model {
             if !plan.on_disk() {
                 self.host.staging.set(self.host.staging.get() - self.mem);
             }
-            for r in a.fork_rooms {
+            for r in a.fork_rooms.into_iter().chain(successor_room) {
                 self.end_hold(r);
             }
-            self.refused_before_the_pause(i, &new_hot, rehomed);
+            self.refused_before_the_pause(i, &new_hot, &kind, rehomed);
             return Ok(plan);
         }
+        // The parent that was restored meanwhile may have made the pool larger, for a hot tier of its own.
+        let grown = self.host.grown.get();
         // Pause, snapshot into the staging file, kill.
+        let res = self.on(successor_on.backing);
+        let maps = (successor_on.backing == MemoryBacking::File4k).then(|| new_hot.clone());
+        let room = successor_room.unwrap_or_else(|| self.hold_on(res, maps));
         let old = self.end(i);
+        self.hand_over_ram(was.backing, successor_on.backing);
         // The hot tier: a handed-over file is written only now that nothing maps it.
         if plan.takes_parent() {
             self.writes(&new_hot);
@@ -1341,7 +1466,7 @@ impl Model {
         }
         // The successor takes over the reservation, untouched again.
         drop(old);
-        let new = self.commit_snapshot_as(new_id, true);
+        let new = self.commit_snapshot_as(new_id, true, kind);
         self.check("checkpoint: committed");
         if plan.takes_parent() {
             assert!(
@@ -1350,12 +1475,21 @@ impl Model {
                 self.log.join("\n")
             );
         }
-        self.start_instance(&new);
+        self.end_hold(room);
+        let on =
+            (self.on_first_or(successor_on, &mut |on| self.take_over(res, &new, on))).unwrap_or_else(|e| {
+                panic!(
+                    "a checkpoint's successor was refused its predecessor's room: {e}\n{}",
+                    self.log.join("\n")
+                )
+            });
+        self.start_instance(&new, on);
         // The forks: each admits itself as its hold goes.
+        let each = self.on(forks_on.backing);
         for r in a.fork_rooms {
             self.end_hold(r);
-            if self.take_over(each, &new).is_ok() {
-                self.start_instance(&new);
+            if self.take_over(each, &new, forks_on.backing).is_ok() {
+                self.start_instance(&new, forks_on.clone());
             }
         }
         Ok(plan)
@@ -1367,13 +1501,13 @@ impl Model {
         &mut self,
         i: usize,
         new_hot: &Path,
+        kind: &HotKind,
         rehomed: Option<crate::snapshots::Rehomed>,
     ) {
         let pages = crate::hugepool::pages_for_bytes(self.mem);
         let env = Env {
-            host: &self.host,
-            keep: self.live().0,
             mapped: rehomed.is_some().then_some((new_hot, pages)),
+            ..self.env()
         };
         match &rehomed {
             Some(r) => match crate::snapshots::rehome_give_back(&self.store, r, &env, || false) {
@@ -1387,7 +1521,7 @@ impl Model {
                 }
             },
             None => {
-                crate::snapshots::remove_hot_file(&self.store, new_hot, &self.hot_kind(), &env);
+                crate::snapshots::remove_hot_file(&self.store, new_hot, kind, &env);
             }
         }
         self.check("checkpoint: refused before the pause");
@@ -1440,22 +1574,13 @@ impl Model {
 
     /// `propel-engine snapshots rm`: refused (`in_use`) while a live instance restores from it.
     pub fn rm(&mut self, id: &str) -> Result<()> {
-        let env = Env {
-            host: &self.host,
-            keep: self.live().0,
-            mapped: None,
-        };
-        crate::snapshots::rm(&self.store, id, None, &env).map(drop)
+        crate::snapshots::rm(&self.store, id, None, &self.env()).map(drop)
     }
 
     /// The memory keeper ([`crate::daemon::keeper`]) whatever it has seen: some idle hot tiers go,
     /// and every page nothing holds or was promised.
     pub fn tend(&mut self, rng: &mut Rng) {
-        let env = Env {
-            host: &self.host,
-            keep: self.live().0,
-            mapped: None,
-        };
+        let env = self.env();
         for t in crate::snapshots::hot_tiers(&self.store) {
             if !t.idle || rng.chance(50) {
                 continue;
@@ -1512,7 +1637,7 @@ impl Model {
         if kind != HotKind::Hugetlbfs {
             self.counted();
         }
-        self.rewarm(&mut m);
+        self.rewarm(&mut m, kind);
         let hot_after = self.snapshots().iter().filter(|m| Self::hot_ready(m)).count();
         assert_eq!(hot_after, hot_before + 1, "a pre-warm evicted a hot tier");
         true
@@ -1621,16 +1746,21 @@ impl Model {
                 None => return Outcome::Skipped,
             },
             80..86 => match pick_inst(rng) {
-                Some(i) if self.backing != MemoryBacking::Hugetlb2m => {
+                Some(i) if self.backing.mode != MemoryBacking::Hugetlb2m => {
                     ("hibernate".into(), self.hibernate(i))
                 }
                 _ => return Outcome::Skipped,
             },
             86..90 => {
                 // A wake of a hibernated (disk-only) instance: admitted, no hot tier.
-                let r = self.let_in(WOKEN);
+                // Its memory comes from disk, whatever the backing.
+                let on = On {
+                    backing: MemoryBacking::Uffd4k,
+                    reason: None,
+                };
+                let r = self.let_in(WOKEN, on.backing);
                 if r.is_ok() {
-                    self.start_instance(WOKEN);
+                    self.start_instance(WOKEN, on);
                 }
                 ("wake".into(), r)
             }
@@ -1830,7 +1960,7 @@ impl PlanHost for PlanModel<'_> {
     }
     fn fresh_hot(&mut self, c: &PlanCtx<'_>) -> Result<()> {
         if *c.kind == HotKind::Hugetlbfs {
-            self.model.admit_hot(&[c.parent])?;
+            self.model.admit_hot(&[c.parent], c.kind)?;
             let f = std::fs::File::create(c.hot_path).unwrap();
             f.set_len(c.mem).unwrap();
         }

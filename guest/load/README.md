@@ -122,8 +122,8 @@ completion, permissions, help, listeners, services and pending tasks are the sam
   those of the plugins that it names. A build doesn't load such a one late.
 - Of two handlers of one event with the same priority, that of the plugin that loaded first is called first. The
   late ones' always come second.
-- Between plugins that don't depend on each other the order only depends on their file names. At a start it
-  depends on that of the directory, which is no particular one.
+- Between plugins that don't depend on each other the order is that of their file names. At a start it is
+  that of the directory, which ext4 lists by the hashes of the names.
 - `permissions.yml` was read before these plugins. So it is at a start, unless `config/paper-global.yml`
   sets `load-permissions-yml-before-plugins` to false.
 - Aliases in `commands.yml` for a late plugin's command work, but the start before has logged that it

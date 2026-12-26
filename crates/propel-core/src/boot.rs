@@ -27,6 +27,10 @@ pub const TAIL_LINES: usize = 200;
 /// How much of a log file's end [`tail`] reads: [`TAIL_LINES`] of up to 1 KiB each.
 const TAIL_BYTES: u64 = 200 << 10;
 pub const SERVER_LABEL: &str = "propel-server";
+/// ext4 lists a directory by the hashes of its names, and Paper starts plugins that don't name each
+/// other in that order. With one seed for all images, the same files give the same server each time;
+/// `mke2fs` by itself draws another one for each.
+pub const SERVER_HASH_SEED: &str = "5e1f0c3a-7b52-4d86-9a4e-c2d1b7f3806d";
 
 /// Server image size in MiB for a tree of `tree_bytes`.
 pub fn image_mib(tree_bytes: u64, mode: GuestMode) -> u64 {
@@ -37,8 +41,12 @@ pub fn image_mib(tree_bytes: u64, mode: GuestMode) -> u64 {
     crate::tool::image_mib(tree_bytes, headroom)
 }
 
-/// How `mke2fs` makes a server's image: no reserved blocks.
+/// How `mke2fs` makes a server's image: no reserved blocks, its directories always in the same order.
 pub fn mke2fs_options() -> Vec<String> {
+    let extended = format!(
+        "{},hash_seed={SERVER_HASH_SEED}",
+        crate::assets::rootfs::MKE2FS_EXTENDED
+    );
     [
         "-q",
         "-F",
@@ -49,7 +57,7 @@ pub fn mke2fs_options() -> Vec<String> {
         "-m",
         "0",
         "-E",
-        crate::assets::rootfs::MKE2FS_EXTENDED,
+        &extended,
     ]
     .map(str::to_owned)
     .to_vec()

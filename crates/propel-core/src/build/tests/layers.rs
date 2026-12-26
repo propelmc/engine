@@ -567,6 +567,115 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
     assert_eq!(went(&fx, Some(never), 4), whole(is_open));
 }
 
+/// [`THREE`] and what is in `plugins/`, without B.
+fn without_b(fx: &Fx) -> Layering {
+    std::fs::remove_file(fx.dir.join("plugins/b.jar")).unwrap();
+    how(&build(fx).0)
+}
+
+/// The two of a pair may both change, or one of them between two versions. Each new one may do better, but not for ever.
+#[test]
+fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
+    let shares = Shares {
+        plugins: ["A", "B"],
+        start: Some("B"),
+        late: Some("A"),
+        later: false,
+    };
+    type Versions = fn(u32) -> (u32, u32);
+    let in_turn: Versions = |i| (3 + i / 2, 1 + i.div_ceil(2));
+    let branches: Versions = |i| (3 + i, 1 + i % 2);
+    let both: Versions = |i| (3 + i, 2 + i);
+    for (what, versions, times) in [
+        ("in turn", in_turn, 5),
+        ("two branches", branches, 3),
+        ("both", both, 2),
+    ] {
+        let (fx, _) = with_base(CloneFrom::Chunks);
+        fx.hv.shares.set(Some(shares));
+        let in_vain = |i| {
+            let (av, bv) = versions(i);
+            put(&fx, "a", av);
+            put(&fx, "b", bv);
+            let before = counts(&fx).1;
+            let b = build(&fx).0;
+            let is_one = !how(&b).used && counts(&fx).1 > before;
+            // As the daemon does before the next one.
+            if let Some(want) = wanted(&b) {
+                try_base(&fx, &want).unwrap().unwrap();
+            }
+            is_one
+        };
+        let tries: Vec<_> = (0..12).map(in_vain).collect();
+        let in_vain = tries.iter().filter(|t| **t).count();
+        // The first is for the start that shows whose the command is. Then each of the two is tried twice at most.
+        assert!(
+            in_vain == times && !tries[6..].contains(&true),
+            "{what}: {tries:?}"
+        );
+        fx.assert_clean();
+    }
+}
+
+/// Whatever shows that a late plugin doesn't get on with another one, that is over at once without it.
+#[test]
+fn a_plugin_is_not_held_back_for_one_that_is_gone() {
+    let shares = |start, late| {
+        Some(Shares {
+            plugins: ["A", "B"],
+            start,
+            late,
+            later: false,
+        })
+    };
+    let held = |fx: &Fx, version| {
+        put(fx, "a", version);
+        let l = how(&build(fx).0);
+        assert_eq!(l.reason.as_deref(), Some("failed_before"), "{l:?}");
+    };
+    let is_free = |fx: &Fx| {
+        let l = without_b(fx);
+        assert_eq!(l.reason.as_deref(), Some("no_base"), "{l:?}");
+        assert_eq!(l.next_late, ["A"]);
+    };
+    // The load took something from it.
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    fx.hv
+        .load_says
+        .set(Some("unlike\tA\tA took the command /x from B\tB\n"));
+    let l = how(&build(&fx).0);
+    assert_eq!(l.detail.as_deref(), Some("A took the command /x from B"));
+    fx.hv.load_says.set(None);
+    held(&fx, 4);
+    is_free(&fx);
+
+    // Both want one command, which goes to another one than at a start.
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    went(&fx, shares(Some("B"), Some("B")), 3);
+    assert_eq!(went(&fx, shares(Some("B"), Some("A")), 4).1, "needs_start");
+    held(&fx, 5);
+    is_free(&fx);
+
+    // No start says whose it is. That is of one version of A alone.
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    assert_eq!(went(&fx, shares(None, Some("A")), 3).1, "needs_start");
+    held_again(&fx);
+    is_free(&fx);
+
+    // Nothing shows a command that a start had.
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    went(&fx, shares(Some("B"), Some("B")), 3);
+    assert_eq!(went(&fx, shares(Some(""), None), 4).1, "needs_start");
+    held(&fx, 5);
+    is_free(&fx);
+}
+
+/// The same versions once more.
+fn held_again(fx: &Fx) {
+    let l = how(&build_again(fx, &BuildOptions::default()).0);
+    assert_eq!(l.reason.as_deref(), Some("failed_before"), "{l:?}");
+}
+
 /// One in the base that takes a late plugin's command away as its server starts to tick has done so before the late
 /// one came: then this has the command, and says nothing of it. Where the new version doesn't have it any more nothing is
 /// said either, and the next start shows that that was why.
@@ -628,44 +737,81 @@ fn a_command_that_a_late_plugin_had_after_a_start_is_not_lost_unseen() {
     fx.assert_clean();
 }
 
-/// A snapshot of it at work would have half of what it does. One that is never done is said to be, and is waited for
-/// once.
+/// How a build goes whose plugin A has work running from the look `works.0` at it on, until the look `works.1`: the
+/// problems it says, first to last, and how often it waited for A.
+fn at_work(fx: &Fx, recipe: &str, version: u32, works: (usize, usize)) -> (Vec<String>, usize) {
+    fx.hv.works.set(works);
+    put(fx, "a", version);
+    let (r, events) = try_build(fx, recipe, &BuildOptions::default());
+    let l = how(&r.unwrap());
+    assert!(l.used, "{l:?}");
+    let waits = |m: &&String| m.contains("waiting for A: it has work running");
+    (l.problems, events.iter().filter(waits).count())
+}
+
+const FOR_EVER: (usize, usize) = (0, usize::MAX);
+const NO_DATABASE: &str = "[A] no database";
+const AT_WORK: &str = "A had work running when the snapshot was made";
+const UNWAITED: &str = "A had work running when the snapshot was made. Nobody waited for A, whose work had no end the \
+                        last time: `build --force` does";
+
+/// A snapshot of it at work would have half of what it does. One that is never done is said to be, before all else.
 #[test]
 fn a_late_plugin_that_is_at_work_is_waited_for() {
     let (fx, _) = with_base(CloneFrom::Chunks);
-    let mut version = 3;
-    let mut build_with = |from, until| {
-        fx.hv.works.set((from, until));
-        put(&fx, "a", version);
-        version += 1;
-        let (b, events) = build(&fx);
-        let mut l = how(&b);
-        assert!(l.used, "{l:?}");
-        assert_eq!(l.problems.remove(0), "[A] no database");
-        let waits = |m: &&String| m.contains("waiting for A: it has work running");
-        let ms = b.manifest.stats["settle_ms"].as_f64().unwrap();
-        (l.problems.join(", "), events.iter().filter(waits).count(), ms)
-    };
-    let is_said = "A had work running when the snapshot was made";
-    let (said, waits, _) = build_with(0, 0);
-    assert_eq!((said.as_str(), waits), ("", 0));
+    let at_work = |version, works| at_work(&fx, THREE, version, works);
+    let none = vec![NO_DATABASE.to_owned()];
+    let one = |what: &str| vec![what.to_owned(), NO_DATABASE.to_owned()];
+    assert_eq!(at_work(3, (0, 0)), (none.clone(), 0));
     // B is in the base, and was at work after its own start as well.
-    let (said, waits, ms) = build_with(0, 5);
-    assert_eq!((said.as_str(), waits), ("", 1));
-    assert!(ms > 50.0, "it wasn't waited for: {ms}");
+    assert_eq!(at_work(4, (0, 3)), (none.clone(), 1));
     // It begins once nobody waits any more, which says nothing of how long it takes.
-    let (said, waits, _) = build_with(1, usize::MAX);
-    assert_eq!((said.as_str(), waits), (is_said, 0));
+    assert_eq!(at_work(5, (1, usize::MAX)), (one(AT_WORK), 0));
+    assert_eq!(at_work(6, FOR_EVER), (one(AT_WORK), 1));
 
-    let (said, waits, _) = build_with(0, usize::MAX);
-    assert_eq!((said.as_str(), waits), (is_said, 1));
-    // The next version isn't waited for. But it has an end there, so the one after that is.
-    let (said, waits, _) = build_with(0, usize::MAX);
-    assert_eq!((said.as_str(), waits), (is_said, 0));
-    let (said, waits, _) = build_with(0, 1);
-    assert_eq!((said.as_str(), waits), ("", 0));
-    let (said, waits, _) = build_with(0, 5);
-    assert_eq!((said.as_str(), waits), ("", 1));
+    // The next version is done after a while, and that is in the snapshot.
+    assert_eq!(at_work(7, (0, 3)), (none.clone(), 1));
+    // So one that isn't is the first again, and only of the second in a row is it the plugin's nature.
+    assert_eq!(at_work(8, FOR_EVER), (one(AT_WORK), 1));
+    assert_eq!(at_work(9, FOR_EVER), (one(AT_WORK), 1));
+    assert_eq!(at_work(10, FOR_EVER), (one(UNWAITED), 0));
+    // Whoever reads that can have it waited for.
+    let force = BuildOptions {
+        force: true,
+        ..Default::default()
+    };
+    fx.hv.works.set((0, 3));
+    let (r, events) = try_build(&fx, THREE, &force);
+    assert_eq!(how(&r.unwrap()).problems, none);
+    assert!(events.iter().any(|m| m.contains("waiting for A")), "{events:?}");
+    // What has an end before the snapshot is made has one, whether anybody waited for it or not.
+    assert_eq!(at_work(11, FOR_EVER), (one(AT_WORK), 1));
+    assert_eq!(at_work(12, FOR_EVER), (one(AT_WORK), 1));
+    assert_eq!(at_work(13, (0, 1)), (none.clone(), 0));
+    assert_eq!(at_work(14, (0, 3)), (none, 1));
+    fx.assert_clean();
+}
+
+/// Another recipe of the same server has a long warmup, after which one look has to do.
+#[test]
+fn a_build_that_hardly_waited_for_a_plugin_says_nothing_of_its_work() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    let late = r#"{ line = "late", expect = "late", timeout = "5s" }, "#;
+    let slow = format!("warmup = [ {late}{late}");
+    let long = THREE.replace("warmup = [ ", &slow);
+    let one = vec![AT_WORK.to_owned(), NO_DATABASE.to_owned()];
+    assert_eq!(at_work(&fx, &long, 3, FOR_EVER), (one.clone(), 0));
+    assert_eq!(
+        at_work(&fx, THREE, 3, FOR_EVER),
+        (one, 1),
+        "it was taken for endless"
+    );
+    let (problems, waits) = at_work(&fx, &long.replace("5s", "6s"), 3, FOR_EVER);
+    assert_eq!(
+        (problems[0].as_str(), waits),
+        (UNWAITED, 0),
+        "whichever recipe asks"
+    );
     fx.assert_clean();
 }
 

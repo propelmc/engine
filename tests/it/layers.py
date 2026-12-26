@@ -553,18 +553,20 @@ def odd(e, scratch, jars):
     p.layered(*changing)
     p.runs()
 
-    # One that has work aside when all others are done: it is waited for, if not for as long as it likes, and the next
-    # version not at all.
-    waited, at_work = {}, ["Works had work running when the snapshot was made"]
-    for secs, problems in (("5", []), ("30", at_work), ("31", at_work)):
+    # One that has work aside when all others are done, for so many seconds: it is waited for, if not for as long as it
+    # likes, and that version not once more. But the next one is, and its work is in the snapshot.
+    waited, at_work = [], "Works had work running when the snapshot was made"
+    unwaited = f"{at_work}. Nobody waited for Works, whose work had no end the last time: `build --force` does"
+    for secs, others, problems in (("5", "6", []), ("30", "6", [at_work]), ("30", "6.01", [unwaited]), ("7", "6.01", [])):
+        change(others)
         p.put("Works", secs)
         p.layered(*changing, "Works")
-        waited[secs] = p.stats()["settle_ms"]
+        waited.append(p.stats()["settle_ms"])
         ok(p.how.get("problems", []) == problems, "what may be otherwise", p.how)
         e.spawn(p.name, p.name)
         e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
         e.run("kill", p.name)
-    ok(waited["31"] < waited["30"] / 2, "work without an end was waited for once more", waited)
+    ok(waited[2] < waited[1] / 2, "work without an end was waited for once more", waited)
     # Rids, which is in the base, takes a command of its and one of Drops' away in the first tick, and that was before
     # they came. Only a start shows it: of /rob, nothing is left there but what the plugin.yml says.
     rid = {"was": "works: {", "now": "rid: {description: soon gone}\n  works: {"}

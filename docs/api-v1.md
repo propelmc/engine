@@ -2269,8 +2269,9 @@ than cold-booting without the RAM it slept with.
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
 start (an order that came too late, events around the spawn that a plugin would have heard of, a plugin of the
-base that a late one uses and doesn't name, work that one still had running), a line each. Else every plugin started with the server, for the `reason` (a word, see
-[the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
+base that a late one uses and doesn't name, work that one still had running, which comes first), a line each.
+Else every plugin started with the server, for the `reason` (a word, see [the list](recipe.md#layered-builds);
+expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json
 "layering": {"used": true, "base": "snp_01MAKAGPJMXAMDFY902NNYZPTH", "late": ["MyPlugin"]}

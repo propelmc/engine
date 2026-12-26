@@ -851,9 +851,11 @@ gVisor.
   the warmup join with its ticks and its save, `settle`. At least three seconds lie between the last plugin's
   `onEnable` and the snapshot. If one of them still has work running aside then (`runTaskAsynchronously` and the
   like), the build waits for it, up to ten seconds after they were loaded. If that wasn't enough, the next builds
-  don't wait for that plugin, as a build that starts the server waits for none, until an hour has passed (then two,
-  and so on, as below). Whichever is at work when the snapshot is made is named. It doesn't see threads that a
-  plugin starts itself, nor the tasks of Paper's own `getAsyncScheduler()`.
+  don't wait for that version of the plugin, until an hour has passed (then two, and so on, as below), and if
+  another version is like that too, for none of its versions. Whichever is at work when the snapshot is made is
+  named first of all problems, as the snapshot may have half of what it does, and so is that nobody waited for it.
+  `build --force` waits again. It doesn't see threads that a plugin starts itself, nor the tasks of Paper's own
+  `getAsyncScheduler()`.
   `--fail-on-log` looks at what a start logs until it is ready: the lines of the base's start, and those of the
   plugins as they load.
 - **With warmup commands the base is from before them**, taken as soon as its server was ready: they may be
@@ -906,10 +908,11 @@ at the latest. Until then the plugin is in the base, or there is none. The first
 only that version of it is held back. The second time in a row it is the plugin, whatever its version, and so
 it is at once if the server refused it, wasn't done with it in time or was told that it came too late. If that
 was between it and another plugin, as with [a command that both have](#commands-that-two-plugins-have), it is
-over once the other one is gone or has changed. What works is forgotten again. So is everything about the server
-with `build --force`. Nothing is held against a plugin that a start didn't have running either, or when it was the
-host that had no room or failed. Nor is it when the server ended for lack of memory, or lacked it in the step that
-failed. But if it got the plugins in spite of that, what goes wrong later is theirs, unless it only took too long.
+over once the other one is gone. Another version of that one gets a try, and if that doesn't work either, no more do.
+What works is forgotten again. So is everything about the server with `build --force`. Nothing is held against a
+plugin that a start didn't have running either, or when it was the host that had no room or failed. Nor is it when
+the server ended for lack of memory, or lacked it in the step that failed. But if it got the plugins in spite of
+that, what goes wrong later is theirs, unless it only took too long.
 
 What is different, and only told if it can be seen:
 

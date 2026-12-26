@@ -468,30 +468,59 @@ fn what_is_between_two_plugins_is_over_with_one_of_them() {
     failed(&mut record, &["A 2", "B 1", "C 1"], &["A", "B"], 0);
     assert_eq!(how(&record, &["A 3", "B 1", "C 1"], 1), held);
     assert_eq!(how(&record, &["A 3", "C 1"], 1), "base2+A");
+    // Another version of B may do otherwise, and is tried once.
     assert_eq!(how(&record, &["A 2", "B 2", "C 1"], 1), "base1+A");
     assert_eq!(how(&record, &["A 2", "B 1", "C 1"], 1), held, "as it was");
-    // The next version of B does the same: that is the first time beside this one.
+    // It does the same. Then no other one is, for two hours.
     failed(&mut record, &["A 2", "B 2", "C 1"], &["A", "B"], 1);
-    assert_eq!(how(&record, &["A 3", "B 2", "C 1"], HOUR), held);
-    assert_eq!(how(&record, &["A 3", "B 2", "C 1"], HOUR + 1), "base1+A");
+    for b in ["B 1", "B 2"] {
+        assert_eq!(how(&record, &["A 3", b, "C 1"], 2 * HOUR), held, "beside {b}");
+    }
+    assert_eq!(how(&record, &["A 3", "B 2", "C 1"], 2 * HOUR + 1), "base1+A");
+    assert_eq!(how(&record, &["A 3", "C 1"], 2), "base2+A", "B is gone");
+    // That was that: what comes after it is the first time again, and beside one version.
+    failed(&mut record, &["A 2", "C 1"], &["A", "C"], 2);
+    assert_eq!(record.trouble["late a"].times, 1);
+    failed(&mut record, &["A 2", "B 1", "C 1"], &["A", "B"], 2);
+    assert_eq!(
+        how(&record, &["A 3", "B 2", "C 1"], 3),
+        "base1+A",
+        "it is the first time with B"
+    );
     // Nobody else has a part in it.
     failed(&mut record, &["A 2", "B 2", "C 1"], &["A"], 2 * HOUR);
     assert_eq!(how(&record, &["A 3", "C 1"], 2 * HOUR + 1), held);
 }
 
+/// Of a plugin whose work had no end the next version may be done after a while, and then has to be.
 #[test]
-fn work_without_an_end_is_waited_for_again_after_a_while() {
+fn work_without_an_end_is_of_a_version_and_of_the_plugin_once_two_are_like_that() {
+    let j = Jars::default();
+    let [v1, v2, v3] = ["A 1", "A 2", "A 3"].map(|a| j.plugins(&[a, "B 1"]));
     let mut record = Record::default();
-    record.work_ends("a", false, at(0));
-    assert!(record.is_endless("a", at(HOUR - 1)) && !record.is_endless("a", at(HOUR)));
-    assert!(!record.is_endless("b", at(0)));
-    record.work_ends("a", false, at(HOUR));
-    assert!(record.is_endless("a", at(3 * HOUR - 1)) && !record.is_endless("a", at(3 * HOUR)));
+    let lasts = |record: &Record, now, until| {
+        record.is_endless(now, "a", at(until - 1)) && !record.is_endless(now, "a", at(until))
+    };
+    record.work_ends(&v1, "a", false, at(0));
+    assert!(lasts(&record, &v1, HOUR) && !record.is_endless(&v2, "a", at(0)));
+    assert!(!record.is_endless(&v1, "b", at(0)) && record.was_endless("a") && !record.was_endless("b"));
+    // The same one again says nothing of others.
+    record.work_ends(&v1, "a", false, at(HOUR));
+    assert!(lasts(&record, &v1, 3 * HOUR) && !record.is_endless(&v2, "a", at(HOUR)));
+    record.work_ends(&v2, "a", false, at(HOUR));
+    assert!(lasts(&record, &v3, 5 * HOUR));
+    // And so it stays, whichever is waited for in vain next.
+    record.work_ends(&v2, "a", false, at(5 * HOUR));
+    assert!(lasts(&record, &v3, 13 * HOUR));
     // That it is loaded late has nothing to do with it.
     record.loaded(&keys(&["a"]));
-    assert!(record.is_endless("a", at(HOUR)));
-    record.work_ends("a", true, at(HOUR));
+    assert!(record.is_endless(&v3, "a", at(5 * HOUR)));
+    record.work_ends(&v3, "a", true, at(5 * HOUR));
     assert!(record.trouble.is_empty());
+    // What was long ago isn't one more in a row.
+    record.work_ends(&v1, "a", false, at(0));
+    record.work_ends(&v2, "a", false, at(HOUR + 24 * HOUR));
+    assert!(!record.is_endless(&v3, "a", at(25 * HOUR)));
 }
 
 /// Whether it still is after the next start, beside another version of whatever else there is, only that shows.

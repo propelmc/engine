@@ -152,8 +152,10 @@ pub(super) struct Loaded {
     enabled: Instant,
     /// The server lacked memory before that, and got through it.
     has_lacked: bool,
-    /// The plugins, by their keys, whose work was waited for in vain ([`Builder::await_work`]).
+    /// The plugins, by their keys, whose work was waited for in vain ([`Builder::await_work`]), and those whose work
+    /// nobody waits for ([`Record::is_endless`]).
     in_vain: BTreeSet<String>,
+    endless: BTreeSet<String>,
 }
 
 /// How long a server runs with a late plugin at least, before it is looked at and becomes a snapshot: as long
@@ -166,7 +168,10 @@ const RUNS_FOR: Duration = Duration::from_millis(if cfg!(test) {
 });
 /// How long after the load a late plugin may have work running that the snapshot waits for: as long as the server of
 /// a whole build runs at least, with its visit.
-const WORKS_FOR: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+const WORKS_FOR: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
+/// For how long a build has to have seen it at work itself before that counts as having no end. What came before, such
+/// as a long warmup, may have left it no more than one look.
+const WAITS_FOR: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 3_000 });
 /// How often it is asked.
 const WORK_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 200 });
 /// How much of [`RUNS_FOR`] is left for the time that the guest's garbage collection takes ([`Builder::prep`]).
@@ -639,7 +644,6 @@ impl Builder<'_> {
             && w.reason == Reason::NoBase
         {
             let base = layers::base_recipe(r, &plugins.files(late)).recipe_hash();
-            let mem = u64::from(r.vm.memory_mib) << 20;
             if let Some(why) = record.is_broken(&base.to_string(), now) {
                 let without = plugins.names(late).join(", ");
                 let detail = format!("there is no base without {without}: {why}");
@@ -969,6 +973,7 @@ impl Builder<'_> {
             enabled: Instant::now(),
             has_lacked: false,
             in_vain: BTreeSet::new(),
+            endless: BTreeSet::new(),
         };
         // None are late if the recipe only lost some.
         if !layer.late.is_empty() {
@@ -1018,7 +1023,7 @@ impl Builder<'_> {
 
     /// Waits until no late plugin in the server at `vsock` has work running, which a snapshot would cut in two: each
     /// server made of that would have a dead connection, or half a file. One that never ends is waited for as long as
-    /// [`WORKS_FOR`] says, and by the next builds not at all ([`Record::is_endless`]): a whole build waits for none.
+    /// [`WORKS_FOR`] says, and by the next builds not at all ([`Record::is_endless`]).
     fn await_work(
         &self,
         server: &Server,
@@ -1029,16 +1034,24 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<()> {
         let (t, now, mut is_said) = (Instant::now(), Timestamp::now(), false);
+        let is_endless = |k: &&String| server.record.is_endless(&server.plugins, k, now);
+        loaded.endless = layer.late.iter().filter(is_endless).cloned().collect();
+        // When each was seen at work first.
+        let mut since = BTreeMap::new();
         let abort = || boot::stop_checkpoint("while its plugins were at work");
         loop {
             let running = late_plugins::running(vsock, abort)?;
             let mut at_work = late_at_work(&running, layer);
-            at_work.retain(|p| !server.record.is_endless(&plugin_key(p), now));
+            at_work.retain(|p| !loaded.endless.contains(&plugin_key(p)));
             if at_work.is_empty() {
                 break;
             }
+            for p in &at_work {
+                since.entry(plugin_key(p)).or_insert_with(Instant::now);
+            }
             if loaded.enabled.elapsed() >= WORKS_FOR {
-                loaded.in_vain = at_work.iter().map(|p| plugin_key(p)).collect();
+                let keys = at_work.iter().map(|p| plugin_key(p));
+                loaded.in_vain = keys.filter(|k| since[k].elapsed() >= WAITS_FOR).collect();
                 break;
             }
             if !std::mem::replace(&mut is_said, true) {
@@ -1054,8 +1067,9 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Says in `loaded` which late plugins, by name, are `at_work` now that the snapshot is made, be it that nobody
-    /// waited for it any longer or that it has begun since. Remembers whose work has no end.
+    /// Says in `loaded` which late plugins, by name, are `at_work` now that the snapshot is made: nobody waited for
+    /// them any longer or at all, or they have begun since. That comes before all other problems, as the snapshot may
+    /// have half of what they do. Remembers whose work has no end.
     fn note_work(
         &self,
         server: &Server,
@@ -1065,12 +1079,20 @@ impl Builder<'_> {
         progress: &mut dyn FnMut(BuildPhase, String),
     ) {
         if !at_work.is_empty() {
-            let what = format!(
+            let is_endless = |p: &&String| loaded.endless.contains(&plugin_key(p));
+            let endless: Vec<_> = at_work.iter().filter(is_endless).cloned().collect();
+            let mut what = format!(
                 "{} had work running when the snapshot was made",
                 at_work.join(", ")
             );
+            if !endless.is_empty() {
+                what += &format!(
+                    ". Nobody waited for {}, whose work had no end the last time: `build --force` does",
+                    endless.join(", ")
+                );
+            }
             progress(BuildPhase::Settle, format!("late plugins: {what}"));
-            loaded.layering.problems.push(what);
+            loaded.layering.problems.insert(0, what);
         }
         let now = Timestamp::now();
         let at_work: BTreeSet<_> = at_work.iter().map(|p| plugin_key(p)).collect();
@@ -1078,7 +1100,7 @@ impl Builder<'_> {
             if at_work.contains(*k) {
                 loaded.in_vain.contains(*k)
             } else {
-                server.record.is_endless(k, now)
+                server.record.was_endless(k)
             }
         };
         let news: Vec<_> = layer.late.iter().filter(is_news).collect();
@@ -1087,7 +1109,7 @@ impl Builder<'_> {
         }
         let noted = layers::remember(self.store, &server.key, &self.host.assets_hash, |record| {
             for k in news {
-                record.work_ends(k, !at_work.contains(k), now);
+                record.work_ends(&server.plugins, k, !at_work.contains(k), now);
             }
         });
         if let Err(e) = noted {

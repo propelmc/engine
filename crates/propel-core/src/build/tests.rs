@@ -1769,6 +1769,11 @@ fn e2fs_packs_checks_and_shrinks_with_slack() {
     );
     assert!(bytes.is_multiple_of(1 << 20));
     assert!(E2fs.fsck(&img).unwrap() <= 1, "still a clean filesystem");
+    // Its directories keep the order that every image has.
+    let out = crate::tool::e2fs("dumpe2fs", &["-h".into(), img.display().to_string()], &[0]).unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    let seed = out.lines().find_map(|l| l.strip_prefix("Directory Hash Seed:"));
+    assert_eq!(seed.map(str::trim), Some(boot::SERVER_HASH_SEED), "{out}");
 }
 
 #[test]

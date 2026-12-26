@@ -232,7 +232,7 @@ class Project:
             ok((plugin in listed) == self.has(plugin), f"plugins, about {plugin}", listed)
         for plugin, command, says in (
             ("Mine", "mine", f"version {self.version}, {self.greeting}"),
-            # At a start it is chance which of the two has the command.
+            # At a start the names of their jars decide which of the two has the command.
             ("Second", "second is there", "second is there" + ("|not Second's second" if self.has("Takes") else "")),
             ("Leans", "leans", "leans on Mine"),
             ("Whispers", "whispers", "heard Mine"),
@@ -254,8 +254,8 @@ class Project:
 
 def listed(p, after=0):
     """What is registered in a server of the last snapshot, so many seconds after it is there, as the fixture Lists
-    has it: by kind and name, all that is said of it. The plugins whose handlers an event has are a kind of their
-    own, `order`: by priority, in the order in which they run."""
+    has it: by kind and name, all that is said of it. Two are of the kind `order`: the plugins as they came up, and
+    those whose handlers an event has, by priority, in the order in which they run."""
     e, name = p.e, p.name
     e.spawn(name, name)
     time.sleep(after)
@@ -272,6 +272,8 @@ def parsed(text):
         if kind == "event" and what == GONE_AT_ONCE[0] and said[2].startswith(GONE_AT_ONCE[1]):
             continue
         all.setdefault((kind, what), []).append(" ".join(said))
+        if kind == "plugin":
+            all.setdefault(("order", "of the plugins"), []).append(what)
         if kind == "event":
             plugins = all.setdefault(("order", f"{what} {said[0].split()[0]}"), [])
             plugins += [] if said[1] in plugins else [said[1]]
@@ -280,7 +282,7 @@ def parsed(text):
 
 def whole_twice(p):
     """What is registered in two servers that started with all of the last build's plugins, each from an image of its
-    own: its directories have another order in each, and so do the plugins that name no other."""
+    own."""
     both, first = [], p.built[-1]
     for _ in range(2):
         if both:
@@ -306,8 +308,8 @@ def is_right(kind, one, two, layered):
 
 def compare(name, layered, whole):
     """What `whole`, two servers that were built so, agree on the layered one has to have too (`is_right`). One thing
-    may be otherwise (docs/recipe.md): whose handlers of an event run first, of those with the same priority. All that
-    differs is printed.
+    may be otherwise (docs/recipe.md): in which order the plugins came up, and so whose handlers of an event run first,
+    of those with the same priority. In the two that is the same. All that differs is printed.
 
     This doesn't look at all that a server has: not at the help, a command's aliases and permission, the tree of
     commands that a player gets, Minecraft's own recipes, worlds and their rules, files elsewhere than in plugins/,
@@ -323,7 +325,7 @@ def compare(name, layered, whole):
         why = next((why for path, why in VARIES.items() if kind == "file" and re.fullmatch(path, what)), None)
         said = f"{kind} {what}: {', '.join(a)} | {', '.join(b)} | {', '.join(c)}"
         if kind == "order":
-            (order if a == b else varies).append(said)
+            (order if a == b else wrong).append(said)
         elif is_right(kind, a, b, c) or why and (c or not (a and b)):
             varies.append(f"{kind} {what} ({why})" if why else said)
         else:
@@ -335,7 +337,7 @@ def compare(name, layered, whole):
         ("wrong, after a start | another | layered", wrong),
     ):
         print(f"{name}: {len(all)} {title}", *all, sep="\n    ", flush=True)
-    ok(not wrong, "a layered server isn't what a start gives", wrong[:20])
+    ok(not wrong, "a layered server isn't what a start gives, or two starts give another order", wrong[:20])
     return {"compared": sum(counts.values()), "vary": len(varies), "order": len(order)}
 
 

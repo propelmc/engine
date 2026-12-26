@@ -936,9 +936,9 @@ What is different, and only told if it can be seen:
   case), or by one that a class hands on, as in `new Hook("Vault")`, whose base class then looks for the plugin.
   Name such a plugin in your `softdepend`.
 - **Handlers of one event with the same priority** run in the order in which their plugins came up, so a late
-  plugin's come last. A start may do that too: plugins that don't name each other come up in no particular
-  order, which is another one with each server image. If it matters whether yours or EssentialsX hears of a
-  message first, give yours another priority, or name the other one in its `softdepend` or `loadbefore`.
+  plugin's come last. A start may do that too: there the [names of the jars](#the-order-in-which-plugins-start)
+  decide. If it matters whether yours or EssentialsX hears of a message first, give yours another priority, or
+  name the other one in its `softdepend` or `loadbefore`.
 - **A late plugin has run for some three seconds** when the snapshot is made, and for about ten after a start. What
   it does by the clock and later than that comes in each server that is made of the snapshot, as EssentialsX
   writes down every five seconds who was there. What goes by ticks has had its 300 in both.
@@ -985,7 +985,19 @@ Three cases stay open. A plugin that no start had beside the others yet may lose
 learns of it with the next whole build. If the command goes with the prefix as well (`/itsname:spawn`), a start only
 shows it if the `plugin.yml` has it under `commands`, and not if the plugin registers it by its code alone. And a
 plugin may put its command into Bukkit's map itself, without its prefix, and only if nobody has the name yet: at a
-start it is chance who comes first, a late plugin never does, and nothing says that it wanted the name.
+start the names of the jars decide who comes first, a late plugin never does, and nothing says that it wanted the
+name.
+
+### The order in which plugins start
+
+A server starts a plugin after those that its `plugin.yml` names. Paper starts the others in the order in which
+their directory lists the jars. That order looks random, but it depends on the jars' names alone: each build of a
+recipe has the same one, and another plugin doesn't change that of the others. A jar with another name, as a new
+version often has, may come up elsewhere. On another server the disk decides, so don't rely on it: name the plugins
+that yours has to come after or before (`softdepend`, `loadbefore`).
+
+Server images that an engine up to 0.3.1 made, and volumes made of them, keep the order that they have. On the gVisor
+backend the server's files are in a directory of the host, whose disk decides.
 
 ### One world per recipe
 

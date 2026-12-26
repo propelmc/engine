@@ -990,11 +990,11 @@ name.
 
 ### The order in which plugins start
 
-A server starts a plugin after those that its `plugin.yml` names. Paper starts the others in the order in which
-their directory lists the jars. That order looks random, but it depends on the jars' names alone: each build of a
-recipe has the same one, and another plugin doesn't change that of the others. A jar with another name, as a new
-version often has, may come up elsewhere. On another server the disk decides, so don't rely on it: name the plugins
-that yours has to come after or before (`softdepend`, `loadbefore`).
+A server starts a plugin after those that its `plugin.yml` names. Else Paper goes by the order in which the directory
+lists the jars. That looks random, but it only depends on the jars' names and on which plugins name which: each build
+of a recipe has the same order. A jar with another name, as a new version often has, may come up elsewhere, and so may
+others beside a plugin that names them. On another server the disk decides, so don't rely on it: name the plugins that
+yours has to come after or before (`softdepend`, `loadbefore`).
 
 Server images that an engine up to 0.3.1 made, and volumes made of them, keep the order that they have. On the gVisor
 backend the server's files are in a directory of the host, whose disk decides.

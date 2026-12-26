@@ -33,12 +33,17 @@ pub fn installed_assets_for(ctx: &Ctx, backend: propel_proto::api::BackendId) ->
             store.runtime.display(),
             backend.title(),
         ),
-        remedy: Some(match backend {
-            propel_proto::api::BackendId::Firecracker => "sudo propel-engine setup".into(),
-            propel_proto::api::BackendId::Gvisor => "sudo propel-engine setup --backend gvisor".into(),
-            propel_proto::api::BackendId::Hvf => "propel-engine setup".into(),
-        }),
+        remedy: Some(setup_for(backend).into()),
     })
+}
+
+/// The command that installs `backend`'s runtime assets.
+pub fn setup_for(backend: propel_proto::api::BackendId) -> &'static str {
+    match backend {
+        propel_proto::api::BackendId::Firecracker => "sudo propel-engine setup",
+        propel_proto::api::BackendId::Gvisor => "sudo propel-engine setup --backend gvisor",
+        propel_proto::api::BackendId::Hvf => "propel-engine setup",
+    }
 }
 
 /// Bytes for humans: `512 MiB`, `1.3 GiB`.

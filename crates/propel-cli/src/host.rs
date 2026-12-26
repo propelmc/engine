@@ -146,6 +146,20 @@ pub fn assets_status(ctx: &Ctx, arch: Arch, backend: BackendId) -> AssetsStatus 
     )
 }
 
+/// What to say of the runtime assets `i` that a daemon starts with, if they are of another build than this one,
+/// or damaged. `None` too in a dev build, which has none of its own.
+pub fn outdated_note(ctx: &Ctx, i: &InstalledAssets) -> Option<String> {
+    let own =
+        AssetPlan::for_backend(&AssetLock::embedded(), i.arch, (ctx.payload)().ok()?, i.backend).ok()?;
+    i.outdated(&own).then(|| {
+        format!(
+            "the installed files that servers run with don't belong to this propel-engine, so a server may fail \
+             without a clear reason: `{}` installs the right ones",
+            crate::snapshots::setup_for(i.backend)
+        )
+    })
+}
+
 pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     use crate::cli::BackendArg;
     // One that doesn't answer is as good as none.

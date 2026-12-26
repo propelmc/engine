@@ -114,6 +114,8 @@ pub struct DaemonConfig {
     /// What runs instances (§5.1 of v0.2: decided once, at startup).
     pub backend: propel_proto::api::BackendId,
     pub assets: InstalledAssets,
+    /// What to say of those where a server failed to start, if they aren't this build's.
+    pub assets_note: Option<String>,
     /// The gVisor runtime (`backend: gvisor`).
     pub gvisor: Option<crate::gvisor::Runtime>,
     /// The program that runs one VM (gVisor's is in its runtime), before [`crate::vmm::settle`].
@@ -148,6 +150,19 @@ pub struct DaemonConfig {
     pub remote: Option<Arc<super::remote::Remote>>,
     /// Pre-warm the snapshot last restored from at start, when it fits (`--no-prewarm` off).
     pub prewarm: bool,
+}
+
+/// `e` of a server that didn't start, with `note` ([`DaemonConfig::assets_note`]) unless a lack of memory is known
+/// to be why.
+fn noting_assets(note: Option<&str>, mut e: PropelError) -> PropelError {
+    let is_known = crate::boot::asks_for_memory(&e);
+    if let (Some(note), PropelError::BootFailed { message, .. }) = (note, &mut e)
+        && !is_known
+        && !message.starts_with(crate::oom::ENDED)
+    {
+        message.push_str(&format!(" ({note})"));
+    }
+    e
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -1741,7 +1756,9 @@ impl Inner {
                 crate::logln!("propel-engine serve: [{}] {msg}", phase.as_str())
             })
         });
-        Ok(built.map_err(|e| hv.noted.explain(e))?.manifest)
+        Ok(built
+            .map_err(|e| noting_assets(self.cfg.assets_note.as_deref(), hv.noted.explain(e)))?
+            .manifest)
     }
 
     fn spec(&self, p: &Plan, name: Option<String>, slot: Option<u16>, k: &Knobs) -> SpawnSpec {
@@ -2594,7 +2611,8 @@ impl Backend for Supervisor {
                 progress,
             )
         });
-        let built = built.map_err(|e| hv.noted.explain(e))?;
+        let built =
+            built.map_err(|e| noting_assets(inner.cfg.assets_note.as_deref(), hv.noted.explain(e)))?;
         let mut s = inner.disk.shown(convert::snapshot(
             &inner.cfg.store,
             &built.manifest,
@@ -3445,6 +3463,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_start_says_that_the_runtime_assets_dont_fit_unless_the_reason_is_known() {
+        let failed = |why: &str| PropelError::BootFailed {
+            message: why.into(),
+            log_tail: vec!["paper: x".into()],
+        };
+        let said = |e| noting_assets(Some("old files"), e);
+        assert_eq!(noting_assets(None, failed("exited 1")), failed("exited 1"));
+        assert_eq!(said(failed("exited 1")), failed("exited 1 (old files)"));
+        for known in [
+            failed("it has 512 MiB; set a larger `memory_mib` under [vm] in propel.toml"),
+            failed(crate::oom::ENDED),
+            PropelError::Internal("of something else".into()),
+        ] {
+            assert_eq!(said(known.clone()), known);
+        }
+    }
+
     /// A daemon over `store` with no room for a server, which touches nothing outside `dir`.
     #[cfg(target_os = "linux")]
     fn idle_daemon(dir: &Path, store: &Store) -> Supervisor {
@@ -3453,6 +3489,7 @@ mod tests {
             store: store.clone(),
             backend: propel_proto::api::BackendId::Firecracker,
             assets: crate::assets::tests::installed(&crate::assets::AssetStore::new(dir)),
+            assets_note: None,
             gvisor: None,
             vmm: PathBuf::new(),
             host: HostFacts {

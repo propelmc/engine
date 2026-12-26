@@ -5,7 +5,7 @@ use std::time::Duration;
 const MIB: u64 = 1 << 20;
 
 pub(in crate::daemon) struct Fx {
-    pub dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     pub store: Store,
 }
 
@@ -13,7 +13,7 @@ impl Fx {
     pub fn new() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(&dir.path().join("home"), &dir.path().join("run"));
-        Fx { dir, store }
+        Fx { _dir: dir, store }
     }
 
     /// A committed snapshot with a pending disk tier over a hot file of `mib` MiB.

@@ -30,7 +30,7 @@ pin_up() {
     sleep 0.1
   done
   [ -s "$PIN.out" ] || die "pin: not ready within 60 s"
-  log "$(cat "$PIN.out"): $(mem_line)"
+  log "$(cat "$PIN.out"), $(pieces) free now: $(mem_line)"
 }
 pin_down() {
   sudo pkill -x propel-pin 2> /dev/null || true
@@ -55,16 +55,19 @@ tidy() {
 # How many pieces of 2 MiB are free (the last two columns are those of 2 and of 4 MiB).
 pieces() { awk '{ n += $(NF - 1) + 2 * $NF } END { print n + 0 }' /proc/buddyinfo; }
 
-# `left MIB`: the host has MIB left, whatever it was held to before (`all`: all it has), in large pieces. A balloon's end
-# takes a moment to give its memory back, and the next one is sized by what is there.
+# `left MIB`: the host has MIB left, whatever it was held to before (`all`: all it has), in large pieces. What a balloon
+# had may come back seconds after its process is gone, and the next one is sized by what is there, as `pin_up` is.
 left() {
-  local pid _
+  local pid had=0 back=0 _
   pid=$(cat "$BALLOON_PID" 2> /dev/null || true)
+  [ -z "$pid" ] || had=$(awk '$1 == "VmLck:" { print int($2 / 1024) }' "/proc/$pid/status")
+  [ "$had" -eq 0 ] || back=$(($(avail_mib) + had * 9 / 10))
   balloon_down
-  for _ in $(seq 1 100); do
-    [ -n "$pid" ] && [ -d "/proc/$pid" ] || break
+  for _ in $(seq 1 300); do
+    [ "$(avail_mib)" -lt "$back" ] || break
     sleep 0.1
   done
+  [ "$(avail_mib)" -ge "$back" ] || die "balloon: its $had MiB aren't back after 30 s: $(mem_line)"
   [ "$1" = all ] || balloon_up "$1"
   tidy
 }

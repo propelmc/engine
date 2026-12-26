@@ -525,6 +525,26 @@ impl Layering {
     }
 }
 
+/// What there is to say of a snapshot's warmup join: `warmup_join` in the snapshot and its manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WarmupJoin {
+    /// The recipe itself says `warmup_join = true`: a build of it fails without the join.
+    #[serde(skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// The snapshot was made without it, though it was to have it: why, what that costs, and how to say that
+    /// it is meant, for whoever uses `propel-engine` itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// How that came, in a word: `failed` in this build, or `failed_before`, so that this one didn't try it.
+    /// Expect one that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What went wrong and no more, for a tool that has words of its own for the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// `POST /v1/snapshots`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

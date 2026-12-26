@@ -23,9 +23,16 @@
 //!   fault it was ([`Of`]) says what isn't tried again: nothing at all, if it was the host's
 //!   ([`is_the_hosts`]), nor what a whole build had wrong as well; that base alone, if its memory can't be
 //!   read any more ([`crate::vm::RunningVm::lost`]). `--force` forgets it.
+//! - **A server that no player can join isn't built whole for that each time.** If a visit fails here, the build goes
+//!   whole, as a late plugin may be behind it. If the whole build's fails too, it is no matter of layers
+//!   ([`Of::Visit`]), and for a while the builds after it that load plugins into a base do without
+//!   ([`Record::unvisited`]): they try, and go on if the server turns the player away at once. If it cost more than
+//!   that, they don't even try.
 
+use super::warmup_join::{self, Miss};
 use super::{
-    BakedImage, Builder, Effective, ImageKind, ImageMeta, Keep, SNAPSHOT_VM, Subject, fingerprint, ms_since,
+    BakedImage, Builder, Effective, ImageKind, ImageMeta, Keep, SNAPSHOT_VM, Subject, Visit, fingerprint,
+    ms_since,
 };
 use crate::boot;
 use crate::digest::{Digest, Sha256Hex};
@@ -222,6 +229,8 @@ pub(super) struct Layers {
     /// Why the server takes no plugins once it runs, if it says so.
     unable: Option<String>,
     has_plugins: bool,
+    /// What became of the player's visit to the server that the snapshot is of.
+    pub(super) visit: Visit,
 }
 
 /// The server that is built.
@@ -262,6 +271,8 @@ enum Of {
     Late(Fault, Option<String>),
     /// The same, whichever version it is, but only beside the others that are named: the two want the same.
     Between(Box<(Option<String>, Vec<String>)>),
+    /// Nobody's, if a player can't join the server that starts now either. Else it is as [`Of::Late`] of all.
+    Visit { is_costly: bool },
     /// Nobody's, if the server that starts now shares that command as well. Else it is as [`Of::Late`] of this
     /// version: the next build would see no more than this one.
     Unseen(Box<(Shared, Option<String>)>),
@@ -276,7 +287,7 @@ impl Of {
     /// one with the plugins in it, before the step that failed. What a plugin fails with after that is its own, unless
     /// that step only took long.
     fn is_for_memory(&self, e: &PropelError, had_lacked: bool) -> bool {
-        let is_over = had_lacked && matches!(self, Of::Late(..));
+        let is_over = had_lacked && matches!(self, Of::Late(..) | Of::Visit { .. });
         boot::lacked_memory(e) && (!is_over || boot::ended_for_memory(e) || boot::took_too_long(e))
     }
 }
@@ -329,6 +340,12 @@ impl Failure {
             return Failure::snapshot(error);
         }
         Failure::new(Reason::WarmupFailed, Of::Late(Fault::Failed, None), error)
+    }
+
+    /// A player couldn't join the server, which had got some plugins.
+    fn visit(miss: Miss) -> Failure {
+        let is_costly = !miss.is_clean;
+        Failure::new(Reason::WarmupFailed, Of::Visit { is_costly }, miss.error)
     }
 
     /// The server lacked memory. It is nobody's plugin that did it, and another base of the recipe would have no
@@ -411,7 +428,7 @@ impl Failure {
 
     /// What a user reads of it. `base`: its id. `late`: the names of the plugins that it got.
     fn detail(&self, base: &str, late: &[String]) -> String {
-        let error = self.error.bare_message();
+        let error = warmup_join::without_the_fix(&self.error);
         match (self.reason, &self.of) {
             (Reason::NeedsStart | Reason::NeedsBake, _) => error,
             (Reason::ServerType, _) => layers::takes_none(&error),
@@ -490,6 +507,7 @@ impl Layers {
             failed: None,
             ran: None,
             unable: None,
+            visit: Visit::None,
             has_plugins: r.artifacts.iter().any(|a| a.is_plugin_jar()),
         }
     }
@@ -663,6 +681,7 @@ impl Builder<'_> {
             failed: None,
             ran: None,
             unable: None,
+            visit: Visit::None,
         })
     }
 
@@ -776,7 +795,7 @@ impl Builder<'_> {
         let record = layers::remember(self.store, &key, &self.host.assets_hash, |record| {
             record.look_for(looks_for(eff));
             if let Some(Failed { layer, why }) = &layers.failed {
-                let (error, in_the_log) = (&why.error.bare_message(), why.is_in_the_log);
+                let (error, in_the_log) = (&warmup_join::without_the_fix(&why.error), why.is_in_the_log);
                 let off = ran.map(|r| &r.off);
                 let blame =
                     |record: &mut Record, whose: Option<&str>, beside: &[String], what: &str, fault| {
@@ -792,6 +811,8 @@ impl Builder<'_> {
                     Of::Server => record.takes_none(error, now),
                     Of::Late(fault, whose) => blame(record, whose.as_deref(), &[], error, *fault),
                     Of::Between(it) => blame(record, it.0.as_deref(), &it.1, error, Fault::Unfit),
+                    Of::Visit { .. } if matches!(layers.visit, Visit::Failed(_)) => {}
+                    Of::Visit { .. } => blame(record, None, &[], error, Fault::Failed),
                     Of::Unseen(it) => {
                         let (shared, whose) = &**it;
                         if ran.is_some_and(|r| r.gave(shared).is_none()) {
@@ -816,6 +837,16 @@ impl Builder<'_> {
             }
             if let Some(why) = &layers.unable {
                 record.takes_none(why, now);
+            }
+            let failed = layers.failed.as_ref().map(|f| &f.why.of);
+            let is_whole = failed.is_some() || layers.how.is_err();
+            match &layers.visit {
+                Visit::Made => record.visited(is_whole, now),
+                Visit::Failed(miss) if is_whole => {
+                    let cost_here = matches!(failed, Some(Of::Visit { is_costly: true }));
+                    record.unvisited(&miss.why, !miss.is_clean || cost_here, now);
+                }
+                Visit::Failed(_) | Visit::None => {}
             }
             record.built(&plugins, ran, now);
         });
@@ -883,7 +914,8 @@ impl Builder<'_> {
         let mut own = timings.clone();
         let made = self.load_into_base(r, fp, eff, server, layer, &mut own, progress);
         let why = match made {
-            Ok((m, disk)) => {
+            Ok((m, disk, visit)) => {
+                layers.visit = visit;
                 *timings = own;
                 snapshots::mark_restored(self.store, &layer.base.id);
                 return Ok(Some((m, disk)));
@@ -920,27 +952,28 @@ impl Builder<'_> {
         layer: &Layer,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> std::result::Result<(Manifest, Option<DiskReport>), Failure> {
+    ) -> std::result::Result<(Manifest, Option<DiskReport>, Visit), Failure> {
         let mut subject = self.restore(r, eff, &layer.base.id, timings, progress)?;
         // Once its memory can't be read any more, its guest answers nobody, and no plugin has a part in that.
         let lost = subject.vm.lost();
         let done = boot::with_cancel(lost.clone(), || {
             self.bring_up_to_date(r, eff, server, layer, &mut subject, timings, progress)
         });
-        let marks = done.map_err(|why| match subject.vm.memory_failure() {
+        let (marks, visit) = done.map_err(|why| match subject.vm.memory_failure() {
             Some(e) => Failure::base(e),
             None => why.explained(&subject),
         })?;
         let taken = self.take(r, fp.clone(), subject, eff, marks, timings, progress);
-        taken.map_err(|e| match e.code() {
+        let (m, disk) = taken.map_err(|e| match e.code() {
             ErrorCode::GuestCrashed if lost.load(Ordering::SeqCst) => Failure::base(e),
             _ if boot::lacked_memory(&e) => Failure::memory(e),
             _ => Failure::snapshot(e),
-        })
+        })?;
+        Ok((m, disk, visit))
     }
 
     /// Makes the server of a base, just restored, the one that `r` describes: what the snapshot's manifest says
-    /// of that.
+    /// of that, and whether a player joined it.
     #[allow(clippy::too_many_arguments)]
     fn bring_up_to_date(
         &self,
@@ -951,7 +984,7 @@ impl Builder<'_> {
         subject: &mut Subject,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> std::result::Result<Map<String, Value>, Failure> {
+    ) -> std::result::Result<(Map<String, Value>, Visit), Failure> {
         let vsock = subject.vm.handle().vsock();
         // A base is made without anybody's `--fail-on-log`.
         let patterns = &eff.fail_on_log;
@@ -995,7 +1028,24 @@ impl Builder<'_> {
         } else {
             Failure::snapshot
         };
-        self.warm(r, subject, timings, progress).map_err(of_plugins)?;
+        let now = Timestamp::now();
+        let without = server.record.no_visit(r, now);
+        let visit = self
+            .warm(r, subject, without, timings, progress)
+            .map_err(of_plugins)?;
+        let visit = match visit {
+            Visit::Failed(miss) if !(miss.is_clean && server.record.is_unvisited(now)) => {
+                return Err(if from.is_some() {
+                    Failure::visit(miss)
+                } else {
+                    Failure::snapshot(miss.error)
+                });
+            }
+            visit => visit,
+        };
+        let is_missed = without.is_some() || matches!(visit, Visit::Failed(_));
+        self.settle(r, subject, is_missed, timings, progress)
+            .map_err(of_plugins)?;
         if let Some(loaded) = subject.loaded.as_mut().filter(|_| from.is_some()) {
             self.await_work(server, layer, &vsock, loaded, timings, progress)
                 .map_err(Failure::snapshot)?;
@@ -1018,7 +1068,9 @@ impl Builder<'_> {
             self.note_work(server, layer, &at_work, loaded, progress);
         }
         let layering = subject.loaded.as_ref().map(|l| &l.layering);
-        Ok(layering.map_or_else(Map::new, |l| mark(layers::LAYERING, json!(l))))
+        let mut marks = layering.map_or_else(Map::new, |l| mark(layers::LAYERING, json!(l)));
+        marks.extend(super::joined(r, &visit, without, progress));
+        Ok((marks, visit))
     }
 
     /// Waits until no late plugin in the server at `vsock` has work running, which a snapshot would cut in two: each
@@ -1223,6 +1275,7 @@ impl Builder<'_> {
             image,
             loaded: None,
             _base: Some(held),
+            joined_before: Vec::new(),
         };
         Ok(self.stage_ahead(subject, mem_bytes, eff.keep))
     }
@@ -1334,9 +1387,9 @@ impl Builder<'_> {
         let mut make = || {
             let (image, _) = self.image(r, true, &mut timings, progress)?;
             boot::stop_checkpoint("before the snapshot boot")?;
-            let subject = self.boot(r, &image, &eff, &mut timings, progress)?;
+            let without = record.no_visit(r, now);
+            let (subject, _) = self.start(r, &image, &eff, without, &mut timings, progress)?;
             let mut run = || {
-                self.warm(r, &subject, &mut timings, progress)?;
                 self.prep(r, &subject, BASE_PREP_WITHIN, &mut timings, progress)?;
                 let abort = || boot::stop_checkpoint("while its plugins were looked at");
                 late_plugins::running(&subject.vm.handle().vsock(), abort).inspect_err(|e| {

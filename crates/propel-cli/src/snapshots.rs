@@ -219,6 +219,11 @@ fn lost_when(kind: Option<&HotKind>, windows: bool) -> &'static str {
     }
 }
 
+/// Why no player joined the server of `m` before the snapshot, though its recipe has one do so.
+pub fn join_problem(m: &Manifest) -> Option<String> {
+    propel_core::build::warmup_join::said(m).problem
+}
+
 /// How the plugins got into `m`, if there is something to say of that, and on further lines what may be
 /// otherwise than after a start.
 pub fn layers_lines(m: &Manifest) -> Vec<String> {
@@ -337,6 +342,7 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
     for (i, l) in layers_lines(m).iter().enumerate() {
         v.push(format!("  {:<9} {l}", if i == 0 { "plugins" } else { "" }));
     }
+    v.extend(join_problem(m).map(|p| format!("  {:<9} {p}", "join")));
     if verbose {
         for i in &m.artifacts.images {
             v.push(format!("  {:<9} {}", i.role.as_str(), i.path));

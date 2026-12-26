@@ -3499,10 +3499,11 @@ mod tests {
     #[test]
     fn a_stop_finishes_the_copies_of_checkpoints_and_a_restart_leaves_them() {
         use super::super::disk::tests::{A, Fx, checkpoint};
+        let d = tempfile::tempdir().unwrap();
         for why in [ending::Why::Stop, ending::Why::Unknown, ending::Why::Restart] {
             let fx = Fx::new();
             checkpoint(&fx, fx.pending(A, 2));
-            let sv = idle_daemon(fx.dir.path(), &fx.store);
+            let sv = idle_daemon(d.path(), &fx.store);
             // Its copy gets nowhere by itself: something restores.
             let _restoring = sv.inner.disk.restores().begin();
             sv.inner.disk.start(A);
@@ -3514,7 +3515,7 @@ mod tests {
         // Without a checkpoint nobody is asked.
         let fx = Fx::new();
         fx.pending(A, 2);
-        idle_daemon(fx.dir.path(), &fx.store).shut_down(&|| (), &|| panic!("asked"));
+        idle_daemon(d.path(), &fx.store).shut_down(&|| (), &|| panic!("asked"));
         assert!(snapshots::disk_pending(&fx.load(A)));
     }
 
@@ -3526,7 +3527,8 @@ mod tests {
         let hot = fx.pending(A, 2).artifacts.mem.tiers.hot.unwrap().path;
         let aside = format!("{hot}.aside");
         std::fs::rename(&hot, &aside).unwrap();
-        let sv = idle_daemon(fx.dir.path(), &fx.store);
+        let d = tempfile::tempdir().unwrap();
+        let sv = idle_daemon(d.path(), &fx.store);
         sv.inner.disk.start(A);
         sv.inner.disk.wait();
         let state = |s: &Snapshot| s.manifest["artifacts"]["mem"]["tiers"]["disk"]["state"].clone();

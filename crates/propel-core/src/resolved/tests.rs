@@ -127,6 +127,12 @@ fn recipe_hash_ignores_whether_a_file_is_only_for_where_it_is_missing() {
 }
 
 #[test]
+fn recipe_hash_ignores_the_dev_table() {
+    let with = format!("{}\n{}", spec_example(), crate::recipe::tests::DEV);
+    assert_eq!(resolved(&with).recipe_hash().to_string(), GOLDEN_RECIPE_HASH);
+}
+
+#[test]
 fn recipe_hash_ignores_name_and_input_declaration_order() {
     let a = resolved(&spec_example());
     let renamed = resolved(&spec_example().replace("name   = \"lp-demo\"", "name = \"other\""));

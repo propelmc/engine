@@ -80,7 +80,7 @@ fn port_base_of(k: u16) -> u16 {
 
 /// Ports that only this fixture has, for as long as it lives: not another one's in this process nor in a test
 /// run beside it, which the lock keeps off, nor those of a server or a daemon on this machine.
-fn ports() -> (u16, crate::fsx::FileLock) {
+pub(in crate::daemon) fn ports() -> (u16, crate::fsx::FileLock) {
     // (The pool's own look, so that it waits for a copy of these.)
     let free = |port| forward::is_free(Ipv4Addr::LOCALHOST, port);
     // (Another user's file in a shared directory can't be opened.)

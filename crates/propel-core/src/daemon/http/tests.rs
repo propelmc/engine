@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::fake::{FakeBackend, SNAPSHOT_ID};
+use crate::daemon::fake::{FakeBackend, FakeState, SNAPSHOT_ID};
 use axum::http::Request as HttpRequest;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -537,40 +537,57 @@ async fn a_blocking_build_whose_request_is_dropped_is_cancelled() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_queued_spawn_whose_client_goes_away_is_cancelled() {
-    let fake = FakeBackend::new();
-    fake.state().spawn_blocks = true;
-    let (addr, server) = serve_tcp(&fake, Arc::new(Activity::default())).await;
-    let body = br#"{"snapshot":"lp-demo","wait_capacity_ms":600000}"#;
+/// A client that asks for `path` with `body`, which waits (as for capacity), and hangs up (Ctrl-C).
+async fn hangs_up_while_queued(
+    fake: &Arc<FakeBackend>,
+    path: &str,
+    body: &str,
+    cancelled: fn(&FakeState) -> bool,
+) {
+    let (addr, server) = serve_tcp(fake, Arc::new(Activity::default())).await;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     s.write_all(
         format!(
-            "POST /v1/instances HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
         )
         .as_bytes(),
     )
     .await
     .unwrap();
-    s.write_all(body).await.unwrap();
-    // Queued (the fake waits as for capacity); then the client hangs up (Ctrl-C).
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!fake.state().spawn_cancelled);
+    assert!(!cancelled(&fake.state()));
     drop(s);
     let t = Instant::now();
-    while !fake.state().spawn_cancelled {
-        assert!(
-            t.elapsed() < Duration::from_secs(10),
-            "the spawn was never cancelled"
-        );
+    while !cancelled(&fake.state()) {
+        assert!(t.elapsed() < Duration::from_secs(10), "it was never cancelled");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_spawn_whose_client_goes_away_is_cancelled() {
+    let fake = FakeBackend::new();
+    fake.state().spawn_blocks = true;
+    let body = r#"{"snapshot":"lp-demo","wait_capacity_ms":600000}"#;
+    hangs_up_while_queued(&fake, "/v1/instances", body, |s| s.spawn_cancelled).await;
     assert!(
         fake.state().instances.is_empty(),
         "a cancelled spawn left an instance"
     );
-    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_reset_whose_client_goes_away_is_cancelled() {
+    let fake = FakeBackend::new();
+    let demo = json!({"snapshot": "lp-demo", "name": "dev"});
+    let g = send(&app(&fake), "POST", "/v1/instances", Some(demo), &[]).await;
+    assert_eq!(g.status, StatusCode::CREATED);
+    fake.state().reset_blocks = true;
+    let body = r#"{"snapshot":"lp-demo","wait_capacity_ms":600000}"#;
+    hangs_up_while_queued(&fake, "/v1/instances/dev/reset", body, |s| s.reset_cancelled).await;
+    assert_eq!(fake.state().instances.len(), 1, "the old one stays");
 }
 
 #[tokio::test]

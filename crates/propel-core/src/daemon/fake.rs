@@ -68,6 +68,9 @@ pub struct FakeState {
     pub spawn_blocks: bool,
     /// Set once a spawn saw its client go away.
     pub spawn_cancelled: bool,
+    /// The same of a reset.
+    pub reset_blocks: bool,
+    pub reset_cancelled: bool,
     /// The build id `health` reports (`fake` when unset): a client's handshake compares it.
     pub build_id: Option<String>,
     /// The builds `health` reports in flight.
@@ -148,6 +151,15 @@ pub struct FakeBackend {
     state: Mutex<FakeState>,
     /// The real registry, over a runner that runs nothing.
     groups: std::sync::OnceLock<crate::net::groups::Groups>,
+}
+
+/// Waits, as for capacity, until this request's client goes away. Whether it did.
+fn client_goes() -> bool {
+    let t = std::time::Instant::now();
+    while !crate::boot::cancelled() && t.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::boot::cancelled()
 }
 
 /// Runs nothing: the fake's network groups keep their state, not rules.
@@ -827,15 +839,9 @@ impl Backend for FakeBackend {
     }
 
     fn spawn(&self, req: CreateInstanceRequest) -> Result<Vec<Instance>> {
-        if self.state().spawn_blocks {
-            let t = std::time::Instant::now();
-            while !crate::boot::cancelled() && t.elapsed() < std::time::Duration::from_secs(30) {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            if crate::boot::cancelled() {
-                self.state().spawn_cancelled = true;
-                return Err(crate::boot::stopped("the spawn: its client went away"));
-            }
+        if self.state().spawn_blocks && client_goes() {
+            self.state().spawn_cancelled = true;
+            return Err(crate::boot::stopped("the spawn: its client went away"));
         }
         let mut s = self.enter("spawn", format!("spawn {} x{}", req.snapshot, req.count))?;
         s.last_spawn = Some(req.clone());
@@ -967,6 +973,10 @@ impl Backend for FakeBackend {
     }
 
     fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance> {
+        if self.state().reset_blocks && client_goes() {
+            self.state().reset_cancelled = true;
+            return Err(crate::boot::stopped("the reset: its client went away"));
+        }
         let mut s = self.enter("reset", {
             let into = req.snapshot.iter().map(|s| format!(" snapshot={s}"));
             let wait = req

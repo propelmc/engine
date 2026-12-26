@@ -306,8 +306,9 @@ its volume (and saves the world if it got as far as `ready`). A client with its 
 timeout (`curl --max-time`, an SDK's) therefore ends its spawn with it: give it at least
 `wait_capacity_ms` + the readiness timeout. A spawn that completed just as its client left can't
 tell it: its instances stay live, listed, until a `DELETE` — give it a `name` to find them. A
-reset (`…/reset`), a checkpoint (`…/checkpoint`) and a hibernate are **not** cancelled: once
-started they always finish.
+reset (`…/reset`) is cancelled as long as it waits or prepares: the old instance runs on as if nobody had asked. Once
+its players are told to move it finishes, client or not. A checkpoint (`…/checkpoint`) and a hibernate are **not**
+cancelled: once started they always finish.
 
 **Status codes on a stream.** Once a stream has started, the status is `200` and stays `200`:
 
@@ -1586,6 +1587,7 @@ instance's `snapshot` is the one that a later plain reset rolls back to.
 
 **A refusal comes before anyone is touched:** the snapshot isn't there (`404`), can't start on this host (`409 snapshot_stale`)
 or is a hibernate snapshot, there is too little room, or a port is taken. The old server then runs on with its players on it.
+So it does if the client leaves before that.
 
 - **Room.** What the old server leaves is the new one's. What it needs beyond that has to be free while the old one still
   runs: snapshots that nothing uses leave RAM for it, then it is waited for, `wait_capacity_ms` at most, then it is

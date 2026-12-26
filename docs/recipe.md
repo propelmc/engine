@@ -438,6 +438,14 @@ the recipe's `egress`.
 | `max_age` | duration | `"7d"` | The snapshot's lifetime. It expires at creation + `max_age`, and an expired snapshot is not eligible for restore; the daemon removes it 3 days later. Must be at least `1m`. `--max-age` overrides it. |
 | `debug_exec` | boolean | `true` | Enables the guest control channel's `exec` operation (a root shell in the guest, used by `propel-engine exec --shell`). It is written into `launch.json`. |
 
+Each `snapshot.warmup` entry:
+
+| Key | Type | Default | Rules |
+|---|---|---|---|
+| `line` | string | required | One console line: not blank, no newline. |
+| `expect` | string | none | A regex (Rust `regex` syntax) matched against the ANSI-stripped log lines the command produces. If nothing matches within `timeout`, the build fails with `expect_not_matched` (exit 4). Without `expect`, the step ends after 250 ms with no new log line (2 s while there was none at all), or at `timeout`. |
+| `timeout` | duration | `"10s"` | Must be greater than 0. |
+
 #### A server without a `Done (` line
 
 Paper, its forks, Fabric, vanilla and Velocity log `Done (12.345s)!` once they are up, and a build goes on at
@@ -450,14 +458,6 @@ that moment. Another server software may say it in other words. A build of one g
 The line alone isn't enough, as a plugin may say that it is ready long before its server is. The build says what it
 went by: ``this server logs no `Done (` line, and counts as up because it answered status pings for 5 s``. The first
 start of a [bake](#bake-cache-the-server-image) waits for the same, but not for the line of `ready` if the server is up without it.
-
-Each `snapshot.warmup` entry:
-
-| Key | Type | Default | Rules |
-|---|---|---|---|
-| `line` | string | required | One console line: not blank, no newline. |
-| `expect` | string | none | A regex (Rust `regex` syntax) matched against the ANSI-stripped log lines the command produces. If nothing matches within `timeout`, the build fails with `expect_not_matched` (exit 4). Without `expect`, the step ends after 250 ms with no new log line (2 s while there was none at all), or at `timeout`. |
-| `timeout` | duration | `"10s"` | Must be greater than 0. |
 
 #### The warmup join
 

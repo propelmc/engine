@@ -4,7 +4,8 @@
   sudo python3 tests/it/late.py ENGINE DIR PLUGINS [SERVER …]
 
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
-the same. The recipes are written to DIR. Four real plugins come from Modrinth. PLUGINS is what tests/fixtures/late/build.sh made:
+the same. The recipes are written to DIR. Four real plugins come from Modrinth: for a SERVER that isn't one of
+those here (`purpur@26.3`), their newest releases. PLUGINS is what tests/fixtures/late/build.sh made:
 plugins that say what the server did with them, and some that break, halt or hang. The last line is
 JSON: what each load took, in ms.
 """
@@ -17,7 +18,7 @@ import sys
 import time
 import zipfile
 
-from engine import Engine, ok, until
+from engine import Engine, ok, plugin_releases, until
 
 # By server: a build of Paper's, and the versions of the plugins for it, by their ids.
 PLUGINS = ("chunky", "essentialsx", "essentialsx-chat-module", "vaultunlocked")
@@ -188,7 +189,8 @@ def own(e, server, base, plugins):
 def late(e, server, scratch, plugins=None):
     """All of it on `server`, whose recipe is written to the directory `scratch`."""
     base = build(e, server, scratch)
-    want = [f"modrinth:{p}@{v}" for p, v in SERVERS[server].items()]
+    versions = SERVERS.get(server) or {p: plugin_releases(p, server)[0][0] for p in PLUGINS}
+    want = [f"modrinth:{p}@{v}" for p, v in versions.items()]
     status, got = e.api("POST", "/plugins/resolve", {"server_type": server.split("#")[0], "plugins": want})
     ok(status == 200, "resolve", got)
     chunky, essentials, chat, vault = ({"sha256": p["sha256"], "file_name": p["filename"]} for p in got["plugins"])

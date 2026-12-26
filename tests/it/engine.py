@@ -11,6 +11,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -119,6 +121,17 @@ class Engine:
             until(gone, "the daemon ends", 60)
 
 
+def mark(e, name):
+    """Puts a block into the world of server `name`, for `kept` to find."""
+    e.run("exec", name, "forceload add 0 0", "--expect", "Marked chunk")
+    e.run("exec", name, "setblock 0 100 0 minecraft:diamond_block", "--expect", "Changed the block")
+
+
+def kept(e, name):
+    found = "execute if block 0 100 0 minecraft:diamond_block run say KEPT"
+    e.run("exec", name, found, "--expect", "KEPT")
+
+
 def game(i):
     """The address of the server `i` for players on this host."""
     return next(p["host"] for p in i["ports"] if p.get("role") == "game")
@@ -152,3 +165,29 @@ class Player:
         open(self.stop, "w").close()
         self.p.wait(20)
         os.remove(self.stop)
+
+
+def fetch(url, **query):
+    """The JSON that a public API answers with."""
+    if query:
+        url += "?" + urllib.parse.urlencode({k: json.dumps(v) for k, v in query.items()})
+    request = urllib.request.Request(url, headers={"User-Agent": "integration-tests"})
+    for left in (3, 2, 1, 0):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as r:
+                return json.load(r)
+        except OSError as x:  # a refusal too
+            ok(left and getattr(x, "code", 500) in (429, *range(500, 600)), f"{url}: {x}")
+            time.sleep(20)
+
+
+def plugin_releases(project, server):
+    """The releases of a Modrinth project for Paper servers, the newest first: their ids and what they call
+    themselves. Those that say they are for `server`'s version of Minecraft go first, if there are any, and of two
+    jars of one release Bukkit's, as a server that runs doesn't load one that is Paper's alone."""
+    url = f"https://api.modrinth.com/v2/project/{project}/version"
+    minecraft = server.split("@")[1].split("#")[0]
+    found = [v for v in fetch(url, loaders=["paper", "bukkit", "spigot"]) if v["version_type"] == "release"]
+    found.sort(key=lambda v: v["date_published"], reverse=True)
+    found.sort(key=lambda v: (minecraft not in v["game_versions"], "bukkit" not in v["loaders"]))
+    return [(v["id"], v["version_number"]) for v in found]

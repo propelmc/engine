@@ -1,0 +1,181 @@
+# The newest version of each server, once a week (tests/it/newest.py). Every other test pins its servers, so
+# none of them sees that a new Paper or Minecraft breaks something.
+#
+# `versions` finds the newest version of Paper, Purpur, Folia, Fabric and Velocity that has a release, and prints
+# them. A scheduled run ends there if the last green one on `main` had the same ones and the same commit.
+# Then a job for each: a build from the least recipe, whether the build had its test player, the same build
+# cached, start, ping, a console command, a join, a reset with that player, sleep and wake (Paper, Purpur,
+# Fabric), a player through the proxy into a pinned Paper (Velocity: IT-22d). On Paper and Purpur IT-23 and IT-25
+# too, on that version and with the newest releases of their plugins: a build that starts the whole server where
+# it should load what changed into a base fails there, with the engine's reason.
+#
+# If Paper has a newer version that is only an alpha or a beta, it is tested as `paper-pre`: what fails there is
+# in the table, but doesn't fail the run.
+#
+# `summary` has one table of all. GitHub mails about a scheduled run that failed; nothing else is sent. By hand,
+# all of them, or one software or version:
+#
+#   gh workflow run newest.yml [--ref BRANCH] [-f server=fabric | -f server='paper@26.4.1#90']
+name: newest
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      server:
+        description: "Only this one: `paper`, `purpur`, `folia`, `fabric`, `velocity`, or a recipe's type (`paper@26.4.1#90`)"
+        type: string
+        default: ""
+
+concurrency:
+  group: newest-${{ github.ref }}-${{ inputs.server }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read # whether there is the artifact of a green run
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  # What IT-23's and IT-25's plugins are compiled against, as in kvm-it.yml: a plugin is older than its server.
+  PAPER_URL: https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar
+  PAPER_SHA256: 2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      servers: ${{ steps.newest.outputs.servers }}
+      green: ${{ steps.newest.outputs.green }}
+      tested: ${{ steps.tested.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: newest
+        env:
+          SERVER: ${{ inputs.server }}
+        run: |
+          set -euo pipefail
+          servers=$(python3 tests/it/newest.py versions ${SERVER:+"$SERVER"})
+          jq -r '.[] | "\(.name): \(.server), build \(.build)"' <<< "$servers" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "servers=$servers"
+            # The name of what a green run of all of them leaves.
+            echo "green=newest-green-$(sha256sum <<< "$servers $GITHUB_SHA" | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+      - id: tested
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GREEN: ${{ steps.newest.outputs.green }}
+        run: |
+          set -euo pipefail
+          # Of this repository's own runs on `main`: a fork's pull request may leave artifacts of any name.
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$GREEN" --jq '[.artifacts[] | select(.expired | not)
+            | .workflow_run | select(.head_branch == "main" and .head_repository_id == .repository_id) | .id][0] // empty')
+          if [ -n "$run" ]; then
+            echo "Nothing is new since the green run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "tested=$run" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: versions
+    if: ${{ !needs.versions.outputs.tested }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/dist
+        with:
+          target: ${{ env.TARGET }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: build the test plugins
+        run: |
+          set -euo pipefail
+          mkdir -p work/patch inputs
+          curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o work/patch/paper.jar "$PAPER_URL"
+          echo "$PAPER_SHA256  work/patch/paper.jar" | sha256sum -c -
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/late/build.sh work/patch inputs/late
+          cp "target/dist/$TARGET/propel-engine" inputs/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: newest-inputs
+          path: inputs/
+
+  test:
+    needs: [versions, build]
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    # IT-25 takes 45 minutes of it.
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.told_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.versions.outputs.servers) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: newest-inputs
+          path: inputs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - run: chmod +x inputs/propel-engine
+      - uses: ./.github/actions/setup-engine
+        timeout-minutes: 15
+        with:
+          binary-path: inputs/propel-engine
+      - name: ${{ matrix.server }}
+        timeout-minutes: 100
+        env:
+          SERVER: ${{ matrix.server }}
+        run: |
+          sudo env "JAVA_HOME=$JAVA_HOME" python3 -B tests/it/newest.py test \
+            /usr/local/bin/propel-engine "$RUNNER_TEMP/it" "$PWD/inputs/late" "$SERVER"
+      - name: diagnostics
+        timeout-minutes: 5
+        if: failure() || cancelled()
+        run: |
+          set +e
+          sudo journalctl -u propel.service -n 9999 --no-pager | grep -v 'connection from' | tail -n 400
+          grep -E 'HugePages|MemAvailable' /proc/meminfo
+          df -h /
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: newest-result-${{ matrix.name }}
+          path: ${{ runner.temp }}/it/newest.json
+
+  summary:
+    needs: [versions, build, test]
+    if: ${{ !cancelled() && needs.versions.result == 'success' && !needs.versions.outputs.tested }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: newest-result-*
+          path: results
+      - name: the table
+        env:
+          SERVERS: ${{ needs.versions.outputs.servers }}
+        run: python3 tests/it/newest.py table "$SERVERS" results | tee -a "$GITHUB_STEP_SUMMARY" newest.md
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.test.result == 'success' && !inputs.server }}
+        with:
+          name: ${{ needs.versions.outputs.green }}
+          path: newest.md

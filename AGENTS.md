@@ -37,6 +37,9 @@ sudo "$(cargo test -p propel-core --lib --no-run --message-format=json | jq -r '
   same change.
 - Re-run only the KVM ITs a change touches: `gh workflow run kvm-it.yml --ref BRANCH -f only="it15w it17"`.
   The full run is for guest payload or boot path changes, and before a release.
+- **Tests pin their servers; `newest.yml` doesn't.** Once a week it runs the newest Paper, Purpur, Folia, Fabric and
+  Velocity (`tests/it/newest.py`). By hand: `gh workflow run newest.yml --ref BRANCH`, for one of them with
+  `-f server=fabric` or `-f server='paper@26.4.1#90'`.
 - **Nothing gets slower or bigger unnoticed.** `perf.yml` compares each pull request with `main` on one
   Linux runner: build, build again after a plugin changed (which has to be a layered build), start, reset,
   first join, new chunks, ticks, sleep, wake, and an idle server's own memory and CPU after 1 and 20

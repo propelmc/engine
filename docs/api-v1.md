@@ -179,11 +179,12 @@ pages or `capacity_exhausted`.
   Once a request couldn't have more of them than the pool had, `propel-engine doctor` warns (`2 MiB pages`) and Health
   has a `memory_backing.instead`, until one can or the host has enough large pieces again. Smaller requests may get
   theirs meanwhile.
-- **What brings it back:** a running server stays on what it is on, and so does one that takes its place: after a
-  reset, after a `snap`, and after `spawn --replace` unless there is room for its 2 MiB pages beside the old one. Each
-  other new one is tried in 2 MiB pages again, unless servers of its snapshot run on small ones. So once the host has
-  large pieces again, stop the snapshot's servers and start them anew. Its memory is copied to 2 MiB pages then, if
-  there is room for that, and otherwise used as it is. If `doctor` still warns after hours, reboot the host. For good,
+- **What brings it back:** a running server stays on what it is on, and so does one that takes its place after a reset
+  or a `snap`. After `spawn --replace` it is in 2 MiB pages if there is room for them beside the old one, but not if
+  both are of the same snapshot and that is in small pages itself. Each other new one is tried in 2 MiB pages again,
+  unless servers of its snapshot run on small ones. So once the host has large pieces again, stop the snapshot's
+  servers and start them anew; `--replace` doesn't do. Its memory is copied to 2 MiB pages then, if there is room for
+  that, and otherwise used as it is. If `doctor` still warns after hours, reboot the host. For good,
   set the pages aside as it boots: `hugepages=<number>` on the kernel's command line, and `--hugepages static`.
 - **What it costs others:** for want of 2 MiB pages only idle snapshots that are in such pages leave RAM. Those in
   small ones would bring none, and stay for their next start.

@@ -3443,6 +3443,8 @@ mod tests {
         };
         assert_eq!(first(Whose::InPlaceOf(3, &was), Some(&big), &[], Ok(())), huge);
         assert_eq!(first(Whose::InPlaceOf(3, &was), Some(&big), &[], Err(short)), was);
+        // Whose snapshot is in small pages: the old one still runs on those.
+        assert_eq!(first(Whose::InPlaceOf(1, &was), Some(&small), &used, Ok(())), its);
         assert_eq!(
             asked,
             [(Hugetlb2m, 3); 2],

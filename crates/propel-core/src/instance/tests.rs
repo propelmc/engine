@@ -32,6 +32,7 @@ fn the_record_flattens_the_api_object_and_round_trips() {
 
 pub(super) fn spec() -> SpawnSpec {
     SpawnSpec {
+        up_by_line: None,
         id: A.into(),
         name: None,
         owner: None,

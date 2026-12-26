@@ -2202,6 +2202,10 @@ fn new_manifest(t: Taken<'_>) -> Manifest {
             java_args: r.java.args.clone(),
             egress: r.network.egress.clone(),
             debug_exec: r.snapshot.debug_exec,
+            up_by_line: match &r.snapshot.ready {
+                ReadyCondition::Log(line) if t.vm.slp.is_none() => Some(line.clone()),
+                _ => None,
+            },
             extra: Map::new(),
         },
         stats,

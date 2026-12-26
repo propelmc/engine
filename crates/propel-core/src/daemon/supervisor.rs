@@ -1808,6 +1808,7 @@ impl Inner {
             inject_entropy: k.inject_entropy,
             wait_ready: k.wait_ready,
             timeout_ms: k.timeout_ms.max(1),
+            up_by_line: m.guest.up_by_line.clone(),
             started_mono_ns: k.started_mono_ns,
             warm_ms: p.hot.as_ref().and_then(|h| h.warm_ms),
             queued_ms: Some(crate::boot::ms(p.queued)),

@@ -1262,6 +1262,7 @@ impl Builder<'_> {
                 egress: r.launch_config().network.egress,
                 extra_ports: r.network.ports.clone(),
                 ready_timeout: ANSWER_TIMEOUT,
+                is_silent: m.guest.up_by_line.is_some(),
                 started: self.fills(room.as_ref()),
             })
             .map_err(Failure::base)?;

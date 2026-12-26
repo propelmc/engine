@@ -32,7 +32,7 @@ use propel_proto::api::{
     ClockFrom, ClockInfo, InstancePort, InstanceState, MemoryBacking, PortProto, PortRole,
 };
 use propel_proto::guest::GAME_PORT;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -481,6 +481,8 @@ pub struct Live {
     /// What a restored guest is being given since its clock step. `None` for a cold boot: nothing
     /// in it repeats a snapshot's numbers, and it gets its metadata once the server answers.
     arrival: Option<Arrival>,
+    /// Its server answers no status pings.
+    is_silent: bool,
 }
 
 /// What a restored guest is given while its server comes back, on a thread of its own: new random
@@ -674,18 +676,78 @@ fn step_clock(vm: &Vm, clock: GuestClock, inject: bool) -> Result<ClockStep> {
     })
 }
 
+/// [`Live::status_when`] of instance `id`, by what `ask` gets from its server while it is `alive`. One that
+/// `is_silent` is asked once all the same: its build may only have been too busy to answer.
+fn first_status(
+    id: &str,
+    is_silent: bool,
+    within: Duration,
+    ask: impl Fn() -> Option<serde_json::Value>,
+    alive: impl Fn() -> Result<()>,
+    wanted: impl Fn(&serde_json::Value) -> bool,
+) -> Result<serde_json::Value> {
+    let until = Instant::now() + within;
+    let mut last = None;
+    alive()?;
+    loop {
+        match ask() {
+            Some(s) if wanted(&s) => return Ok(s),
+            None if is_silent && last.is_none() => {
+                return Err(PropelError::InUse {
+                    kind: "instance".into(),
+                    id: id.to_owned(),
+                    dependents: vec![NO_COUNT.into()],
+                });
+            }
+            s => last = s.or(last),
+        }
+        alive()?;
+        if Instant::now() >= until {
+            return last.ok_or_else(|| crate::vm::silent(id, within));
+        }
+        std::thread::sleep(STATUS_POLL);
+    }
+}
+
+/// Why the memory of a server without status pings isn't saved.
+const NO_COUNT: &str = "players that nobody can count: its server answers no status pings (set \
+                        `enable-status = true` in its server.properties, or `kill` it, which saves a volume's world)";
+
+/// What the server at `direct` answers a status ping, if it does. One that `is_silent` is only connected to.
+fn ask(direct: SocketAddr, is_silent: bool) -> Option<Option<slp::SlpResult>> {
+    if is_silent {
+        let taken = TcpStream::connect_timeout(&direct, SLP_CONNECT);
+        return taken.ok().map(|_| None);
+    }
+    slp::ping_with(direct, SLP_CONNECT, slp::ANSWER_TIMEOUT)
+        .ok()
+        .map(Some)
+}
+
 /// Asks the restored `vm`'s server every millisecond until it answers, at most `timeout` from its clock
-/// step at `stepped`.
-fn await_answer(vm: &Vm, direct: SocketAddr, stepped: Instant, timeout: Duration) -> Result<slp::SlpResult> {
+/// step at `stepped`. Of one that `is_silent` ([`crate::manifest::GuestInfo::up_by_line`]) it is enough that its
+/// port takes a connection: it was up when it was saved.
+fn await_answer(
+    vm: &Vm,
+    direct: SocketAddr,
+    stepped: Instant,
+    timeout: Duration,
+    is_silent: bool,
+) -> Result<Option<slp::SlpResult>> {
     loop {
         vm.check_restoring("before the server answered")?;
-        if let Ok(answer) = slp::ping_with(direct, SLP_CONNECT, slp::ANSWER_TIMEOUT) {
+        if let Some(answer) = ask(direct, is_silent) {
             return Ok(answer);
         }
         if stepped.elapsed() >= timeout {
+            let what = if is_silent {
+                "connection taken"
+            } else {
+                "SLP answer"
+            };
             return Err(restore_failure(
                 format!(
-                    "no SLP answer on {direct} within {} ms of the clock step",
+                    "no {what} on {direct} within {} ms of the clock step",
                     timeout.as_millis()
                 ),
                 vm.dir(),
@@ -697,12 +759,17 @@ fn await_answer(vm: &Vm, direct: SocketAddr, stepped: Instant, timeout: Duration
 
 /// A build's clone, just restored: gives it the host's time and new random numbers, and waits for its
 /// server ([`crate::vm::Hypervisor::restore`]).
-pub(crate) fn settle_in(vm: &Vm, id: &str, timeout: Duration) -> Result<slp::SlpResult> {
+pub(crate) fn settle_in(
+    vm: &Vm,
+    id: &str,
+    timeout: Duration,
+    is_silent: bool,
+) -> Result<Option<slp::SlpResult>> {
     step_clock(vm, GuestClock::new(ClockFrom::Host, 0), true)?;
     let stepped = Instant::now();
     let over = || vm.check_restoring("while its random generators were renewed");
     renew_random(&vm.dir().join(config::VSOCK_UDS), id, RENEW_TIMEOUT, over);
-    let answer = await_answer(vm, vm.direct(GAME_PORT), stepped, timeout)?;
+    let answer = await_answer(vm, vm.direct(GAME_PORT), stepped, timeout, is_silent)?;
     vm.settle();
     Ok(answer)
 }
@@ -837,6 +904,7 @@ impl Live {
             t_stepped: Instant::now(),
             ready_timeout,
             arrival,
+            is_silent: spec.up_by_line.is_some(),
         }
     }
 
@@ -846,9 +914,15 @@ impl Live {
     }
 
     /// Polls SLP on the direct address every millisecond until Paper answers, waits for the
-    /// guest's [`Arrival`], then opens the forwarder: `ready`.
+    /// guest's [`Arrival`], then opens the forwarder: `ready`. A server that answers no pings goes by its log if it
+    /// was booted: its port is open long before it is up.
     pub fn await_ready(&mut self, spec: &SpawnSpec) -> Result<()> {
-        await_answer(self.held.vm(), self.direct, self.t_stepped, self.ready_timeout)?;
+        let vm = self.held.vm();
+        if let (Some(line), None) = (&spec.up_by_line, &self.arrival) {
+            crate::boot::host::await_line(vm, line, self.t_stepped, self.ready_timeout)?;
+        }
+        let is_silent = spec.up_by_line.is_some();
+        await_answer(vm, self.direct, self.t_stepped, self.ready_timeout, is_silent)?;
         self.arrive(spec)?;
         let now = Instant::now();
         self.held.vm().settle();
@@ -1031,7 +1105,8 @@ impl Live {
     }
 
     /// The first status that is `wanted`, or the last one there was after `within`; `server_busy` if
-    /// there was none. A stop and the VM's end cut it short.
+    /// there was none, and `in_use` at once for a server that gave its build none and gives none now. A stop and the
+    /// VM's end cut it short.
     pub fn status_when(
         &self,
         within: Duration,
@@ -1044,20 +1119,8 @@ impl Live {
                 false => relabel(e, guest_crashed),
             })
         };
-        let until = Instant::now() + within;
-        let mut last = None;
-        alive()?;
-        loop {
-            match self.status_json() {
-                Some(s) if wanted(&s) => return Ok(s),
-                s => last = s.or(last),
-            }
-            alive()?;
-            if Instant::now() >= until {
-                return last.ok_or_else(|| crate::vm::silent(&self.record.instance.id, within));
-            }
-            std::thread::sleep(STATUS_POLL);
-        }
+        let id = &self.record.instance.id;
+        first_status(id, self.is_silent, within, || self.status_json(), alive, wanted)
     }
 
     /// Set once its memory can't be served any more: whatever waits for its guest then waits in vain
@@ -1154,6 +1217,54 @@ mod tests {
     use super::*;
     use crate::instance::HotUse;
     use propel_proto::api::MemoryBacking;
+
+    #[test]
+    fn a_silent_servers_open_port_is_an_answer_only_where_its_build_had_none() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = port.local_addr().unwrap();
+        assert!(matches!(ask(at, true), Some(None)));
+        // Taken, and closed unanswered.
+        let closes = std::thread::spawn(move || {
+            port.set_nonblocking(false).unwrap();
+            for _ in 0..2 {
+                drop(port.accept().unwrap());
+            }
+        });
+        assert!(ask(at, false).is_none());
+        closes.join().unwrap();
+        assert!(ask(at, true).is_none(), "nothing listens");
+    }
+
+    #[test]
+    fn a_server_that_was_silent_as_it_was_built_is_asked_once_more() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        // Its first `misses` pings get no answer.
+        let status = |is_silent, misses, within| {
+            asked.set(0);
+            let ask = || {
+                asked.set(asked.get() + 1);
+                (asked.get() > misses).then(|| serde_json::json!({"nth": asked.get()}))
+            };
+            let within = Duration::from_millis(within);
+            first_status("ins_a", is_silent, within, ask, || Ok(()), |s| s["nth"] != 1)
+        };
+        // Only its build was too busy to answer: it is one like any other, asked until the answer is wanted.
+        assert_eq!(status(true, 0, 60_000).unwrap()["nth"], 2);
+        assert_eq!(status(true, 0, 0).unwrap()["nth"], 1, "the last one there was");
+        // It gives none now either, and isn't waited for.
+        let e = status(true, u32::MAX, 60_000).unwrap_err();
+        assert_eq!((e.code(), asked.get()), (propel_proto::ErrorCode::InUse, 1));
+        let m = e.to_string();
+        assert!(
+            m.contains("`enable-status = true`") && m.contains("`kill`"),
+            "{m}"
+        );
+        // One that answered its build has its time to answer.
+        assert_eq!(status(false, 2, 60_000).unwrap()["nth"], 3);
+        let e = status(false, u32::MAX, 0).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::ServerBusy);
+    }
 
     #[test]
     fn a_dropped_arrival_is_cancelled() {

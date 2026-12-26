@@ -294,8 +294,8 @@ impl Instance {
             note(line);
         }
         if wait.slp.is_none() && spec.mode == GuestMode::Run {
-            // Ready by log line: one best-effort ping for the protocol number.
-            wait.slp = slp::ping(direct, slp::ANSWER_TIMEOUT).ok();
+            // Ready by log line: the protocol number, and whether it answers pings at all.
+            wait.slp = (0..3).find_map(|_| slp::ping(direct, slp::ANSWER_TIMEOUT).ok());
         }
         let ready = t_fork.elapsed();
 
@@ -497,6 +497,20 @@ fn connect_control(vm: &Vm, deadline: Instant) -> crate::Result<(Control, HelloR
     let mut c = Control::on(stream)?;
     let hello = c.hello(CONTROL_TIMEOUT)?;
     Ok((c, hello))
+}
+
+/// Waits until the server of `vm`, which boots since `t_start` and answers no status pings, has logged `line`, a
+/// regex, and is up ([`super::signs`]).
+pub(crate) fn await_line(vm: &Vm, line: &str, t_start: Instant, timeout: Duration) -> crate::Result<()> {
+    let line = regex::Regex::new(line).map_err(|e| PropelError::Internal(format!("up_by_line: {e}")))?;
+    let deadline = t_start + timeout;
+    let (mut control, _) = connect_control(vm, deadline)?;
+    ReadyWait::new(GuestMode::Durable, vm.direct(GAME_PORT), Some(line)).run(
+        &mut control,
+        vm,
+        t_start,
+        deadline,
+    )
 }
 
 /// How long a boot that logged a [`BootSpec::fail_on_log`] line goes on, for the rest of what it

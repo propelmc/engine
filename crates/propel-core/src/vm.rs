@@ -217,6 +217,8 @@ pub struct CloneSpec {
     pub extra_ports: Vec<u16>,
     /// From its clock step to the server's first answer.
     pub ready_timeout: Duration,
+    /// The server answers no status pings: its port has to take a connection instead.
+    pub is_silent: bool,
     pub started: Started,
 }
 

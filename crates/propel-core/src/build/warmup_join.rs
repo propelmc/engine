@@ -63,6 +63,9 @@ const REASON_CHARS: usize = 300;
 /// words in the middle of one.
 const UNKNOWN: &str = "(?:^|: )(?:Unknown or incomplete command|Unknown command|Incorrect argument)";
 
+/// What Paper's watchdog logs, with a dump of what the main thread is at, once that has stood still for 10 s.
+const STANDS_STILL: &str = "The server has not responded for";
+
 /// The key in a manifest's `extra` of what there is to say of the join ([`WarmupJoin`]).
 const KEY: &str = "warmup_join";
 
@@ -82,18 +85,26 @@ pub(super) fn say(extra: &mut Map<String, Value>, what: &WarmupJoin) {
     }
 }
 
-/// [`WarmupJoin::problem`] of a snapshot whose server had no visit: it failed for `why`, or none was tried, as the one
-/// in the last whole build failed for it.
-pub(super) fn problem(why: &str, was_tried: bool) -> String {
-    let what = if was_tried {
-        "the warmup join failed"
+/// What is said of a snapshot whose server had no visit: it failed for `why`, or none was tried, as the one in the
+/// last whole build failed for it.
+pub(super) fn missing(why: &str, was_tried: bool) -> WarmupJoin {
+    let reason = if was_tried { "failed" } else { "failed_before" };
+    let (what, log) = if was_tried {
+        ("the warmup join failed", " (more in the snapshot's boot.log)")
     } else {
-        "there was no warmup join, as it failed in the last whole build (`build --force` tries it again)"
+        let what =
+            "there was no warmup join, as it failed in the last whole build (`build --force` tries it again)";
+        (what, "")
     };
-    format!(
-        "{what}, so the first player on each server started from this snapshot waits some seconds longer: {why}. If \
-         that is fine, set `warmup_join = false` under [snapshot]"
-    )
+    WarmupJoin {
+        problem: Some(format!(
+            "{what}, so the first player on each server started from this snapshot waits some seconds longer: \
+             {why}{log}. If that is fine, set `warmup_join = false` under [snapshot]"
+        )),
+        reason: Some(reason.to_owned()),
+        detail: Some(why.to_owned()),
+        required: false,
+    }
 }
 
 /// What became of a visit.
@@ -115,6 +126,25 @@ pub(super) struct Miss {
     pub error: PropelError,
     /// Whether the server is as if nobody had tried.
     pub is_clean: bool,
+    /// The server says itself that its main thread stood still meanwhile. That it goes on now is luck.
+    stood_still: bool,
+}
+
+impl Miss {
+    /// The end of what the server logged since the visit began.
+    pub fn log_tail(&self) -> &[String] {
+        match &self.error {
+            PropelError::BootFailed { log_tail, .. } => log_tail,
+            _ => &[],
+        }
+    }
+
+    /// Writes that to the daemon's log, as `whose` goes.
+    pub fn log(&self, whose: &str) {
+        for l in self.log_tail() {
+            crate::logln!("build: {whose}: {l}");
+        }
+    }
 }
 
 /// Why there was no visit.
@@ -130,6 +160,11 @@ impl From<PropelError> for Fault {
     }
 }
 
+/// What `e` says to a build that goes on. If it is of a visit ([`fault`]), there is nothing to fix for that.
+pub(super) fn without_the_fix(e: &PropelError) -> String {
+    e.bare_message().replace(&format!("; {TURN_OFF}"), "")
+}
+
 /// `is_clean` as in [`Miss`], if the server answers.
 fn fault(what: &str, log_tail: Vec<String>, is_clean: bool) -> Fault {
     let why = one_line(what);
@@ -140,10 +175,11 @@ fn fault(what: &str, log_tail: Vec<String>, is_clean: bool) -> Fault {
         },
         why,
         is_clean,
+        stood_still: false,
     })
 }
 
-/// `what` without line breaks and Minecraft's colour codes, and not too long.
+/// `what` without line breaks, Minecraft's colour codes and a full stop at its end, and not too long.
 fn one_line(what: &str) -> String {
     let mut plain = String::new();
     let mut chars = what.chars();
@@ -155,9 +191,14 @@ fn one_line(what: &str) -> String {
         }
     }
     let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Words of ours follow. Three dots are the server's.
+    let line = match line.strip_suffix('.') {
+        Some(rest) if !rest.ends_with('.') => rest,
+        _ => &line,
+    };
     match line.char_indices().nth(REASON_CHARS) {
         Some((at, _)) => format!("{}…", &line[..at]),
-        None => line,
+        None => line.to_owned(),
     }
 }
 
@@ -237,7 +278,7 @@ impl Host<'_> {
             Fault::Other(e) => return Err(e),
             Fault::Visit(miss) => miss,
         };
-        if self.recipe.snapshot.warmup_join_required {
+        if self.recipe.snapshot.warmup_join_required || miss.stood_still {
             return Err(miss.error);
         }
         let answer = self.answers()?;
@@ -261,7 +302,7 @@ impl Host<'_> {
         let known = regex::Regex::new(&format!("players online|{UNKNOWN}")).map_err(PropelError::internal)?;
         let uds = self.vm.vsock();
         let said = crate::vsock::console_exec(&uds, "list", Some(&known), WARMUP_IDLE, ANSWER_TIMEOUT);
-        let stands_still = |l: &String| l.contains("The server has not responded for");
+        let stands_still = |l: &String| l.contains(STANDS_STILL);
         Ok(match said {
             Ok(_) => Answer::Yes,
             Err(PropelError::ExpectNotMatched { lines, .. })
@@ -325,8 +366,8 @@ impl Host<'_> {
             dwell,
             before_it_leaves,
         );
-        let joined = joined
-            .map_err(|why: JoinError| fault(&why.to_string(), self.log_since(from), why.is_turned_away()))?;
+        let joined =
+            joined.map_err(|why: JoinError| self.failed(from, &why.to_string(), why.is_turned_away()))?;
         let held_ms = match held {
             Some(Err(why)) => {
                 self.lose(format!(
@@ -344,23 +385,28 @@ impl Host<'_> {
             (joined.total_ms - joined.play_ms) / 1e3,
             joined.chunks
         ));
-        // Paper saves the player's files before it logs the departure.
+        // Paper saves the player's files before it logs the departure. A plugin may keep that line back, but not the
+        // one that the connection is gone. The server saves and forgets the player right after that one.
         let left = format!("{WARMUP_PLAYER} left the game");
+        let cut = format!("{WARMUP_PLAYER} lost connection");
         let deadline = Instant::now() + LEFT_TIMEOUT;
         let mut at = from;
-        let mut gone = false;
+        let (mut gone, mut is_cut) = (false, false);
         loop {
             boot::stop_checkpoint("during the warmup join")?;
+            let was_cut = is_cut;
             at = self.ctl.drain_logs(at, CONTROL_TIMEOUT, |l| {
-                gone |= strip_ansi(&l.text).contains(&left);
+                let line = strip_ansi(&l.text);
+                gone |= line.contains(&left);
+                is_cut |= line.contains(&cut);
                 Ok(())
             })?;
-            if gone {
+            if gone || was_cut && self.is_empty() {
                 return Ok(Some((joined, held_ms)));
             }
             if Instant::now() >= deadline {
                 let what = format!("Paper didn't log \"{left}\" within {} s", LEFT_TIMEOUT.as_secs());
-                return Err(fault(&what, self.log_since(from), false));
+                return Err(self.failed(from, &what, false));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -390,14 +436,32 @@ impl Host<'_> {
         Ok(())
     }
 
-    /// The end of the server's log from `from` on.
-    fn log_since(&mut self, from: u64) -> Vec<String> {
+    /// Whether the server says that nobody is on it. Its main thread does, between two ticks, so it is done with
+    /// whoever left before.
+    fn is_empty(&self) -> bool {
+        let nobody = regex::Regex::new("There are 0 of a max of ").expect("a literal");
+        let within = Duration::from_secs(1);
+        crate::vsock::console_exec(&self.vm.vsock(), "list", Some(&nobody), within, within).is_ok()
+    }
+
+    /// The visit that began at `from` in the server's log failed.
+    fn failed(&mut self, from: u64, what: &str, is_clean: bool) -> Fault {
         let mut tail = Vec::new();
         let _ = self.ctl.drain_logs(from, CONTROL_TIMEOUT, |l| {
             tail.push(strip_ansi(&l.text));
             Ok(())
         });
-        tail.split_off(tail.len().saturating_sub(boot::TAIL_LINES))
+        let stood_still = tail.iter().any(|l| l.contains(STANDS_STILL));
+        let tail = tail.split_off(tail.len().saturating_sub(boot::TAIL_LINES));
+        let how = if stood_still {
+            ", as the server's main thread stood still (its log says where)"
+        } else {
+            ""
+        };
+        match fault(&format!("{what}{how}"), tail, is_clean) {
+            Fault::Visit(miss) => Fault::Visit(Miss { stood_still, ..miss }),
+            other => other,
+        }
     }
 }
 
@@ -485,6 +549,8 @@ mod tests {
     #[test]
     fn a_reason_is_told_in_one_short_line() {
         assert_eq!(one_line("\u{a7}c\u{a7}lNo\n  \tentry\u{a7}"), "No entry");
+        assert_eq!(one_line("connect with Velocity.\n"), "connect with Velocity");
+        assert_eq!(one_line("wait..."), "wait...");
         let long = one_line(&"\u{e4}".repeat(REASON_CHARS + 1));
         assert_eq!(long.chars().count(), REASON_CHARS + 1);
         assert!(long.ends_with("\u{e4}…"));
@@ -498,8 +564,8 @@ mod tests {
         say(&mut extra, &WarmupJoin::default());
         assert!(extra.is_empty());
         let what = WarmupJoin {
-            required: false,
             problem: Some("no".into()),
+            ..WarmupJoin::default()
         };
         say(&mut extra, &what);
         assert_eq!(

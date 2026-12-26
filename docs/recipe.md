@@ -491,9 +491,13 @@ nothing is said.
 
 - Nothing of the player is left. If the server itself ended the connection before the player was in the world, and
   still answers, the build goes on with it. After anything else (no answer in time, a login that Propel doesn't
-  understand, no `left the game`) the server is started again, and nobody joins it. A bake that keeps its world starts over in the same way.
-- A server that ended meanwhile, or doesn't answer any more, fails the build with `boot_failed` and the log since
-  the join.
+  understand, a player that doesn't leave) the server is started again, and nobody joins it. What the first one
+  logged of the join is at the end of the snapshot's `boot.log`, and in the daemon's log. A bake that keeps its world
+  starts over in the same way, and the server that is started for the snapshot then tries the join itself: a login
+  that is never answered costs such a build its 20 s twice, besides the two starts.
+- A server that ended meanwhile, doesn't answer any more, or logged that its main thread stood still for 10 s or
+  more during the join (Paper's "The server has not responded for …") fails the build with `boot_failed` and the log
+  since the join, which has Paper's dump of what that thread was at.
 - `warmup_join = true` in the recipe asks for the join: whatever goes wrong with it fails the build in the same
   way, and a snapshot that was made without it is not taken for such a recipe.
 
@@ -899,7 +903,7 @@ or where the running server or its log show that it isn't:
 | `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. Or it was loaded, and the log shows that somebody but the server itself looked for a network. With `egress = "nat"` or `snapshot.bake = false` neither applies. Or the recipe has `snapshot.bake = true`. |
 | `load_failed` | The plugins didn't load into the running server, one was off before the snapshot, or one logged as it loaded what `--fail-on-log` looks for. |
 | `refused` | The server refused to load them, for example as one that they need isn't there. |
-| `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. If the visit fails after the start too, it is not the plugins' doing: the next builds that load plugins late go without one and say so, until it is tried again as below. |
+| `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. If the visit fails after the start too, it is not the plugins' doing, and for as long as below no build is whole for that. The next ones that load plugins late still try it, so they have it as soon as it works, and go on without it and say so if the server turns the player away at once. If the failure cost a wait or another start of the server, they don't try. A failure meanwhile makes it last no longer. |
 | `short_of_memory` | The server had too little memory, or a full heap, once it got the plugins; `detail` says which. No plugin is held back for that, but it isn't tried again for a while. [How much a server needs](#how-much-memory). |
 | `plugin_off` | A plugin was off after the last start, as one that turns itself off for want of a setting. Only a start shows whether it still is, beside what changed. So every build is whole until it runs, another version of it comes, or it goes; `detail` names it. |
 | `failed_before` | A plugin didn't do when it was loaded into a running server before. It is in the base from then on; `detail` says what was seen. |

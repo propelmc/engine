@@ -73,6 +73,9 @@ struct Calls {
     chunks_held: Vec<String>,
 }
 
+/// The line that a visit waits for.
+const LEFT: &str = "PropelWarmup left the game";
+
 /// Boots a [`FakeVm`] (the real guest control server over a fake vsock) and "snapshots" a fixed
 /// memory image.
 struct FakeHv {
@@ -84,8 +87,8 @@ struct FakeHv {
     game: RefCell<Script>,
     /// What a clone's does, if it is something else.
     late_game: RefCell<Option<Script>>,
-    /// Paper logs "PropelWarmup left the game" once the warmup player is gone.
-    logs_leaving: Cell<bool>,
+    /// What Paper logs once the warmup player is gone ([`LEFT`]).
+    on_leaving: Cell<Option<&'static str>>,
     /// What the agent in its JVM says when it is asked to hold chunks.
     holds: Cell<&'static str>,
     /// Whether Paper saved the warmup player's files (the fake guest's server dir has them).
@@ -185,7 +188,7 @@ impl FakeHv {
             calls: Arc::default(),
             game: RefCell::new(Script::default()),
             late_game: RefCell::default(),
-            logs_leaving: Cell::new(true),
+            on_leaving: Cell::new(Some(LEFT)),
             holds: Cell::new("ok chunks=81 loaded=81"),
             saves_player: Cell::new(true),
             unremovable_player: Cell::new(false),
@@ -555,7 +558,7 @@ impl FakeHv {
         // Paper's game port: a fake server that, once the warmup player left, has saved it and logs
         // that (through the fake console, which echoes the line).
         let guest = vm.guest.clone();
-        let leaving = self.logs_leaving.get();
+        let on_leaving = self.on_leaving.get();
         let saves = self.saves_player.get();
         let (holds, calls) = (self.holds.get(), self.calls.clone());
         renew_agent(&vm.guest.paths.renew_socket, move |request| {
@@ -574,8 +577,7 @@ impl FakeHv {
                     std::fs::write(p, b"saved").unwrap();
                 }
             }
-            if leaving {
-                let line = "PropelWarmup left the game".to_owned();
+            if let Some(line) = on_leaving.map(str::to_owned) {
                 let req = propel_proto::control::Request {
                     id: 1,
                     op: propel_proto::control::Op::Console { line },
@@ -1578,11 +1580,11 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
     failed(asks, "online mode");
     // Joined, but Paper never logs the player leaving.
     *fx.hv.game.borrow_mut() = Script::default();
-    fx.hv.logs_leaving.set(false);
+    fx.hv.on_leaving.set(None);
     let t = Instant::now();
     failed(asks, "Paper didn't log \"PropelWarmup left the game\" within 1 s");
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-    fx.hv.logs_leaving.set(true);
+    fx.hv.on_leaving.set(Some(LEFT));
     // The guest can't remove the player's files: the build fails, with the fix named.
     fx.hv.unremovable_player.set(true);
     failed(asks, "removing PropelWarmup's files failed");
@@ -1667,7 +1669,7 @@ fn a_server_that_the_warmup_player_cannot_join_is_built_without_it() {
     let log_ready = RECIPE.replace("settle = \"10ms\"", "settle = \"10ms\"\nready = \"log:Done\"");
     for (game, set, recipe, why, boots) in [
         (
-            kicks("\u{a7}cYou are not\nwhite-listed!"),
+            kicks("\u{a7}cYou are not\nwhite-listed!."),
             nothing,
             RECIPE,
             "disconnected during login: You are not white-listed!",
@@ -1701,7 +1703,7 @@ fn a_server_that_the_warmup_player_cannot_join_is_built_without_it() {
         ),
         (
             normal(),
-            |hv| hv.logs_leaving.set(false),
+            |hv| hv.on_leaving.set(None),
             RECIPE,
             "Paper didn't log \"PropelWarmup left the game\"",
             2,
@@ -1732,6 +1734,11 @@ fn a_server_that_the_warmup_player_cannot_join_is_built_without_it() {
         let said = warmup_join::said(&m);
         let problem = said.problem.unwrap();
         assert!(problem.contains(why) && !said.required, "{problem}");
+        // What a tool needs that says it in its own words.
+        let detail = said.detail.unwrap();
+        assert!(detail.contains(why) && !detail.contains("warmup"), "{detail}");
+        assert!(!detail.ends_with('.') && problem.contains(&detail), "{problem}");
+        assert_eq!(said.reason.as_deref(), Some("failed"));
         assert!(
             problem.contains("waits some seconds longer") && problem.contains("`warmup_join = false`"),
             "{problem}"
@@ -1756,6 +1763,67 @@ fn a_server_that_the_warmup_player_cannot_join_is_built_without_it() {
     }
 }
 
+/// A plugin may keep the line that the player left back. The server says that the connection is gone all the same, and
+/// then that nobody is there.
+#[test]
+fn a_warmup_player_whose_leaving_is_not_told_has_left_all_the_same() {
+    let fx = Fx::new();
+    let cut = "PropelWarmup lost connection: Disconnected";
+    fx.hv.on_leaving.set(Some(cut));
+    let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let m = r.unwrap().manifest;
+    assert_eq!(warmup_join::said(&m).problem, None, "{events:?}");
+    assert!(m.stats.contains_key("warmup_join_ms"));
+    assert_eq!(fx.boots_and_kills(), (1, 1));
+    // As long as the server doesn't say that nobody is there, the player may be.
+    fx.hv.ticks.set(Some("own-list"));
+    let force = BuildOptions {
+        force: true,
+        ..Default::default()
+    };
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &force);
+    let problem = warmup_join::said(&r.unwrap().manifest).problem.unwrap();
+    assert!(
+        problem.contains("didn't log \"PropelWarmup left the game\""),
+        "{problem}"
+    );
+    fx.assert_clean();
+}
+
+/// It goes on by now, and answers. But a plugin that stops everybody at each join is worth a failed build, whose log
+/// has Paper's dump of what it was at.
+#[test]
+fn a_server_that_stood_still_during_the_warmup_join_fails_the_build() {
+    let fx = Fx::new();
+    let watchdog = "The server has not responded for 10 seconds! Creating thread dump";
+    fx.hv.on_leaving.set(Some(watchdog));
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    match r.unwrap_err() {
+        PropelError::BootFailed { message, log_tail } => {
+            assert!(message.contains("main thread stood still"), "{message}");
+            assert!(log_tail.iter().any(|l| l.contains(watchdog)), "{log_tail:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fx.boots_and_kills(), (1, 1));
+    fx.assert_clean();
+}
+
+/// The server that is in the snapshot was never joined, so its own log says nothing of what went wrong.
+#[test]
+fn the_log_of_a_server_ended_for_its_warmup_join_is_kept() {
+    let fx = Fx::new();
+    let culprit = "Could not pass event PlayerQuitEvent to Gate";
+    fx.hv.on_leaving.set(Some(culprit));
+    let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+    let m = r.unwrap().manifest;
+    assert_eq!(fx.boots_and_kills(), (2, 2));
+    assert!(warmup_join::said(&m).problem.unwrap().contains("boot.log"));
+    let log = std::fs::read_to_string(fx.store.snapshot_dir(&m.id).join(store::BOOT_LOG)).unwrap();
+    let (its_own, before) = log.split_once("# the warmup join that failed").unwrap();
+    assert!(!its_own.contains(culprit) && before.contains(culprit), "{log}");
+}
+
 /// That is no matter of the visit any more: whatever else is wrong with it, a restored one would do no better.
 #[test]
 fn a_server_that_answers_nobody_after_the_warmup_join_fails_the_build() {
@@ -1770,6 +1838,8 @@ fn a_server_that_answers_nobody_after_the_warmup_join_fails_the_build() {
     ] {
         let fx = Fx::new();
         *fx.hv.game.borrow_mut() = game;
+        // Whatever comes after `list` may be an answer to it.
+        fx.hv.on_leaving.set(None);
         fx.hv.ticks.set(ticks);
         let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
         let e = r.unwrap_err();
@@ -3777,7 +3847,7 @@ mod fast {
     fn a_failed_pre_join_fails_the_bake_of_a_recipe_that_asks_for_it() {
         let fx = Fx::new();
         fx.hv.bake_serves.set(true);
-        fx.hv.logs_leaving.set(false);
+        fx.hv.on_leaving.set(None);
         let clip = crate::paperclip::tests::fixture();
         let lock = paper_lock(&fx, &clip, None);
         plugin(&fx, "a.jar", "name: A\n");
@@ -3799,11 +3869,11 @@ mod fast {
             kick_login: Some(r#"{"text":"no"}"#.into()),
             ..Script::default()
         };
-        for (game, leaves, bakes) in [(kicks, true, 1), (Script::default(), false, 2)] {
+        for (game, on_leaving, bakes) in [(kicks, Some(LEFT), 1), (Script::default(), None, 2)] {
             let fx = Fx::new();
             fx.hv.bake_serves.set(true);
             *fx.hv.game.borrow_mut() = game;
-            fx.hv.logs_leaving.set(leaves);
+            fx.hv.on_leaving.set(on_leaving);
             baked_world(&fx);
             let clip = crate::paperclip::tests::fixture();
             let lock = paper_lock(&fx, &clip, None);

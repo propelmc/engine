@@ -811,7 +811,24 @@ fn reasons_read_as_text() {
         "ab"
     );
     assert_eq!(reason_text(&string("plain, not JSON")), "plain, not JSON");
-    assert_eq!(reason_text(&[0x0a, 0x00, 0x01]), "3 bytes");
+    for (json, text) in [
+        (
+            r#"{"translate":"multiplayer.disconnect.server_full"}"#,
+            "multiplayer.disconnect.server_full",
+        ),
+        (
+            r#"{"text":"","extra":[{"text":""},{"translate":"a.b","with":["c"]}]}"#,
+            "a.b",
+        ),
+        (r#"["",{"translate":"a.b"}]"#, "a.b"),
+        (r#"{"text":""}"#, "no reason given"),
+        (r#"" ""#, "no reason given"),
+    ] {
+        assert_eq!(reason_text(&string(json)), text, "{json}");
+    }
+    assert_eq!(reason_text(&[0x0a, 0x00, 0x01]), "no reason given");
+    assert_eq!(reason_text(b"\x08\x00\x04no \xf0"), "no \u{fffd}");
+    assert_eq!(reason_text(b"\x08\x00\x00"), "no reason given");
     let mut nbt = vec![0x0a, 0x08, 0x00, 0x09];
     nbt.extend(b"translate");
     nbt.extend([0x00, 0x18]);

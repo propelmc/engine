@@ -995,17 +995,67 @@ fn unjoined(b: &Built) -> Option<String> {
     warmup_join::said(&b.manifest).problem
 }
 
+/// The same for a tool.
+fn in_short(b: &Built) -> [String; 2] {
+    let said = warmup_join::said(&b.manifest);
+    [said.reason, said.detail].map(Option::unwrap)
+}
+
 /// A plugin that came late may be what turns the player away, so the first build that this happens to is whole. If
-/// the player can't join that one either, no build after it is whole for that, and each says that it had no visit.
+/// the player can't join that one either, no build after it is whole for that. Each tries, and has the visit as soon as
+/// the server lets the player in.
 #[test]
-fn a_server_that_no_player_can_join_is_still_built_in_layers() {
+fn a_server_that_turns_the_player_away_is_still_built_in_layers() {
     let (fx, _) = with_base(CloneFrom::Chunks);
     *fx.hv.game.borrow_mut() = kicks("no");
     let (b, events) = build(&fx);
     assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"), "{events:?}");
     assert!(unjoined(&b).unwrap().starts_with("the warmup join failed, so"));
+    // The build went on, so there is nothing to do for that.
+    let detail = how(&b).detail.unwrap();
+    assert!(detail.ends_with("disconnected during login: no"), "{detail}");
     // Of the same plugins, and of others.
     for v in [3, 4, 5] {
+        put(&fx, "a", v);
+        let (b, events) = build_again(&fx, &BuildOptions::default());
+        assert!(how(&b).used, "{events:?}");
+        let why = unjoined(&b).unwrap();
+        assert!(
+            why.starts_with("the warmup join failed, so") && why.contains("login: no"),
+            "{why}"
+        );
+        assert_eq!(in_short(&b), ["failed", "disconnected during login: no"]);
+        assert!(events.contains(&why));
+        assert!(b.manifest.stats["settle_ms"].as_f64().unwrap() >= 20.0);
+    }
+
+    // The recipe asks for it: no build goes without.
+    let asks = asks_for_the_join(THREE);
+    let clones = counts(&fx).1;
+    let (r, events) = try_build(&fx, &asks, &BuildOptions::default());
+    r.unwrap_err();
+    assert_eq!(counts(&fx).1, clones + 1, "{events:?}");
+
+    // A repaired plugin, or another recipe of this server that has none like that. The first is still there.
+    for (game, is_joined) in [(Script::default(), true), (kicks("no"), false)] {
+        *fx.hv.game.borrow_mut() = game;
+        let (b, events) = build_again(&fx, &BuildOptions::default());
+        assert!(how(&b).used, "{events:?}");
+        assert_eq!(unjoined(&b).is_none(), is_joined);
+        assert_eq!(b.manifest.stats.contains_key("warmup_join_ms"), is_joined);
+    }
+    fx.assert_clean();
+}
+
+/// Where a visit that fails costs another start of the server, the builds after a whole one don't even try, until a
+/// whole one has it.
+#[test]
+fn a_visit_that_costs_a_start_is_not_tried_in_layers_for_a_while() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    fx.hv.on_leaving.set(None);
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"), "{events:?}");
+    let goes_without = |v| {
         put(&fx, "a", v);
         let (b, events) = build_again(&fx, &BuildOptions::default());
         assert!(how(&b).used, "{events:?}");
@@ -1015,39 +1065,78 @@ fn a_server_that_no_player_can_join_is_still_built_in_layers() {
         );
         let why = unjoined(&b).unwrap();
         assert!(
-            why.starts_with("there was no warmup join, as it failed in") && why.contains("login: no"),
+            why.starts_with("there was no warmup join, as it failed in") && why.contains("left the game"),
             "{why}"
         );
+        let [reason, detail] = in_short(&b);
+        assert_eq!(reason, "failed_before");
+        assert!(detail.starts_with("Paper didn't log"), "{detail}");
         assert!(events.contains(&why));
         assert!(b.manifest.stats["settle_ms"].as_f64().unwrap() >= 20.0);
-    }
+    };
+    goes_without(4);
     // A base is made the same way, and nobody minds.
     put(&fx, "b", 2);
     let want = wanted(&build(&fx).0).unwrap();
-    let mut events = Vec::new();
-    let base = try_base_and(&fx, &want, &mut |m| events.push(m.to_owned())).unwrap();
+    let base = try_base_and(&fx, &want, &mut |_| ()).unwrap();
     assert!(base.is_some());
+    put(&fx, "b", 1);
 
-    // The recipe asks for it: no build goes without.
-    let asks = asks_for_the_join(THREE);
-    let clones = counts(&fx).1;
-    let (r, events) = try_build(&fx, &asks, &BuildOptions::default());
-    r.unwrap_err();
-    assert_eq!(counts(&fx).1, clones + 1, "{events:?}");
+    fx.hv.on_leaving.set(Some(LEFT));
+    goes_without(5);
+    // This one is whole, as there is no base with this C.
+    put(&fx, "c", 2);
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
+    assert!(unjoined(&b).is_none());
+    put(&fx, "c", 1);
+    put(&fx, "a", 6);
+    let (b, events) = build(&fx);
+    assert!(how(&b).used, "{events:?}");
+    assert!(unjoined(&b).is_none() && b.manifest.stats.contains_key("warmup_join_ms"));
 
-    // `--force` has it tried again. Once it works, it is had in every build.
-    *fx.hv.game.borrow_mut() = Script::default();
+    // `--force` has it tried again too.
+    fx.hv.on_leaving.set(None);
+    put(&fx, "a", 7);
+    assert_eq!(how(&build(&fx).0).reason.as_deref(), Some("warmup_failed"));
+    fx.hv.on_leaving.set(Some(LEFT));
+    goes_without(8);
     let force = BuildOptions {
         force: true,
         ..Default::default()
     };
-    put(&fx, "a", 6);
-    for opts in [force, BuildOptions::default()] {
-        let (b, events) = build_again(&fx, &opts);
-        assert!(how(&b).used, "{events:?}");
-        assert!(unjoined(&b).is_none() && b.manifest.stats.contains_key("warmup_join_ms"));
-    }
+    let (b, _) = build_again(&fx, &force);
+    assert!(how(&b).used && unjoined(&b).is_none());
     fx.assert_clean();
+}
+
+/// The whole build's visit fails at once, and cost no more than that. A layered one's does each time.
+#[test]
+fn a_visit_that_only_costs_a_layered_build_is_not_tried_there_either() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    *fx.hv.game.borrow_mut() = kicks("no");
+    fx.hv.late_game.replace(Some(Script {
+        online: true,
+        ..Script::default()
+    }));
+    assert_eq!(how(&build(&fx).0).reason.as_deref(), Some("warmup_failed"));
+    let (b, events) = build_again(&fx, &BuildOptions::default());
+    assert!(how(&b).used, "{events:?}");
+    assert!(
+        events.iter().all(|m| !m.starts_with("warmup join as")),
+        "{events:?}"
+    );
+}
+
+/// The recipe only lost a plugin, so there is none that could be blamed.
+#[test]
+fn a_visit_that_fails_where_no_plugin_was_loaded_is_no_plugins_doing() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    std::fs::remove_file(fx.dir.join("plugins/a.jar")).unwrap();
+    fx.hv.late_game.replace(Some(kicks("no")));
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("snapshot_failed"), "{events:?}");
+    assert!(unjoined(&b).is_none());
 }
 
 /// Its next version is tried, and no build goes without the visit for it.
@@ -1072,7 +1161,7 @@ fn a_late_plugin_that_turns_the_player_away_is_told_from_a_server_that_does() {
 #[test]
 fn a_base_of_a_server_that_no_player_can_join_is_made_without_one() {
     let (fx, _) = with_base(CloneFrom::Chunks);
-    *fx.hv.game.borrow_mut() = kicks("no");
+    fx.hv.on_leaving.set(None);
     let build = |recipe: &str| try_build(&fx, recipe, &BuildOptions::default()).0.unwrap();
     let b = build(&bare());
     assert!(unjoined(&b).is_some());

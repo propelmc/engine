@@ -310,6 +310,7 @@ cmd_it22net() {
   v22_build backend
   # Modern forwarding refuses a direct login, the warmup join's too: built without it, and said.
   jq -e '(.warmup_join.problem | contains("Velocity") and contains("warmup_join = false"))
+    and .warmup_join.reason == "failed" and (.warmup_join.detail | contains("Velocity"))
     and (.stats | has("warmup_join_ms") | not) and .stats.settle_ms >= 3000' "$IT/it22-backend-build.json" > /dev/null \
     || { jq '{warmup_join, stats}' "$IT/it22-backend-build.json" >&2; die "IT-22d: the backend isn't built without the warmup join"; }
   v22_build velocity

@@ -184,7 +184,6 @@ pub fn summary(
                     format!("    {l}")
                 }));
             }
-            v.extend(crate::snapshots::join_problem(m).map(|p| s.dim(format!("  {p}"))));
         }
         let hot = mem
             .tiers
@@ -203,11 +202,12 @@ pub fn summary(
     } else if !cached {
         // The progress lines said it, and are gone.
         v.extend(layers_note(m).map(|l| s.dim(format!("  {l}"))));
-        v.extend(crate::snapshots::join_problem(m).map(|p| s.dim(format!("  {p}"))));
         if mem.tiers.disk.is_none() {
             v.push(s.dim("  memory only (--store memory): lost on reboot"));
         }
     }
+    // Of a cached one too: whoever builds may never have seen it, and the first player waits all the same.
+    v.extend(crate::snapshots::join_problem(m).map(|p| s.dim(format!("  {p}"))));
     if let Some(p) = lock_written {
         v.push(s.dim(format!("  wrote {}", shown(p))));
     }

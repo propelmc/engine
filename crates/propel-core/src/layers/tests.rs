@@ -688,7 +688,7 @@ fn a_server_that_no_player_can_join_gets_no_visit_for_a_while() {
     r.snapshot.warmup_join = true;
     r.snapshot.warmup_join_required = false;
     assert_eq!(record.no_visit(&r, at(0)), None);
-    record.unvisited("kicked", at(0));
+    record.unvisited("kicked", true, at(0));
     assert_eq!(record.no_visit(&r, at(1)), Some("kicked"));
     assert_eq!(how(&now, &record, &bases, 1), "base0+A");
     let kept: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
@@ -701,15 +701,43 @@ fn a_server_that_no_player_can_join_gets_no_visit_for_a_while() {
     }
     // It is tried again after an hour, then after two, at once with `--force`, and always once it worked.
     assert_eq!(record.no_visit(&r, at(HOUR)), None);
-    record.unvisited("kicked", at(HOUR));
+    record.unvisited("kicked", true, at(HOUR));
     assert_eq!(record.no_visit(&r, at(2 * HOUR)), Some("kicked"));
     assert_eq!(record.no_visit(&r, at(3 * HOUR)), None);
     let mut forced = record.clone();
     forced.forget_trouble();
-    record.visited();
+    record.visited(true, at(HOUR));
     for r1 in [&forced, &record] {
         assert_eq!(r1.no_visit(&r, at(2 * HOUR)), None);
     }
+}
+
+/// A build an edit, and each fails the same way: that is one thing to know, not one more each time.
+#[test]
+fn a_visit_that_fails_again_while_that_is_known_holds_nothing_back_for_longer() {
+    let mut r = crate::resolved::tests::resolved(&crate::recipe::tests::spec_example());
+    r.snapshot.warmup_join = true;
+    r.snapshot.warmup_join_required = false;
+    let mut record = Record::default();
+    for t in 0..6 {
+        record.unvisited("kicked", true, at(t));
+    }
+    assert!(record.is_unvisited(at(HOUR - 1)) && !record.is_unvisited(at(HOUR)));
+    // What it says and what it costs is as it was last. If it costs nothing, it is tried.
+    record.unvisited("banned", false, at(10));
+    assert!(record.is_unvisited(at(11)));
+    assert_eq!(record.no_visit(&r, at(11)), None);
+    record.unvisited("stuck", true, at(12));
+    assert_eq!(record.no_visit(&r, at(13)), Some("stuck"));
+    assert!(!record.is_unvisited(at(HOUR)));
+    // The next recipe's plugins may still turn the player away. Once it is over, they are tried as any others.
+    let mut whole = record.clone();
+    whole.visited(true, at(14));
+    record.visited(false, at(14));
+    assert!(record.is_unvisited(at(15)) && !whole.is_unvisited(at(15)));
+    record.visited(false, at(HOUR));
+    record.unvisited("kicked", true, at(HOUR));
+    assert!(!record.is_unvisited(at(2 * HOUR)));
 }
 
 /// A build with `--fail-on-log` finds a line in a base that no other build minds.

@@ -366,6 +366,8 @@ struct Subject {
     loaded: Option<Loaded>,
     /// That base, which stays as long as the VM may read it.
     _base: Option<crate::fsx::FileLock>,
+    /// What the server before it logged of the warmup join that it was ended for.
+    joined_before: Vec<String>,
 }
 
 impl Subject {
@@ -715,18 +717,18 @@ fn joined(
     before: Option<&str>,
     progress: &mut dyn FnMut(BuildPhase, String),
 ) -> Map<String, Value> {
-    let problem = match (visit, before) {
-        (Visit::Failed(miss), _) => Some(warmup_join::problem(&miss.why, true)),
-        (_, Some(why)) => Some(warmup_join::problem(why, false)),
-        _ => None,
+    let what = match (visit, before) {
+        (Visit::Failed(miss), _) => warmup_join::missing(&miss.why, true),
+        (_, Some(why)) => warmup_join::missing(why, false),
+        _ => WarmupJoin::default(),
     };
-    if let Some(problem) = &problem {
+    if let Some(problem) = &what.problem {
         progress(BuildPhase::Warmup, problem.clone());
     }
     let mut marks = Map::new();
     let what = WarmupJoin {
         required: r.snapshot.warmup_join_required,
-        problem,
+        ..what
     };
     warmup_join::say(&mut marks, &what);
     marks
@@ -1486,6 +1488,7 @@ impl Builder<'_> {
         let report = match (report, &visit) {
             (Err(_), Visit::Failed(miss)) if !miss.is_clean => {
                 boot::stop_checkpoint("during the bake")?;
+                miss.log("the bake that starts over");
                 return Ok(None);
             }
             (report, _) => report?,
@@ -1586,12 +1589,14 @@ impl Builder<'_> {
             && !miss.is_clean
         {
             drop(subject);
+            miss.log("the server that is started again");
             progress(
                 BuildPhase::Boot,
                 "starting the server again without the warmup join, which may have left something".into(),
             );
             boot::stop_checkpoint("before the snapshot boot")?;
             subject = self.boot(r, image, eff, timings, progress)?;
+            subject.joined_before = miss.log_tail().to_vec();
             self.warm(r, &subject, Some(&miss.why), timings, progress)
                 .map_err(|e| subject.explained(e))?;
         }
@@ -1659,6 +1664,7 @@ impl Builder<'_> {
             image: image.clone(),
             loaded: None,
             _base: None,
+            joined_before: Vec::new(),
         };
         Ok(self.stage_ahead(subject, mem_bytes, eff.keep))
     }
@@ -1845,6 +1851,7 @@ impl Builder<'_> {
             allocating,
             loaded,
             _base,
+            joined_before,
         } = subject;
         let id = store::snapshot_id();
         let h = vm.handle().clone();
@@ -1907,7 +1914,12 @@ impl Builder<'_> {
         // 9. commit
         progress(BuildPhase::Commit, id.clone());
         let t = Instant::now();
-        write_boot_log(&commit.join(store::BOOT_LOG), &last.paper_log, &h.dir)?;
+        write_boot_log(
+            &commit.join(store::BOOT_LOG),
+            &last.paper_log,
+            &h.dir,
+            &joined_before,
+        )?;
         timings.insert("critical_path".to_owned(), ms_since(t_critical));
         let mut m = new_manifest(Taken {
             r,
@@ -2194,8 +2206,14 @@ fn sleep_checked(d: Duration) -> Result<()> {
     }
 }
 
-/// `boot.log`: the Paper log up to the snapshot, then the serial console's tail.
-fn write_boot_log(path: &Path, paper: &[String], instance_dir: &Path) -> Result<()> {
+/// `boot.log`: the Paper log up to the snapshot, then the serial console's tail, and what the server before it
+/// logged of a warmup join that it was started again for ([`Subject::joined_before`]).
+fn write_boot_log(
+    path: &Path,
+    paper: &[String],
+    instance_dir: &Path,
+    joined_before: &[String],
+) -> Result<()> {
     let mut f = std::fs::File::create(path).map_err(|e| PropelError::io("write", path, e))?;
     let io = |e| PropelError::io("write", path, e);
     writeln!(f, "# paper").map_err(io)?;
@@ -2208,6 +2226,16 @@ fn write_boot_log(path: &Path, paper: &[String], instance_dir: &Path) -> Result<
         boot::TAIL_LINES,
     ) {
         writeln!(f, "{}", strip_ansi(&l)).map_err(io)?;
+    }
+    if !joined_before.is_empty() {
+        writeln!(
+            f,
+            "# the warmup join that failed, in the server before this one (tail)"
+        )
+        .map_err(io)?;
+    }
+    for l in joined_before {
+        writeln!(f, "{l}").map_err(io)?;
     }
     crate::fsx::fsync(&f).map_err(io)
 }

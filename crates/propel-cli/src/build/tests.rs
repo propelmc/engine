@@ -200,7 +200,7 @@ fn the_summary_reads_well() {
     let told = "  nobody could";
     assert_eq!(summary(&alone, false, None, took, p, false)[1..], [told]);
     assert!(summary(&alone, false, None, took, p, true).contains(&told.to_owned()));
-    assert_eq!(summary(&alone, true, None, took, p, false).len(), 1);
+    assert_eq!(summary(&alone, true, None, took, p, false)[1..], [told]);
     assert!(v[3].ends_with("hot none"), "{}", v[3]);
     assert_eq!(v[4], "  disk tier none (--store memory: lost on reboot)");
     let terse = summary(&m, false, None, took, p, false);

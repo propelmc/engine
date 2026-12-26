@@ -405,6 +405,30 @@ pub fn lost_checkpoints_check(all: &[propel_proto::api::Snapshot]) -> Option<Che
     })
 }
 
+/// That the last request of the daemon whose health is `h` for more 2 MiB pages than its pool had is in 4 KiB pages
+/// instead, as the host couldn't make them, nor can now. `None` if it can, or the daemon isn't on those. Smaller
+/// requests may well get theirs.
+pub fn pool_check(h: &propel_proto::api::Health) -> Option<Check> {
+    let on = h.memory_backing.instead?;
+    let what = format!(
+        "the host has the memory, but can't make enough 2 MiB pages of it: the last server or snapshot that needed \
+         more than there were is in 4 KiB pages ({on}); {}",
+        backing::IN_SMALL_PAGES
+    );
+    Some(
+        check("huge_page_pool", "2 MiB pages", Status::Warn, what)
+            .detail(
+                "its free memory is in small pieces, most of them around pages of the kernel's own, which don't \
+                 move; each new server and snapshot tries again, and a smaller one may get its pages",
+            )
+            .fix(
+                "nothing at first: it often passes. If it stays so for hours, reboot the host; for good, set the \
+                 pages aside at its boot (`hugepages=<number>` on the kernel's command line, and `serve --hugepages \
+                 static`)",
+            ),
+    )
+}
+
 fn hugepages_check(f: &HostFacts, input: &BackingInput) -> Check {
     let h = &f.hugetlb;
     // A shortfall fails the check only where nothing else can back guest memory.
@@ -764,11 +788,10 @@ fn gvisor_report(f: &HostFacts, c: probe::Classification, assets: AssetsStatus) 
     };
     DoctorReport {
         backend: Some(propel_proto::api::BackendId::Gvisor),
-        memory_backing: Some(BackingDecision {
-            mode: propel_proto::api::MemoryBacking::Memfd,
-            reason: summary.into(),
-            warnings: Vec::new(),
-        }),
+        memory_backing: Some(BackingDecision::only(
+            propel_proto::api::MemoryBacking::Memfd,
+            summary,
+        )),
         assets: Some(assets),
         facts: Some(f.clone()),
         ..DoctorReport::new(host, checks)

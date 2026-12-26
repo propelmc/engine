@@ -140,10 +140,17 @@ pub struct SpawnSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
     pub memory_backing: MemoryBacking,
+    /// Why that isn't the daemon's ([`propel_proto::api::Instance::memory_backing_reason`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_reason: Option<String>,
     pub mem_mib: u32,
     /// What its start takes of its memory right away.
     #[serde(default)]
     pub loads: crate::room::Loads,
+    /// How much of its snapshot's memory isn't zero (0: not known), for what its start loads on another
+    /// backing ([`SpawnSpec::take`]).
+    #[serde(default)]
+    pub nonzero_bytes: u64,
     /// Guest ports in host-port order: the game port first, then the recipe's extra ports.
     pub ports: Vec<u16>,
     pub egress: propel_proto::guest::LaunchEgress,
@@ -204,6 +211,38 @@ pub struct SpawnSpec {
 }
 
 impl SpawnSpec {
+    /// Has `take` get what it needs on the backing it is on, or where the 2 MiB pool can't grow for that, on what
+    /// `backing` falls back to ([`BackingDecision::first_or_for`](crate::backing::BackingDecision::first_or_for);
+    /// `hot`: its snapshot's hot tier, if there is one, asked for after a refusal). There it asks for what a server
+    /// on that needs, stays on it, and says why. A refusal leaves it on the first.
+    pub fn take<T>(
+        &mut self,
+        backing: &crate::backing::BackingDecision,
+        hot: &dyn Fn() -> Option<crate::manifest::HotKind>,
+        take: &mut dyn FnMut(&mut SpawnSpec) -> Result<T>,
+    ) -> Result<T> {
+        let first = (self.memory_backing, self.loads);
+        let got = backing.first_or_for(first.0, hot, 1, &mut |on, _| {
+            if on != self.memory_backing {
+                self.memory_backing = on;
+                self.loads = crate::room::Loads::of_restore(on, self.nonzero_bytes);
+            }
+            take(self)
+        });
+        match got {
+            Ok(got) => {
+                if got.instead.is_some() {
+                    self.backing_reason = got.instead;
+                }
+                Ok(got.it)
+            }
+            Err(e) => {
+                (self.memory_backing, self.loads) = first;
+                Err(e)
+            }
+        }
+    }
+
     /// What it holds against the host's capacity, servers counted as `room` says.
     pub fn reservation(&self, room: propel_proto::api::RoomPolicy) -> Reservation {
         crate::room::of_server(room, self.memory_backing, self.mem_mib, self.loads)
@@ -345,6 +384,15 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Record {
+    /// It doesn't queue any more: `spec` has all it needs, on the backing that it is on now.
+    pub fn admitted(&mut self, spec: &SpawnSpec) {
+        self.queued = false;
+        self.instance.memory_backing = spec.memory_backing;
+        self.instance
+            .memory_backing_reason
+            .clone_from(&spec.backing_reason);
+    }
+
     /// Who the instance is, as its guest's metadata service tells its plugins.
     pub fn mds_instance(&self) -> propel_proto::mds::MdsInstance {
         let i = &self.instance;
@@ -540,6 +588,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             slot: spec.slot.map(u32::from),
             backend: spec.backend(),
             memory_backing: spec.memory_backing,
+            memory_backing_reason: spec.backing_reason.clone(),
             ports: Vec::new(),
             clock: None,
             timings_ms: propel_proto::api::Timings {
@@ -1322,6 +1371,7 @@ pub(crate) mod testing {
                 slot: Some(3),
                 backend: Default::default(),
                 memory_backing: MemoryBacking::Hugetlb2m,
+                memory_backing_reason: None,
                 ports: vec![],
                 clock: None,
                 timings_ms: Timings::default(),

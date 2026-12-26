@@ -172,6 +172,22 @@ fn exhaustive_decision_table() {
                         ..input(env, tlb, pool, uffd)
                     };
                     let got = decide(req, &i);
+                    // Another backing is there to fall back to, and the pool can grow in the first place.
+                    if let Ok(d) = &got {
+                        let has_another = d.mode == MemoryBacking::Hugetlb2m
+                            && uffd
+                            && !static_pool
+                            && env != AppleVzNested;
+                        let auto = req == BackingRequest::Auto;
+                        assert_eq!(
+                            (d.fallback, d.way_out.is_some()),
+                            (
+                                (has_another && auto).then_some(MemoryBacking::Uffd4k),
+                                has_another && !auto
+                            ),
+                            "{env} static={static_pool} uffd={uffd} {req:?}"
+                        );
+                    }
                     let hugetlb_ok = matches!(pool, Pool::Unmeasured | Pool::Enough);
                     let ctx = format!(
                         "{env} tlb={tlb} huge={tmpfs_huge},{collapses} static={static_pool} {pool:?} uffd={uffd} {req:?}: {got:?}"
@@ -597,11 +613,7 @@ fn each_backing_names_the_hot_tier_it_needs() {
     assert_eq!(hot_need(MemoryBacking::Hugetlb2m), Some(HotKind::Hugetlbfs));
     assert_eq!(hot_need(MemoryBacking::File4k), Some(HotKind::file()));
     assert_eq!(hot_need(MemoryBacking::Uffd4k), None, "the handler reads either");
-    let d = |mode| BackingDecision {
-        mode,
-        reason: String::new(),
-        warnings: vec![],
-    };
+    let d = |mode| BackingDecision::only(mode, "");
     assert_eq!(d(MemoryBacking::Hugetlb2m).hot_kind(), HotKind::Hugetlbfs);
     assert_eq!(d(MemoryBacking::Uffd4k).hot_kind(), HotKind::file());
     assert_eq!(d(MemoryBacking::File4k).hot_kind(), HotKind::file());
@@ -731,4 +743,265 @@ fn a_start_gets_twice_the_time_that_the_host_costs_it() {
     let worst = Shortage::worst(8 << 30);
     assert_eq!(worst.longer(), 4096 * Duration::from_millis(21));
     assert_eq!(worst.allow(allowed).as_secs(), 300 + 172);
+}
+
+fn refused(resource: &str) -> PropelError {
+    PropelError::CapacityExhausted {
+        unit: "pages".into(),
+        resource: resource.into(),
+        need: 1024,
+        available: 100,
+        retry_after_s: 5,
+    }
+}
+
+#[test]
+fn only_a_pool_that_cant_grow_though_the_memory_is_there_is_done_without() {
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let of = |fallback, way_out: Option<&str>| BackingDecision {
+        fallback,
+        way_out: way_out.map(str::to_owned),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    let in_pieces = || refused("memory (the host could make only 100 of 1088 2 MiB pages; 2048 MiB for it)");
+    let take = |d: &BackingDecision, first, e: &dyn Fn(MemoryBacking) -> Option<PropelError>| {
+        let mut asked = Vec::new();
+        let got = d.first_or(first, &mut |on| {
+            asked.push(on);
+            e(on).map_or(Ok(on), Err)
+        });
+        (got, asked)
+    };
+    let got = |on, instead: Option<&str>| {
+        Ok(Got {
+            it: on,
+            on,
+            instead: instead.map(str::to_owned),
+        })
+    };
+    let auto = of(Some(Uffd4k), None);
+    assert_eq!(
+        take(&auto, Hugetlb2m, &|_| None),
+        (got(Hugetlb2m, None), vec![Hugetlb2m])
+    );
+    let pool = |on| (on == Hugetlb2m).then(in_pieces);
+    assert_eq!(
+        take(&auto, Hugetlb2m, &pool),
+        (
+            got(Uffd4k, Some("the host could make only 100 of 1088 2 MiB pages")),
+            vec![Hugetlb2m, Uffd4k]
+        )
+    );
+    // A host without the memory: that is waited out, or told, and nothing else is tried.
+    let short = |_| Some(refused("memory (2 MiB pages; 1024 MiB available)"));
+    let (r, asked) = take(&auto, Hugetlb2m, &short);
+    assert_eq!(
+        (r.unwrap_err(), asked),
+        (short(Hugetlb2m).unwrap(), vec![Hugetlb2m])
+    );
+    // Nor has it that for small pages: then this is what is told.
+    let (r, _) = take(&auto, Hugetlb2m, &|on| {
+        Some(match on {
+            Hugetlb2m => in_pieces(),
+            _ => refused("RAM for a server"),
+        })
+    });
+    assert_eq!(r.unwrap_err(), refused("RAM for a server"));
+    // What is in small pages already has nothing to fall back to.
+    assert_eq!(take(&auto, Uffd4k, &|_| Some(in_pieces())).1, [Uffd4k]);
+
+    // Whoever asked for 2 MiB pages gets them or a refusal, which says what to do.
+    let asked_for = of(None, Some("another way"));
+    let (r, asked) = take(&asked_for, Hugetlb2m, &pool);
+    let e = r.unwrap_err();
+    assert_eq!(
+        (e.code().as_str(), asked),
+        ("capacity_exhausted", vec![Hugetlb2m])
+    );
+    assert!(
+        e.to_string()
+            .contains("2 MiB pages; 2048 MiB for it; another way"),
+        "{e}"
+    );
+    let (r, _) = take(&asked_for, Hugetlb2m, &short);
+    assert_eq!(r.unwrap_err(), short(Hugetlb2m).unwrap());
+    // Where there is no other way either, it is the refusal as it was.
+    assert_eq!(
+        take(&of(None, None), Hugetlb2m, &pool).0.unwrap_err(),
+        in_pieces()
+    );
+}
+
+fn falling_back() -> BackingDecision {
+    BackingDecision {
+        fallback: Some(MemoryBacking::Uffd4k),
+        ..BackingDecision::only(MemoryBacking::Hugetlb2m, "")
+    }
+}
+
+fn on(backing: MemoryBacking, reason: Option<&str>) -> On {
+    On {
+        backing,
+        reason: reason.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_snapshot_stays_in_small_pages_only_while_it_is_used() {
+    use crate::manifest::HotKind;
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let auto = falling_back();
+    let (small, big) = (HotKind::file(), HotKind::Hugetlbfs);
+    let its = on(Uffd4k, Some(ITS_SNAPSHOT));
+    let huge = on(Hugetlb2m, None);
+    for (hot, in_use, want) in [
+        (Some(&small), true, &its),
+        (Some(&small), false, &huge),
+        (Some(&big), true, &huge),
+        // Evicted: it is made anew, on whatever there is.
+        (None, true, &huge),
+    ] {
+        assert_eq!(auto.first(hot, For::New { in_use }), *want, "{hot:?} {in_use}");
+    }
+    // Left by another daemon, where servers have to be in 2 MiB pages.
+    let only = BackingDecision::only(Hugetlb2m, "");
+    assert_eq!(only.first(Some(&small), For::New { in_use: true }), huge);
+}
+
+/// What its room is held on is all that is sure to be there for it.
+#[test]
+fn a_server_that_follows_one_on_small_pages_is_on_them_too() {
+    use crate::manifest::HotKind;
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let auto = falling_back();
+    let (small, big) = (HotKind::file(), HotKind::Hugetlbfs);
+    let was = on(Uffd4k, Some("the host could make only 3 of 1088 2 MiB pages"));
+    for hot in [Some(&small), Some(&big), None] {
+        assert_eq!(auto.first(hot, For::Held(&was)), was, "{hot:?}");
+    }
+    // One paged from an object store was, by itself. It isn't silent about it either.
+    let first = auto.first(Some(&big), For::Held(&on(Uffd4k, None)));
+    assert_eq!(first, on(Uffd4k, Some(AS_BEFORE)));
+    // One in 2 MiB pages leaves them to its successor, unless the snapshot has none: a checkpoint's.
+    let was = on(Hugetlb2m, None);
+    assert_eq!(auto.first(Some(&big), For::Held(&was)), was);
+    assert_eq!(auto.first(None, For::Held(&was)), was);
+    let its = on(Uffd4k, Some(ITS_SNAPSHOT));
+    assert_eq!(auto.first(Some(&small), For::Held(&was)), its);
+    // Without a fallback every server is on the daemon's.
+    let only = BackingDecision::only(Hugetlb2m, "");
+    assert_eq!(only.first(Some(&small), For::Held(&on(Uffd4k, None))), was);
+}
+
+/// `spawn --replace`: the old server ends before the new one starts.
+#[test]
+fn a_server_in_the_place_of_one_on_small_pages_gets_2_mib_ones_if_they_are_there_beside_it() {
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let auto = falling_back();
+    let (huge, was) = (on(Hugetlb2m, None), on(Uffd4k, Some("in pieces")));
+    let of = |was: &On, first: &On, beside: Result<(), PropelError>| {
+        let mut asked = Vec::new();
+        let got = auto.in_place_of(was, first.clone(), &mut |b| {
+            asked.push(b);
+            beside.clone()
+        });
+        (got, asked)
+    };
+    assert_eq!(of(&was, &huge, Ok(())), (Ok(huge.clone()), vec![Hugetlb2m]));
+    // Not even for a real lack of memory: what the old one leaves is as much as one like it needs.
+    let short = refused("memory");
+    assert_eq!(of(&was, &huge, Err(short)), (Ok(was.clone()), vec![Hugetlb2m]));
+    let gone = PropelError::internal("gone");
+    assert_eq!(of(&was, &huge, Err(gone.clone())).0, Err(gone));
+    // It is on small pages anyway, or the old one was not for want of others.
+    let its = on(Uffd4k, Some(ITS_SNAPSHOT));
+    assert_eq!(of(&was, &its, Ok(())), (Ok(its.clone()), vec![]));
+    assert_eq!(of(&on(Uffd4k, None), &huge, Ok(())), (Ok(huge.clone()), vec![]));
+    assert_eq!(of(&huge, &huge, Ok(())), (Ok(huge.clone()), vec![]));
+}
+
+/// 2 MiB pages for a snapshot and three servers of it aren't there, but for as many as `there` says.
+#[test]
+fn several_servers_at_once_do_not_all_go_to_small_pages_for_the_last_ones_sake() {
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let pieces = || refused("memory (the host could make only 100 of 1088 2 MiB pages)");
+    let of = |d: &BackingDecision, count, there: u32, e: &dyn Fn() -> PropelError| {
+        let mut asked = Vec::new();
+        let got = d.first_or_for(Hugetlb2m, &|| None, count, &mut |on, n| {
+            asked.push((on, n));
+            if on == Uffd4k || n <= there {
+                Ok(())
+            } else {
+                Err(e())
+            }
+        });
+        (got.map(|g| g.on), asked)
+    };
+    let auto = falling_back();
+    let (huge, small) = (Hugetlb2m, Uffd4k);
+    assert_eq!(of(&auto, 3, 3, &pieces), (Ok(huge), vec![(huge, 3)]));
+    assert_eq!(of(&auto, 3, 1, &pieces), (Ok(huge), vec![(huge, 3), (huge, 1)]));
+    let all = vec![(huge, 3), (huge, 1), (small, 3)];
+    assert_eq!(of(&auto, 3, 0, &pieces), (Ok(small), all));
+    assert_eq!(of(&auto, 1, 0, &pieces), (Ok(small), vec![(huge, 1), (small, 1)]));
+    // Not for a real lack of memory, nor where all of them have to be in 2 MiB pages.
+    let short = || refused("memory");
+    assert_eq!(of(&auto, 3, 1, &short), (Err(short()), vec![(huge, 3)]));
+    let only = BackingDecision::only(Hugetlb2m, "");
+    assert_eq!(of(&only, 3, 1, &pieces), (Err(pieces()), vec![(huge, 3)]));
+}
+
+/// Beside a hot tier in small pages there may be room for a server, and none for the tier once more.
+#[test]
+fn a_hot_tier_in_small_pages_is_only_moved_where_there_is_room_for_that() {
+    use crate::manifest::HotKind;
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let (small, big) = (HotKind::file(), HotKind::Hugetlbfs);
+    let auto = falling_back();
+    let of = |d: &BackingDecision, hot: Option<&HotKind>, e: PropelError| {
+        // As it is once the 2 MiB pages were refused: another start may make it meanwhile.
+        let refused = std::cell::Cell::new(false);
+        let hot = || hot.filter(|_| refused.get()).cloned();
+        d.first_or_for(Hugetlb2m, &hot, 2, &mut |on, _| match on {
+            Hugetlb2m => {
+                refused.set(true);
+                Err(e.clone())
+            }
+            _ => Ok(()),
+        })
+    };
+    let short = || refused("memory");
+    let got = of(&auto, Some(&small), short()).unwrap();
+    assert_eq!((got.on, got.instead.as_deref()), (Uffd4k, Some(ITS_SNAPSHOT)));
+    // One that has its pages, or has to be made: that is a lack of memory, as ever.
+    assert_eq!(of(&auto, Some(&big), short()), Err(short()));
+    assert_eq!(of(&auto, None, short()), Err(short()));
+    let gone = || PropelError::internal("gone");
+    assert_eq!(of(&auto, Some(&small), gone()), Err(gone()));
+    let only = BackingDecision::only(Hugetlb2m, "");
+    assert_eq!(of(&only, Some(&small), short()), Err(short()));
+    for (d, hot, on, moves) in [
+        (&auto, Some(&small), Hugetlb2m, true),
+        (&auto, Some(&small), Uffd4k, false),
+        (&auto, Some(&big), Hugetlb2m, false),
+        (&auto, Some(&big), Uffd4k, false),
+        (&auto, None, Hugetlb2m, false),
+        (&only, Some(&small), Hugetlb2m, false),
+    ] {
+        assert_eq!(d.moves(hot, on), moves, "{hot:?} {on:?}");
+    }
+}
+
+/// The end of a message, which `doctor --json` doesn't repeat.
+#[test]
+fn a_decision_tells_what_it_falls_back_to_and_keeps_its_messages_to_itself() {
+    let d = BackingDecision {
+        way_out: Some("another way".into()),
+        ..falling_back()
+    };
+    let v = serde_json::to_value(&d).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"mode": "hugetlb-2m", "reason": "", "warnings": [], "fallback": "uffd-4k"})
+    );
 }

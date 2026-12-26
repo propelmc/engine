@@ -3044,6 +3044,9 @@ pub struct Row {
     pub hot_kind: Option<HotKind>,
     pub disk: Option<DiskTierState>,
     pub disk_bytes: Option<u64>,
+    /// Why the disk tier is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_error: Option<String>,
     /// The remote tier's state (`ready`: in an object store).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<crate::manifest::RemoteTierState>,
@@ -3092,6 +3095,14 @@ impl Row {
             hot_kind: m.artifacts.mem.tiers.hot.as_ref().map(|h| h.kind.clone()),
             disk: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.state.clone()),
             disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
+            disk_error: m
+                .artifacts
+                .mem
+                .tiers
+                .disk
+                .as_ref()
+                .and_then(DiskTier::failure)
+                .map(str::to_owned),
             remote: m.artifacts.mem.tiers.remote.as_ref().map(|r| r.state.clone()),
             eligible,
             ineligible: reasons.iter().map(|r| r.field.clone()).collect(),
@@ -3116,6 +3127,7 @@ impl Row {
             hot_kind: None,
             disk: None,
             disk_bytes: None,
+            disk_error: None,
             remote: None,
             eligible: false,
             ineligible: Vec::new(),

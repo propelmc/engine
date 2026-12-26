@@ -6,9 +6,10 @@ use crate::client::{Client, seg};
 use crate::ui::{self, Cell, Paint, Spinner, Style};
 use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
+use propel_core::daemon::disk::in_short;
 use propel_core::duration::HumanDuration;
 use propel_core::layers;
-use propel_core::manifest::{Manifest, SnapshotState};
+use propel_core::manifest::{HotKind, Manifest, SnapshotState};
 use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{
@@ -97,7 +98,14 @@ pub fn tier(r: &Row) -> (String, Paint) {
         _ if !parts.is_empty() => Paint::Plain,
         _ => Paint::Warn,
     };
-    if parts.is_empty() {
+    if r.disk_error.is_some() {
+        let hot = if parts.is_empty() {
+            "evicted".into()
+        } else {
+            parts.join("/")
+        };
+        (format!("{hot} (disk failed)"), Paint::Warn)
+    } else if parts.is_empty() {
         ("evicted".into(), paint)
     } else {
         (parts.join("/"), paint)
@@ -118,9 +126,9 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
         .map(|r| {
             let (tier, paint) = tier(r);
             let size = match r.disk_bytes {
-                Some(b) => human_bytes(b),
-                None if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
-                None => "–".into(),
+                Some(b) if r.disk_error.is_none() => human_bytes(b),
+                _ if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
+                _ => "–".into(),
             };
             // A daemon clock ahead of this one's gives no age: the time itself, then.
             let restored = match r.last_restored_at {
@@ -182,7 +190,33 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
     } else {
         &["NAME", "SERVER", "TIER", "SIZE", "RESTORED", "EXPIRES"]
     };
-    ui::table(s, header, &cells)
+    let mut v = ui::table(s, header, &cells);
+    v.extend(rows.iter().filter_map(|r| {
+        let name = r
+            .name
+            .as_deref()
+            .unwrap_or_else(|| crate::instances::short_id(&r.id));
+        let why = r.disk_error.as_deref()?;
+        Some(format!(
+            "{} {name}: {}. Its copy on disk couldn't be written{}. Free some space if the disk is full; \
+             `propel-engine snapshots prune` tries again",
+            s.warn("!"),
+            if verbose { why } else { in_short(why) },
+            lost_when(r.hot_kind.as_ref(), cfg!(windows))
+        ))
+    }));
+    v
+}
+
+/// When a snapshot goes whose only memory is a hot tier of `kind`, for a client on Windows or not.
+fn lost_when(kind: Option<&HotKind>, windows: bool) -> &'static str {
+    match kind {
+        Some(HotKind::Disk) => "",
+        _ if windows => {
+            ", so it is lost when the `propel` distro stops, as it does by itself once nobody has used it for a while"
+        }
+        _ => ", so it is lost when the machine goes off",
+    }
 }
 
 /// Why no player joined the server of `m` before the snapshot, though its recipe has one do so.
@@ -278,6 +312,14 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         None => "  hot       none".into(),
     });
     v.extend((!lost).then(|| match &mem.tiers.disk {
+        Some(d) if d.failure().is_some() => {
+            let why = d.failure().unwrap_or_default();
+            format!(
+                "  disk      {} · {}",
+                d.state,
+                if verbose { why } else { in_short(why) }
+            )
+        }
         Some(d) => format!(
             "  disk      {} · {} ({})",
             d.state,

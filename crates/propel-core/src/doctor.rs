@@ -375,6 +375,19 @@ pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
     })
 }
 
+/// What the daemon whose health is `h` couldn't copy to the disk, if there is any.
+pub fn disk_tiers_check(h: &propel_proto::api::Health) -> Option<Check> {
+    let n = h.disk_tiers_failed.filter(|n| *n > 0)?;
+    let summary = format!("{n} snapshot(s) couldn't be copied from RAM to the disk");
+    Some(
+        check("disk_tiers", "Snapshots on disk", Status::Warn, summary)
+            .detail(
+                "they are only in RAM, and lost with it; `propel-engine snapshots ls` says which, and why",
+            )
+            .fix("free some space if the disk is full, then `propel-engine snapshots prune` tries again"),
+    )
+}
+
 /// The checkpoints among `all` that lost their memory with the machine's RAM, if there are any.
 pub fn lost_checkpoints_check(all: &[propel_proto::api::Snapshot]) -> Option<Check> {
     let lost: Vec<&propel_proto::api::Snapshot> = all

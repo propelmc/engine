@@ -2313,7 +2313,7 @@ snap_then_off() {
   probe "$f" /bump > /dev/null
   sp --json snap "$(id_of "$f")" --name it17-off > "$s" 2> "$s.err" || { cat "$s.err"; die "IT-17: the snap before the end failed"; }
   sudo systemctl stop propel.service
-  systemctl show -p Result --value propel.service | grep -qx success || die "IT-17: the daemon didn't end well"
+  [ "$(systemctl show -p Result --value propel.service)" = success ] || die "IT-17: the daemon didn't end well"
   sudo umount /run/propel/hugetlbfs /run/propel/shm /run/propel/dump 2> /dev/null || true
   [ -z "$(sudo find /run/propel -name '*.mem')" ] || die "IT-17: memory outlived the machine"
   daemon_wait

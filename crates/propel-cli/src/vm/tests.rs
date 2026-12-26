@@ -169,6 +169,17 @@ fn stop_guards_running_instances() {
     }
     assert!(!terminated(&p));
     p.wsl.fake.state().pushes_pending = 0;
+    // Snapshots that are only in its RAM, as their copy to the disk failed.
+    p.wsl.fake.state().disk_tiers_failed = 1;
+    let r = p.run(&["vm", "stop"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(
+        r.err.contains("1 snapshot(s) in propel couldn't be copied"),
+        "{}",
+        r.err
+    );
+    assert!(!terminated(&p));
+    p.wsl.fake.state().disk_tiers_failed = 0;
     assert_eq!(p.run(&["vm", "stop"]).code, 0);
 }
 

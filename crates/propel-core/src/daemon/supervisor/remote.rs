@@ -12,7 +12,7 @@ use propel_proto::api::{InstanceState, PruneRequest, PullRequest, PushRequest, S
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a push waits for its snapshot's disk tier to be written.
 const DISK_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -27,34 +27,14 @@ impl Inner {
             .collect()
     }
 
-    /// Waits for snapshot `id`'s disk tier (starting its job if none runs, a previous
-    /// daemon's): a push uploads the chunks, never the hot file.
-    fn await_disk_tier(&self, id: &str) -> Result<()> {
-        let deadline = Instant::now() + DISK_WAIT;
-        loop {
-            self.refuse_if_shut()?;
-            let m = snapshots::load(&self.cfg.store, id)?;
-            if !snapshots::disk_pending(&m) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(PropelError::Internal(format!(
-                    "{id}: its disk tier is still being written after {} s",
-                    DISK_WAIT.as_secs()
-                )));
-            }
-            self.disk.start(id);
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
     pub(super) fn push_snapshot(&self, arg: &str, req: PushRequest) -> Result<Snapshot> {
         self.refuse_if_shut()?;
         let _busy = Transfer::new(&self.transfers_in_flight);
         let r = require(self.cfg.remote.as_ref(), "`snapshots push`")?;
         let store = &self.cfg.store;
         let m = snapshots::find(store, arg, Some(&self.cfg.host), Timestamp::now())?;
-        self.await_disk_tier(&m.id)?;
+        // A push uploads the disk tier's chunks, never the hot file.
+        self.disk.written(&m, DISK_WAIT, &|| self.refuse_if_shut())?;
         let _l = store.lock_shared()?;
         // This push does what a background one would: one upload at a time.
         r.cancel_push(&m.id);

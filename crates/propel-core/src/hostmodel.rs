@@ -81,6 +81,8 @@ pub struct Race {
     pub prep: bool,
     /// It is refused before the pause (players stay online).
     pub refuse: bool,
+    /// Another start of the parent waits for room, and is woken as soon as the server's VM is gone.
+    pub waits: bool,
 }
 
 /// splitmix64: small, seedable, good enough to pick steps.
@@ -1449,14 +1451,21 @@ impl Model {
             self.refused_before_the_pause(i, &new_hot, &kind, rehomed);
             return Ok(plan);
         }
-        // The parent that was restored meanwhile may have made the pool larger, for a hot tier of its own.
-        let grown = self.host.grown.get();
         // Pause, snapshot into the staging file, kill.
         let res = self.on(successor_on.backing);
         let maps = (successor_on.backing == MemoryBacking::File4k).then(|| new_hot.clone());
         let room = successor_room.unwrap_or_else(|| self.hold_on(res, maps));
         let old = self.end(i);
+        // In the same step, before anyone is woken ([`crate::instance::host::Admission::give_pages_back`]).
         self.hand_over_ram(was.backing, successor_on.backing);
+        if race.waits {
+            match self.spawn(&parent) {
+                Ok(()) => self.check("checkpoint: another start as the server ended"),
+                Err(e) => assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{e}"),
+            }
+        }
+        // The parent that was restored meanwhile may have made the pool larger, for a hot tier of its own.
+        let grown = self.host.grown.get();
         // The hot tier: a handed-over file is written only now that nothing maps it.
         if plan.takes_parent() {
             self.writes(&new_hot);
@@ -1736,6 +1745,7 @@ impl Model {
                         spawn_parent: rng.chance(20),
                         prep: rng.chance(30),
                         refuse: rng.chance(15),
+                        waits: rng.chance(20),
                     };
                     let r = self.checkpoint_racing(i, forks, race);
                     (

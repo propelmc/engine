@@ -93,11 +93,13 @@ fn hot_file(root: &Path) -> impl Fn(&str) -> Option<(u64, u64)> {
 /// An admitted instance's reservation (`reserved.json`). Dropping it removes the record: the
 /// promise is gone, while the pages it was promised stay in the pool for the next spawn (the
 /// memory keeper hands them back once nothing has run for a while, or the host is short; a RAM
-/// admission that is short without them, `snapshots rm`/`prune` and the daemon's stop do too).
+/// admission that is short without them, `snapshots rm`/`prune` and the daemon's stop do too). Unless
+/// they are to be its successor's RAM ([`Admission::give_pages_back`]).
 #[derive(Debug)]
 pub struct Admission {
     dir: PathBuf,
     claim: Claim,
+    gives_pages_back: bool,
 }
 
 impl Admission {
@@ -119,14 +121,38 @@ impl Admission {
         let _ = crate::fsx::write_json_volatile(&self.dir.join(RESERVED), &self.claim, 0o644);
     }
 
+    /// Its successor is on small pages, in the RAM that its 2 MiB ones take
+    /// ([`crate::checkpoint::leaves_the_pool`]): the kernel gets them back as it ends.
+    pub fn give_pages_back(&mut self) {
+        self.gives_pages_back = true;
+    }
+
     pub fn reservation(&self) -> Reservation {
         self.claim.res
+    }
+
+    /// Its pages leave `pool` in one step with its claim to them. Between the two they would be free ones for
+    /// whoever waits for some, and nobody checks the RAM for those: it would be promised twice.
+    fn end_with_its_pages(&self, run_dir: &Path, pool: &dyn crate::hugepool::PoolSys) {
+        let locked = hot_lock(run_dir);
+        self.remove();
+        if locked.is_ok() {
+            crate::hugepool::release(pool, outstanding_here(&instances_dir(run_dir), &[]).0);
+        }
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_file(self.dir.join(RESERVED));
     }
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.dir.join(RESERVED));
+        // It is in the run directory's `instances`.
+        match self.dir.ancestors().nth(2).filter(|_| self.gives_pages_back) {
+            Some(run) => self.end_with_its_pages(run, &crate::hugepool::Pool::host(run)),
+            None => self.remove(),
+        }
     }
 }
 
@@ -203,6 +229,7 @@ pub fn admit_over(
     Ok(Admission {
         dir: dir.to_path_buf(),
         claim: what,
+        gives_pages_back: false,
     })
 }
 
@@ -1020,6 +1047,13 @@ impl Live {
         }
     }
 
+    /// [`Admission::give_pages_back`].
+    pub fn give_pages_back(&mut self) {
+        if let Some(a) = &mut self.held.admission {
+            a.give_pages_back();
+        }
+    }
+
     /// The VM, as the typestate sees it: it can be paused (then only snapshotted or killed) or
     /// killed, never resumed.
     pub fn into_vm(self, mem_mib: u32) -> Box<dyn crate::vm::RunningVm> {
@@ -1358,6 +1392,63 @@ mod tests {
         );
     }
 
+    /// Whoever waits for pages asks for them under the lock, and is woken before a server's thread is through with
+    /// its end: the claim stays until the pages are gone, all but those that others are promised.
+    #[test]
+    fn pages_that_become_a_successors_ram_go_in_one_step_with_the_claim_to_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (run, root) = (d.path(), instances_dir(d.path()));
+        for (name, pages) in [
+            ("nr_hugepages", 1100),
+            ("free_hugepages", 1100),
+            ("resv_hugepages", 0),
+            ("surplus_hugepages", 0),
+            ("grown", 1100),
+        ] {
+            std::fs::write(run.join(name), pages.to_string()).unwrap();
+        }
+        // The record is this pool's alone: beside the host's own it would give back somebody's pages.
+        let pool = crate::hugepool::Pool {
+            sysfs: run.to_path_buf(),
+            grown_file: run.join("grown"),
+            vm: None,
+            ..crate::hugepool::Pool::host(run)
+        };
+        let server = |pages| {
+            let dir = root.join(super::super::instance_id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut a = Admission {
+                claim: Reservation::Hugepages { pages, fc_pid: None }.into(),
+                gives_pages_back: false,
+                dir,
+            };
+            a.now(a.claim.res);
+            (hold_lock(&a.dir).unwrap(), a)
+        };
+        let promised = || outstanding_here(&root, &[]).0;
+        let _other = server(76);
+        // As it ends by itself, on this host's pool, which Propel hasn't grown here, and on one that it has.
+        for grown in [None, Some(&pool)] {
+            let (_holder, mut a) = server(1024);
+            let locked = hot_lock(run).unwrap();
+            std::thread::scope(|s| {
+                let ended = s.spawn(|| match grown {
+                    None => {
+                        a.give_pages_back();
+                        drop(a);
+                    }
+                    Some(pool) => a.end_with_its_pages(run, pool),
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                assert_eq!((promised(), pool.total().unwrap()), (1100, 1100));
+                drop(locked);
+                ended.join().unwrap();
+            });
+            assert_eq!(promised(), 76);
+        }
+        assert_eq!((pool.total().unwrap(), pool.grown()), (76, 76));
+    }
+
     #[test]
     fn an_admission_removes_its_record_when_dropped() {
         let d = tempfile::tempdir().unwrap();
@@ -1369,6 +1460,7 @@ mod tests {
         let mut a = Admission {
             dir: d.path().to_path_buf(),
             claim: Claim::restoring(res, MemoryBacking::File4k, Path::new("/x/a.mem")),
+            gives_pages_back: false,
         };
         a.set_pid(7);
         assert_eq!(

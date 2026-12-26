@@ -565,8 +565,8 @@ fn a_refused_checkpoint_gives_the_parents_tier_back() {
             Race {
                 frees: hog,
                 spawn_parent: true,
-                prep: false,
                 refuse: true,
+                ..Race::default()
             },
         )
         .unwrap();
@@ -924,6 +924,27 @@ fn a_successor_on_small_pages_has_what_its_predecessor_had_of_the_pool() {
         "the parent's alone"
     );
     assert!(m.host.available() >= left && m.host.available() < left + 2 * GIB);
+}
+
+/// Another start waits for 2 MiB pages meanwhile, and is woken as the old VM is gone. It took those that one left, as
+/// free ones, which nobody checks the memory for, and the successor was let in on the same memory.
+#[test]
+fn a_waiting_start_doesnt_get_the_pages_that_a_successor_on_small_ones_needs_as_ram() {
+    let mut m = a_server_where_the_pool_cant_grow(8 * GIB, 0, false);
+    beside(&mut m, 1000 * MIB);
+    let race = Race {
+        waits: true,
+        ..Race::default()
+    };
+    m.checkpoint_racing(0, 0, race).unwrap();
+    m.check("a checkpoint");
+    let on: Vec<_> = m
+        .holders
+        .iter()
+        .filter(|h| h.is_instance())
+        .map(|h| h.on.backing)
+        .collect();
+    assert_eq!(on, [MemoryBacking::Uffd4k], "the successor alone");
 }
 
 /// An administrator's pages stay in the pool: such a successor needs room beside them. Without it the checkpoint

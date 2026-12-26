@@ -2194,7 +2194,9 @@ impl Inner {
     }
 
     /// A server of `was` is gone whose successor is on `on`, and starts next: the RAM that it is to have may be in the
-    /// 2 MiB pool still, which keeps an instance's worth for the next server.
+    /// 2 MiB pool still, which keeps an instance's worth for the next server. Only under a turn that is held since
+    /// before that end: whoever waits would take the pages first. (A checkpoint has none:
+    /// [`Admission::give_pages_back`](crate::instance::host::Admission::give_pages_back).)
     fn hand_over_ram(&self, was: MemoryBacking, on: MemoryBacking) {
         if crate::checkpoint::leaves_the_pool(was, on) {
             release_pool(self.run(), 0);

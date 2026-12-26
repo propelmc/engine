@@ -701,8 +701,9 @@ def tiers(e, snapshot):
 
 
 def one_layered(e, scratch, jars):
-    """A project whose last build is layered. It has checked that nothing of a base is in RAM."""
-    p = Project(e, scratch, jars, "layers-shared-it")
+    """A project whose last build is layered. It has checked that nothing of a base is in RAM. Only its last snapshot
+    stays: a base is made where there is plenty of memory, and beside two of them there may not be for minutes."""
+    p = Project(e, scratch, jars, "layers-shared-it", keeps=1)
     for name in ("First", "Second", "Mine"):
         p.put(name)
     p.whole("first_build")

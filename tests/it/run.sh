@@ -41,6 +41,7 @@
 #                                #   the volume (G-DRV); N mutate → hibernate → wake cycles (+7d
 #                                #   from the 3rd), generation +1 per wake, the superseded snapshot
 #                                #   stale; a final kill → re-attach cold-boots the flushed world
+#                                #   and so does a sleep without the flush plugin
 #   run.sh it15                  # 3 concurrent wakes → 1 restore; kill keeps the volume; volumes
 #                                #   rm in_use while attached; a deleted hibernate snapshot and a
 #                                #   daemon SIGKILL both cold-boot (no stale RAM)
@@ -112,7 +113,8 @@
 #                                #   pages; 2 MiB pages again
 #   run.sh it29 REALM            # a server software that Propel doesn't know (tests/it/other.sh; REALM is its
 #                                #   jar, of tests/fixtures/realm): it never logs `Done (`, and is built by its
-#                                #   answers to status pings, or by the line that the recipe names
+#                                #   answers to status pings, or by the line that the recipe names; a world
+#                                #   of it sleeps and stops only if it is seen to be saved
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -1749,6 +1751,8 @@ cmd_it14() {
   [ "$(markers "$id")" = "c0 c1 $(seq -f 'm%g' 1 "$n" | paste -sd' ') final" ] || die "IT-14: markers after the cold boot: $(markers "$id")"
   sp exec "$id" "lp listgroups" --expect "it14g$n" --timeout 20s > /dev/null || die "IT-14: LuckPerms lost it14g$n"
   server_data_ok "IT-14: after kill → re-attach" "$id"
+  # 5. The same without the flush plugin (other.sh).
+  without_flush_plugin "$f" "$id"
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
   if sp --json snapshots inspect "$prev" > /dev/null 2>&1; then die "IT-14: the volume's hibernate snapshot $prev outlived it"; fi

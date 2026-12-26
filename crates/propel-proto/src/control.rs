@@ -123,7 +123,8 @@ pub enum Op {
     },
     /// Durable mode only: `propel:flush <nonce>` on the console (every world saved, players
     /// saved, on the main thread), a bounded wait for `[PropelFlush] done <nonce>` in the log,
-    /// then `syncfs(2)` of the volume. `timeout_ms` 0 means [`FLUSH_TIMEOUT`].
+    /// then `syncfs(2)` of the volume. Without the plugin, or its answer: `save-all flush`, and a wait for
+    /// what shows that it is done. `timeout_ms` 0 means [`FLUSH_TIMEOUT`].
     Flush {
         #[serde(default)]
         timeout_ms: u64,
@@ -608,11 +609,15 @@ pub struct PrepResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlushResult {
-    /// From the console write to the plugin's `done` line.
+    /// From the console write to the plugin's `done` line, or what goes for it.
     pub flush_ms: u64,
     pub sync_ms: u64,
-    /// How the server's state reached the disk (`plugin`: `propel:flush`, then `syncfs(2)`).
+    /// How the server's state reached the disk (`plugin`: `propel:flush`, then `syncfs(2)`; `save-all`: the
+    /// server's own `save-all flush`).
     pub mechanism: String,
+    /// Why it wasn't in the way this server software is usually saved, and by what it is known to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -967,6 +972,7 @@ mod tests {
             flush_ms: 120,
             sync_ms: 3,
             mechanism: "plugin".into(),
+            instead: None,
         });
         use crate::plugins::{LoadPluginsResult, Loaded, LoadedPlugin, NotLoaded, Shared};
         rt(LoadPluginsResult::Loaded(Loaded {

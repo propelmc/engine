@@ -3,7 +3,8 @@
 //! thread when the console says `propel:flush <nonce>`, and logs `[PropelFlush] done <nonce>
 //! ms=<n>` (or `[PropelFlush] failed <nonce>: <why>`). On Fabric (vanilla), the console's
 //! `save-all flush` saves synchronously and logs `Saved the game` ([`saved`]). Init waits for
-//! that line, then `syncfs(2)`s the volume.
+//! that line, then `syncfs(2)`s the volume. Here is what the lines mean; which one is waited for when, and
+//! what else shows that a world is saved, is [`crate::save`]'s.
 
 use std::io;
 use std::path::Path;
@@ -20,9 +21,10 @@ pub const SAVED: &str = "Saved the game";
 /// The tick barrier after a vanilla save: `save-all flush` blocks the tick it runs in, so the
 /// next tick may log `Can't keep up!` — and with the VM paused right after `Saved the game`, it
 /// would log it after the wake instead. `list` answers on that next tick, after its overload check.
-/// The save is already on disk by then, so the barrier is best effort: an answer that never comes
-/// (a mod rewriting `list`) lapses after `control::BARRIER_BUDGET` and the flush still succeeds.
+/// Where a mod has made something else of its answer, the worlds' files have to be at rest instead.
 pub const BARRIER: &str = "list";
+/// The same on Paper and Purpur, whatever a plugin has made of `list`: there it has to be answered.
+pub const OWN_LIST: &str = "minecraft:list";
 
 /// What the plugin said about one nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +73,50 @@ pub fn saved(line: &str) -> bool {
 /// from Fabric 26.3, after `System chat: `), on the same terms as [`saved`].
 pub fn listed(line: &str) -> bool {
     message(line).is_some_and(|m| m.starts_with("There are ") && m.contains(" players online"))
+}
+
+/// Whether `line` is how the server says that it doesn't know the console's `command`: it repeats it below `Unknown
+/// or incomplete command`, on a line of its own, `propel:flush abc123<--[HERE]` (captured from Paper 26.3), or as a
+/// message, `[10:23:16] [Server thread/INFO]: System chat: save-all flush<--[HERE]` (vanilla 26.3).
+pub fn is_unknown(line: &str, command: &str) -> bool {
+    let said = message(line).unwrap_or_else(|| plain(line));
+    said.strip_suffix("<--[HERE]") == Some(command)
+}
+
+/// Whether `line` is vanilla's answer to a save that failed, `Unable to save the game (is there enough disk
+/// space?)`.
+pub fn is_not_saved(line: &str) -> bool {
+    message(line).is_some_and(|m| m.starts_with("Unable to save"))
+}
+
+/// Whether `line` tells of an error: by its level, or as part of a stack trace, whatever level that has. A player's
+/// line has the level `INFO`.
+pub fn is_error(line: &str) -> bool {
+    let line = strip_csi(line);
+    // `[08:11:03 ERROR]: `, `[12:00:00] [Server thread/ERROR] [minecraft/ChunkMap]: `.
+    let (header, said) = line.split_once("]: ").unwrap_or(("", &line));
+    let has = |level| header.split(|c: char| !c.is_alphabetic()).any(|w| w == level);
+    if has("INFO") {
+        return false;
+    }
+    // `java.io.IOException: No space left on device`, `Caused by: …`, and the frames below them.
+    let is_thrown = said.split([' ', ':']).any(|w| {
+        let w = w.trim_end();
+        (w.ends_with("Exception") || w.ends_with("Error")) && (w.contains('.') || said.starts_with(w))
+    });
+    let is_frame = said.starts_with(['\t', ' ']) && said.trim_start().starts_with("at ");
+    ["ERROR", "FATAL", "SEVERE"].into_iter().any(has) || is_thrown || is_frame
+}
+
+/// Whether `line` only draws a frame around others that say something: Paper's watchdog begins with `--- DO NOT
+/// REPORT THIS TO PAPER - THIS IS NOT A BUG OR A CRASH`.
+pub fn is_banner(line: &str) -> bool {
+    message(line).is_some_and(|m| m.starts_with("---"))
+}
+
+/// `line` without its colours.
+pub fn plain(line: &str) -> String {
+    strip_csi(line).trim_end().to_owned()
 }
 
 /// A server log line's message: what follows one leading `[…]: ` header, without vanilla's
@@ -287,5 +333,57 @@ mod tests {
         assert!(e.to_string().contains("propel-flush.jar"), "{e}");
         // So is a server dir that is a file.
         assert!(link_plugin(&jar, "plugins/x.jar", &jar).is_err());
+    }
+
+    #[test]
+    fn a_refusal_and_an_error_are_told_from_the_rest() {
+        let cmd = "propel:flush abc";
+        assert!(is_unknown("propel:flush abc<--[HERE]", cmd));
+        let vanilla = "[10:23:16] [Server thread/INFO]: System chat: propel:flush abc<--[HERE]";
+        assert!(is_unknown(vanilla, cmd));
+        assert!(is_unknown("\u{1b}[31mpropel:flush abc<--[HERE]\u{1b}[0m", cmd));
+        for no in [
+            "propel:flush abcd<--[HERE]",
+            "[I]: <Bob> propel:flush abc<--[HERE]",
+            "> propel:flush abc",
+        ] {
+            assert!(!is_unknown(no, cmd), "{no}");
+        }
+        let failed = "Unable to save the game (is there enough disk space?)";
+        assert!(is_not_saved(&format!(
+            "[12:00:00] [Server thread/INFO]: System chat: {failed}"
+        )));
+        assert!(!is_not_saved(&format!(
+            "[12:00:00] [Server thread/INFO]: <Bob> {failed}"
+        )));
+        for yes in [
+            "[08:11:03 ERROR]: Failed to save chunk",
+            "[12:00:00] [IO-Worker-1/ERROR]: Failed to store chunk",
+            "\u{1b}[31m[08:11:03 FATAL]: x",
+            "java.io.IOException: No space left on device",
+            "[12:00:00] [Server thread/ERROR] [minecraft/ChunkMap]: Failed to store chunk",
+            "[08:11:03 WARN]: java.lang.IllegalStateException: x",
+            "[08:11:03 WARN]: \tat net.minecraft.Foo.bar(Foo.java:1)",
+            "[08:11:03 WARN]: Couldn't save: java.io.IOException: x",
+            "Caused by: java.io.IOException",
+            "\tat net.minecraft.Foo.bar(Foo.java:1)",
+        ] {
+            assert!(is_error(yes), "{yes}");
+        }
+        for no in [
+            "[08:11:03 INFO]: <Bob> [x ERROR]: no",
+            "[08:11:03 WARN]: Can't keep up!",
+            "[08:11:03 INFO]: java.io.IOException: said Bob",
+            "[08:11:03 WARN]: An Error may come",
+            "at home",
+            "java is fun",
+        ] {
+            assert!(!is_error(no), "{no}");
+        }
+        assert_eq!(plain("\u{1b}[31mx \n"), "x");
+        assert!(is_banner("[08:11:03 ERROR]: ------------------------------"));
+        assert!(!is_banner(
+            "[08:11:03 ERROR]: The server has not responded for 10 seconds! --- x"
+        ));
     }
 }

@@ -1897,12 +1897,12 @@ answering.
 it from the `?all=true` list. With `ignore_missing` and no match, `id` echoes the argument.
 
 A volume-backed instance that is `ready` saves its world first (the guest's `flush`, bounded at
-30 s). A save that fails answers `500 flush_failed` and leaves the instance running, unless
+30 s; [how](recipe.md#a-world-that-is-saved-in-another-way)). A save that fails answers `500 flush_failed` and leaves the instance running, unless
 `force=true`: then it stops with what its server finished writing (the guest syncs the volume even
 when the save fails, so a file the server rewrote, like `server.properties` at every start, isn't
 left empty). One whose server is gone already (its JVM exited, its VM ended) has nothing to save
-and is deleted. The save keeps the world as it was when it ran, moments before the VM stops:
-blocks changed in between, and whatever a plugin keeps outside the world (its own files it hasn't
+and is deleted. The save keeps the world as it was when it ran, moments before the VM stops
+(some seconds and up to 30 where it is [saved in another way](recipe.md#a-world-that-is-saved-in-another-way)): blocks changed in between, and whatever a plugin keeps outside the world (its own files it hasn't
 written, an external database), are not promised. Deleting one never deletes its volume: the volume is detached and keeps its data; an
 `asleep` instance's record goes, its volume keeps the hibernate snapshot until the next attach.
 Only `DELETE /v1/volumes/{id}` removes a world.
@@ -1923,8 +1923,9 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 **Phases**, in order: `prep` (GC and dropped caches, left out where the machine has no room for all of the server's memory; a server too busy to finish it in time stays up,
 `503 server_busy`), `drain` (only with players to kick), `flush` (new connections wait from here, and
 the state is `hibernating`; the guest saves every world, the players, and what belongs to no world
-(scoreboards, teams, command storage, boss bars) — the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
-`list` as a best-effort tick barrier on Fabric (≤ 2 s; its lapse doesn't fail the flush) — then `syncfs`es the volume
+(scoreboards, teams, command storage, boss bars) — the `propel-flush` plugin on Paper and Purpur, `save-all flush`
+until `Saved the game` then a `list` as a tick barrier on Fabric; where that isn't
+answered, [in another way](recipe.md#a-world-that-is-saved-in-another-way), and the phase's `msg` says why — then `syncfs`es the volume
 and drops its caches once more; `flush_failed` leaves the instance `ready`), `pause`, `snapshot` (the VM state and memory are
 written, then the VM is killed: never resumed in place; short of RAM for the memory, idle hot tiers
 evicted included, it is written to the store's disk like a [checkpoint's](#a-checkpoints-memory),

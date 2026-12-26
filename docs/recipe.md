@@ -496,8 +496,9 @@ nothing is said.
   starts over in the same way, and the server that is started for the snapshot then tries the join itself: a login
   that is never answered costs such a build its 20 s twice, besides the two starts.
 - A server that ended meanwhile, doesn't answer any more, or logged that its main thread stood still for 10 s or
-  more during the join (Paper's "The server has not responded for …") fails the build with `boot_failed` and the log
-  since the join, which has Paper's dump of what that thread was at.
+  more during the join (Paper's "The server has not responded for …") fails the build with `boot_failed`. The
+  daemon's log and the error's `log_tail` (`--json`) have what it logged since the join began, with Paper's dump of
+  what that thread was at.
 - `warmup_join = true` in the recipe asks for the join: whatever goes wrong with it fails the build in the same
   way, and a snapshot that was made without it is not taken for such a recipe.
 

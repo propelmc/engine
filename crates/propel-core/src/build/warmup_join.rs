@@ -278,11 +278,17 @@ impl Host<'_> {
             Fault::Other(e) => return Err(e),
             Fault::Visit(miss) => miss,
         };
-        if self.recipe.snapshot.warmup_join_required || miss.stood_still {
+        if self.recipe.snapshot.warmup_join_required {
             return Err(miss.error);
         }
-        let answer = self.answers()?;
+        let answer = if miss.stood_still {
+            Answer::No
+        } else {
+            self.answers()?
+        };
         if answer == Answer::No {
+            // The error has it too, but the terminal shows only its message.
+            miss.log("the server that no longer answers");
             return Err(miss.error);
         }
         let uuid = join::uuid_string(&join::offline_uuid(WARMUP_PLAYER));
@@ -454,7 +460,7 @@ impl Host<'_> {
         let stood_still = tail.iter().any(|l| l.contains(STANDS_STILL));
         let tail = tail.split_off(tail.len().saturating_sub(boot::TAIL_LINES));
         let how = if stood_still {
-            ", as the server's main thread stood still (its log says where)"
+            ", as the server's main thread stood still (the daemon's log says where)"
         } else {
             ""
         };

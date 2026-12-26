@@ -136,12 +136,13 @@ impl Exited {
     }
 }
 
-/// Readiness of a run-mode boot; both also require Paper's `Done (` line.
+/// Readiness of a run-mode boot; both also need the server's `Done (` line, or what goes for it
+/// ([`crate::boot::signs`]).
 #[derive(Debug, Clone)]
 pub enum Ready {
     /// A real Server List Ping on the slot's direct address.
     Slp,
-    /// A Paper log line (ANSI stripped) matching the regex.
+    /// A log line (ANSI stripped) matching the regex.
     Log(regex::Regex),
 }
 
@@ -379,7 +380,7 @@ pub trait Hypervisor {
     /// Restores a snapshot, returned once its server answers. It has the host's time then and random
     /// numbers of its own, and nobody told it who it is.
     fn restore(&self, spec: &CloneSpec) -> Result<Box<dyn RunningVm>>;
-    /// A bake-mode boot: ready at `Done (`, then `during` (the build's work against the running
+    /// A bake-mode boot: ready at `Done (` (or what goes for it: [`crate::boot::signs`]), then `during` (the build's work against the running
     /// server, such as a pre-join), then a clean `shutdown` and power-off. A `during` that fails
     /// kills the VM and fails the bake. The image is left for the caller to fsck. `note`: as for a boot.
     fn bake(

@@ -1,7 +1,8 @@
 //! A real cold boot, on a machine that runs VMs. See the parent module for the sequence.
 
+use super::signs::{Asker, Sign, Signs};
 use super::{
-    NOT_IN_TIME, STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports, done_secs,
+    NOT_IN_TIME, STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports,
     explained_exit, explained_start, known_failure, ms, retire_sockets,
 };
 use crate::PropelError;
@@ -62,8 +63,8 @@ pub struct BootSpec {
     /// Bind the slot's host ports and forward them once ready (run mode). A build's snapshot
     /// boot has no clients, so it doesn't.
     pub forward: bool,
-    /// Run mode: ready on this Paper log line (ANSI stripped) instead of a real SLP; both also
-    /// need `Done (`.
+    /// Run mode: ready on this log line (ANSI stripped) instead of a real SLP; both also need a sign that
+    /// the server is up ([`Signs`]). A bake is ready with that sign alone, for which the line may count.
     pub ready_log: Option<regex::Regex>,
     /// [`crate::vm::VmSpec::fail_on_log`].
     pub fail_on_log: regex::RegexSet,
@@ -214,8 +215,8 @@ pub struct Instance {
 
 impl Instance {
     /// Boots `spec` and waits until it is ready: in run mode the `Done (` line **and** a real
-    /// SLP on the direct address; in bake mode the `Done (` line. `note`: as for
-    /// [`crate::vm::Hypervisor::boot`].
+    /// SLP on the direct address; in bake mode the `Done (` line. What goes for a server that logs none:
+    /// [`super::signs`]. `note`: as for [`crate::vm::Hypervisor::boot`].
     pub fn boot(spec: &BootSpec, note: &mut dyn FnMut(String)) -> crate::Result<Instance> {
         let t0 = Instant::now();
         check_extra_ports(&spec.extra_ports)?;
@@ -280,10 +281,15 @@ impl Instance {
         let guest_hello = t_start.elapsed();
 
         let direct = vm.direct(GAME_PORT);
-        let mut wait = ReadyWait::new(spec.mode, direct);
-        wait.log = spec.ready_log.clone();
+        let mut wait = ReadyWait::new(spec.mode, direct, spec.ready_log.clone());
         wait.fail_on = spec.fail_on_log.clone();
         wait.run(&mut control, vm, t_start, deadline)?;
+        // Once for a build: not for its bake as well.
+        if spec.mode == GuestMode::Run
+            && let Some(line) = wait.sign.and_then(Sign::note)
+        {
+            note(line);
+        }
         if wait.slp.is_none() && spec.mode == GuestMode::Run {
             // Ready by log line: one best-effort ping for the protocol number.
             wait.slp = slp::ping(direct, slp::ANSWER_TIMEOUT).ok();
@@ -322,7 +328,7 @@ impl Instance {
             egress: spec.egress,
             cgroup: vm.cgroup(),
             guest: hello,
-            paper_done_secs: wait.done_secs,
+            paper_done_secs: wait.signs.done().map(|(_, secs)| secs),
             slp: wait.slp.take(),
             timings_ms: Timings {
                 prepare_ms: ms(prepare),
@@ -330,7 +336,7 @@ impl Instance {
                 configure_ms: ms(started.configure),
                 instance_start_ms: ms(started.run),
                 guest_hello_ms: ms(guest_hello),
-                done_ms: wait.done_at.map(ms),
+                done_ms: wait.signs.done().map(|(at, _)| ms(at)),
                 slp_ms: wait.slp_at.map(ms),
                 boot_ms: ms(ready),
                 total_ms: ms(t0.elapsed()),
@@ -454,38 +460,37 @@ fn connect_control(vm: &Vm, deadline: Instant) -> crate::Result<(Control, HelloR
 /// has to say about it.
 const FAIL_ON_LOG_REST: Duration = Duration::from_secs(1);
 
-/// The readiness poll: Paper's log through `logs`, `health` once a second, and in run mode —
+/// The readiness poll: the server's log through `logs`, `health` once a second, and in run mode —
 /// once `Done (` is logged — a real SLP every poll.
 struct ReadyWait {
     mode: GuestMode,
     direct: SocketAddr,
-    /// Ready on a log line instead of an SLP.
-    log: Option<regex::Regex>,
-    log_at: Option<Duration>,
+    signs: Signs,
+    /// Until `Done (` is logged.
+    asker: Option<Asker>,
+    /// By what it counts as up, once it is ready.
+    sign: Option<Sign>,
     /// A line that ends the boot, and the one that did.
     fail_on: regex::RegexSet,
     failed: Option<(Duration, String)>,
     offset: u64,
     tail: VecDeque<String>,
-    done_at: Option<Duration>,
-    done_secs: Option<f64>,
     slp_at: Option<Duration>,
     slp: Option<SlpResult>,
 }
 
 impl ReadyWait {
-    fn new(mode: GuestMode, direct: SocketAddr) -> Self {
+    fn new(mode: GuestMode, direct: SocketAddr, line: Option<regex::Regex>) -> Self {
         ReadyWait {
             mode,
             direct,
-            log: None,
-            log_at: None,
+            signs: Signs::new(line),
+            asker: None,
+            sign: None,
             fail_on: regex::RegexSet::empty(),
             failed: None,
             offset: 0,
             tail: VecDeque::with_capacity(TAIL_LINES),
-            done_at: None,
-            done_secs: None,
             slp_at: None,
             slp: None,
         }
@@ -520,30 +525,21 @@ impl ReadyWait {
         }
     }
 
-    fn ready(&self) -> bool {
-        self.failed.is_none()
-            && self.done_at.is_some()
-            && match (self.mode, &self.log) {
-                (GuestMode::Bake, _) => true,
-                (GuestMode::Run | GuestMode::Durable, Some(_)) => self.log_at.is_some(),
-                (GuestMode::Run | GuestMode::Durable, None) => self.slp_at.is_some(),
+    /// By what it is ready at `now`, if it is.
+    fn ready(&self, now: Duration) -> Option<Sign> {
+        let sign = self.signs.up(now).filter(|_| self.failed.is_none())?;
+        let is_ready = match self.mode {
+            GuestMode::Bake => true,
+            GuestMode::Run | GuestMode::Durable => {
+                self.signs.is_line_there() && (self.signs.has_line() || self.slp_at.is_some())
             }
+        };
+        is_ready.then_some(sign)
     }
 
     fn observe(&mut self, l: LogLine, since_start: Duration) {
-        if self.done_at.is_none()
-            && let Some(s) = done_secs(&l.text)
-        {
-            self.done_at = Some(since_start);
-            self.done_secs = Some(s);
-        }
         let text = crate::console::strip_ansi(&l.text);
-        if self.log_at.is_none()
-            && let Some(re) = &self.log
-            && re.is_match(&text)
-        {
-            self.log_at = Some(since_start);
-        }
+        self.signs.logged(&text, since_start);
         if self.failed.is_none() && self.fail_on.is_match(&text) {
             // The report starts at this line: what came before doesn't explain it.
             self.tail.clear();
@@ -588,6 +584,19 @@ impl ReadyWait {
         Ok(next.is_some())
     }
 
+    /// Takes in what the [`Asker`] heard. An answer that no steady ones followed isn't kept: the server may
+    /// still log `Done (`, and then answers one more.
+    fn listen(&mut self, t_start: Instant) {
+        for (at, answer) in self.asker.iter().flat_map(Asker::heard) {
+            let at = at.saturating_duration_since(t_start);
+            self.signs.pinged(answer.is_some(), at);
+            if self.signs.up(at) == Some(Sign::Answers) && answer.is_some() {
+                self.slp_at.get_or_insert(at);
+                self.slp = answer;
+            }
+        }
+    }
+
     /// Until it is ready or [`ReadyWait::failed`].
     fn until_ready(
         &mut self,
@@ -598,6 +607,7 @@ impl ReadyWait {
     ) -> crate::Result<()> {
         let dir = vm.dir();
         let mut last_health: Option<Instant> = None;
+        self.asker = Some(Asker::start(self.direct));
         loop {
             let runs = vm.check("during boot", &self.tail_vec());
             runs.map_err(|e| explained_start(e, dir))?;
@@ -605,17 +615,26 @@ impl ReadyWait {
             if self.failed(t_start.elapsed()) {
                 return Ok(());
             }
-            if self.mode != GuestMode::Bake
-                && self.log.is_none()
-                && self.done_at.is_some()
-                && self.slp_at.is_none()
-                && let Ok(s) = slp::ping(self.direct, slp::ANSWER_TIMEOUT)
-            {
-                self.slp_at = Some(t_start.elapsed());
-                self.slp = Some(s);
+            if self.signs.done().is_some() {
+                self.asker = None;
+                if self.mode != GuestMode::Bake
+                    && !self.signs.has_line()
+                    && self.slp_at.is_none()
+                    && let Ok(s) = slp::ping(self.direct, slp::ANSWER_TIMEOUT)
+                {
+                    self.slp_at = Some(t_start.elapsed());
+                    self.slp = Some(s);
+                }
+            } else {
+                self.listen(t_start);
             }
             // What it logged up to here counts too: a ping takes a while.
-            if self.ready() && (self.fail_on.is_empty() || self.drain(c, dir, t_start)? && self.ready()) {
+            self.sign = self.ready(t_start.elapsed());
+            if self.sign.is_some() && !self.fail_on.is_empty() {
+                let is_all = self.drain(c, dir, t_start)?;
+                self.sign = self.ready(t_start.elapsed()).filter(|_| is_all);
+            }
+            if self.sign.is_some() {
                 return Ok(());
             }
             if last_health.is_none_or(|t| t.elapsed() >= HEALTH_EVERY) {
@@ -637,13 +656,8 @@ impl ReadyWait {
                 }
             }
             if Instant::now() >= deadline {
-                let what = match (self.done_at, &self.log) {
-                    (None, _) => "no `Done (` line".to_owned(),
-                    (Some(_), Some(re)) => format!("no log line matching {:?}", re.as_str()),
-                    (Some(_), None) => "no SLP answer on the direct address".to_owned(),
-                };
                 return Err(boot_failure(
-                    format!("{NOT_IN_TIME}: {what}"),
+                    format!("{NOT_IN_TIME}: {}", self.signs.missing()),
                     dir,
                     &self.tail_vec(),
                 ));
@@ -685,34 +699,34 @@ mod tests {
         slot.lock(&locks).unwrap();
     }
 
-    #[test]
-    fn readiness_needs_done_and_in_run_mode_an_slp() {
-        let direct: SocketAddr = "10.201.0.2:25565".parse().unwrap();
-        let line = |t: &str| LogLine {
+    fn line(t: &str) -> LogLine {
+        LogLine {
             offset: 0,
             text: t.to_owned(),
-        };
-        let mut w = ReadyWait::new(GuestMode::Run, direct);
-        w.observe(line("[INFO]: Loading"), Duration::from_millis(5));
-        assert!(!w.ready());
-        w.observe(
-            line(r#"[INFO]: Done (1.5s)! For help, type "help""#),
-            Duration::from_millis(9),
-        );
-        w.observe(line(r#"[INFO]: Done (9.9s)! again"#), Duration::from_millis(10));
-        assert_eq!(
-            (w.done_at, w.done_secs),
-            (Some(Duration::from_millis(9)), Some(1.5))
-        );
-        assert!(!w.ready(), "run mode also needs the SLP");
-        w.slp_at = Some(Duration::from_millis(11));
-        assert!(w.ready());
-        let mut b = ReadyWait::new(GuestMode::Bake, direct);
-        b.observe(line(r#"Done (2s)! For help"#), Duration::ZERO);
-        assert!(b.ready());
+        }
+    }
+
+    fn waiting(mode: GuestMode, ready_log: Option<&str>) -> ReadyWait {
+        let re = ready_log.map(|re| regex::Regex::new(re).unwrap());
+        ReadyWait::new(mode, "10.201.0.2:25565".parse().unwrap(), re)
+    }
+
+    #[test]
+    fn readiness_needs_done_and_in_run_mode_an_slp() {
+        let at = Duration::from_millis;
+        let mut w = waiting(GuestMode::Run, None);
+        w.observe(line("[INFO]: Loading"), at(5));
+        assert_eq!(w.ready(at(5)), None);
+        w.observe(line(r#"[INFO]: Done (1.5s)! For help, type "help""#), at(9));
+        assert_eq!(w.ready(at(9)), None, "run mode also needs the SLP");
+        w.slp_at = Some(at(11));
+        assert_eq!(w.ready(at(11)), Some(Sign::Done));
+        let mut b = waiting(GuestMode::Bake, None);
+        b.observe(line(r#"Done (2s)! For help"#), at(0));
+        assert_eq!(b.ready(at(0)), Some(Sign::Done));
         // The tail keeps the last TAIL_LINES lines.
         for i in 0..TAIL_LINES + 5 {
-            b.observe(line(&format!("l{i}")), Duration::ZERO);
+            b.observe(line(&format!("l{i}")), at(0));
         }
         assert_eq!(b.tail.len(), TAIL_LINES);
         assert_eq!(b.tail.back().cloned(), Some(format!("l{}", TAIL_LINES + 4)));
@@ -720,29 +734,47 @@ mod tests {
 
     #[test]
     fn a_log_condition_replaces_the_slp_and_still_needs_done() {
-        let line = |t: &str| LogLine {
-            offset: 0,
-            text: t.to_owned(),
-        };
-        let mut w = ReadyWait::new(GuestMode::Run, "10.201.0.2:25565".parse().unwrap());
-        w.log = Some(regex::Regex::new("^Timings Reset$").unwrap());
-        w.observe(line("\x1b[32mTimings Reset\x1b[0m"), Duration::from_millis(3));
-        assert_eq!(w.log_at, Some(Duration::from_millis(3)), "matched ANSI-stripped");
-        assert!(!w.ready(), "Done ( is still required");
-        w.observe(line("Done (1.0s)! For help"), Duration::from_millis(4));
-        assert!(w.ready());
+        let at = Duration::from_millis;
+        let mut w = waiting(GuestMode::Run, Some("^Timings Reset$"));
+        w.observe(line("\x1b[32mTimings Reset\x1b[0m"), at(3));
+        assert!(w.signs.is_line_there(), "matched ANSI-stripped");
+        assert_eq!(w.ready(at(3)), None, "Done ( is still required");
+        w.observe(line("Done (1.0s)! For help"), at(4));
+        assert_eq!(w.ready(at(4)), Some(Sign::Done));
         assert!(w.slp_at.is_none());
+        // Its server may never log that line in the bake: there it's only one more sign.
+        let mut b = waiting(GuestMode::Bake, Some("^Timings Reset$"));
+        b.observe(line("Done (1.0s)! For help"), at(4));
+        assert_eq!(b.ready(at(4)), Some(Sign::Done));
+    }
+
+    #[test]
+    fn a_server_without_done_is_ready_by_steady_answers_and_the_recipes_line() {
+        let at = Duration::from_secs;
+        for ready_log in [None, Some("open")] {
+            let mut w = waiting(GuestMode::Run, ready_log);
+            w.signs.pinged(true, at(1));
+            w.signs.pinged(true, at(9));
+            w.slp_at = Some(at(9));
+            assert_eq!(
+                w.ready(at(9)).is_none(),
+                ready_log.is_some(),
+                "the line has to come"
+            );
+            w.observe(line("The realm is open"), at(10));
+            assert_eq!(w.ready(at(10)), Some(Sign::Answers));
+        }
+        let mut b = waiting(GuestMode::Bake, Some("open"));
+        b.signs.pinged(true, at(1));
+        b.signs.pinged(true, at(9));
+        assert_eq!(b.ready(at(9)), Some(Sign::Answers));
     }
 
     #[test]
     fn a_fail_on_log_line_ends_the_boot_with_what_follows_it() {
         let d = tempfile::tempdir().unwrap();
-        let line = |t: &str| LogLine {
-            offset: 0,
-            text: t.to_owned(),
-        };
         let at = Duration::from_secs;
-        let mut w = ReadyWait::new(GuestMode::Run, "10.201.0.2:25565".parse().unwrap());
+        let mut w = waiting(GuestMode::Run, None);
         w.fail_on = regex::RegexSet::new(["^Could not load"]).unwrap();
         w.observe(line("Loading plugins"), at(1));
         assert!(!w.failed(at(9)) && w.verdict(Ok(()), d.path()).is_ok());
@@ -750,7 +782,7 @@ mod tests {
         w.observe(line("Caused by: ClassNotFoundException: a.B"), at(10));
         w.observe(line("Done (1.0s)! For help"), at(10));
         w.slp_at = Some(at(10));
-        assert!(!w.ready(), "ready or not, it failed");
+        assert_eq!(w.ready(at(10)), None, "ready or not, it failed");
         assert!(!w.failed(at(10)), "its stack trace may still come");
         // However much it logs after it, the report starts at the line.
         for i in 0..TAIL_LINES {
@@ -789,7 +821,7 @@ mod tests {
     #[test]
     fn control_timeouts_are_retried_and_other_errors_end_the_boot() {
         let d = tempfile::tempdir().unwrap();
-        let w = ReadyWait::new(GuestMode::Bake, "10.201.0.2:25565".parse().unwrap());
+        let w = waiting(GuestMode::Bake, None);
         assert_eq!(w.transient(Ok(3), d.path()).unwrap(), Some(3));
         let t: crate::Result<u8> = Err(PropelError::timeout("x", Duration::ZERO));
         assert_eq!(w.transient(t, d.path()).unwrap(), None);

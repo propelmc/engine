@@ -428,7 +428,7 @@ the recipe's `egress`.
 
 | Key | Type | Default | Rules |
 |---|---|---|---|
-| `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
+| `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. With both the server also has to be up, which its `Done (` line says; for a server software that logs none, see [below](#a-server-without-a-done-line). The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
 | `settle` | duration | see rules | How long to wait after the warmup (and the warmup join) and before `prep`. Default: `"500ms"` for Paper and Purpur with `warmup_join`, whose build has done most of what there is to wait for; `"3s"` otherwise. `"0s"` is allowed. |
 | `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`, and a build where that fails does without. With `true` it fails. `true` with `online-mode = true` is a validation error. |
@@ -445,6 +445,19 @@ Each `snapshot.warmup` entry:
 | `line` | string | required | One console line: not blank, no newline. |
 | `expect` | string | none | A regex (Rust `regex` syntax) matched against the ANSI-stripped log lines the command produces. If nothing matches within `timeout`, the build fails with `expect_not_matched` (exit 4). Without `expect`, the step ends after 250 ms with no new log line (2 s while there was none at all), or at `timeout`. |
 | `timeout` | duration | `"10s"` | Must be greater than 0. |
+
+#### A server without a `Done (` line
+
+Paper, its forks, Fabric, vanilla and Velocity log `Done (12.345s)!` once they are up, and a build goes on at
+that moment. Another server software may say it in other words. A build of one goes on
+
+- once the server has answered every status ping for 5 s;
+- or, if it answers none (`enable-status = false`), once it logged the line of `ready = "log:<regex>"` and then
+  nothing for 30 s, at the latest 2 minutes after the line. So such a server needs that line in its recipe.
+
+The line alone isn't enough, as a plugin may say that it is ready long before its server is. The build says what it
+went by: ``this server logs no `Done (` line, and counts as up because it answered status pings for 5 s``. The first
+start of a [bake](#bake-cache-the-server-image) waits for the same, but not for the line of `ready` if the server is up without it.
 
 #### The warmup join
 

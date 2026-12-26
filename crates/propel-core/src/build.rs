@@ -1477,7 +1477,7 @@ impl Builder<'_> {
                     fast_boot: true,
                     egress: bake_egress,
                     extra_ports: Vec::new(),
-                    ready: Ready::Slp,
+                    ready: ready_of(r)?,
                     ready_timeout: READY_TIMEOUT,
                     fail_on_log: regex::RegexSet::empty(),
                     started: self.fills(room.first()),
@@ -1498,8 +1498,11 @@ impl Builder<'_> {
         progress(
             BuildPhase::Bake,
             format!(
-                "baked: {title} Done in {:.1} s, exit {}",
-                report.paper_done_secs.unwrap_or_default(),
+                "baked: {title} {}, exit {}",
+                match report.paper_done_secs {
+                    Some(s) => format!("Done in {s:.1} s"),
+                    None => format!("up in {:.1} s", report.boot_ms / 1e3),
+                },
                 report.paper_exit_code
             ),
         );
@@ -1648,10 +1651,12 @@ impl Builder<'_> {
         progress(
             BuildPhase::Boot,
             format!(
-                "ready in {:.1} s ({} Done {:.1} s)",
+                "ready in {:.1} s{}",
                 h.boot_ms / 1e3,
-                r.server.kind.title(),
-                h.paper_done_secs.unwrap_or_default()
+                h.paper_done_secs.map_or_else(String::new, |s| format!(
+                    " ({} Done {s:.1} s)",
+                    r.server.kind.title()
+                ))
             ),
         );
         let subject = Subject {

@@ -4,8 +4,8 @@
 //! The portable half — image sizing, the `mke2fs` call, server-dir and argument checks, `Done (`
 //! detection, log tails and failure classification — is here and unit-tested. [`host`] runs a
 //! real boot: slot → forwarder (starting) → the VM (on Linux cgroup → `fc-spawner` → API calls, on macOS a
-//! `vm-host` process) → control hello → ready (`Done (` + a real SLP) → forwarder live. It needs KVM and
-//! root, or a Mac, so `kvm-it.yml` and `tests/it/mac.py` cover it.
+//! `vm-host` process) → control hello → ready (`Done (` + a real SLP; without that line, what [`signs`] goes by) →
+//! forwarder live. It needs KVM and root, or a Mac, so `kvm-it.yml` and `tests/it/mac.py` cover it.
 
 use crate::PropelError;
 use crate::console::strip_ansi;
@@ -614,6 +614,7 @@ pub type SlotRelease = Box<dyn FnOnce(Option<crate::net::forward::Forwarder>) + 
 
 #[cfg(unix)]
 pub mod host;
+pub mod signs;
 
 #[cfg(test)]
 mod tests;

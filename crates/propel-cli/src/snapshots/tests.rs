@@ -307,9 +307,12 @@ fn how_the_plugins_got_into_a_snapshot() {
     assert_eq!(lines(late.clone()), said);
     let mut s = propel_core::daemon::fake::snapshot();
     s.manifest.insert(layers::LAYERING.into(), late);
+    let join = serde_json::json!({"problem": "nobody could"});
+    s.manifest.insert("warmup_join".into(), join);
     let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
     let v = inspect_lines(&m, false);
     assert!(v.contains(&"            A is late".into()), "{v:?}");
+    assert!(v.contains(&"  join      nobody could".into()), "{v:?}");
 
     let mut s = propel_core::daemon::fake::snapshot();
     s.manifest.insert("name".into(), Value::Null);

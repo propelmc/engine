@@ -797,7 +797,7 @@ fn a_late_plugin_that_is_at_work_is_waited_for() {
 fn a_build_that_hardly_waited_for_a_plugin_says_nothing_of_its_work() {
     let (fx, _) = with_base(CloneFrom::Chunks);
     let late = r#"{ line = "late", expect = "late", timeout = "5s" }, "#;
-    let slow = format!("warmup = [ {late}{late}");
+    let slow = format!("warmup = [ {}", late.repeat(4));
     let long = THREE.replace("warmup = [ ", &slow);
     let one = vec![AT_WORK.to_owned(), NO_DATABASE.to_owned()];
     assert_eq!(at_work(&fx, &long, 3, FOR_EVER), (one.clone(), 0));

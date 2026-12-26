@@ -10,20 +10,31 @@
 //!    restored server would do that again, in CPU time, and in memory of its own for each page it writes, so
 //!    the server does it now ([`unload`]).
 //!
-//! Only the visit is a must. What the rest would have done, each server without it does itself, so a server
-//! that can't (Folia has neither `tick` nor `save-all`) is built all the same, and whoever builds is told.
+//! All of it only spares each server something, so a server that can't is built all the same, and whoever builds
+//! is told. Of the rest that goes for each step (Folia has neither `tick` nor `save-all`). Of the visit itself too
+//! ([`Visit::Failed`]), as it needs to know Minecraft's protocol ([`crate::mc::join`]), and a version to come may
+//! have another one; but not where the recipe asks for it itself (`warmup_join = true`), nor for a server that ended
+//! or doesn't answer any more ([`Host::answers`]): then the build fails.
+//!
+//! What a visit that failed has left may not get into a snapshot. Nothing is left where the server itself turned the
+//! player away before it was in the world ([`JoinError::is_turned_away`]): no chunks were loaded for it and nothing
+//! was saved, and its connection is gone. After any other failure that can't be told from outside
+//! ([`Miss::is_clean`]): the player may still be in the world, or a plugin still at work on it. So whoever has the
+//! server ends it and starts it again, without a visit.
 
 use super::{CONTROL_TIMEOUT, WARMUP_IDLE, ms_since};
 use crate::boot;
 use crate::console::strip_ansi;
-use crate::mc::join::{self, Dwell, JOIN_TIMEOUT, JoinReport, MIN_PROTOCOL, WARMUP_PLAYER};
+use crate::manifest::Manifest;
+use crate::mc::join::{self, Dwell, JOIN_TIMEOUT, JoinError, JoinReport, MIN_PROTOCOL, WARMUP_PLAYER};
 use crate::recipe::{PropertyValue, ServerType};
 use crate::resolved::ResolvedRecipe;
 use crate::vm::VmHandle;
 use crate::vsock::Control;
 use crate::{PropelError, Result};
-use propel_proto::api::BuildPhase;
+use propel_proto::api::{BuildPhase, WarmupJoin};
 use propel_proto::control::{ForgetPlayerResult, HOLD_TIMEOUT, HoldChunksResult, Op};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,8 +53,122 @@ const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 
 /// The most a save takes. A server that still saves when the snapshot is taken goes on with it in every
 /// restore, before it does anything else.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long a server has to answer after a visit that failed.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The fix a failed warmup join names.
 const TURN_OFF: &str = "set `warmup_join = false` under [snapshot] to build without it";
+/// How much of a server's reason is told: a plugin's may be a page.
+const REASON_CHARS: usize = 300;
+/// What a console says to a command that the server doesn't know. At the start of a message: a plugin may log such
+/// words in the middle of one.
+const UNKNOWN: &str = "(?:^|: )(?:Unknown or incomplete command|Unknown command|Incorrect argument)";
+
+/// The key in a manifest's `extra` of what there is to say of the join ([`WarmupJoin`]).
+const KEY: &str = "warmup_join";
+
+/// What `m` says of its warmup join.
+pub fn said(m: &Manifest) -> WarmupJoin {
+    let said = m.extra.get(KEY).cloned();
+    said.and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// Has `extra`, a manifest's, say `what`.
+pub(super) fn say(extra: &mut Map<String, Value>, what: &WarmupJoin) {
+    if *what == WarmupJoin::default() {
+        extra.remove(KEY);
+    } else {
+        extra.insert(KEY.to_owned(), json!(what));
+    }
+}
+
+/// [`WarmupJoin::problem`] of a snapshot whose server had no visit: it failed for `why`, or none was tried, as the one
+/// in the last whole build failed for it.
+pub(super) fn problem(why: &str, was_tried: bool) -> String {
+    let what = if was_tried {
+        "the warmup join failed"
+    } else {
+        "there was no warmup join, as it failed in the last whole build (`build --force` tries it again)"
+    };
+    format!(
+        "{what}, so the first player on each server started from this snapshot waits some seconds longer: {why}. If \
+         that is fine, set `warmup_join = false` under [snapshot]"
+    )
+}
+
+/// What became of a visit.
+#[derive(Debug, Default)]
+pub(super) enum Visit {
+    /// There was to be none, or the server is older than the join client.
+    #[default]
+    None,
+    Made,
+    /// It failed, and the build does without.
+    Failed(Miss),
+}
+
+#[derive(Debug)]
+pub(super) struct Miss {
+    /// What happened, in one line.
+    pub why: String,
+    /// The error of a build that doesn't do without.
+    pub error: PropelError,
+    /// Whether the server is as if nobody had tried.
+    pub is_clean: bool,
+}
+
+/// Why there was no visit.
+enum Fault {
+    /// It has no part in that: the build was stopped, or the guest doesn't answer.
+    Other(PropelError),
+    Visit(Miss),
+}
+
+impl From<PropelError> for Fault {
+    fn from(e: PropelError) -> Fault {
+        Fault::Other(e)
+    }
+}
+
+/// `is_clean` as in [`Miss`], if the server answers.
+fn fault(what: &str, log_tail: Vec<String>, is_clean: bool) -> Fault {
+    let why = one_line(what);
+    Fault::Visit(Miss {
+        error: PropelError::BootFailed {
+            message: format!("snapshot.warmup_join: {why}; {TURN_OFF}"),
+            log_tail,
+        },
+        why,
+        is_clean,
+    })
+}
+
+/// `what` without line breaks and Minecraft's colour codes, and not too long.
+fn one_line(what: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = what.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{a7}' {
+            chars.next();
+        } else {
+            plain.push(c);
+        }
+    }
+    let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(REASON_CHARS) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line,
+    }
+}
+
+/// What a server says when it is asked for something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    /// It says something, but whether to that nobody knows.
+    Unclear,
+    No,
+}
 
 /// A running server and the build that prepares it.
 pub(super) struct Host<'a> {
@@ -54,42 +179,100 @@ pub(super) struct Host<'a> {
 }
 
 /// The visit and what follows, and what each step took in `timings`. None to a server older than the join client.
-pub(super) fn before_snapshot(mut host: Host<'_>, timings: &mut BTreeMap<String, f64>) -> Result<()> {
-    let t = Instant::now();
-    let Some(protocol) = host.protocol()? else {
-        return Ok(());
-    };
-    let (joined, held_ms) = host.visit(protocol, host.recipe.server.kind.holds_chunks())?;
-    timings.insert("warmup_join_play".to_owned(), joined.play_ms);
-    timings.insert("warmup_join".to_owned(), ms_since(t));
-    timings.extend(held_ms.map(|ms| ("warmup_join_hold".to_owned(), ms)));
-
-    let t = Instant::now();
-    host.say(format!(
-        "running {UNLOAD_TICKS} ticks at once, so {WARMUP_PLAYER}'s chunks unload"
-    ));
-    let kept = unload(&host.vm.vsock())?;
-    timings.insert("warmup_join_unload".to_owned(), ms_since(t));
-    if let Some(why) = kept {
-        host.lose(format!(
-            "{WARMUP_PLAYER}'s chunks may still be loaded: {why}. Each server started from this snapshot then \
-             unloads them itself, and uses more memory for it"
-        ));
+pub(super) fn before_snapshot(mut host: Host<'_>, timings: &mut BTreeMap<String, f64>) -> Result<Visit> {
+    let mut took = BTreeMap::new();
+    match host.all(&mut took) {
+        Ok(false) => Ok(Visit::None),
+        Ok(true) => {
+            timings.extend(took);
+            Ok(Visit::Made)
+        }
+        Err(e) => host.missed(e),
     }
-    host.forget(&joined)
 }
 
-/// One visit at the end of a bake that keeps its world, for the chunks. Returns whether there was one.
-pub(super) fn before_bake_ends(mut host: Host<'_>) -> Result<bool> {
-    let Some(protocol) = host.protocol()? else {
-        return Ok(false);
-    };
-    let (joined, _) = host.visit(protocol, false)?;
-    host.forget(&joined)?;
-    Ok(true)
+/// One visit at the end of a bake that keeps its world, for the chunks.
+pub(super) fn before_bake_ends(mut host: Host<'_>) -> Result<Visit> {
+    let visited = host
+        .visit(false)
+        .and_then(|v| v.map(|(joined, _)| host.forget(&joined.uuid)).transpose());
+    match visited {
+        Ok(None) => Ok(Visit::None),
+        Ok(Some(())) => Ok(Visit::Made),
+        Err(e) => host.missed(e),
+    }
 }
 
 impl Host<'_> {
+    /// [`before_snapshot`]; whether there was a visit.
+    fn all(&mut self, timings: &mut BTreeMap<String, f64>) -> std::result::Result<bool, Fault> {
+        let t = Instant::now();
+        let Some((joined, held_ms)) = self.visit(self.recipe.server.kind.holds_chunks())? else {
+            return Ok(false);
+        };
+        timings.insert("warmup_join_play".to_owned(), joined.play_ms);
+        timings.insert("warmup_join".to_owned(), ms_since(t));
+        timings.extend(held_ms.map(|ms| ("warmup_join_hold".to_owned(), ms)));
+
+        let t = Instant::now();
+        self.say(format!(
+            "running {UNLOAD_TICKS} ticks at once, so {WARMUP_PLAYER}'s chunks unload"
+        ));
+        let kept = unload(&self.vm.vsock())?;
+        timings.insert("warmup_join_unload".to_owned(), ms_since(t));
+        if let Some(why) = kept {
+            self.lose(format!(
+                "{WARMUP_PLAYER}'s chunks may still be loaded: {why}. Each server started from this snapshot then \
+                 unloads them itself, and uses more memory for it"
+            ));
+        }
+        self.forget(&joined.uuid)?;
+        Ok(true)
+    }
+
+    /// What a build does about a visit that failed: it does without, unless the recipe asks for the visit itself or
+    /// the server isn't there any more.
+    fn missed(&mut self, e: Fault) -> Result<Visit> {
+        let mut miss = match e {
+            Fault::Other(e) => return Err(e),
+            Fault::Visit(miss) => miss,
+        };
+        if self.recipe.snapshot.warmup_join_required {
+            return Err(miss.error);
+        }
+        let answer = self.answers()?;
+        if answer == Answer::No {
+            return Err(miss.error);
+        }
+        let uuid = join::uuid_string(&join::offline_uuid(WARMUP_PLAYER));
+        miss.is_clean = miss.is_clean && answer == Answer::Yes && self.forget(&uuid).is_ok();
+        self.lose(format!("the warmup join failed: {}", miss.why));
+        Ok(Visit::Failed(miss))
+    }
+
+    /// Whether the server still answers a status ping, if it did before, and its console, which is its main thread's
+    /// to read. A plugin may have a `list` of its own, in any language. But where nothing comes at all, or Paper says
+    /// that its main thread stands still, there is nobody.
+    fn answers(&mut self) -> Result<Answer> {
+        boot::stop_checkpoint("after the warmup join")?;
+        if self.vm.slp.is_some() && crate::mc::slp::ping(self.vm.direct, ANSWER_TIMEOUT).is_err() {
+            return Ok(Answer::No);
+        }
+        let known = regex::Regex::new(&format!("players online|{UNKNOWN}")).map_err(PropelError::internal)?;
+        let uds = self.vm.vsock();
+        let said = crate::vsock::console_exec(&uds, "list", Some(&known), WARMUP_IDLE, ANSWER_TIMEOUT);
+        let stands_still = |l: &String| l.contains("The server has not responded for");
+        Ok(match said {
+            Ok(_) => Answer::Yes,
+            Err(PropelError::ExpectNotMatched { lines, .. })
+                if !lines.is_empty() && !lines.iter().any(stands_still) =>
+            {
+                Answer::Unclear
+            }
+            Err(_) => Answer::No,
+        })
+    }
+
     fn say(&mut self, what: String) {
         (self.progress)(BuildPhase::Warmup, what);
     }
@@ -101,12 +284,12 @@ impl Host<'_> {
     }
 
     /// The server's protocol, or `None` (and a progress line) if it predates the join client.
-    fn protocol(&mut self) -> Result<Option<i32>> {
+    fn protocol(&mut self) -> std::result::Result<Option<i32>, Fault> {
         let protocol = match &self.vm.slp {
             Some(s) => s.protocol,
             None => {
                 crate::mc::slp::ping(self.vm.direct, CONTROL_TIMEOUT)
-                    .map_err(|e| failure(&format!("the server list ping failed: {e}"), Vec::new()))?
+                    .map_err(|e| fault(&format!("the server list ping failed: {e}"), Vec::new(), true))?
                     .protocol
             }
         };
@@ -123,7 +306,11 @@ impl Host<'_> {
 
     /// One offline join of [`WARMUP_PLAYER`] into Play ([`join::join`]), until Paper logged that it left. With
     /// `hold`, the chunks where players come in stay loaded; how many milliseconds that took, if it worked.
-    fn visit(&mut self, protocol: i32, hold: bool) -> Result<(JoinReport, Option<f64>)> {
+    /// `None`: the server is too old.
+    fn visit(&mut self, hold: bool) -> std::result::Result<Option<(JoinReport, Option<f64>)>, Fault> {
+        let Some(protocol) = self.protocol()? else {
+            return Ok(None);
+        };
         boot::stop_checkpoint("before a warmup join")?;
         self.say(format!("warmup join as {WARMUP_PLAYER} (protocol {protocol})"));
         let from = self.ctl.drain_logs(0, CONTROL_TIMEOUT, |_| Ok(()))?;
@@ -138,7 +325,8 @@ impl Host<'_> {
             dwell,
             before_it_leaves,
         );
-        let joined = joined.map_err(|why| failure(&why.to_string(), self.log_since(from)))?;
+        let joined = joined
+            .map_err(|why: JoinError| fault(&why.to_string(), self.log_since(from), why.is_turned_away()))?;
         let held_ms = match held {
             Some(Err(why)) => {
                 self.lose(format!(
@@ -168,31 +356,31 @@ impl Host<'_> {
                 Ok(())
             })?;
             if gone {
-                return Ok((joined, held_ms));
+                return Ok(Some((joined, held_ms)));
             }
             if Instant::now() >= deadline {
                 let what = format!("Paper didn't log \"{left}\" within {} s", LEFT_TIMEOUT.as_secs());
-                return Err(failure(&what, self.log_since(from)));
+                return Err(fault(&what, self.log_since(from), false));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
-    /// Removes the player's files and usercache entries in the guest.
-    fn forget(&mut self, joined: &JoinReport) -> Result<()> {
+    /// Removes the files and usercache entries of the player `uuid` in the guest.
+    fn forget(&mut self, uuid: &str) -> std::result::Result<(), Fault> {
         let forgot: ForgetPlayerResult = self
             .ctl
             .call(
                 Op::ForgetPlayer {
                     level: crate::recipe::level_name(&self.recipe.properties),
-                    uuid: joined.uuid.clone(),
+                    uuid: uuid.to_owned(),
                     name: WARMUP_PLAYER.to_owned(),
                 },
                 CONTROL_TIMEOUT,
             )
             .map_err(|e| {
                 let what = format!("removing {WARMUP_PLAYER}'s files failed: {e}");
-                failure(&what, Vec::new())
+                fault(&what, Vec::new(), false)
             })?;
         self.say(if forgot.removed.is_empty() {
             format!("{WARMUP_PLAYER} left nothing")
@@ -245,13 +433,6 @@ fn dwell(kind: &ServerType, properties: &BTreeMap<String, PropertyValue>) -> Dwe
     join::DWELL.with_at_most(sent)
 }
 
-fn failure(what: &str, log_tail: Vec<String>) -> PropelError {
-    PropelError::BootFailed {
-        message: format!("snapshot.warmup_join: {what}; {TURN_OFF}"),
-        log_tail,
-    }
-}
-
 /// Has the server unload and save what a visit loaded, now and not 10 s later. What kept it from it is
 /// returned.
 fn unload(uds: &Path) -> Result<Option<String>> {
@@ -282,10 +463,8 @@ fn save(uds: &Path) -> Result<Option<String>> {
 /// Runs the console `line` until the server answers with `done`, and returns `None`; or why it didn't.
 fn ask(uds: &Path, line: &str, done: &str, timeout: Duration) -> Result<Option<String>> {
     boot::stop_checkpoint("after the warmup join")?;
-    // At the start of a message: a plugin may log such words in the middle of one.
-    let unknown = "(?:^|: )(?:Unknown or incomplete command|Unknown command|Incorrect argument)";
     let done = regex::Regex::new(done).map_err(PropelError::internal)?;
-    let answer = regex::Regex::new(&format!("{done}|{unknown}")).map_err(PropelError::internal)?;
+    let answer = regex::Regex::new(&format!("{done}|{UNKNOWN}")).map_err(PropelError::internal)?;
     let said = crate::vsock::console_exec(uds, line, Some(&answer), WARMUP_IDLE, timeout);
     Ok(match said {
         Ok(x) if x.lines.last().is_some_and(|l| done.is_match(l)) => None,
@@ -301,6 +480,35 @@ fn ask(uds: &Path, line: &str, done: &str, timeout: Duration) -> Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin's reason may be a page in colours.
+    #[test]
+    fn a_reason_is_told_in_one_short_line() {
+        assert_eq!(one_line("\u{a7}c\u{a7}lNo\n  \tentry\u{a7}"), "No entry");
+        let long = one_line(&"\u{e4}".repeat(REASON_CHARS + 1));
+        assert_eq!(long.chars().count(), REASON_CHARS + 1);
+        assert!(long.ends_with("\u{e4}…"));
+        assert_eq!(one_line(&"x".repeat(REASON_CHARS)).len(), REASON_CHARS);
+    }
+
+    /// Manifests of snapshots with the join, and those made before there was anything to say, have no word of it.
+    #[test]
+    fn a_manifest_says_only_what_is_not_as_usual() {
+        let mut extra = Map::new();
+        say(&mut extra, &WarmupJoin::default());
+        assert!(extra.is_empty());
+        let what = WarmupJoin {
+            required: false,
+            problem: Some("no".into()),
+        };
+        say(&mut extra, &what);
+        assert_eq!(
+            Value::Object(extra.clone()),
+            json!({ "warmup_join": { "problem": "no" } })
+        );
+        say(&mut extra, &WarmupJoin::default());
+        assert!(extra.is_empty());
+    }
 
     #[test]
     fn a_visit_waits_for_no_more_chunks_than_the_server_sends() {

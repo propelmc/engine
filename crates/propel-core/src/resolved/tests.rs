@@ -33,7 +33,7 @@ fn resolution() -> Resolution {
 }
 
 /// Resolves `text` with [`resolution`]'s digests, the file digest keyed by the recipe's own dest.
-fn resolved(text: &str) -> ResolvedRecipe {
+pub(crate) fn resolved(text: &str) -> ResolvedRecipe {
     let recipe = Recipe::from_toml(text, None).unwrap();
     let mut res = resolution();
     for (f, r) in recipe.files.iter().zip(&mut res.files) {
@@ -193,7 +193,10 @@ fn bake_is_left_out_asked_for_or_refused() {
         let written = bake.map(|b| format!("\"bake\":{b}"));
         assert_eq!(json.contains("\"bake\""), written.is_some(), "{json}");
         assert!(written.is_none_or(|w| json.contains(&w)), "{json}");
-        assert_eq!(serde_json::from_str::<ResolvedRecipe>(&json).unwrap(), r);
+        assert_eq!(
+            serde_json::from_str::<ResolvedRecipe>(&json).unwrap(),
+            recorded(r)
+        );
     }
 }
 
@@ -423,7 +426,7 @@ fn canonical_json_round_trips_and_hashes_to_the_recipe_hash() {
     let bytes = r.canonical_json();
     assert_eq!(crate::digest::Digest::of(&bytes), r.recipe_hash());
     let back: ResolvedRecipe = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(back, r);
+    assert_eq!(back, recorded(r));
     assert!(
         !String::from_utf8(bytes).unwrap().contains("lp-demo"),
         "name is not part of the hash"
@@ -564,6 +567,28 @@ fn resolved_spec_example_matches_the_committed_golden_file() {
     assert_eq!(String::from_utf8(bytes).unwrap(), golden);
     let back: ResolvedRecipe = serde_json::from_str(&golden).unwrap();
     assert_eq!(back.recipe_hash().to_string(), GOLDEN_RECIPE_HASH);
+}
+
+/// `r` as a store keeps it: without what isn't in the hash.
+fn recorded(mut r: ResolvedRecipe) -> ResolvedRecipe {
+    r.snapshot.warmup_join_required = false;
+    r
+}
+
+/// Whether the recipe says it itself or leaves it to the default is no other server: snapshots built before that made
+/// a difference stay good.
+#[test]
+fn who_turned_the_warmup_join_on_is_in_no_hash() {
+    let said = resolved(&spec_example());
+    let unsaid = resolved(&spec_example().replace("warmup_join = true", ""));
+    let off = resolved(&spec_example().replace("warmup_join = true", "warmup_join = false"));
+    let of = |r: &ResolvedRecipe| (r.snapshot.warmup_join, r.snapshot.warmup_join_required);
+    assert_eq!(
+        [of(&said), of(&unsaid), of(&off)],
+        [(true, true), (true, false), (false, false)]
+    );
+    assert_eq!(said.canonical_json(), unsaid.canonical_json());
+    assert_eq!(said.recipe_hash(), unsaid.recipe_hash());
 }
 
 #[test]

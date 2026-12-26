@@ -270,6 +270,11 @@ pub struct ResolvedSnapshot {
     /// hashes as it did before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warmup_join: bool,
+    /// The recipe says `warmup_join = true` itself: a build whose join fails then fails too. Written nowhere, as
+    /// it is no other server: the hash stays what it is, and a snapshot's manifest says it
+    /// ([`propel_proto::api::WarmupJoin`]).
+    #[serde(skip)]
+    pub warmup_join_required: bool,
     /// `snapshot.bake`, where leaving it out is an answer of its own. Absent then, as above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bake: Option<bool>,
@@ -642,6 +647,7 @@ impl ResolvedRecipe {
                 max_age_s: snap.max_age.as_secs(),
                 debug_exec: snap.debug_exec,
                 warmup_join: recipe.warmup_join(),
+                warmup_join_required: recipe.warmup_join() && snap.warmup_join == Some(true),
                 bake: snap.bake,
             },
         };
@@ -801,4 +807,4 @@ impl ResolvedRecipe {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

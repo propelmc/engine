@@ -173,6 +173,25 @@ impl fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
+impl JoinError {
+    /// Whether the server itself ended the connection before the player was in its world. It is then done with it:
+    /// nothing was loaded for the player, and no connection is left half open.
+    pub fn is_turned_away(&self) -> bool {
+        use Stage::{Configuration, Login};
+        use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        match self {
+            JoinError::Kicked { stage, .. } | JoinError::Closed(stage) => {
+                matches!(stage, Login | Configuration)
+            }
+            JoinError::Io { stage, error } => {
+                matches!(stage, Login | Configuration)
+                    && matches!(error.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What a join did; times are from the start of the connect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinReport {

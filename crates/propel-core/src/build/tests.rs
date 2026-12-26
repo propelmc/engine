@@ -82,6 +82,8 @@ struct FakeHv {
     calls: Arc<Mutex<Calls>>,
     /// The game server each boot gets ([`fake_server`]): what it does on the warmup join.
     game: RefCell<Script>,
+    /// What a clone's does, if it is something else.
+    late_game: RefCell<Option<Script>>,
     /// Paper logs "PropelWarmup left the game" once the warmup player is gone.
     logs_leaving: Cell<bool>,
     /// What the agent in its JVM says when it is asked to hold chunks.
@@ -182,6 +184,7 @@ impl FakeHv {
             fail: Cell::new(Fail::None),
             calls: Arc::default(),
             game: RefCell::new(Script::default()),
+            late_game: RefCell::default(),
             logs_leaving: Cell::new(true),
             holds: Cell::new("ok chunks=81 loaded=81"),
             saves_player: Cell::new(true),
@@ -385,7 +388,10 @@ impl Hypervisor for FakeHv {
         if self.fail.get() == Fail::Restore {
             return Err(PropelError::restore_failed("snapshot/load: 400 boom"));
         }
+        let late = self.late_game.borrow().clone();
+        let usual = late.map(|g| self.game.replace(g));
         let mut vm = self.start_as(&spec.id, &spec.started, true);
+        usual.map(|g| self.game.replace(g));
         say(&vm.handle.dir, self.says.get()[1]);
         vm.asked_first = self.asks_first.get();
         vm.never_loaded = self.never_asked_for.get();
@@ -1007,6 +1013,16 @@ impl Fx {
         r.unwrap()
     }
 
+    fn boots_and_kills(&self) -> (usize, u32) {
+        let c = self.calls();
+        (c.boots.len(), c.kills)
+    }
+
+    fn bakes_and_boots(&self) -> (usize, usize) {
+        let c = self.calls();
+        (c.bakes.len(), c.boots.len())
+    }
+
     fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
         self.hv.calls.lock().unwrap()
     }
@@ -1518,11 +1534,12 @@ fn another_server_is_not_asked_to_hold_chunks() {
     fx.assert_clean();
 }
 
-/// The warmup join's failures fail the build like a failed warmup line (the VM is killed,
-/// nothing is committed); a protocol it doesn't speak, or `warmup_join = false`, skips it.
+/// Where the recipe asks for the warmup join itself, its failures fail the build like a failed warmup line (the VM is
+/// killed, nothing is committed); a protocol it doesn't speak, or `warmup_join = false`, skips it.
 #[test]
 fn the_warmup_join_fails_the_build_or_is_skipped() {
     let fx = Fx::new();
+    let asks = &asks_for_the_join(RECIPE);
     let build = |text: &str| fx.build_with(online(), &fx.recipe(text), None, &BuildOptions::default());
     let mut kills = 0;
     let mut failed = |text: &str, want: &str| {
@@ -1546,7 +1563,7 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
         kick_login: Some(r#"{"text":"You are not white-listed on this server!"}"#.into()),
         ..Script::default()
     };
-    let e = failed(RECIPE, "disconnected during login: You are not white-listed");
+    let e = failed(asks, "disconnected during login: You are not white-listed");
     match e {
         PropelError::BootFailed { log_tail, .. } => {
             assert!(log_tail.iter().all(|l| !l.contains("Done (")), "{log_tail:?}");
@@ -1558,20 +1575,17 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
         online: true,
         ..Script::default()
     };
-    failed(RECIPE, "online mode");
+    failed(asks, "online mode");
     // Joined, but Paper never logs the player leaving.
     *fx.hv.game.borrow_mut() = Script::default();
     fx.hv.logs_leaving.set(false);
     let t = Instant::now();
-    failed(
-        RECIPE,
-        "Paper didn't log \"PropelWarmup left the game\" within 1 s",
-    );
+    failed(asks, "Paper didn't log \"PropelWarmup left the game\" within 1 s");
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     fx.hv.logs_leaving.set(true);
     // The guest can't remove the player's files: the build fails, with the fix named.
     fx.hv.unremovable_player.set(true);
-    failed(RECIPE, "removing PropelWarmup's files failed");
+    failed(asks, "removing PropelWarmup's files failed");
     fx.hv.unremovable_player.set(false);
     // A log readiness has no ping to take the protocol from; one that fails is the error.
     *fx.hv.game.borrow_mut() = Script {
@@ -1579,7 +1593,7 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
         ..Script::default()
     };
     let log_ready = RECIPE.replace("settle = \"10ms\"", "settle = \"10ms\"\nready = \"log:Done\"");
-    failed(&log_ready, "the server list ping failed");
+    failed(&asks_for_the_join(&log_ready), "the server list ping failed");
 
     // An older protocol: skipped, with a progress line; the files stay (nothing joined).
     *fx.hv.game.borrow_mut() = Script::default();
@@ -1629,6 +1643,181 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
     ] {
         assert!(events.iter().any(|(_, m)| m == want), "{want}: {events:?}");
     }
+}
+
+/// `recipe`, asking for the warmup join itself.
+fn asks_for_the_join(recipe: &str) -> String {
+    recipe.replace("prep = false", "prep = false\nwarmup_join = true")
+}
+
+fn kicks(reason: &str) -> Script {
+    Script {
+        kick_login: Some(json!({ "text": reason }).to_string()),
+        ..Script::default()
+    }
+}
+
+/// The default turned it on, and it only makes the first real join quicker. What the server did to the player decides
+/// whether it goes on as it is, or is started again to be rid of it.
+#[test]
+fn a_server_that_the_warmup_player_cannot_join_is_built_without_it() {
+    let normal = Script::default;
+    type Set = fn(&FakeHv);
+    let nothing: Set = |_| ();
+    let log_ready = RECIPE.replace("settle = \"10ms\"", "settle = \"10ms\"\nready = \"log:Done\"");
+    for (game, set, recipe, why, boots) in [
+        (
+            kicks("\u{a7}cYou are not\nwhite-listed!"),
+            nothing,
+            RECIPE,
+            "disconnected during login: You are not white-listed!",
+            1,
+        ),
+        // It answers `list`, but nobody knows what.
+        (
+            kicks("no"),
+            |hv| hv.ticks.set(Some("own-list")),
+            RECIPE,
+            "disconnected during login: no",
+            2,
+        ),
+        // Something of the player that was there before can't be removed.
+        (
+            kicks("no"),
+            |hv| hv.unremovable_player.set(true),
+            RECIPE,
+            "disconnected during login: no",
+            2,
+        ),
+        (
+            Script {
+                online: true,
+                ..normal()
+            },
+            nothing,
+            RECIPE,
+            "online mode",
+            2,
+        ),
+        (
+            normal(),
+            |hv| hv.logs_leaving.set(false),
+            RECIPE,
+            "Paper didn't log \"PropelWarmup left the game\"",
+            2,
+        ),
+        (
+            normal(),
+            |hv| hv.unremovable_player.set(true),
+            RECIPE,
+            "removing PropelWarmup's files failed",
+            2,
+        ),
+        (
+            Script {
+                refuse_status: true,
+                ..normal()
+            },
+            nothing,
+            &log_ready,
+            "the server list ping failed",
+            1,
+        ),
+    ] {
+        let fx = Fx::new();
+        *fx.hv.game.borrow_mut() = game;
+        set(&fx.hv);
+        let (r, events) = fx.build_with(online(), &fx.recipe(recipe), None, &BuildOptions::default());
+        let m = r.unwrap().manifest;
+        let said = warmup_join::said(&m);
+        let problem = said.problem.unwrap();
+        assert!(problem.contains(why) && !said.required, "{problem}");
+        assert!(
+            problem.contains("waits some seconds longer") && problem.contains("`warmup_join = false`"),
+            "{problem}"
+        );
+        assert!(events.contains(&(BuildPhase::Warmup, problem)), "{events:?}");
+        assert_eq!(fx.boots_and_kills(), (boots as usize, boots), "{why}");
+        assert_eq!(fx.calls().snapshots, 1);
+        let again = "starting the server again without the warmup join";
+        assert_eq!(
+            events.iter().any(|(_, m)| m.starts_with(again)),
+            boots == 2,
+            "{why}"
+        );
+        assert!(
+            m.stats.keys().all(|k| !k.starts_with("warmup_join")),
+            "{:?}",
+            m.stats
+        );
+        // As long as a server does that is to have none.
+        assert!(m.stats["settle_ms"].as_f64().unwrap() >= 20.0);
+        fx.assert_clean();
+    }
+}
+
+/// That is no matter of the visit any more: whatever else is wrong with it, a restored one would do no better.
+#[test]
+fn a_server_that_answers_nobody_after_the_warmup_join_fails_the_build() {
+    let dies = || Script {
+        dies: true,
+        ..kicks("shutting down")
+    };
+    for (game, ticks) in [
+        (dies(), None),
+        (kicks("no"), Some("silent")),
+        (kicks("no"), Some("hung")),
+    ] {
+        let fx = Fx::new();
+        *fx.hv.game.borrow_mut() = game;
+        fx.hv.ticks.set(ticks);
+        let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let e = r.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::BootFailed, "{ticks:?}: {e}");
+        assert!(e.to_string().contains("disconnected during login"), "{e}");
+        assert_eq!(fx.boots_and_kills(), (1, 1));
+        assert!(snapshots::list(&fx.store).unwrap().is_empty());
+        fx.assert_clean();
+    }
+}
+
+/// Who asks for the join later has it tried again, and a rebuild knows who asked.
+#[test]
+fn a_snapshot_without_the_warmup_join_is_none_for_a_recipe_that_asks_for_it() {
+    let mut fx = Fx::new();
+    let asks = asks_for_the_join(RECIPE);
+    let named = BuildOptions {
+        name: Some("demo".into()),
+        ..Default::default()
+    };
+    let build = |text: &str| fx.build_with(online(), &fx.recipe(text), None, &named);
+    *fx.hv.game.borrow_mut() = kicks("no");
+    let first = build(RECIPE).0.unwrap();
+    assert!(build(RECIPE).0.unwrap().cached, "the default is content with it");
+    let (r, events) = build(&asks);
+    r.unwrap_err();
+    let why = "was made without the warmup join, which the recipe asks for";
+    assert!(events.iter().any(|(_, m)| m.contains(why)), "{events:?}");
+
+    *fx.hv.game.borrow_mut() = Script::default();
+    let second = build(&asks).0.unwrap();
+    assert!(!second.cached && second.manifest.stats.contains_key("warmup_join_ms"));
+    assert_eq!(second.manifest.fingerprint, first.manifest.fingerprint);
+    let said = |id: &str| warmup_join::said(&snapshots::load(&fx.store, id).unwrap());
+    let id = &second.manifest.id;
+    assert!(said(id).required && said(id).problem.is_none());
+    // As it was asked for last.
+    for (text, is_required) in [(RECIPE, false), (&*asks, true)] {
+        let b = build(text).0.unwrap();
+        assert!(b.cached && b.manifest.id == *id);
+        assert_eq!(said(id).required, is_required);
+    }
+    *fx.hv.game.borrow_mut() = kicks("no");
+    fx.host.vmm.version = "1.19.0".into();
+    let e = fx.rebuild(&second.manifest).0.unwrap_err();
+    assert!(e.to_string().contains("warmup_join = false"), "{e}");
+    let b = fx.rebuild(&first.manifest).0.unwrap();
+    assert!(warmup_join::said(&b.manifest).problem.is_some());
 }
 
 #[test]
@@ -3585,7 +3774,7 @@ mod fast {
     }
 
     #[test]
-    fn a_failed_pre_join_fails_the_bake() {
+    fn a_failed_pre_join_fails_the_bake_of_a_recipe_that_asks_for_it() {
         let fx = Fx::new();
         fx.hv.bake_serves.set(true);
         fx.hv.logs_leaving.set(false);
@@ -3593,13 +3782,47 @@ mod fast {
         let lock = paper_lock(&fx, &clip, None);
         plugin(&fx, "a.jar", "name: A\n");
         let recipe = fx.recipe(&format!(
-            "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}"
+            "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}warmup_join = true\n"
         ));
         let (r, _) = fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
         let e = r.unwrap_err().to_string();
         assert!(e.contains("didn't log \"PropelWarmup left the game\""), "{e}");
+        assert_eq!(fx.bakes_and_boots(), (1, 0));
         assert!(!fx.store.worlds_dir().join("x").exists());
         fx.assert_clean();
+    }
+
+    /// The world is kept without the join's chunks. A bake whose server the join may have changed starts over.
+    #[test]
+    fn a_bake_does_without_a_pre_join_that_fails() {
+        let kicks = Script {
+            kick_login: Some(r#"{"text":"no"}"#.into()),
+            ..Script::default()
+        };
+        for (game, leaves, bakes) in [(kicks, true, 1), (Script::default(), false, 2)] {
+            let fx = Fx::new();
+            fx.hv.bake_serves.set(true);
+            *fx.hv.game.borrow_mut() = game;
+            fx.hv.logs_leaving.set(leaves);
+            baked_world(&fx);
+            let clip = crate::paperclip::tests::fixture();
+            let lock = paper_lock(&fx, &clip, None);
+            plugin(&fx, "a.jar", "name: A\n");
+            let recipe = fx.recipe(&format!(
+                "plugins = [\"./plugins\"]\n[server]\ntype = \"paper@26.3\"\neula = true\n{SNAP}"
+            ));
+            let (r, events) =
+                fx.build_with(Fake::with(vec![]), &recipe, Some(&lock), &BuildOptions::default());
+            let m = r.unwrap().manifest;
+            assert_eq!(fx.calls().bakes.len(), bakes, "{events:?}");
+            // The VM that is started for the snapshot tries it itself, once more in vain.
+            assert!(warmup_join::said(&m).problem.is_some());
+            assert_eq!(fx.calls().boots.len(), bakes);
+            assert_eq!(has(&events, "baking again without the warmup join"), bakes == 2);
+            assert!(has(&events, "cached the base world ("), "{events:?}");
+            assert!(!has(&events, "pre-joined"), "{events:?}");
+            fx.assert_clean();
+        }
     }
 }
 

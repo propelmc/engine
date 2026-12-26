@@ -518,6 +518,19 @@ impl Layering {
     }
 }
 
+/// What there is to say of a snapshot's warmup join: `warmup_join` in the snapshot and its manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WarmupJoin {
+    /// The recipe itself says `warmup_join = true`: a build of it fails without the join.
+    #[serde(skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// The snapshot was made without it, though it was to have it: why, what that costs, and how to say that
+    /// it is meant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
 /// `POST /v1/snapshots`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

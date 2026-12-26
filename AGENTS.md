@@ -198,6 +198,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **A layered snapshot is what a whole build would have made**, or the build goes whole, or whoever builds
   is told what differs (`build::layered`, `layers::choose`). Late plugins go through every step after a start,
   and what didn't work is remembered in one table with one end (`layers::Record`).
+- **What knows the inside of a server** (Minecraft's protocol, Paper's internals) **only makes things faster or
+  nicer:** it checks first whether it fits, falls back by itself, and says so (`build::warmup_join`). A server
+  software or version that Propel doesn't know has to run without it.
 - **Nobody waits for a base to be made**, unless that is the quicker way to their own build, and whoever
   waits for its end, or for a lock that it holds, doesn't wait long (`daemon::bases`, `behind::up_front`).
 - **An unused base goes before anything of the user's**, whatever runs short. `snapshots::drop_a_base` and a

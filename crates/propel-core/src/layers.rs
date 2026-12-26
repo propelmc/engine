@@ -828,6 +828,8 @@ pub enum Fault {
 
 /// What [`Record::trouble`] has of a server that takes no plugins once it runs.
 const SERVER: &str = "server";
+/// What it has of one that no player could join in the last whole build.
+const VISIT: &str = "visit";
 
 /// What it has of `about` for the builds alone that look for the same in the log: to others the line that was
 /// found there is as good as any.
@@ -1023,6 +1025,25 @@ impl Record {
     /// The server takes no plugins once it runs, whichever they are.
     pub fn takes_none(&mut self, why: &str, t: Timestamp) {
         self.is_trouble(SERVER.to_owned(), Trouble::new(why), t);
+    }
+
+    /// A player couldn't join the server of a whole build: whatever plugins it is given while it runs, that says
+    /// nothing of them.
+    pub fn unvisited(&mut self, why: &str, t: Timestamp) {
+        self.is_trouble(VISIT.to_owned(), Trouble::new(why), t);
+    }
+
+    /// One could.
+    pub fn visited(&mut self) {
+        self.trouble.remove(VISIT);
+    }
+
+    /// Why no player is sent to a server of `r` that is made of a base, nor to that of a base, though its recipe has
+    /// it so: because of the last whole build. Not if the recipe asks for that itself.
+    pub fn no_visit(&self, r: &ResolvedRecipe, t: Timestamp) -> Option<&str> {
+        let is_open = r.snapshot.warmup_join && !r.snapshot.warmup_join_required;
+        let mut trouble = self.trouble_now(VISIT, t).filter(|_| is_open);
+        trouble.next().map(|u| &*u.why)
     }
 
     fn about(&self, what: &str, is_in_the_log: bool) -> String {

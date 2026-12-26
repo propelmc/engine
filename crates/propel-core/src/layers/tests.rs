@@ -639,6 +639,40 @@ fn a_server_that_takes_no_plugins_is_built_whole_and_gets_no_base() {
     assert_eq!(how(&now, &record, &bases, HOUR), "base0+A", "another version may");
 }
 
+/// Whether a player can join is no matter of the plugins, so it changes nothing of what is loaded into what.
+#[test]
+fn a_server_that_no_player_can_join_gets_no_visit_for_a_while() {
+    let j = Jars::default();
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let (now, bases) = (j.plugins(&["A 2", "B 1"]), [j.base("base0", &["B 1"])]);
+    let mut r = crate::resolved::tests::resolved(&crate::recipe::tests::spec_example());
+    r.snapshot.warmup_join = true;
+    r.snapshot.warmup_join_required = false;
+    assert_eq!(record.no_visit(&r, at(0)), None);
+    record.unvisited("kicked", at(0));
+    assert_eq!(record.no_visit(&r, at(1)), Some("kicked"));
+    assert_eq!(how(&now, &record, &bases, 1), "base0+A");
+    let kept: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+    assert_eq!(kept.no_visit(&r, at(1)), Some("kicked"));
+    // The recipe asks for it, or for none.
+    for (is_on, is_required) in [(true, true), (false, false)] {
+        let mut r = r.clone();
+        (r.snapshot.warmup_join, r.snapshot.warmup_join_required) = (is_on, is_required);
+        assert_eq!(record.no_visit(&r, at(1)), None);
+    }
+    // It is tried again after an hour, then after two, at once with `--force`, and always once it worked.
+    assert_eq!(record.no_visit(&r, at(HOUR)), None);
+    record.unvisited("kicked", at(HOUR));
+    assert_eq!(record.no_visit(&r, at(2 * HOUR)), Some("kicked"));
+    assert_eq!(record.no_visit(&r, at(3 * HOUR)), None);
+    let mut forced = record.clone();
+    forced.forget_trouble();
+    record.visited();
+    for r1 in [&forced, &record] {
+        assert_eq!(r1.no_visit(&r, at(2 * HOUR)), None);
+    }
+}
+
 /// A build with `--fail-on-log` finds a line in a base that no other build minds.
 #[test]
 fn what_one_build_looks_for_in_the_log_holds_back_no_other() {

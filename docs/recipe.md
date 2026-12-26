@@ -94,7 +94,7 @@ dns    = ["1.1.1.1"]            # used only when egress = "nat"
 ready      = "slp"              # "slp" | "log:<regex>"
 warmup     = [ { line = "lp creategroup base", expect = "successfully created", timeout = "10s" } ]
 settle     = "500ms"            # default: "3s" without warmup_join, and for all but Paper and Purpur
-warmup_join = true              # default: on unless online-mode or white-list is on
+warmup_join = true              # default: on unless online-mode or white-list is on, and then a build may do without
 prep       = true
 # bake     = true               # true: never a single-boot build; false: one despite plugins
 # layers   = false              # false: every plugin starts with the server, also when only one changed
@@ -427,7 +427,7 @@ the recipe's `egress`.
 | `ready` | string | `"slp"` | When the snapshot boot counts as ready. `"slp"`: a real Server List Ping from the host succeeds. `"log:<regex>"`: a line of the Paper log (ANSI-stripped) matches the regex, which must be non-empty and valid Rust `regex` syntax. Both also require Paper's `Done (` line. The boot has 300 s to become ready. |
 | `warmup` | array of tables | `[]` | Console commands run in order after ready; see below. |
 | `settle` | duration | see rules | How long to wait after the warmup (and the warmup join) and before `prep`. Default: `"500ms"` for Paper and Purpur with `warmup_join`, whose build has done most of what there is to wait for; `"3s"` otherwise. `"0s"` is allowed. |
-| `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`. `true` with `online-mode = true` is a validation error. |
+| `warmup_join` | boolean | see rules | Logs a player in once before the snapshot; see below. Default: on unless `online-mode` or `white-list` is `true`, and a build where that fails does without. With `true` it fails. `true` with `online-mode = true` is a validation error. |
 | `prep` | boolean | `true` | Run `GC.run` and `drop_caches` in the guest before the pause. Without it the guest's kernel also boots without `init_on_free=1`, which only `prep` needs (except with nested KVM that isn't Hyper-V, on a host with too little memory free in large pieces: a start is quicker with it there): 1.6–4 s sooner, for a disk tier that compresses less well. |
 | `bake` | boolean | Propel decides | `true`: always start the server once before the snapshot's own start, also where a [single-boot build](#single-boot-builds) would do without: for a plugin that prepares something as the first start ends. `false`: a single-boot build also with plugins that get no egress, for ones that download nothing on their first start. Where a single boot is impossible for another reason (no patched Paperclip, `vm.run_mib` too small), the server is baked all the same, without egress where the server itself needs none. |
 | `layers` | boolean | `true` | `false`: no [layered build](#layered-builds), so every plugin starts with the server. It says how to build, not what, so it is in no hash; but a layered snapshot that is there isn't used then. |
@@ -477,8 +477,21 @@ and then settles and preps as usual, so a freshly restored server has no `Propel
 file and no `usercache.json` entry. Paper's in-memory user cache still holds the name, though: a
 restored server that saves `usercache.json` again (on a graceful stop, or when it caches another
 player's profile) may write back a harmless `PropelWarmup` name → UUID line, never a player file.
-A kick, a timeout or a missing `left the game` line fails the build with `boot_failed` and the log since
-the join; `warmup_join = false` builds without it.
+
+**If the player can't join**, the build goes on without it. It says so when it is done, with the reason (what the
+server said, if it kicked the player) and the price: the first player on each server started from the snapshot
+waits some seconds longer. The snapshot says it too ([`warmup_join`](api-v1.md#snapshots),
+`propel-engine snapshots inspect`). This is for a plugin or a proxy setting that keeps strangers out, and for a
+Minecraft version whose login Propel doesn't know yet. `warmup_join = false` does without from the start, and
+nothing is said.
+
+- Nothing of the player is left. If the server itself ended the connection before the player was in the world, and
+  still answers, the build goes on with it. After anything else (no answer in time, a login that Propel doesn't
+  understand, no `left the game`) the server is started again, and nobody joins it. A bake that keeps its world starts over in the same way.
+- A server that ended meanwhile, or doesn't answer any more, fails the build with `boot_failed` and the log since
+  the join.
+- `warmup_join = true` in the recipe asks for the join: whatever goes wrong with it fails the build in the same
+  way, and a snapshot that was made without it is not taken for such a recipe.
 
 Paper lets a player in once the chunks around its spawn are loaded, and looks at them only once a tick, so
 the build leaves those loaded in the snapshot: the 9 × 9 chunks around the first world's spawn, and the
@@ -496,11 +509,11 @@ on by as much. A snapshot that must hold the exact moment after its `warmup` lin
 `warmup_join = false`.
 The join is an offline login, so an `online-mode` server refuses it, and a white-list would kick
 it: both turn the default off. `warmup_join = true` with `white-list = true` is accepted, but the
-build then fails unless the whitelist admits the player: bring a `whitelist.json` through
+build fails unless the whitelist admits the player: bring a `whitelist.json` through
 `[[files]]` that lists `PropelWarmup` with its offline UUID,
 `eb5abcb6-ece6-3229-9839-f210e856f29f`. A backend behind Velocity's modern forwarding
-(`proxies.velocity.enabled` in `config/paper-global.yml`) refuses every direct login, so its
-recipe sets `warmup_join = false`.
+(`proxies.velocity.enabled` in `config/paper-global.yml`) refuses every direct login: it is built without the
+join, and `warmup_join = false` in its recipe saves the remark.
 
 #### Plugin startup runs at the build, never at a restore
 
@@ -881,7 +894,7 @@ or where the running server or its log show that it isn't:
 | `needs_bake` | A plugin that changed comes from Modrinth or a URL, or names `libraries`: on its first start it may download something, and only the bake has the net for it. Or it was loaded, and the log shows that somebody but the server itself looked for a network. With `egress = "nat"` or `snapshot.bake = false` neither applies. Or the recipe has `snapshot.bake = true`. |
 | `load_failed` | The plugins didn't load into the running server, one was off before the snapshot, or one logged as it loaded what `--fail-on-log` looks for. |
 | `refused` | The server refused to load them, for example as one that they need isn't there. |
-| `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. |
+| `warmup_failed` | The plugins loaded, but then a warmup command or the player's visit failed. If the visit fails after the start too, it is not the plugins' doing: the next builds that load plugins late go without one and say so, until it is tried again as below. |
 | `short_of_memory` | The server had too little memory, or a full heap, once it got the plugins; `detail` says which. No plugin is held back for that, but it isn't tried again for a while. [How much a server needs](#how-much-memory). |
 | `plugin_off` | A plugin was off after the last start, as one that turns itself off for want of a setting. Only a start shows whether it still is, beside what changed. So every build is whole until it runs, another version of it comes, or it goes; `detail` names it. |
 | `failed_before` | A plugin didn't do when it was loaded into a running server before. It is in the base from then on; `detail` says what was seen. |

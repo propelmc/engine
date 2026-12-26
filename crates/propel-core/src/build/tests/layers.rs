@@ -979,6 +979,101 @@ fn a_warmup_that_fails_says_so() {
     assert!(events.iter().any(|m| m.starts_with(why)), "{events:?}");
 }
 
+/// What a snapshot of `fx` says of its warmup join.
+fn unjoined(b: &Built) -> Option<String> {
+    warmup_join::said(&b.manifest).problem
+}
+
+/// A plugin that came late may be what turns the player away, so the first build that this happens to is whole. If
+/// the player can't join that one either, no build after it is whole for that, and each says that it had no visit.
+#[test]
+fn a_server_that_no_player_can_join_is_still_built_in_layers() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    *fx.hv.game.borrow_mut() = kicks("no");
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"), "{events:?}");
+    assert!(unjoined(&b).unwrap().starts_with("the warmup join failed, so"));
+    // Of the same plugins, and of others.
+    for v in [3, 4, 5] {
+        put(&fx, "a", v);
+        let (b, events) = build_again(&fx, &BuildOptions::default());
+        assert!(how(&b).used, "{events:?}");
+        assert!(
+            events.iter().all(|m| !m.starts_with("warmup join as")),
+            "{events:?}"
+        );
+        let why = unjoined(&b).unwrap();
+        assert!(
+            why.starts_with("there was no warmup join, as it failed in") && why.contains("login: no"),
+            "{why}"
+        );
+        assert!(events.contains(&why));
+        assert!(b.manifest.stats["settle_ms"].as_f64().unwrap() >= 20.0);
+    }
+    // A base is made the same way, and nobody minds.
+    put(&fx, "b", 2);
+    let want = wanted(&build(&fx).0).unwrap();
+    let mut events = Vec::new();
+    let base = try_base_and(&fx, &want, &mut |m| events.push(m.to_owned())).unwrap();
+    assert!(base.is_some());
+
+    // The recipe asks for it: no build goes without.
+    let asks = asks_for_the_join(THREE);
+    let clones = counts(&fx).1;
+    let (r, events) = try_build(&fx, &asks, &BuildOptions::default());
+    r.unwrap_err();
+    assert_eq!(counts(&fx).1, clones + 1, "{events:?}");
+
+    // `--force` has it tried again. Once it works, it is had in every build.
+    *fx.hv.game.borrow_mut() = Script::default();
+    let force = BuildOptions {
+        force: true,
+        ..Default::default()
+    };
+    put(&fx, "a", 6);
+    for opts in [force, BuildOptions::default()] {
+        let (b, events) = build_again(&fx, &opts);
+        assert!(how(&b).used, "{events:?}");
+        assert!(unjoined(&b).is_none() && b.manifest.stats.contains_key("warmup_join_ms"));
+    }
+    fx.assert_clean();
+}
+
+/// Its next version is tried, and no build goes without the visit for it.
+#[test]
+fn a_late_plugin_that_turns_the_player_away_is_told_from_a_server_that_does() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    // Only servers that A is loaded into turn the player away.
+    fx.hv.late_game.replace(Some(kicks("no")));
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"));
+    assert!(unjoined(&b).is_none() && b.manifest.stats.contains_key("warmup_join_ms"));
+    let (b, _) = build_again(&fx, &BuildOptions::default());
+    assert_eq!(how(&b).reason.as_deref(), Some("failed_before"));
+    assert!(unjoined(&b).is_none());
+    fx.hv.late_game.replace(None);
+    put(&fx, "a", 4);
+    let (b, _) = build(&fx);
+    assert!(how(&b).used && unjoined(&b).is_none());
+}
+
+/// A base for a recipe without warmup lines has the visit, if it can be had.
+#[test]
+fn a_base_of_a_server_that_no_player_can_join_is_made_without_one() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    *fx.hv.game.borrow_mut() = kicks("no");
+    let build = |recipe: &str| try_build(&fx, recipe, &BuildOptions::default()).0.unwrap();
+    let b = build(&bare());
+    assert!(unjoined(&b).is_some());
+    let mut events = Vec::new();
+    let base = try_base_and(&fx, &wanted(&b).unwrap(), &mut |m| events.push(m.to_owned()));
+    assert!(!BaseOf::read(&base.unwrap().unwrap()).unwrap().at_ready);
+    assert!(
+        events.iter().all(|m| !m.starts_with("warmup join as")),
+        "{events:?}"
+    );
+}
+
 /// The server had too little memory, or a full heap. A plugin that came late may be what fails then, but another one
 /// would as well, and a base with it in it would have no more room for the next.
 #[test]

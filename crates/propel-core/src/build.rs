@@ -40,11 +40,11 @@ use crate::vsock::Control;
 use crate::{PropelError, Result};
 
 pub mod layered;
-mod warmup_join;
+pub mod warmup_join;
 pub mod world;
 use jiff::{SignedDuration, Timestamp};
 use layered::{Layers, Loaded};
-use propel_proto::api::{BuildPhase, PortProto, PortRole};
+use propel_proto::api::{BuildPhase, PortProto, PortRole, WarmupJoin};
 use propel_proto::control::{
     HealthResult, JavaState, MemInfo, Op, PREP_TIMEOUT, PrepResult, RenewRandomResult,
 };
@@ -55,6 +55,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use warmup_join::Visit;
 
 /// A boot (bake or snapshot) must reach ready within this (spec §5.4).
 pub const READY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -694,6 +695,43 @@ fn short_of_memory(mem: &MemInfo) -> Option<String> {
     })
 }
 
+/// How long a server settles at least that lacks the join it was to have: as long as one that is to have none.
+const UNVISITED: Duration = Duration::from_millis(if cfg!(test) {
+    20
+} else {
+    crate::recipe::SETTLE_UNVISITED.as_millis()
+});
+
+/// Whether `m` was made without the warmup join, though `r` asks for it itself.
+fn lacks_the_join(r: &ResolvedRecipe, m: &Manifest) -> bool {
+    r.snapshot.warmup_join_required && warmup_join::said(m).problem.is_some()
+}
+
+/// What the manifest of a snapshot of `r` says of its warmup join, and whoever builds hears if there was none:
+/// because of what came of the `visit`, or because of what did in the last whole build (`before`).
+fn joined(
+    r: &ResolvedRecipe,
+    visit: &Visit,
+    before: Option<&str>,
+    progress: &mut dyn FnMut(BuildPhase, String),
+) -> Map<String, Value> {
+    let problem = match (visit, before) {
+        (Visit::Failed(miss), _) => Some(warmup_join::problem(&miss.why, true)),
+        (_, Some(why)) => Some(warmup_join::problem(why, false)),
+        _ => None,
+    };
+    if let Some(problem) = &problem {
+        progress(BuildPhase::Warmup, problem.clone());
+    }
+    let mut marks = Map::new();
+    let what = WarmupJoin {
+        required: r.snapshot.warmup_join_required,
+        problem,
+    };
+    warmup_join::say(&mut marks, &what);
+    marks
+}
+
 fn ms_since(t: Instant) -> f64 {
     boot::ms(t.elapsed())
 }
@@ -808,7 +846,8 @@ impl Builder<'_> {
         let _lock = self.store.lock_shared()?;
         self.hot_env.mount(&self.hot_kind)?;
         let hash = &stale.fingerprint.recipe_hash;
-        let r = recorded_recipe(self.store, hash)?;
+        let mut r = recorded_recipe(self.store, hash)?;
+        r.snapshot.warmup_join_required = warmup_join::said(stale).required;
         let lock: Lock = recorded(self.store, hash, store::LOCK_JSON)?;
         let eff = Effective {
             name: stale.name.clone(),
@@ -852,18 +891,24 @@ impl Builder<'_> {
         let cached = if reuse == Reuse::No {
             None
         } else {
-            self.cached(&fp_hash, eff)?
+            self.cached(r, &fp_hash, eff)?
         };
         if let Some(mut m) = cached {
             progress(BuildPhase::Commit, format!("cached: {}", m.id));
             snapshots::mark_built(self.store, &m.id);
-            // Whoever rebuilds it reads there whether it is to be whole, as was asked for last.
+            // Whoever rebuilds it reads there whether it is to be whole, and to have the warmup join, as was asked
+            // for last.
             let is_disabled = layers::layering(&m).is_some_and(|l| l.is_disabled());
             if is_disabled == eff.layers {
                 m = snapshots::amend(self.store, &m.id, |m| match eff.layers {
                     true => drop(m.extra.remove(layers::LAYERING)),
                     false => m.extra.extend(Layers::disabled(r)),
                 })?;
+            }
+            let mut joined = warmup_join::said(&m);
+            if joined.required != r.snapshot.warmup_join_required {
+                joined.required = r.snapshot.warmup_join_required;
+                m = snapshots::amend(self.store, &m.id, |m| warmup_join::say(&mut m.extra, &joined))?;
             }
             let want_disk = eff.keep == Keep::HotAndDisk && !snapshots::disk_ready(&m);
             let disk = if want_disk && self.defer_disk_tier {
@@ -911,10 +956,11 @@ impl Builder<'_> {
         let (image, bake_cached) = self.image(r, false, timings, progress)?;
         boot::stop_checkpoint("before the snapshot boot")?;
         // 3–10.
-        let marks = layers.marks();
-        let subject = self.boot(r, &image, eff, timings, progress)?;
-        let ready = self.warm(r, &subject, timings, progress);
-        let ready = ready.and_then(|()| self.prep(r, &subject, PREP_TIMEOUT, timings, progress));
+        let mut marks = layers.marks();
+        let (subject, visit) = self.start(r, &image, eff, None, timings, progress)?;
+        marks.extend(joined(r, &visit, None, progress));
+        layers.visit = visit;
+        let ready = self.prep(r, &subject, PREP_TIMEOUT, timings, progress);
         ready.map_err(|e| subject.explained(e))?;
         self.see_how_they_ran(&mut layers, &subject, timings);
         let (mut manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
@@ -967,6 +1013,8 @@ impl Builder<'_> {
                 "was built from another recipe, or from other versions of what it names"
             } else if !eff.layers && layers::is_layered(&m) {
                 "got plugins while its server ran already"
+            } else if lacks_the_join(r, &m) {
+                "was made without the warmup join, which the recipe asks for"
             } else {
                 "was built with another max_age"
             };
@@ -975,8 +1023,9 @@ impl Builder<'_> {
     }
 
     /// The newest ready snapshot with this fingerprint, name and `max_age_s` that is eligible
-    /// here and restorable, never a checkpoint nor a base; a layered one only if `eff` allows for it.
-    fn cached(&self, fp_hash: &Digest, eff: &Effective) -> Result<Option<Manifest>> {
+    /// here and restorable, never a checkpoint nor a base; a layered one only if `eff` allows for it, and one made
+    /// without the warmup join only if `r` doesn't ask for that.
+    fn cached(&self, r: &ResolvedRecipe, fp_hash: &Digest, eff: &Effective) -> Result<Option<Manifest>> {
         let now = Timestamp::now();
         Ok(snapshots::list(self.store)?
             .into_iter()
@@ -987,6 +1036,7 @@ impl Builder<'_> {
             .filter(|m| !crate::checkpoint::is_checkpoint(m))
             // A base goes when it isn't used, and nobody is told of it.
             .filter(|m| !layers::is_base(m) && (eff.layers || !layers::is_layered(m)))
+            .filter(|m| !lacks_the_join(r, m))
             .filter(|m| crate::eligibility::check(m, self.host, now, &FsProbe).is_eligible())
             .min_by(snapshots::newest_first))
     }
@@ -1319,14 +1369,37 @@ impl Builder<'_> {
         self.publish_image(plan, &tmp, tmp_guard)
     }
 
-    /// stage → `mke2fs` → bake boot (rw drive; egress `nat` unless the server needs nothing) →
-    /// fsck → (Fabric: verify) → (cache its world) → shrink → hash → publish.
+    /// [`Builder::bake_once`]. A world that is cached is joined once first (`warmup_join`), so its chunks are
+    /// generated and saved with it: every later warmup join finds them on disk. If that join fails and nobody knows
+    /// what it left, the bake starts over without one.
     fn bake(
         &self,
         r: &ResolvedRecipe,
         plan: &ImagePlan,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> Result<BakedImage> {
+        let prejoin = matches!(plan.world, WorldPlan::Save { .. }) && r.snapshot.warmup_join;
+        if let Some(image) = self.bake_once(r, plan, prejoin, progress)? {
+            return Ok(image);
+        }
+        progress(
+            BuildPhase::Bake,
+            "baking again without the warmup join, which may have left something".into(),
+        );
+        self.bake_once(r, plan, false, progress)?
+            .ok_or_else(|| PropelError::internal("a bake that nobody joined was given up"))
+    }
+
+    /// stage → `mke2fs` → bake boot (rw drive; egress `nat` unless the server needs nothing) →
+    /// fsck → (Fabric: verify) → (cache its world) → shrink → hash → publish. `None`: a `prejoin` left the server
+    /// in doubt ([`warmup_join::Miss::is_clean`]).
+    fn bake_once(
+        &self,
+        r: &ResolvedRecipe,
+        plan: &ImagePlan,
+        prejoin: bool,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<Option<BakedImage>> {
         let op = store::op_id();
         let (tmp, tmp_guard, mib) = self.pack(r, plan, &op, progress)?;
         let launch = &plan.launch;
@@ -1365,28 +1438,30 @@ impl Builder<'_> {
                 },
             ),
         );
-        // A world that is cached is joined once first (`warmup_join`), so its chunks are
-        // generated and saved with it: every later warmup join finds them on disk.
-        let prejoin = matches!(plan.world, WorldPlan::Save { .. }) && r.snapshot.warmup_join;
-        let mut prejoined = false;
+        let mut visit = Visit::None;
         let report = {
             // The bake says what slows it down through one, and the pre-join what it does through the other.
             let progress = std::cell::RefCell::new(&mut *progress);
             let mut note = |line| progress.borrow_mut()(BuildPhase::Bake, line);
-            let prejoined = &mut prejoined;
+            let visit = &mut visit;
             let mut during = |h: &crate::vm::VmHandle| -> Result<()> {
                 if !prejoin {
                     return Ok(());
                 }
                 boot::stop_checkpoint("before the bake's pre-join")?;
                 let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
-                *prejoined = warmup_join::before_bake_ends(warmup_join::Host {
+                *visit = warmup_join::before_bake_ends(warmup_join::Host {
                     vm: h,
                     ctl: &mut ctl,
                     recipe: r,
                     progress: &mut *progress.borrow_mut(),
                 })?;
-                Ok(())
+                match &visit {
+                    Visit::Failed(miss) if !miss.is_clean => {
+                        Err(PropelError::internal("the warmup join left the server in doubt"))
+                    }
+                    _ => Ok(()),
+                }
             };
             self.hv.bake(
                 &VmSpec {
@@ -1405,9 +1480,16 @@ impl Builder<'_> {
                 },
                 &mut note,
                 &mut during,
-            )?
+            )
         };
         drop(room);
+        let report = match (report, &visit) {
+            (Err(_), Visit::Failed(miss)) if !miss.is_clean => {
+                boot::stop_checkpoint("during the bake")?;
+                return Ok(None);
+            }
+            (report, _) => report?,
+        };
         progress(
             BuildPhase::Bake,
             format!(
@@ -1466,7 +1548,7 @@ impl Builder<'_> {
                 key,
                 r,
                 plugins,
-                prejoined,
+                matches!(visit, Visit::Made),
             ) {
                 Ok(Some(rec)) => progress(
                     BuildPhase::Bake,
@@ -1482,7 +1564,40 @@ impl Builder<'_> {
             }
             let _ = crate::fsx::remove_any(&self.store.shm_staging(&op));
         }
-        self.publish_image(plan, &tmp, tmp_guard)
+        self.publish_image(plan, &tmp, tmp_guard).map(Some)
+    }
+
+    /// §5.4 steps 4–6: a server of `image` that is warm and has settled. `without`: why no player is to join it. If
+    /// one does in vain and nobody knows what that left, the server is started again and joined by nobody.
+    fn start(
+        &self,
+        r: &ResolvedRecipe,
+        image: &BakedImage,
+        eff: &Effective,
+        without: Option<&str>,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<(Subject, Visit)> {
+        let mut subject = self.boot(r, image, eff, timings, progress)?;
+        let visit = self
+            .warm(r, &subject, without, timings, progress)
+            .map_err(|e| subject.explained(e))?;
+        if let Visit::Failed(miss) = &visit
+            && !miss.is_clean
+        {
+            drop(subject);
+            progress(
+                BuildPhase::Boot,
+                "starting the server again without the warmup join, which may have left something".into(),
+            );
+            boot::stop_checkpoint("before the snapshot boot")?;
+            subject = self.boot(r, image, eff, timings, progress)?;
+            self.warm(r, &subject, Some(&miss.why), timings, progress)
+                .map_err(|e| subject.explained(e))?;
+        }
+        let is_missed = without.is_some() || matches!(visit, Visit::Failed(_));
+        self.settle(r, &subject, is_missed, timings, progress)?;
+        Ok((subject, visit))
     }
 
     /// §5.4 step 4: the snapshot VM, booted from `image`.
@@ -1561,15 +1676,16 @@ impl Builder<'_> {
         s
     }
 
-    /// §5.4 steps 5–6: the recipe's warmup lines, a player's join and the settle, for the subject's server.
-    /// What fails here is what the server does, plugins and all.
+    /// §5.4 step 5: the recipe's warmup lines and a player's join, for the subject's server. `without`: why there is
+    /// to be no join. What fails here is what the server does, plugins and all.
     fn warm(
         &self,
         r: &ResolvedRecipe,
         subject: &Subject,
+        without: Option<&str>,
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
-    ) -> Result<()> {
+    ) -> Result<Visit> {
         let h = subject.vm.handle();
         let t = Instant::now();
         for (i, w) in r.snapshot.warmup.iter().enumerate() {
@@ -1595,19 +1711,35 @@ impl Builder<'_> {
             )?;
         }
         timings.insert("warmup".to_owned(), ms_since(t));
-        if r.snapshot.warmup_join {
-            boot::stop_checkpoint("before the warmup join")?;
-            let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
-            let host = warmup_join::Host {
-                vm: h,
-                ctl: &mut ctl,
-                recipe: r,
-                progress,
-            };
-            warmup_join::before_snapshot(host, timings)?;
+        if !r.snapshot.warmup_join || without.is_some() {
+            return Ok(Visit::None);
         }
+        boot::stop_checkpoint("before the warmup join")?;
+        let (mut ctl, _) = Control::connect(&h.vsock(), CONTROL_TIMEOUT)?;
+        let host = warmup_join::Host {
+            vm: h,
+            ctl: &mut ctl,
+            recipe: r,
+            progress,
+        };
+        warmup_join::before_snapshot(host, timings)
+    }
+
+    /// §5.4 step 6: what the subject's server still does after its start and the warmup is over before the snapshot.
+    /// `is_missed`: it lacks the join that the recipe's `settle` may count on, so it gets the time of one without.
+    fn settle(
+        &self,
+        r: &ResolvedRecipe,
+        subject: &Subject,
+        is_missed: bool,
+        timings: &mut BTreeMap<String, f64>,
+        progress: &mut dyn FnMut(BuildPhase, String),
+    ) -> Result<()> {
         let still = subject.loaded.as_ref().map(Loaded::has_to_settle_for);
-        let settle = Duration::from_millis(r.snapshot.settle_ms).max(still.unwrap_or_default());
+        let least = if is_missed { UNVISITED } else { Duration::ZERO };
+        let settle = Duration::from_millis(r.snapshot.settle_ms)
+            .max(still.unwrap_or_default())
+            .max(least);
         progress(BuildPhase::Settle, format!("settling {} s", settle.as_secs_f64()));
         let t = Instant::now();
         sleep_checked(settle)?;

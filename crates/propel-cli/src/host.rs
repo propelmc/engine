@@ -16,7 +16,7 @@ use propel_core::manifest::Arch;
 use propel_core::probe::{self, HostFacts, KvmVerdict};
 use propel_core::setup::{self, IntegrateOptions, SystemReport};
 use propel_core::{PropelError, Result};
-use propel_proto::api::BackendId;
+use propel_proto::api::{BackendId, Snapshot};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::io::Write;
@@ -151,8 +151,10 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
     // One that doesn't answer is as good as none.
     let limit = std::time::Duration::from_secs(3);
     let daemon = || match crate::connect::awake_within(ctx, None, limit) {
-        Ok(Some((h, _))) => {
+        Ok(Some((h, c))) => {
+            let all: Vec<Snapshot> = c.with_timeout(limit).get("/v1/snapshots").unwrap_or_default();
             let its = doctor::pool_check(&h).into_iter().chain(doctor::room_check(&h));
+            let its = its.chain(doctor::lost_checkpoints_check(&all));
             (doctor::DaemonChoices::of(&h), its.collect())
         }
         _ => Default::default(),

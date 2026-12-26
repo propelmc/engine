@@ -98,10 +98,13 @@ WantedBy=sockets.target
 /// A stop saves every volume-backed world first (a flush can take its full budget, then the
 /// control call's), so this stays above the daemon's worst-case shutdown; a test in the
 /// supervisor holds the two together.
-pub const STOP_TIMEOUT_SECS: u64 = 90;
+pub const STOP_TIMEOUT_SECS: u64 = 100;
 
 /// The service unit for the daemon at `exe` (spec §3.2: delegated cgroup, `KillMode=mixed`,
-/// a [`STOP_TIMEOUT_SECS`] stop timeout). `force_gvisor` (`setup --backend gvisor`) runs
+/// a [`STOP_TIMEOUT_SECS`] stop timeout, which the daemon may extend to save checkpoints:
+/// [`crate::daemon::ending`]). systemd gives each of its mounts a unit too, and at the end of the machine
+/// would unmount one that isn't in use while the daemon still reads what is there: so it comes after them,
+/// which orders their ends the other way round. `force_gvisor` (`setup --backend gvisor`) runs
 /// `serve --backend gvisor`.
 pub fn service_unit(exe: &Path, force_gvisor: bool) -> String {
     format!(
@@ -110,7 +113,7 @@ pub fn service_unit(exe: &Path, force_gvisor: bool) -> String {
 [Unit]
 Description=Propel microVM daemon
 Requires=propel.socket
-After=propel.socket network-online.target
+After=propel.socket network-online.target {mounts}
 
 [Service]
 Type=simple
@@ -118,6 +121,7 @@ ExecStart={} serve{}
 Delegate=yes
 KillMode=mixed
 TimeoutStopSec={STOP_TIMEOUT_SECS}
+NotifyAccess=main
 LimitNOFILE=65536
 Restart=on-failure
 StateDirectory={state}
@@ -129,6 +133,9 @@ WantedBy=multi-user.target
 ",
         exe.display(),
         if force_gvisor { " --backend gvisor" } else { "" },
+        mounts = ["shm", "hugetlbfs", "dump"]
+            .map(|m| format!("{}-{m}.mount", RUNTIME_DIR.replace('/', "-")))
+            .join(" "),
         // systemd names them relative to `/var/lib` and `/run`.
         state = STATE_DIR.trim_start_matches("var/lib/"),
         runtime = RUNTIME_DIR.trim_start_matches("run/"),
@@ -1035,7 +1042,9 @@ mod tests {
         assert!(
             svc.contains("Delegate=yes")
                 && svc.contains("KillMode=mixed")
-                && svc.contains("TimeoutStopSec=90")
+                && svc.contains("TimeoutStopSec=100")
+                && svc.contains("NotifyAccess=main\n")
+                && svc.contains(" run-propel-shm.mount run-propel-hugetlbfs.mount run-propel-dump.mount\n")
                 && svc.contains("LimitNOFILE=65536\n")
         );
         assert_eq!(

@@ -40,9 +40,9 @@ use crate::store::{self, Store};
 use crate::{PropelError, Result};
 use hot::HotEnv;
 use jiff::Timestamp;
-use propel_proto::api::{CooledHot, IneligibleKind, PruneRequest, PruneResponse};
+use propel_proto::api::{CooledHot, IneligibleKind, IneligibleReason, PruneRequest, PruneResponse};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -376,6 +376,56 @@ pub fn is_lost(m: &Manifest) -> bool {
     crate::eligibility::remote_ready(m).is_none() && crate::eligibility::memory_reason(m, &FsProbe).is_some()
 }
 
+/// Whether `reasons` say that a snapshot's memory is nowhere any more.
+fn memory_lost(reasons: &[IneligibleReason]) -> bool {
+    reasons.iter().any(|r| r.kind == IneligibleKind::MemoryLost)
+}
+
+/// Why `m` doesn't start, as `el` found it. A checkpoint whose memory is lost isn't made again from its recipe,
+/// as a build is: that one gets words of its own, and how to start another one of its name if that is there.
+pub fn refused(
+    store: &Store,
+    m: &Manifest,
+    el: Eligibility,
+    host: &HostFacts,
+    now: Timestamp,
+) -> PropelError {
+    let lost = crate::checkpoint::is_checkpoint(m) && memory_lost(&el.reasons);
+    let Err(e) = el.into_result(&m.id) else {
+        return PropelError::Internal(format!("snapshot {} would have started", m.id));
+    };
+    if !lost {
+        return e;
+    }
+    let shown = match &m.name {
+        Some(name) => format!("{name} ({})", m.id),
+        None => m.id.clone(),
+    };
+    let mut message =
+        format!("checkpoint {shown} can't start: its memory was only in RAM when the machine went off");
+    let other = m.name.as_deref().and_then(|n| {
+        let o = find(store, n, Some(host), now).ok()?;
+        eligibility(store, &o, Some(host), now)
+            .is_eligible()
+            .then_some((n, o.created_at))
+    });
+    if let Some((name, made)) = other {
+        message.push_str(&format!(
+            ". `propel-engine spawn {name}` starts the one from {}",
+            made.strftime("%Y-%m-%d %H:%M UTC")
+        ));
+    }
+    let mut o = e.to_object();
+    o.message = message;
+    if let Some(Value::Object(d)) = &mut o.details {
+        d.insert(
+            "hint".into(),
+            json!(format!("propel-engine snapshots rm {}", m.id)),
+        );
+    }
+    PropelError::Reported(o)
+}
+
 /// What writing the disk tier did.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DiskReport {
@@ -416,6 +466,21 @@ pub fn disk_pending(m: &Manifest) -> bool {
         .is_some_and(|d| d.state == DiskTierState::Pending)
 }
 
+/// The checkpoints whose memory is only in RAM so far, which the end of the machine loses. Nothing makes one
+/// again, as a build does its snapshot.
+pub fn checkpoints_only_in_ram(store: &Store) -> Vec<Manifest> {
+    list(store)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(Entry::ok)
+        .filter(|m| crate::checkpoint::is_checkpoint(m) && disk_pending(m))
+        .filter(|m| {
+            let hot = m.artifacts.mem.tiers.hot.as_ref();
+            hot.is_some_and(|h| h.kind.takes_ram()) && hot_state(m) == HotState::Present
+        })
+        .collect()
+}
+
 /// What compresses a memory file into a disk tier's `mem.chunks`: writes the chunks of `mem`
 /// to the new file `out` and returns their index, stopping (an error) once `cancel` is set. The
 /// daemon's background jobs run it in a helper process of an idle cgroup
@@ -423,18 +488,18 @@ pub fn disk_pending(m: &Manifest) -> bool {
 pub type Compress<'a> = &'a (dyn Fn(&Path, &Path, &AtomicBool) -> Result<ChunkIndex> + Sync);
 
 /// [`Compress`] on this process's threads ([`crate::chunks::THREADS`]), `pause` called between
-/// pages (it returns once compressing may go on).
+/// pages (it returns once compressing may go on, or an error if it may not).
 pub fn compress_here(
     mem: &Path,
     out: &Path,
     cancel: &AtomicBool,
-    pause: &(dyn Fn() + Sync),
+    pause: &(dyn Fn() -> std::io::Result<()> + Sync),
 ) -> Result<ChunkIndex> {
     let src = std::fs::File::open(mem).map_err(|e| PropelError::io("read", mem, e))?;
     let f = std::fs::File::create(out).map_err(|e| PropelError::io("write", out, e))?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
     let between = || {
-        pause();
+        pause()?;
         if cancel.load(Ordering::SeqCst) {
             Err(std::io::Error::other("cancelled"))
         } else {
@@ -458,7 +523,7 @@ pub fn compress_here(
 
 /// [`compress_here`] without pauses.
 pub fn compress_now(mem: &Path, out: &Path, cancel: &AtomicBool) -> Result<ChunkIndex> {
-    compress_here(mem, out, cancel, &|| {})
+    compress_here(mem, out, cancel, &|| Ok(()))
 }
 
 /// The compressed chunks of `mem` (snapshot `m`'s memory) written to `snapshots/<id>/`, and the
@@ -2985,6 +3050,8 @@ pub struct Row {
     pub eligible: bool,
     /// The fields that make it ineligible here (`host` when this host can't be known).
     pub ineligible: Vec<String>,
+    /// Its memory was only in RAM, and isn't any more: it never starts again.
+    pub lost: bool,
     /// It is a base.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<crate::layers::BaseOf>,
@@ -3007,7 +3074,7 @@ impl Row {
         last_restored_at: Option<Timestamp>,
         hot: HotState,
         eligible: bool,
-        ineligible: Vec<String>,
+        reasons: &[IneligibleReason],
     ) -> Row {
         Row {
             id: m.id.clone(),
@@ -3027,7 +3094,8 @@ impl Row {
             disk_bytes: m.artifacts.mem.tiers.disk.as_ref().map(|d| d.bytes),
             remote: m.artifacts.mem.tiers.remote.as_ref().map(|r| r.state.clone()),
             eligible,
-            ineligible,
+            ineligible: reasons.iter().map(|r| r.field.clone()).collect(),
+            lost: memory_lost(reasons),
             base: crate::layers::BaseOf::read(m),
             error: None,
         }
@@ -3051,6 +3119,7 @@ impl Row {
             remote: None,
             eligible: false,
             ineligible: Vec::new(),
+            lost: false,
             base: None,
             error: Some(error),
         }
@@ -3076,7 +3145,7 @@ impl Row {
                     s.last_restored_at.as_deref().and_then(|t| t.parse().ok()),
                     hot,
                     s.eligible,
-                    s.ineligible_reasons.iter().map(|r| r.field.clone()).collect(),
+                    &s.ineligible_reasons,
                 )
             }
             Err(e) => Row::broken(id, format!("unreadable manifest: {e}")),
@@ -3096,7 +3165,7 @@ pub fn rows(store: &Store, host: Option<&HostFacts>, now: Timestamp) -> Result<V
                     last_restored(store, &m.id),
                     hot_state(&m),
                     el.is_eligible(),
-                    el.reasons.into_iter().map(|r| r.field).collect(),
+                    &el.reasons,
                 )
             }
             Err((_, err)) => Row::broken(e.id, unusable_detail(&err)),

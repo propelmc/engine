@@ -113,6 +113,13 @@ or the token file can't be read or written, the daemon exits before serving any 
   `daemon_unreachable` ("it is shutting down"). The daemons on macOS and in the WSL2 distro on Windows end this way
   after 10 and 15 minutes unused, so clients there see the API go away until a `propel-engine` command
   (`connect`) starts it again.
+  **[Checkpoints](#post-v1instancesidcheckpoint) that are only in RAM yet** would be lost if the machine goes off next, so
+  the daemon finishes their disk tiers first, the newest first, up to 5 minutes, and its log names each. It doesn't when
+  systemd restarts its service: the next daemon writes them. Started by hand or in a container it can't tell, and takes about
+  5 s, longer on a slow disk. A build's snapshot isn't waited for. A checkpoint that still lost its memory (the power failed,
+  or time ran out) stays in the list, `eligible: false` with a reason of kind `memory_lost`, until you remove it (`snapshots rm`
+  or `snapshots prune`). `propel-engine doctor` names it. (On macOS none of this is needed: that memory is on disk from the
+  start.)
   A daemon that ends unused removes the socket it bound before it stops answering: a client either gets
   its answer or finds no daemon.
 - At start, the daemon pre-warms one snapshot in the background: of those a re-warm can serve

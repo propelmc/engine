@@ -107,3 +107,18 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     assert!(!legacy.exists());
     assert_eq!(run(&store), Swept::default(), "idempotent");
 }
+
+/// It may be the only trace of a world: its user removes it.
+#[test]
+fn a_checkpoint_that_lost_its_memory_stays_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let mut m = snapshot(&store, A, 4096);
+    let lineage = serde_json::json!({"kind": "checkpoint"});
+    m.extra.insert(crate::checkpoint::LINEAGE.into(), lineage);
+    snapshots::mark_disk_pending(&mut m);
+    snapshots::write_manifest(&store, &m).unwrap();
+    std::fs::remove_file(store.hot_path(&HotKind::Tmpfs, A)).unwrap();
+    run(&store);
+    assert!(snapshots::load(&store, A).is_ok());
+}

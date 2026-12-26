@@ -90,6 +90,32 @@ fn inspect_lists_why_a_snapshot_is_ineligible() {
 }
 
 #[test]
+fn a_snapshot_whose_memory_is_lost_is_shown_as_that() {
+    let mut s = propel_core::daemon::fake::snapshot();
+    s.eligible = false;
+    s.hot_state = Some("missing".into());
+    s.ineligible_reasons = vec![propel_proto::api::IneligibleReason {
+        field: "artifacts.mem.tiers".into(),
+        kind: propel_proto::api::IneligibleKind::MemoryLost,
+        snapshot: None,
+        host: None,
+    }];
+    let l = ls_lines(&[Row::from_api(&s)], Style::PLAIN, false, now());
+    assert!(
+        l[1].contains(" lost ") && l[1].ends_with("was only in RAM"),
+        "{}",
+        l[1]
+    );
+    let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    let l = inspect_lines(&m, false).join("\n");
+    assert!(
+        l.contains("lost: it was only in RAM when the machine went off"),
+        "{l}"
+    );
+    assert!(!l.contains("snapshots warm") && !l.contains("  disk "), "{l}");
+}
+
+#[test]
 fn prune_and_warm_lines() {
     let r = PruneReport {
         dry_run: true,

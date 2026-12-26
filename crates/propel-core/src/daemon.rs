@@ -1,14 +1,16 @@
 //! `propel-engine serve` (spec §3.2, §5.2): the daemon. [`http`] maps the v1 API onto a
 //! [`Backend`]; [`listen`] opens its listeners (the Unix socket, the token-authenticated localhost
 //! TCP port, systemd socket activation) and runs it until SIGTERM/SIGINT or idle exit; [`gate`]
-//! orders admissions FIFO; [`bases`] says when the bases of layered builds are made; [`keeper`] keeps
-//! the daemon's cache out of the host's way. The backend — the supervisor that owns every instance —
-//! lives in `supervisor` (Linux and macOS); [`fake`] is an in-memory backend for client tests.
+//! orders admissions FIFO; [`ending`] says what a stop leaves time for; [`bases`] says when the
+//! bases of layered builds are made; [`keeper`] keeps the daemon's cache out of the host's way. The
+//! backend — the supervisor that owns every instance — lives in `supervisor` (Linux and
+//! macOS); [`fake`] is an in-memory backend for client tests.
 
 #[cfg(unix)]
 pub mod bases;
 pub mod convert;
 pub mod disk;
+pub mod ending;
 pub mod gate;
 pub mod handoff;
 pub mod http;

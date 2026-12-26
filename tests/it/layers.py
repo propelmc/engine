@@ -577,13 +577,14 @@ def odd(e, scratch, jars):
     # One that has work aside when all others are done, for so many seconds: it is waited for, if not for as long as it
     # likes, and that version not once more. But the next one is, and its work is in the snapshot.
     waited, at_work = [], "Works had work running when the snapshot was made"
-    unwaited = f"{at_work}. Nobody waited for Works, whose work had no end the last time: `build --force` does"
+    unwaited = f"{at_work}. Nobody waited for Works, whose work had no end the last time"
     for secs, others, problems in (("5", "6", []), ("30", "6", [at_work]), ("30", "6.01", [unwaited]), ("7", "6.01", [])):
         change(others)
         p.put("Works", secs)
         p.layered(*changing, "Works")
         waited.append(p.stats()["settle_ms"])
         ok(p.how.get("problems", []) == problems, "what may be otherwise", p.how)
+        ok(p.how.get("unwaited", []) == (["Works"] if unwaited in problems else []), "who wasn't waited for", p.how)
         e.spawn(p.name, p.name)
         e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
         e.run("kill", p.name)
@@ -734,6 +735,7 @@ def small(e, scratch, jars):
     p.whole("short_of_memory")
     says = "a running server has too little memory for Fills, Mine: "
     ok(says in p.said and "`memory_mib` under [vm]" in p.said, "it isn't said", p.said)
+    ok(p.how.get("lacked_memory"), "it isn't there for programs", p.how)
     p.runs()
     p.put("Mine", "4")
     p.whole("base_not_made")

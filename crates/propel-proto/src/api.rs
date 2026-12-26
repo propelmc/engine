@@ -504,12 +504,19 @@ pub struct Layering {
     /// What may be otherwise than after a start with them, a line each: the errors they logged among it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// Of the late plugins those at work as the snapshot was made that nobody waited for, as their work had no end
+    /// the last time. A build with `force` waits for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unwaited: Vec<String>,
     /// Why it wasn't, in a word. Expect one that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The same in a sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// `detail` tells to give the server more memory.
+    #[serde(skip_serializing_if = "is_false")]
+    pub lacked_memory: bool,
     /// The plugins that the next builds load late, once the daemon has made the base without them that this
     /// build asked it for. Empty where it asked for none, or there was no room for one.
     #[serde(skip_serializing_if = "Vec::is_empty")]

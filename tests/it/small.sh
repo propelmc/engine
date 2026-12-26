@@ -70,7 +70,7 @@ cmd_it27() {
   t0=$(mono_ms)
   if sp --json build "$IT/it27/it27-tiny" > "$b" 2> "$b.err"; then die "IT-27: 512 MiB are enough for Paper now?"; fi
   ms=$(($(mono_ms) - t0))
-  tail -n 1 "$b.err" | jq -e '.error.code == "boot_failed" and (.error.message | contains("ran out of memory: ") and contains("`memory_mib` under [vm] in propel.toml"))' \
+  tail -n 1 "$b.err" | jq -e '.error.code == "boot_failed" and (.error.message | contains("ran out of memory: ") and contains("`memory_mib` under [vm] in propel.toml")) and .error.details.lacked_memory' \
     > /dev/null || { cat "$b.err" >&2; die "IT-27: 512 MiB: not told that the memory is what it lacks"; }
   log "IT-27: 512 MiB: refused after $ms ms: $(tail -n 1 "$b.err" | jq -r .error.message)"
   # It takes 100 to 250 s, depending on the runner: what counts is that it says why.

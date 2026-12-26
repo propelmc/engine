@@ -138,7 +138,7 @@ fn a_changed_plugin_is_loaded_into_a_base() {
         let (second, events) = build(&fx);
         assert_eq!(how(&second).reason.as_deref(), Some("no_base"));
         assert!(
-            events.contains(&"whole build: there is no base without A yet".into()),
+            events.contains(&"whole build: there is no snapshot without A yet".into()),
             "{events:?}"
         );
         assert_eq!(how(&second).next_late, ["A"]);
@@ -420,7 +420,7 @@ fn what_does_not_load_is_built_whole_and_not_tried_again() {
         Case {
             fail: Some(Fail::PauseClone),
             reason: "snapshot_failed",
-            detail: "no snapshot could be made of base ",
+            detail: "no snapshot could be made of a server that got A while it ran: ",
             again: "snapshot_failed",
             ..Case::default()
         },
@@ -836,6 +836,8 @@ fn at_work(fx: &Fx, recipe: &str, version: u32, works: (usize, usize)) -> (Vec<S
     let (r, events) = try_build(fx, recipe, &BuildOptions::default());
     let l = how(&r.unwrap());
     assert!(l.used, "{l:?}");
+    let is_said = l.problems.iter().any(|p| p == UNWAITED);
+    assert_eq!(l.unwaited, if is_said { vec!["A"] } else { vec![] });
     let waits = |m: &&String| m.contains("waiting for A: it has work running");
     (l.problems, events.iter().filter(waits).count())
 }
@@ -844,7 +846,7 @@ const FOR_EVER: (usize, usize) = (0, usize::MAX);
 const NO_DATABASE: &str = "[A] no database";
 const AT_WORK: &str = "A had work running when the snapshot was made";
 const UNWAITED: &str = "A had work running when the snapshot was made. Nobody waited for A, whose work had no end the \
-                        last time: `build --force` does";
+                        last time";
 
 /// A snapshot of it at work would have half of what it does. One that is never done is said to be, before all else.
 #[test]
@@ -1007,7 +1009,7 @@ fn a_server_that_takes_no_plugins_once_it_runs_gets_no_base() {
     put(&fx, "a", 2);
     fx.hv.load_says.set(Some("unable\tit has no CraftServer\n"));
     let l = how(&build(&fx).0);
-    assert_eq!(l.detail.as_deref(), Some("there is no base without A yet"));
+    assert_eq!(l.detail.as_deref(), Some("there is no snapshot without A yet"));
     assert!(l.next_late.is_empty(), "none is made");
 
     // One that a build wanted before anybody knew.
@@ -1316,6 +1318,11 @@ fn a_server_that_lacks_memory_blames_no_plugin() {
         );
         let said = how(&b).detail.unwrap_or_default();
         assert!(said.contains(detail), "{said}");
+        assert_eq!(
+            how(&b).lacked_memory,
+            said.contains("a larger `memory_mib`"),
+            "{said}"
+        );
         if reason != "short_of_memory" {
             continue;
         }
@@ -1331,10 +1338,10 @@ fn a_server_that_lacks_memory_blames_no_plugin() {
         assert_eq!(how(&b).reason.as_deref(), Some("base_not_made"));
         let said = how(&b).detail.unwrap();
         assert!(
-            said.starts_with("there is no base without A: ") && said.contains(hint),
+            said.starts_with("there is no snapshot without A: ") && said.contains(hint),
             "{said}"
         );
-        assert!(wanted(&b).is_none());
+        assert!(how(&b).lacked_memory && wanted(&b).is_none());
         fx.assert_clean();
     }
 }
@@ -1417,7 +1424,7 @@ fn a_base_whose_server_lacks_memory_says_so_and_is_not_wanted_again() {
         assert_eq!(how(&b).reason.as_deref(), Some("base_not_made"));
         let detail = how(&b).detail.unwrap();
         assert!(
-            detail.starts_with("there is no base without A: ") && detail.contains(why),
+            detail.starts_with("there is no snapshot without A: ") && detail.contains(why),
             "{detail}"
         );
         assert!(wanted(&b).is_none());
@@ -1803,11 +1810,8 @@ fn a_base_whose_memory_is_lost_is_replaced() {
             (false, Some("base_failed")),
             "{l:?}"
         );
-        let says = format!(
-            "base {} can't be used: guest crashed: the UFFD handler failed: chunk 7",
-            base.id
-        );
-        assert_eq!(l.detail, Some(says));
+        let says = "the snapshot without A can't be used: guest crashed: the UFFD handler failed: chunk 7";
+        assert_eq!(l.detail.as_deref(), Some(says));
         fx.assert_clean();
 
         fx.hv.fail.set(Fail::None);
@@ -1971,7 +1975,7 @@ fn a_base_that_cannot_be_made_is_not_wanted_again() {
     let (b, events) = build(&fx);
     let l = how(&b);
     assert_eq!(l.reason.as_deref(), Some("base_not_made"));
-    let why = "whole build: there is no base without A: boot failed: pause: 400 boom";
+    let why = "whole build: there is no snapshot without A: boot failed: pause: 400 boom";
     assert!(events.iter().any(|m| m.starts_with(why)), "{events:?}");
     assert!(wanted(&b).is_none());
     fx.assert_clean();
@@ -2198,7 +2202,7 @@ fn a_build_says_when_there_is_no_room_for_the_base_that_it_lacks() {
     let (b, events) = build(&fx);
     let (l, says) = (
         how(&b),
-        "there is no base without A yet, and no room for one: the disk is nearly full",
+        "there is no snapshot without A yet, and no room for one: the disk is nearly full",
     );
     assert_eq!(
         (l.reason.as_deref(), l.detail.as_deref()),

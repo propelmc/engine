@@ -284,8 +284,28 @@ impl PropelError {
         }
     }
 
-    /// Structured `error.details`.
+    /// Structured `error.details`. Of an error that is a server's lack of memory, and of one that came after such
+    /// a lack, they say so (`lacked_memory`), and whichever log they have, its lines of the server are there once
+    /// more on their own (`server_log`).
     pub fn details(&self) -> Option<Value> {
+        let own = self.own_details();
+        if matches!(self, PropelError::Reported(_)) {
+            return own;
+        }
+        let mut all = own.unwrap_or_else(|| json!({}));
+        let lines = all["log_tail"].as_array().into_iter().flatten();
+        let servers = lines.filter_map(|l| l.as_str()?.strip_prefix(crate::boot::OF_SERVER));
+        let servers: Vec<_> = servers.map(str::to_owned).collect();
+        if !servers.is_empty() {
+            all["server_log"] = json!(servers);
+        }
+        if crate::boot::asks_for_memory(self) {
+            all["lacked_memory"] = json!(true);
+        }
+        Some(all).filter(|d| d.as_object().is_none_or(|d| !d.is_empty()))
+    }
+
+    fn own_details(&self) -> Option<Value> {
         let tail = |t: &Vec<String>| (!t.is_empty()).then(|| json!({ "log_tail": t }));
         match self {
             PropelError::Internal(_)

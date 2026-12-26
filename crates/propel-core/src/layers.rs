@@ -265,6 +265,7 @@ impl Whole {
         Layering {
             reason: Some(self.reason.as_str().into()),
             detail: Some(self.detail.clone()),
+            lacked_memory: crate::boot::says_more_memory(&self.detail),
             ..Layering::default()
         }
     }
@@ -1407,8 +1408,8 @@ fn no_base(
     Whole::new(
         Reason::NoBase,
         match wanted {
-            Some(late) => format!("there is no base without {} yet", now.names(late).join(", ")),
-            None => "no base has the plugins that this server has now".to_owned(),
+            Some(late) => format!("there is no snapshot without {} yet", now.names(late).join(", ")),
+            None => "no snapshot that a build could start from has the plugins of this server".to_owned(),
         },
     )
 }

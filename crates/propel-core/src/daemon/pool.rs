@@ -23,12 +23,12 @@
 //! pool's `size`, `--max-instances`): when they leave too few free slots the pool takes more,
 //! up to `size + max_asleep` (`--max-asleep` caps the sleeping ones).
 
-use crate::net::forward::{self, Forwarder, Gate, GateHandle, Sleep};
+use crate::net::forward::{self, Forwarder, Gate, GateHandle, Listener, Sleep};
 use crate::net::slots::{MAX_SLOTS, PORTS_PER_SLOT, Slot, SlotLock, SlotManager, SlotNet};
 use crate::setup::Runner;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -79,6 +79,10 @@ struct Entry {
     /// Its open ports between two VMs of whoever has it. The instance holds them while it is
     /// leased, and an [open](Entry::open) slot has none, but for [`PoolConfig::ports_ahead`].
     forwarder: Option<Forwarder>,
+    /// How many ports the forwarder has that is lent to the instance.
+    lent: usize,
+    /// The ports after those, opened for whom the slot is reserved ([`SlotPool::prepare`]).
+    ahead: Vec<Listener>,
     leased: bool,
     /// The instance holding the lease.
     leased_by: Option<String>,
@@ -109,13 +113,32 @@ impl Entry {
         } else {
             ports
         };
-        if self.forwarder.as_ref().is_none_or(|f| f.addrs().len() < ports) {
-            self.forwarder = None;
-            let f = Forwarder::listen(&self.gate, cfg.bind, &self.slot.host_ports(ports))
-                .map_err(|e| self.slot.cannot_listen(&e))?;
-            self.forwarder = Some(f);
-        }
-        Ok(())
+        let slot = self.slot;
+        let opened = match &mut self.forwarder {
+            // Players may be held for whoever gets them: what is open stays open.
+            Some(f) if f.addrs().len() < ports => {
+                let mut more = std::mem::take(&mut self.ahead);
+                let mut rest = slot.host_ports(ports);
+                rest.drain(..(f.addrs().len() + more.len()).min(ports));
+                Listener::open_all(cfg.bind, &rest).and_then(|rest| {
+                    more.extend(rest);
+                    f.add(more)
+                })
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.ahead.clear();
+                Forwarder::listen(&self.gate, cfg.bind, &slot.host_ports(ports))
+                    .map(|f| self.forwarder = Some(f))
+            }
+        };
+        opened.map_err(|e| slot.cannot_listen(&e))
+    }
+
+    /// How many of its ports are open, whoever has them.
+    fn open_ports(&self) -> usize {
+        let own = || self.forwarder.as_ref().map_or(0, |f| f.addrs().len());
+        if self.leased { self.lent } else { own() }
     }
 
     /// After a change that may have left it to nobody: then its ports close, and what they held ends.
@@ -237,6 +260,7 @@ impl Drop for Reserved {
         {
             e.gate.cancel_hand_off();
             e.reserved_for = None;
+            e.ahead.clear();
             e.settle(&self.pool.cfg);
             drop(g);
             self.pool.cv.notify_all();
@@ -342,6 +366,8 @@ impl SlotPool {
             _lock: lock,
             gate: GateHandle::new(forward::Options::GAME),
             forwarder: None,
+            lent: 0,
+            ahead: Vec::new(),
             leased: false,
             leased_by: None,
             built: Built::No,
@@ -543,6 +569,7 @@ impl SlotPool {
         }
         let (slot, built, mut egress) = (e.slot, e.built, e.egress);
         let forwarder = e.forwarder.take();
+        e.lent = forwarder.as_ref().map_or(0, |f| f.addrs().len());
         drop(g);
         let pool = self.clone();
         let lease = Lease {
@@ -645,6 +672,33 @@ impl SlotPool {
             gate: e.gate.clone(),
             id: id.to_owned(),
         })
+    }
+
+    /// Gets for `r`'s instance, while its predecessor still has the slot, what that one didn't need and what may
+    /// be refused: host ports for the guest's `ports`, opened now, and the host's side of `egress`.
+    pub fn prepare(&self, r: &Reserved, ports: &[u16], egress: LaunchEgress) -> Result<()> {
+        if egress == LaunchEgress::Nat {
+            self.ensure_host_nat(&self.mgr())?;
+        }
+        let mut g = self.lock();
+        let e = g.entries.iter_mut().find(|e| e.slot.n == r.slot);
+        let e = e.expect("a reserved slot is the pool's");
+        let open = |(host, guest): (u16, &u16)| {
+            Listener::open(SocketAddrV4::new(self.cfg.bind, host)).map_err(|x| match x.kind() {
+                std::io::ErrorKind::AddrInUse => PropelError::InUse {
+                    kind: "host port".into(),
+                    id: host.to_string(),
+                    dependents: vec![format!(
+                        "another program, and the new snapshot needs it for its port {guest}: stop that program and \
+                         reset again (the old server runs on)"
+                    )],
+                },
+                _ => e.slot.cannot_listen(&x),
+            })
+        };
+        let needed = e.slot.host_ports(ports.len()).into_iter().zip(ports);
+        e.ahead = needed.skip(e.open_ports()).map(open).collect::<Result<_>>()?;
+        Ok(())
     }
 
     /// Slot `n`'s forwarder becomes `id`'s wake-on-join gateway ([`GateHandle::sleep`]) while
@@ -788,4 +842,4 @@ impl SlotPool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

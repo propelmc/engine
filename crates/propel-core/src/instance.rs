@@ -961,6 +961,21 @@ impl Reservation {
         pages == 0 && ram <= self.need().1
     }
 
+    /// What `successor`, whose snapshot is another, needs beyond what this server leaves as it ends, which has
+    /// taken `used` of its own by now: `(2 MiB pages, RAM bytes)`. Of 2 MiB pages it leaves RAM only if
+    /// `pages_go_back` to the kernel.
+    pub fn lacks_for(&self, used: u64, successor: &Reservation, pages_go_back: bool) -> (u64, u64) {
+        let (pages, ram) = successor.need();
+        let (its_pages, its_ram) = match *self {
+            Reservation::Hugepages { pages, .. } if pages_go_back => {
+                (0, pages * (crate::backing::HUGEPAGE_MIB << 20))
+            }
+            Reservation::Hugepages { pages, .. } => (pages, 0),
+            _ => (0, used + self.left(used).1),
+        };
+        (pages.saturating_sub(its_pages), ram.saturating_sub(its_ram))
+    }
+
     /// Refusal `e`, saying what a server asks for, which isn't simply its memory: `holes` bytes of its
     /// hot file are for it too ([`share_of_holes`]).
     pub fn explains(&self, e: PropelError, holes: u64) -> PropelError {

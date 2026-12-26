@@ -16,6 +16,10 @@
 //! A server without that command cuts its players off, and so does a client that can't follow it: [`Drain`] counts
 //! them and says why, for whoever asked for the reset.
 //!
+//! The new instance may be of another snapshot (`reset` with one), and its server another version or software. Its
+//! players are sent all the same: that server says itself whom it lets in, and what a client needs that it
+//! doesn't. [`strangers`] asks it for whom that was, so that they count as cut off too.
+//!
 //! No supervisor, pool or instance lock is held across [`drain`]: it sends over vsock and waits.
 
 use crate::net::forward::GateHandle;
@@ -80,21 +84,23 @@ impl Drop for Handoff {
 pub struct Drain {
     /// `None`: nobody follows, and the reset takes the plain path.
     pub handoff: Option<Handoff>,
-    pub cut_off: Option<CutOff>,
+    pub cuts: Cuts,
+    /// The protocols of the clients that were sent a `transfer`.
+    pub sent: Vec<i32>,
 }
 
 /// Counts the players who are cut off, by why.
-#[derive(Default)]
-struct Cuts(Vec<(usize, String)>);
+#[derive(Debug, Default)]
+pub struct Cuts(Vec<(usize, String)>);
 
 impl Cuts {
-    fn add(&mut self, players: usize, why: impl Into<String>) {
+    pub fn add(&mut self, players: usize, why: impl Into<String>) {
         if players > 0 {
             self.0.push((players, why.into()));
         }
     }
 
-    fn said(self) -> Option<CutOff> {
+    pub fn said(&self) -> Option<CutOff> {
         let players: usize = self.0.iter().map(|(n, _)| n).sum();
         let why = match self.0.as_slice() {
             [] => return None,
@@ -125,8 +131,8 @@ pub fn drain(
 ) -> Drain {
     let mut cuts = Cuts::default();
     let nobody_follows = |cuts: Cuts| Drain {
-        handoff: None,
-        cut_off: cuts.said(),
+        cuts,
+        ..Drain::default()
     };
     let players = gate.players();
     let Some(verb) = verb else {
@@ -155,7 +161,7 @@ pub fn drain(
     // nobody's to send: `/transfer` picks the player by name alone, and the server matches
     // names ignoring case (`Steve` and `steve` are one player to it).
     let players = gate.players();
-    let lines: Vec<String> = players
+    let (sent_to, lines): (Vec<i32>, Vec<String>) = players
         .iter()
         .filter(|p| {
             players
@@ -164,8 +170,8 @@ pub fn drain(
                 .count()
                 == 1
         })
-        .filter_map(|p| p.transfer_command(verb))
-        .collect();
+        .filter_map(|p| Some((p.protocol, p.transfer_command(verb)?)))
+        .unzip();
     cuts.add(
         players.len() - lines.len(),
         "their name is on two connections, so nobody can say whose it is",
@@ -195,8 +201,30 @@ pub fn drain(
     gate.hand_off(until);
     Drain {
         handoff: Some(handoff),
-        cut_off: cuts.said(),
+        cuts,
+        sent: sent_to,
     }
+}
+
+/// Why [`strangers`] are cut off by `new`.
+pub fn another_version(new: &crate::manifest::ServerInfo) -> String {
+    format!(
+        "they were sent to the new server, which says that it takes another Minecraft version ({} {})",
+        new.kind.as_str(),
+        new.version
+    )
+}
+
+/// How many of the clients that speak `protocols` the new server doesn't let in. `offers` asks it which protocol
+/// it offers a client of one ([`crate::mc::slp::protocol_for`]); who gets no answer isn't counted, nor who gets
+/// a number below 1, which no version has: a plugin shows a text of its own in the server list by it.
+pub fn strangers(protocols: &[i32], offers: impl Fn(i32) -> Option<i64>) -> usize {
+    let mut of = protocols.to_vec();
+    of.sort_unstable();
+    of.chunk_by(|a, b| a == b)
+        .filter(|same| offers(same[0]).is_some_and(|p| p > 0 && p != i64::from(same[0])))
+        .map(<[i32]>::len)
+        .sum()
 }
 
 /// Hands `gate` off with nobody drained (a checkpoint's blink with no transferable player): new

@@ -80,7 +80,7 @@ fn port_base_of(k: u16) -> u16 {
 
 /// Ports that only this fixture has, for as long as it lives: not another one's in this process nor in a test
 /// run beside it, which the lock keeps off, nor those of a server or a daemon on this machine.
-fn ports() -> (u16, crate::fsx::FileLock) {
+pub(in crate::daemon) fn ports() -> (u16, crate::fsx::FileLock) {
     // (The pool's own look, so that it waits for a copy of these.)
     let free = |port| forward::is_free(Ipv4Addr::LOCALHOST, port);
     // (Another user's file in a shared directory can't be opened.)
@@ -610,6 +610,79 @@ fn a_reservation_survives_its_instances_retry() {
     assert_eq!(again.slot.n, 1);
     drop((again, r));
     assert_eq!(pool.free(), 2);
+}
+
+/// A reset into another snapshot: its server may have more ports than the one before it.
+#[cfg(unix)]
+#[test]
+fn a_successors_further_ports_are_opened_ahead_and_a_taken_one_refuses_it() {
+    use crate::mc::handshake::wire::login;
+    use crate::net::forward::testutil::{FakePaper, connect_with, expect_welcome, join, wait_until};
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Instant;
+
+    let fx = Fx::new();
+    let pool = fx.open(1);
+    pool.warm();
+    let slot = fx.net.slot(0).unwrap();
+    let at = |i| SocketAddr::from((Ipv4Addr::LOCALHOST, slot.host_port(i)));
+    let of = |id, ports| LeaseRequest {
+        want: Some(0),
+        ports,
+        ..req(id)
+    };
+    let (_, f, release) = pool.lease(&of("ins_a", 1)).unwrap().into_parts();
+    let paper_a = FakePaper::start();
+    f.live(vec![Some(paper_a.addr)]);
+    let _steve = join(&f, &paper_a, 777, "localhost", "Steve");
+
+    // Another program has the third port. Refused by its name, and nothing of the old server's changed.
+    let theirs = TcpListener::bind(at(2)).unwrap();
+    let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
+    let e = pool
+        .prepare(&r, &[25565, 8123, 8124], LaunchEgress::None)
+        .unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::InUse, "{e}");
+    let which = format!("host port \"{}\" is in use by another program", at(2).port());
+    assert!(e.to_string().starts_with(&which), "{e}");
+    assert!(e.to_string().contains("needs it for its port 8124"), "{e}");
+    drop(r);
+    wait_until(|| forward::is_free(Ipv4Addr::LOCALHOST, at(1).port()));
+    assert_eq!(f.players().len(), 1);
+    drop(theirs);
+
+    // Opened, for as long as the slot is reserved.
+    let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
+    pool.prepare(&r, &[25565, 8123, 8124], LaunchEgress::None)
+        .unwrap();
+    assert!(TcpListener::bind(at(1)).is_err() && TcpListener::bind(at(2)).is_err());
+    drop(r);
+    wait_until(|| [1, 2].map(|i| forward::is_free(Ipv4Addr::LOCALHOST, at(i).port())) == [true; 2]);
+
+    // The successor gets them, and the players that are held for it.
+    let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
+    pool.prepare(&r, &[25565, 8123, 8124], LaunchEgress::None)
+        .unwrap();
+    r.gate.draining(Instant::now() + Duration::from_secs(30));
+    let mut back = connect_with(at(0), &login(777, "localhost", at(0).port(), 3, "Steve"));
+    r.gate.hand_off(Instant::now() + Duration::from_secs(30));
+    f.release();
+    release(Some(f));
+    let (_, f, release) = pool.lease(&of("ins_b", 3)).unwrap().into_parts();
+    assert_eq!(f.addrs(), [at(0), at(1), at(2)]);
+    let paper_b = FakePaper::start();
+    f.live(vec![Some(paper_b.addr), None, None]);
+    drop(r);
+    expect_welcome(&mut back);
+
+    // Fewer: nothing is opened, and nothing is closed under the players that are held.
+    let r = pool.reserve(0, "ins_c", "ins_b").unwrap();
+    pool.prepare(&r, &[25565], LaunchEgress::None).unwrap();
+    f.release();
+    release(Some(f));
+    let c = pool.lease(&of("ins_c", 1)).unwrap();
+    assert_eq!(pool.lock().entries[0].lent, 3);
+    drop((c, r));
 }
 
 /// What `Held::drop` does with a pooled slot: release the gate, then hand the slot back.

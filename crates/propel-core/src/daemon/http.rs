@@ -346,7 +346,7 @@ async fn put_blob(State(app): State<App>, headers: HeaderMap, body: Body) -> Res
     Ok(created(&created_blob))
 }
 
-/// Sets `cancel` when dropped unarmed: a blocking build or spawn whose request future went away.
+/// Sets `cancel` when dropped unarmed: a blocking build, spawn or reset whose request future went away.
 struct CancelOnDrop(Arc<AtomicBool>, bool);
 
 impl Drop for CancelOnDrop {
@@ -566,7 +566,16 @@ async fn reset(
     ApiJson(req): ApiJson<ResetRequest>,
 ) -> Result<Response, ApiError> {
     let _g = InFlight::new(&app.activity);
-    Ok(Json(blocking(&app, move |b| b.reset(&id, req)).await?).into_response())
+    // A client that goes away while the reset waits leaves the old instance as it is. Once its players are told
+    // to move, the reset is finished.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut on_drop = CancelOnDrop(cancel.clone(), false);
+    let i = blocking(&app, move |b| {
+        crate::boot::with_cancel(cancel, || b.reset(&id, req))
+    })
+    .await;
+    on_drop.1 = true;
+    Ok(Json(i?).into_response())
 }
 
 async fn checkpoint(

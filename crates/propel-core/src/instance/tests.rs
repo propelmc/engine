@@ -1200,3 +1200,37 @@ fn a_ram_admission_takes_idle_hugepages_only_when_short() {
     assert_eq!(e.code(), propel_proto::ErrorCode::Internal, "{e}");
     assert!(h.writes.borrow().is_empty());
 }
+
+#[test]
+fn a_successor_of_another_snapshot_lacks_what_the_old_server_doesnt_leave() {
+    let gib = |n: u64| n << 30;
+    let of = |b, mib| whole(b, mib);
+    let (small, big) = (MemoryBacking::File4k, MemoryBacking::Hugetlb2m);
+    // On small pages: what the old one has taken and what it is still promised, both.
+    let old = of(small, 2048);
+    for used in [0, gib(1), gib(2)] {
+        assert_eq!(old.lacks_for(used, &of(small, 2048), false), (0, 0));
+        assert_eq!(old.lacks_for(used, &of(small, 1024), false), (0, 0));
+        assert_eq!(old.lacks_for(used, &of(small, 3072), false), (0, gib(1)));
+    }
+    // What a server that answers never loaded isn't its to leave: it was given back to everybody.
+    let answers = Reservation::Server {
+        bytes: gib(2),
+        loads: 0,
+        fc_pid: None,
+    };
+    let left = 300 * MIB + answers.left(300 * MIB).1;
+    let new = of(small, 2048);
+    assert_eq!(
+        answers.lacks_for(300 * MIB, &new, false),
+        (0, new.need().1 - left)
+    );
+    // 2 MiB pages: those of the old one are the new one's.
+    let old = of(big, 2048);
+    assert_eq!(old.lacks_for(700, &of(big, 2048), false), (0, 0));
+    assert_eq!(old.lacks_for(700, &of(big, 3072), false), (512, 0));
+    // From one kind to the other: only what goes back to the kernel counts.
+    assert_eq!(old.lacks_for(0, &of(small, 3072), true), (0, gib(1)));
+    assert_eq!(old.lacks_for(0, &of(small, 3072), false), (0, gib(3)));
+    assert_eq!(of(small, 2048).lacks_for(0, &of(big, 2048), false), (1024, 0));
+}

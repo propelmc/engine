@@ -28,7 +28,9 @@ use crate::vmm::{
 };
 use crate::vsock::{ClockStep, GuestClock};
 use crate::{PropelError, Result};
-use propel_proto::api::{ClockFrom, ClockInfo, InstancePort, InstanceState, PortProto, PortRole};
+use propel_proto::api::{
+    ClockFrom, ClockInfo, InstancePort, InstanceState, MemoryBacking, PortProto, PortRole,
+};
 use propel_proto::guest::GAME_PORT;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -331,6 +333,42 @@ pub fn hold_all_of(run_dir: &Path, id: &str) -> Result<Placeholder> {
 pub fn hold_room(run_dir: &Path, what: Claim) -> Result<Placeholder> {
     let _l = hot_lock(run_dir)?;
     hold_room_locked(run_dir, what)
+}
+
+/// [`hold_room`] for a successor on `on` of another snapshot than live server `old`, which is on `was`: what it
+/// needs beyond what that one leaves ([`Reservation::lacks_for`]) has to fit beside everything that runs, `old`
+/// with it.
+pub fn hold_room_after(
+    run_dir: &Path,
+    (old, was): (&str, MemoryBacking),
+    (what, on): (Claim, MemoryBacking),
+) -> Result<Placeholder> {
+    let _l = hot_lock(run_dir)?;
+    let root = instances_dir(run_dir);
+    let pool = crate::hugepool::Pool::host(run_dir);
+    let its = claim_in(&root.join(old)).ok_or_else(|| PropelError::NotFound {
+        kind: "running instance".into(),
+        id: old.to_owned(),
+    })?;
+    let go_back =
+        crate::checkpoint::leaves_the_pool(was, on) && !crate::checkpoint::needs_room_beside(was, on, &pool);
+    let (pages, ram) = its.res.lacks_for(consumed(&its.res), &what.res, go_back);
+    let holes = super::share_of_holes(&live(&root, &[]), &what, &hot_file(&root));
+    let used_for = super::RamUse::of(&what.res).unwrap_or(super::RamUse::Guest4k);
+    super::room_on(
+        &pool,
+        &|| outstanding_here(&root, &[]),
+        pages,
+        ram + holes,
+        used_for,
+    )
+    .map_err(|e| {
+        let more = (ram + holes).div_ceil(1 << 20) + pages * crate::backing::HUGEPAGE_MIB;
+        e.noting(format_args!(
+            "the new server needs {more} MiB more than the old one frees; the old server runs on"
+        ))
+    })?;
+    placeholder(&root, what)
 }
 
 /// [`hold_room`] for a caller that already holds `hot.lock` (and admitted `what` under it).

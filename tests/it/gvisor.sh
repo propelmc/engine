@@ -120,7 +120,7 @@ cmd_it21() {
   gv_clean "IT-21 rollback"
 
   # (d) What gVisor refuses is exactly what its Health.features leaves out.
-  health | jq -e '.backend == "gvisor" and .features == ["blobs", "guest.renew_entropy", "instances.metadata", "instances.owner", "networks", "plugins.resolve", "snapshots.cool", "snapshots.fail_on_log", "snapshots.prune_grace", "snapshots.wait_capacity"]' > /dev/null \
+  health | jq -e '.backend == "gvisor" and .features == ["blobs", "guest.renew_entropy", "instances.metadata", "instances.owner", "instances.reset_snapshot", "networks", "plugins.resolve", "snapshots.cool", "snapshots.fail_on_log", "snapshots.prune_grace", "snapshots.wait_capacity"]' > /dev/null \
     || { health | jq .features >&2; die "IT-21: gVisor's Health.features"; }
   refused_code "IT-21 --clock-offset" 8 env_unsupported "$IT/it21-clock" sudo "$P" --json spawn "$SNAP" --clock-offset 24h
   refused_code "IT-21 --clock-from" 8 env_unsupported "$IT/it21-from" sudo "$P" --json spawn "$SNAP" --clock-from snapshot

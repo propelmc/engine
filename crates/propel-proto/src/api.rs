@@ -365,6 +365,8 @@ pub mod features {
     pub const INSTANCES_OWNER: &str = "instances.owner";
     /// `POST /v1/instances/{id}/plugins`: plugins for a server that runs already.
     pub const INSTANCES_PLUGINS: &str = "instances.plugins";
+    /// `snapshot` on `POST /v1/instances/{id}/reset`: another snapshot at the same address.
+    pub const INSTANCES_RESET_SNAPSHOT: &str = "instances.reset_snapshot";
     /// `/v1/networks`: one-way network groups.
     pub const NETWORKS: &str = "networks";
     /// `POST /v1/plugins/resolve`.
@@ -388,11 +390,12 @@ pub mod features {
     pub const VOLUMES: &str = "volumes";
 
     /// What every backend offers.
-    pub const ALL_BACKENDS: [&str; 10] = [
+    pub const ALL_BACKENDS: [&str; 11] = [
         BLOBS,
         GUEST_RENEW_ENTROPY,
         INSTANCES_METADATA,
         INSTANCES_OWNER,
+        INSTANCES_RESET_SNAPSHOT,
         NETWORKS,
         PLUGINS_RESOLVE,
         SNAPSHOTS_COOL,
@@ -1129,17 +1132,27 @@ impl CreateInstanceRequest {
 }
 
 /// `POST /v1/instances/{id}/reset`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResetRequest {
+    /// Start this one instead of the instance's own ([`features::INSTANCES_RESET_SNAPSHOT`]): an id, a unique
+    /// prefix of one, or a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
     #[serde(default = "thirty_s")]
     pub timeout_ms: u64,
+    /// How long to wait for room, while the old instance runs on: `0` not at all, `None` for `timeout_ms`. Came
+    /// with `snapshot`, under the same feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_capacity_ms: Option<u64>,
 }
 
 impl Default for ResetRequest {
     fn default() -> Self {
         ResetRequest {
+            snapshot: None,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            wait_capacity_ms: None,
         }
     }
 }
@@ -2315,6 +2328,7 @@ mod tests {
                 "instances.metadata",
                 "instances.owner",
                 "instances.plugins",
+                "instances.reset_snapshot",
                 "networks",
                 "plugins.resolve",
                 "snapshots.cool",
@@ -2333,6 +2347,7 @@ mod tests {
                 "guest.renew_entropy",
                 "instances.metadata",
                 "instances.owner",
+                "instances.reset_snapshot",
                 "networks",
                 "plugins.resolve",
                 "snapshots.cool",
@@ -2352,6 +2367,7 @@ mod tests {
                 "instances.metadata",
                 "instances.owner",
                 "instances.plugins",
+                "instances.reset_snapshot",
                 "networks",
                 "plugins.resolve",
                 "snapshots.cool",
@@ -2441,6 +2457,13 @@ mod tests {
         assert_eq!(keep.clock_from, ClockFrom::Snapshot);
         let reset: ResetRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(reset, ResetRequest::default());
+        // An older daemon, which doesn't know the other fields, takes a plain reset.
+        assert_eq!(serde_json::to_value(&reset).unwrap(), json!({"timeout_ms":30000}));
+        let into: ResetRequest = rt(json!({"snapshot":"s","timeout_ms":1,"wait_capacity_ms":0}));
+        assert_eq!(
+            (into.snapshot.as_deref(), into.wait_capacity_ms),
+            (Some("s"), Some(0))
+        );
         assert!(serde_json::from_value::<ResetRequest>(json!({"timeout":1})).is_err());
         let _: LogEvent = rt(json!({"offset":0,"next":5,"text":"Done"}));
         let full = json!({"snapshot":"s","name":"n","count":4,"clock_offset_ms":-86400000,"wait":"none",

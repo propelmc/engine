@@ -317,3 +317,20 @@ fn status_json_is_the_servers_answer_unchanged() {
         Err(SlpError::Io(_))
     ));
 }
+
+#[test]
+fn a_server_is_asked_what_it_offers_a_client_of_another_version() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let handshake = read_packet(&mut s).unwrap();
+        let _ = read_packet(&mut s).unwrap();
+        s.write_all(REAL_STATUS).unwrap();
+        handshake
+    });
+    assert_eq!(protocol_for(addr, 770, Duration::from_secs(5)).unwrap(), 777);
+    // It was told the client's, which a proxy answers with.
+    let want = handshake_payload(770, "127.0.0.1", addr.port(), 1);
+    assert_eq!(server.join().unwrap(), (0, want));
+}

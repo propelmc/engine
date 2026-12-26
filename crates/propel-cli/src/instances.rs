@@ -158,16 +158,20 @@ fn cut_off(s: Style, i: &Instance) -> Option<String> {
     ))
 }
 
-/// Spawned (or, with `reset`, reset) instances for humans: one aligned row each — name,
+/// Spawned (or reset: `reset` is what became of them) instances for humans: one aligned row each — name,
 /// address, time to ready — then extra ports and clock offsets; the restore breakdown, backing,
 /// slot and full id with `verbose`.
-pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Vec<String> {
+pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: Option<&str>) -> Vec<String> {
     let wn = v.iter().map(|i| ui::cols(handle(i))).max().unwrap_or(0);
     let wa = v.iter().map(|i| ui::cols(address(i))).max().unwrap_or(0);
     let mut out = Vec::new();
     for i in v {
         let t = &i.timings_ms;
-        let mark = if reset { s.accent("⟳") } else { s.ok("✓") };
+        let mark = if reset.is_some() {
+            s.accent("⟳")
+        } else {
+            s.ok("✓")
+        };
         let mut row = format!(
             "{mark} {}   {}",
             s.pad(Paint::Strong, handle(i), wn),
@@ -186,8 +190,8 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
                 s.dim(format!("memory warmed in {}", ui::ms(w)))
             ));
         }
-        if reset {
-            row.push_str(&format!("   {}", s.dim("rolled back")));
+        if let Some(what) = reset {
+            row.push_str(&format!("   {}", s.dim(what)));
             if let Some(n @ 1..) = i.transferred {
                 let players = if n == 1 { "player" } else { "players" };
                 row.push_str(&s.dim(format!(" · {n} {players} transferred")));
@@ -491,7 +495,7 @@ fn emit_spawned(
     c: &Client,
     v: &[Instance],
     many: bool,
-    reset: bool,
+    reset: Option<&str>,
     o: Out,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -506,7 +510,7 @@ fn emit_spawned(
         return v.iter().try_for_each(|i| line(out, &i.id));
     }
     let s = o.style();
-    let next = if reset {
+    let next = if reset.is_some() {
         None
     } else {
         hint(v, v.len() == 1 && live_count(c) == Some(1), s)
@@ -601,7 +605,7 @@ pub fn spawn(c: &Client, a: &SpawnArgs, snapshot: Option<String>, o: Out, out: &
             VolumeIs::There | VolumeIs::Unknown => {}
         }
     }
-    emit_spawned(c, &for_client(c, v), many, false, o, out)
+    emit_spawned(c, &for_client(c, v), many, None, o, out)
 }
 
 /// Whether a spawn's volume existed before it (and whether a snapshot was named for nothing).
@@ -746,17 +750,26 @@ pub fn pick(c: &Client, arg: Option<&str>, usage: &str) -> Result<String> {
 pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<()> {
     let target = pick(c, a.instance.as_deref(), "propel-engine reset <name>")?;
     let req = ResetRequest {
+        snapshot: a.snapshot.clone(),
         timeout_ms: a.timeout.as_millis().max(1),
+        wait_capacity_ms: a.wait_capacity.map(|d| d.as_millis()),
     };
+    // The wait for room, then the start.
+    let wait = req.wait_capacity_ms.unwrap_or(req.timeout_ms);
+    let budget = std::time::Duration::from_millis(req.timeout_ms.saturating_add(wait));
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     sp.set_phase(&format!("Resetting {target}"), "");
-    let i: Instance = c.patient(std::time::Duration::from_millis(req.timeout_ms)).call(
+    let i: Instance = c.patient(budget).call(
         "POST",
         &format!("/v1/instances/{}/reset", seg(&target)),
         Some(&req),
     )?;
     sp.clear();
-    emit_spawned(c, &for_client(c, vec![i]), false, true, o, out)
+    let what = match &a.snapshot {
+        Some(_) => format!("now {}", i.snapshot_name.as_deref().unwrap_or(&i.snapshot)),
+        None => "rolled back".to_owned(),
+    };
+    emit_spawned(c, &for_client(c, vec![i]), false, Some(&what), o, out)
 }
 
 /// `--metadata` and `metadata set`'s value: inline JSON, or `@FILE` (`@-`: stdin). The daemon
@@ -892,7 +905,7 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
         out.push(s.dim(format!("  {l}")));
     }
     if !r.forks.is_empty() {
-        out.extend(spawned_lines(&r.forks, s, false, false));
+        out.extend(spawned_lines(&r.forks, s, false, None));
     }
     if verbose {
         let t = &r.timings_ms;
@@ -1388,5 +1401,5 @@ pub fn wake(c: &Client, a: &WakeArgs, o: Out, out: &mut dyn Write) -> Result<()>
         Some(&req),
     )?;
     sp.clear();
-    emit_spawned(c, &for_client(c, vec![i]), false, false, o, out)
+    emit_spawned(c, &for_client(c, vec![i]), false, None, o, out)
 }

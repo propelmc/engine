@@ -700,6 +700,31 @@ fn a_reset_is_never_refused_however_short_the_memory() {
     m.teardown();
 }
 
+/// A reset into another snapshot: with no more memory than the old server it is let in however short that is. What
+/// more it needs has to be there before the old one ends.
+#[test]
+fn a_reset_into_another_snapshot_needs_room_for_what_it_has_more() {
+    for backing in [MemoryBacking::File4k, MemoryBacking::Hugetlb2m] {
+        let mut m = Model::new(16 * GIB, 410 * MIB, 0, backing, 2 * GIB);
+        let (a, b) = (m.build(true).unwrap(), m.build(true).unwrap());
+        m.spawn(&a).unwrap();
+        let others = m.host.available() - m.live().1 - room::OVER_FROM;
+        beside(&mut m, others);
+        let its = |m: &Model| -> Vec<String> {
+            let ids = m.holders.iter().filter_map(Holder::snapshot);
+            ids.map(str::to_owned).collect()
+        };
+        let i = m.holders.iter().position(Holder::is_instance).unwrap();
+        let e = m.reset_into(i, &b, 512 * MIB).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::CapacityExhausted, "{backing:?}: {e}");
+        assert_eq!(its(&m), [a.as_str()], "{backing:?}: the old one goes on");
+        m.check("a refused reset");
+        m.reset_into(i, &b, 0).unwrap();
+        assert_eq!(its(&m), [b.as_str()], "{backing:?}");
+        m.check("a reset into another snapshot");
+    }
+}
+
 /// What a server filled of its hot file stays filled when that server starts over, and nobody checks whether its
 /// successor could fill as much again. It is counted like the old one, though: whoever is let in next has to fit
 /// beside all that it may fill.

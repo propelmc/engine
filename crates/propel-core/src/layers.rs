@@ -459,6 +459,16 @@ impl Plugins {
     /// Whom a starting server enables before the plugin called `key`, whatever their files are called: because
     /// one says so, or one of those in between; or as they come before the worlds, and that one after.
     fn enabled_before(&self, key: &str) -> BTreeSet<&str> {
+        let mut before = self.named_before(key);
+        if !self.list[key].info.is_early {
+            let early = self.list.iter().filter(|(_, p)| p.info.is_early);
+            before.extend(early.map(|(k, _)| k.as_str()));
+        }
+        before
+    }
+
+    /// Those of them that one says it of, or one of those in between.
+    fn named_before(&self, key: &str) -> BTreeSet<&str> {
         let mut before = BTreeSet::new();
         let mut open = vec![&self.list[key]];
         while let Some(p) = open.pop() {
@@ -469,10 +479,6 @@ impl Plugins {
                 }
             }
         }
-        if !self.list[key].info.is_early {
-            let early = self.list.iter().filter(|(_, p)| p.info.is_early);
-            before.extend(early.map(|(k, _)| k.as_str()));
-        }
         before
     }
 
@@ -480,7 +486,7 @@ impl Plugins {
     /// what they say of each other. It enables that one earlier than without it, and maybe before another one of them.
     pub fn moves(&self, late: &BTreeSet<String>, shared: &Shared) -> Option<String> {
         let of: BTreeSet<_> = shared.of.keys().map(|name| plugin_key(name)).collect();
-        let is_after = |k: &&String| self.enabled_before(k).iter().any(|b| of.contains(*b));
+        let is_after = |k: &&String| self.named_before(k).iter().any(|b| of.contains(*b));
         late.iter().find(is_after).map(|k| self.list[k].info.name.clone())
     }
 

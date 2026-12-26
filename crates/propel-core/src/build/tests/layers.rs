@@ -19,13 +19,13 @@ prep = false
 
 /// Version `v` of plugin `name`.
 fn put(fx: &Fx, name: &str, v: u32) {
-    put_after(fx, name, v, "");
+    put_with(fx, name, v, "");
 }
 
-/// The same, which names the plugins `after` as those to come after.
-fn put_after(fx: &Fx, name: &str, v: u32, after: &str) {
-    let name_it = name.to_uppercase();
-    let yml = format!("name: {name_it}\nmain: x.Y\nversion: {v}\nsoftdepend: [{after}]\n");
+/// The same, with one more line in its `plugin.yml`.
+fn put_with(fx: &Fx, name: &str, v: u32, line: &str) {
+    let its_name = name.to_uppercase();
+    let yml = format!("name: {its_name}\nmain: x.Y\nversion: {v}\n{line}\n");
     let files = [("plugin.yml", yml.as_bytes(), true)];
     crate::jar::tests::write_jar(&fx.dir.join("plugins"), &format!("{name}.jar"), &files);
 }
@@ -586,12 +586,14 @@ fn a_command_that_two_in_the_base_have_is_whose_it_is_after_a_start_with_the_lat
             later: false,
         })
     };
-    // A base in which `to` gets it, once there was a whole build in which `with_a` does.
-    let made = |with_a, to| {
+    const AFTER_C: &str = "softdepend: [C]";
+    // A base in which `to` gets it, once there was a whole build in which `with_a` does. `b` is in B's plugin.yml.
+    let made_with = |b, with_a, to| {
         let fx = three(CloneFrom::Chunks);
+        put_with(&fx, "b", 1, b);
         fx.hv.shares.set(starts(with_a));
         build(&fx);
-        put_after(&fx, "a", 2, "C");
+        put_with(&fx, "a", 2, AFTER_C);
         let want = wanted(&build(&fx).0).unwrap();
         fx.hv.shares.set(starts(to));
         let base = try_base(&fx, &want).unwrap().unwrap();
@@ -599,26 +601,27 @@ fn a_command_that_two_in_the_base_have_is_whose_it_is_after_a_start_with_the_lat
         fx.hv.shares.set(starts(with_a));
         (fx, base)
     };
-    let try_a = |fx: &Fx, version, after| {
-        put_after(fx, "a", version, after);
+    let made = |with_a, to| made_with("", with_a, to);
+    let try_a = |fx: &Fx, version, line| {
+        put_with(fx, "a", version, line);
         let (before, l) = (counts(fx), how(&build(fx).0));
         (counts(fx).1 - before.1, l)
     };
 
     let (fx, base) = made("C", "C");
-    let (_, l) = try_a(&fx, 3, "C");
+    let (_, l) = try_a(&fx, 3, AFTER_C);
     assert_eq!(l.base, Some(base.id), "{l:?}");
     fx.assert_clean();
 
     let (fx, _) = made("C", "B");
     let why = "a start gives the command /x of B and C to C, and one without A to B";
-    let (tries, l) = try_a(&fx, 3, "C");
+    let (tries, l) = try_a(&fx, 3, AFTER_C);
     assert_eq!(
         (tries, l.reason.as_deref(), l.detail.as_deref()),
         (0, Some("needs_start"), Some(why)),
         "that is known before anything is restored"
     );
-    let (_, l) = try_a(&fx, 4, "C");
+    let (_, l) = try_a(&fx, 4, AFTER_C);
     assert_eq!(
         l.reason.as_deref(),
         Some("failed_before"),
@@ -627,16 +630,19 @@ fn a_command_that_two_in_the_base_have_is_whose_it_is_after_a_start_with_the_lat
     fx.assert_clean();
 
     // Beside one more plugin no start has shown it yet. That only matters if a late one names one of the two.
-    let (fx, base) = made("C", "B");
-    put(&fx, "d", 1);
-    let (_, l) = try_a(&fx, 3, "");
-    assert_eq!(l.base, Some(base.id), "{l:?}");
+    // That B comes up before the worlds, and so before A, moves nobody.
+    for b in ["", "load: STARTUP"] {
+        let (fx, base) = made_with(b, "C", "B");
+        put(&fx, "d", 1);
+        let (_, l) = try_a(&fx, 3, "");
+        assert_eq!(l.base, Some(base.id), "{b}: {l:?}");
+    }
     let (fx, _) = made("C", "B");
     put(&fx, "d", 1);
-    let (_, l) = try_a(&fx, 3, "C");
+    let (_, l) = try_a(&fx, 3, AFTER_C);
     let why = "only a start shows which of B and C gets the command /x";
     assert_eq!(l.detail.as_deref(), Some(why));
-    let (_, l) = try_a(&fx, 4, "C");
+    let (_, l) = try_a(&fx, 4, AFTER_C);
     assert_eq!(l.reason.as_deref(), Some("needs_start"), "now one has");
     fx.assert_clean();
 }

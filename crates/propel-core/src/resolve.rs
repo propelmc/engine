@@ -1147,10 +1147,7 @@ impl Resolver<'_> {
             }
         };
         check_pin(&r.server, &server, invalid)?;
-        progress(format!(
-            "Purpur {v} build {id} (sha256 {}, pinned in propel.lock)",
-            server.sha256
-        ));
+        progress(format!("Purpur {v} build {id} (sha256 {})", server.sha256));
         Ok(server)
     }
 

@@ -309,7 +309,9 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
                 continue; // dropped: Firecracker's "no listener" behaviour
             }
             let port = decode_connect(&line).unwrap();
-            s.write_all(encode_connect_reply(1 << 30).as_bytes()).unwrap();
+            if s.write_all(encode_connect_reply(1 << 30).as_bytes()).is_err() {
+                continue; // this one waited no longer: the VM lives on for the next
+            }
             let (g, c) = (g.clone(), c.clone());
             let ours = s.try_clone().unwrap();
             open.0.lock().unwrap().push(s.try_clone().unwrap());

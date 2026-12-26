@@ -1295,6 +1295,7 @@ fn answer(srv: &Server<'_>, bell: &OwnedFd) -> std::result::Result<(), Trouble> 
 mod tests {
     use super::*;
     use crate::pagesource::MappedFile;
+    use crate::testkit::{HUGE_PAGES_WITHIN, given_huge_pages, huge_bytes};
     use crate::uffd::{
         BLOCK, UFFD_API, UFFD_FEATURE_EVENT_REMOVE, UFFD_USER_MODE_ONLY, UFFDIO_API, UFFDIO_REGISTER,
         UFFDIO_REGISTER_MODE_MISSING,
@@ -2163,7 +2164,7 @@ mod tests {
         let Some((vm, srv, src, _keep)) = waking(d.path(), src, UNKNOWN().next(vec![2, 3, 4])) else {
             return;
         };
-        wait_for(|| src.begun() == 3);
+        wait_for(|| src.begun() == 3 && srv.shared.ahead.as_ref().unwrap().free() == 1);
         let asks = [0, 1].map(|c| vm.asks(c * CHUNK));
         wait_for(|| srv.failed().is_some() || asks.iter().all(JoinHandle::is_finished));
         assert_eq!(srv.failed(), None);
@@ -2449,26 +2450,31 @@ mod tests {
     #[test]
     fn whole_chunks_become_huge_pages() {
         let (img, src) = chunked_image();
-        become_huge(&img, Arc::new(src));
+        let src = Arc::new(src);
+        given_huge_pages(4, || become_huge(&img, src.clone()));
         // So do the blocks of a hot file, for a guest that is slow on small pages.
         let d = tempfile::tempdir().unwrap();
         let hot = d.path().join("hot.mem");
         std::fs::write(&hot, &img).unwrap();
-        let hot = MappedFile::open(&hot).unwrap().in_blocks_of(HUGE);
-        become_huge(&img, Arc::new(hot));
+        let hot = Arc::new(MappedFile::open(&hot).unwrap().in_blocks_of(HUGE));
+        given_huge_pages(4, || become_huge(&img, hot.clone()));
     }
 
-    fn become_huge(img: &[u8], src: Arc<dyn PageSource>) {
+    /// An error: some of its chunks weren't given a huge page.
+    fn become_huge(img: &[u8], src: Arc<dyn PageSource>) -> std::result::Result<(), String> {
         let shared = Arc::new(shared(src, None));
         let s = shared.clone();
         let me = match Handover::of("test", std::process::id(), Arc::default(), move || {
             s.counters.became_huge();
         }) {
             Ok(h) => h,
-            Err(why) => return crate::logln!("skipped: {why}"),
+            Err(why) => {
+                crate::logln!("skipped: {why}");
+                return Ok(());
+            }
         };
         let Some(vm) = FakeVm::at(0, img.len()) else {
-            return;
+            return Ok(());
         };
         let counters = &shared.counters;
         let mut srv = vm.server(&shared);
@@ -2490,16 +2496,16 @@ mod tests {
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
         // One that missed is made one a little later.
         let t = Instant::now();
-        while n(&counters.small) > 0 && t.elapsed() < Duration::from_secs(60) {
+        while n(&counters.small) > 0 {
+            if t.elapsed() > HUGE_PAGES_WITHIN {
+                return Err(format!("{} chunks are on small pages", n(&counters.small)));
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            (n(&counters.huge), n(&counters.small)),
-            (4, 0),
-            "the tail is no whole chunk"
-        );
-        assert_eq!(crate::testkit::huge_bytes(base), 4 * HUGE);
+        assert_eq!(n(&counters.huge), 4, "the tail is no whole chunk");
+        assert_eq!(huge_bytes(base), 4 * HUGE);
         assert!(vm.slice() == img, "and still does");
+        Ok(())
     }
 
     /// A chunk that can't become a huge page is served all the same, as data, for it to be made one later.

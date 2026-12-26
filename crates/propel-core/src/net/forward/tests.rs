@@ -465,10 +465,8 @@ fn a_drain_holds_reconnects_across_the_old_guests_teardown_into_the_new_one() {
     assert_eq!(f.wait_drained(Duration::from_secs(5)), 0);
     assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     assert!(f.players().is_empty());
-    assert!(
-        !paper_a.half_open.lock().unwrap().is_empty(),
-        "the guest kept its half open"
-    );
+    // The guest kept its half open, which it says a moment later.
+    wait_until(|| !paper_a.half_open.lock().unwrap().is_empty());
 
     // Hand-off: the old guest's teardown releases the gate, which stays Starting.
     f.hand_off(t0 + Duration::from_secs(10));

@@ -1551,25 +1551,21 @@ fn a_base_that_has_to_end_does_so_in_the_middle_of_its_prep() {
 
     *fx.hv.slow_gc.lock().unwrap() = true;
     std::thread::scope(|s| {
-        let (tell, preps) = std::sync::mpsc::channel();
         let work = Behind::here();
         *fx.hv.behind.borrow_mut() = Some(work.clone());
         let ends = s.spawn({
-            let work = work.clone();
+            let (work, not_yet) = (work.clone(), fx.hv.slow_gc.clone());
             move || {
-                preps.recv().unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                // Its server is in the middle of the collection once it has taken the command.
+                let t = Instant::now();
+                while *not_yet.lock().unwrap() && t.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 work.end();
                 Instant::now()
             }
         });
-        let r = crate::boot::with_cancel(work.cancel.clone(), || {
-            try_base_and(&fx, &want, &mut |m| {
-                if m.starts_with("GC.run") {
-                    tell.send(()).unwrap();
-                }
-            })
-        });
+        let r = crate::boot::with_cancel(work.cancel.clone(), || try_base(&fx, &want));
         let over = Instant::now();
         r.unwrap_err();
         assert!(over - ends.join().unwrap() < Duration::from_secs(5));

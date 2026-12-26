@@ -1,3 +1,4 @@
+use super::warmup_join::tests::without_patience;
 use super::*;
 use crate::assets::download::tests::{Fake, http, ok};
 use crate::first::First;
@@ -972,23 +973,23 @@ impl Fx {
         let admission = self.admission.borrow();
         let b = self.builder(&h, admission.as_ref());
         let mut events = Vec::new();
-        let r = b.build(
-            BuildInput {
-                recipe,
-                dir: &self.dir,
-                origin: Some("proj/propel.toml"),
-                lock,
-                inputs: None,
-            },
-            opts,
-            &mut |p, m| {
-                if p == BuildPhase::Commit && self.break_commit.get() {
-                    std::fs::remove_dir_all(self.store.snapshots_dir().join(store::STAGING)).unwrap();
-                }
-                self.seen.lock().unwrap().push(m.clone());
-                events.push((p, m));
-            },
-        );
+        let input = BuildInput {
+            recipe,
+            dir: &self.dir,
+            origin: Some("proj/propel.toml"),
+            lock,
+            inputs: None,
+        };
+        let mut progress = |p, m: String| {
+            if p == BuildPhase::Commit && self.break_commit.get() {
+                std::fs::remove_dir_all(self.store.snapshots_dir().join(store::STAGING)).unwrap();
+            }
+            self.seen.lock().unwrap().push(m.clone());
+            events.push((p, m));
+        };
+        let is_silent =
+            !self.hv.logs_leaving.get() || matches!(self.hv.ticks.get(), Some("stuck" | "silent"));
+        let r = without_patience(is_silent, || b.build(input, opts, &mut progress));
         (r, events)
     }
 

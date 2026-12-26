@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 /// How long a build waits, after a visit, for Paper to log the player leaving (it has saved the player's
 /// files by then, so removing them now is final).
-const LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const LEFT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
 /// unloads and saves them.
 const UNLOAD_TICKS: u32 = 300;
@@ -38,12 +38,21 @@ const UNLOAD_TICKS: u32 = 300;
 /// only make the build take longer: the server hasn't sent the player all of those yet, so it generates them.
 const HOLD_RADIUS: u32 = 3;
 /// The most each `tick` command of [`unload`] takes.
-const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most a save takes. A server that still saves when the snapshot is taken goes on with it in every
 /// restore, before it does anything else.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The fix a failed warmup join names.
 const TURN_OFF: &str = "set `warmup_join = false` under [snapshot] to build without it";
+
+/// `limit`, which a test may cut short ([`tests::without_patience`]).
+fn patience(limit: Duration) -> Duration {
+    #[cfg(test)]
+    if tests::HAS_NONE.get() {
+        return Duration::from_secs(1);
+    }
+    limit
+}
 
 /// A running server and the build that prepares it.
 pub(super) struct Host<'a> {
@@ -158,7 +167,8 @@ impl Host<'_> {
         ));
         // Paper saves the player's files before it logs the departure.
         let left = format!("{WARMUP_PLAYER} left the game");
-        let deadline = Instant::now() + LEFT_TIMEOUT;
+        let limit = patience(LEFT_TIMEOUT);
+        let deadline = Instant::now() + limit;
         let mut at = from;
         let mut gone = false;
         loop {
@@ -171,7 +181,7 @@ impl Host<'_> {
                 return Ok((joined, held_ms));
             }
             if Instant::now() >= deadline {
-                let what = format!("Paper didn't log \"{left}\" within {} s", LEFT_TIMEOUT.as_secs());
+                let what = format!("Paper didn't log \"{left}\" within {} s", limit.as_secs());
                 return Err(failure(&what, self.log_since(from)));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -282,6 +292,7 @@ fn save(uds: &Path) -> Result<Option<String>> {
 /// Runs the console `line` until the server answers with `done`, and returns `None`; or why it didn't.
 fn ask(uds: &Path, line: &str, done: &str, timeout: Duration) -> Result<Option<String>> {
     boot::stop_checkpoint("after the warmup join")?;
+    let timeout = patience(timeout);
     // At the start of a message: a plugin may log such words in the middle of one.
     let unknown = "(?:^|: )(?:Unknown or incomplete command|Unknown command|Incorrect argument)";
     let done = regex::Regex::new(done).map_err(PropelError::internal)?;
@@ -299,8 +310,23 @@ fn ask(uds: &Path, line: &str, done: &str, timeout: Duration) -> Result<Option<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static HAS_NONE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `build` with a second for each step here, if `is_short`: for a server that never does what is waited
+    /// for. All others have the real limits, as a busy machine needs longer than that.
+    #[cfg(unix)]
+    pub fn without_patience<T>(is_short: bool, build: impl FnOnce() -> T) -> T {
+        HAS_NONE.set(is_short);
+        let r = build();
+        HAS_NONE.set(false);
+        r
+    }
 
     #[test]
     fn a_visit_waits_for_no_more_chunks_than_the_server_sends() {

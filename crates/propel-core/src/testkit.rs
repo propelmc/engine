@@ -37,3 +37,44 @@ pub(crate) fn huge_bytes(at: u64) -> u64 {
     }
     panic!("{at:#x} is in no mapping");
 }
+
+/// How long a test waits for the huge pages it asked for, before [`given_huge_pages`] finds out why there are none.
+#[cfg(target_os = "linux")]
+pub(crate) const HUGE_PAGES_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Runs `test`, whose error is that it wasn't given its `n` huge pages. The kernel may have none in one piece, which
+/// is no fault of what is tested: the test is skipped then. If it has them for whoever asks here, the test gets
+/// another chance, as they may have come free only just now, and in the end it fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn given_huge_pages(n: usize, test: impl Fn() -> Result<(), String>) {
+    let mut missed = Vec::new();
+    while missed.len() < 3 {
+        let Err(why) = test() else { return };
+        if !kernel_has_huge_pages(n) {
+            return crate::logln!("skipped: the kernel has no {n} huge pages free ({why})");
+        }
+        missed.push(why);
+    }
+    panic!("the kernel has {n} huge pages free, and yet: {missed:?}");
+}
+
+/// Asks for them without any of the code that is tested.
+#[cfg(target_os = "linux")]
+fn kernel_has_huge_pages(n: usize) -> bool {
+    use crate::uffd::{HUGE, MADV_COLLAPSE};
+    let m = crate::thp::Mapping::new((n + 1) * HUGE as usize, crate::thp::RW).unwrap();
+    (0..n).all(|k| {
+        let at = m.boundary().wrapping_add(k * HUGE as usize);
+        (0..20).any(|_| {
+            // SAFETY: a write to a mapping of this test's own, and advice that leaves its contents as they are.
+            let r = unsafe {
+                at.write_volatile(1);
+                libc::madvise(at.cast(), HUGE as usize, MADV_COLLAPSE)
+            };
+            if r != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r == 0
+        })
+    })
+}

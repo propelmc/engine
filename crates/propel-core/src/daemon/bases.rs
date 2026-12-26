@@ -6,7 +6,7 @@
 //! - to a build, before that needs the machine, unless waiting for the base is the quicker way to that
 //!   build's own end ([`Queue::make_way`]);
 //! - to whatever needs the store alone (`rm`, `prune`, `warm`, …) and to a request short of room
-//!   ([`Queue::give_way`]).
+//!   ([`Queue::give_way`]), unless that can have small pages instead ([`Queue::give_way_for`]).
 //!
 //! It only gets the CPU that nobody else wants ([`crate::behind`]), but whoever waits for it or for its end
 //! doesn't wait for that: it goes on like any other work then, and what has to give way loses its VM at once,
@@ -204,6 +204,13 @@ impl<T> Queue<T> {
             work.end();
             self.wait_for_end(&work, GIVES_WAY_WITHIN)
         })
+    }
+
+    /// [`Queue::give_way`] to a request that was refused as `short`: not for want of 2 MiB pages where it
+    /// `falls_back` to small ones. On a host with its memory in pieces every start asks for some first, and a base is
+    /// only begun [`TRIES`] times.
+    pub fn give_way_for(&self, short: &crate::PropelError, falls_back: bool) -> bool {
+        !crate::snapshots::small_pages_do(short, falls_back) && self.give_way()
     }
 
     /// Waits until this one is made or given up. `false`: it takes longer than `most`, or the caller is
@@ -541,6 +548,37 @@ mod tests {
             });
             assert_eq!((heard, vm.hurries.load(Ordering::SeqCst)), (1, 1));
             assert_eq!(q.lock().wanted.len(), usize::from(!is_made), "tried again?");
+        }
+    }
+
+    #[test]
+    fn a_base_doesnt_give_way_for_2_mib_pages_where_small_ones_do() {
+        let short = |resource: &str| crate::PropelError::CapacityExhausted {
+            unit: "pages".into(),
+            resource: resource.into(),
+            need: 2,
+            available: 1,
+            retry_after_s: 1,
+        };
+        let in_pieces = short("memory (the host could make only 1 of 2 2 MiB pages)");
+        for (falls_back, e, gives_way) in [
+            (true, &in_pieces, false),
+            (true, &short("memory"), true),
+            (false, &in_pieces, true),
+        ] {
+            let q = Queue::default();
+            q.also("a", LONG);
+            let t = after_quiet(&q);
+            let work = t.work.clone();
+            std::thread::scope(|s| {
+                let asks = s.spawn(|| q.give_way_for(e, falls_back));
+                if gives_way {
+                    until_ended(&t);
+                    drop(t);
+                }
+                assert_eq!(asks.join().unwrap(), gives_way);
+                assert_eq!(work.is_ended(), gives_way);
+            });
         }
     }
 

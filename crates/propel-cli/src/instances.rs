@@ -216,6 +216,9 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
                 s.dim(why)
             ));
         }
+        if let Some(why) = &i.memory_backing_reason {
+            out.push(ui::in_small_pages(why, s));
+        }
         if verbose {
             out.push(s.dim(format!(
                 "  {} · {} · slot {} · load→SLP {} · load {} · step {} · api→ready {}{}",

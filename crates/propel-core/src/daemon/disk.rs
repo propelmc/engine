@@ -175,7 +175,7 @@ struct Job {
 }
 
 /// Called after each disk tier written.
-type OnWritten = Box<dyn Fn() + Send + Sync>;
+type OnWritten = Box<dyn FnMut() + Send>;
 
 /// The running disk-tier jobs.
 pub struct DiskJobs {
@@ -262,7 +262,7 @@ impl DiskJobs {
                     r.bytes,
                     r.ms
                 );
-                if let Some(f) = &*self.written.lock().unwrap_or_else(|p| p.into_inner()) {
+                if let Some(f) = &mut *self.written.lock().unwrap_or_else(|p| p.into_inner()) {
                     f();
                 }
             }

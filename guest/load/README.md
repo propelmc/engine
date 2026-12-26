@@ -66,7 +66,8 @@ to it (`Commands`). One plugin gets such a command, and the others have it with 
 command is there without as well. The class of a command only tells whose it is if nothing else does: a plugin may
 register one of another plugin's class. And Bukkit's map doesn't show all: a plugin may put a command into the
 server's own dispatcher (Brigadier) past it, which players and the console then get, so this looks at what the
-dispatcher runs. After a load the list has only what the load touched. The rest is as a start left it.
+dispatcher runs. After a load the list has only what the load touched. The rest is as the start
+before it left it, which a build has kept with the base (`BaseOf`).
 
 A command that somebody took away is in the list as nobody's: if it is still there with its prefix, or if its plugin
 runs and has it in the `plugin.yml`. Of one that a plugin registered by its code alone nothing is left then.

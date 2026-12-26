@@ -8,7 +8,7 @@
 //!   agent in it says what it saw ([`late_plugins::Loaded`]); that a plugin wanted a network, which only a bake would
 //!   have given it, is in the log ([`misses_network`]); and no plugin may be off. Nor may one in a base
 //!   ([`Builder::make_base`]). Which are off after a start, and which of them gets a command that others have too
-//!   ([`look_at_commands`], [`look_for_commands`]), each whole build asks its server
+//!   ([`look_at_base`], [`look_at_commands`], [`look_for_commands`]), each whole build asks its server
 //!   ([`Builder::see_how_they_ran`]), and only a whole one: a server that was made of another says nothing of starts.
 //! - What `--fail-on-log` looks for it looks for in the lines that a start has before it is ready: those of the
 //!   base's start, and those of the late plugins' loading.
@@ -631,6 +631,7 @@ impl Builder<'_> {
                 id: String::new(),
                 recipe_hash: base.recipe.recipe_hash(),
                 plugins: base.plugins.clone(),
+                shared: Vec::new(),
             };
             choice.how.is_err()
                 && (&base.server, base.at_ready) == (&key, at_ready)
@@ -712,6 +713,7 @@ impl Builder<'_> {
             Some(Base {
                 recipe_hash: m.fingerprint.recipe_hash,
                 plugins: Plugins::of(&r, &jars).ok()?,
+                shared: BaseOf::read(&m)?.shared,
                 id: m.id,
             })
         };
@@ -921,6 +923,7 @@ impl Builder<'_> {
         timings: &mut BTreeMap<String, f64>,
         progress: &mut dyn FnMut(BuildPhase, String),
     ) -> std::result::Result<(Manifest, Option<DiskReport>), Failure> {
+        look_at_base(server, layer)?;
         let mut subject = self.restore(r, eff, &layer.base.id, timings, progress)?;
         // Once its memory can't be read any more, its guest answers nobody, and no plugin has a part in that.
         let lost = subject.vm.lost();
@@ -1361,6 +1364,7 @@ impl Builder<'_> {
                 without: want.without.clone(),
                 at_ready: want.at_ready,
                 log_ready: subject.vm.handle().log_offset,
+                shared: running.shared,
             };
             let (fp, marks) = (fingerprint(r, self.host), marks.mark());
             self.take(r, fp, subject, &eff, marks, &mut timings, progress)
@@ -1445,9 +1449,38 @@ fn all_of(shared: &Shared) -> String {
     names(shared).join(" and ")
 }
 
+/// Whether a start of `server` gives the commands that more than one plugin of the base wants to the same ones as the
+/// base's own start did. A late plugin that names one of them changes who of them comes first ([`Plugins::moves`]).
+fn look_at_base(server: &Server, layer: &Layer) -> std::result::Result<(), Failure> {
+    let Server { plugins, record, .. } = server;
+    // None are if the base has them all: it is a start of these.
+    if layer.late.is_empty() {
+        return Ok(());
+    }
+    for s in &layer.base.shared {
+        let late = plugins.moves(&layer.late, s);
+        let (of, what) = match record.gave(plugins, s) {
+            Some(to) if to != s.has => {
+                let without = plugins.names(&layer.late).join(", ");
+                let what = format!(
+                    "{}, and one without {without} to {}",
+                    given(s, to),
+                    receiver(s, &s.has)
+                );
+                (Of::Between(Box::new((late, names(s)))), what)
+            }
+            // Nobody's fault: the start that follows shows it to the next build.
+            None if late.is_some() && !record.has_run(plugins) => (Of::Host, only_a_start_shows(s)),
+            _ => continue,
+        };
+        return Err(Failure::seen(Reason::NeedsStart, of, what));
+    }
+    Ok(())
+}
+
 /// Whether a start of `server` gives the commands that more than one plugin wants to the same ones, as far as `l`,
 /// which came after a load, tells. Who comes first has a part in that, and a late plugin never does; so only the last
-/// start of these plugins tells. What the load didn't touch isn't in `l`: that was as a start had left it.
+/// start of these plugins tells. What the load didn't touch isn't in `l`: that is the base's ([`look_at_base`]).
 fn look_at_commands(
     l: &late_plugins::Loaded,
     server: &Server,
@@ -1461,16 +1494,11 @@ fn look_at_commands(
     for s in &l.shared {
         let is_late = |name: &&String| layer.late.contains(&plugin_key(name));
         let late = s.of.keys().find(is_late).cloned();
-        let all = all_of(s);
         let (of, what) = match server.record.gave(&server.plugins, s) {
             Some(to) if to == s.has => continue,
             Some(to) => (Of::Between(Box::new((late, names(s)))), given(s, to)),
             // The next one does, and this build needs one now.
-            None => {
-                let which = if s.of.len() > 1 { "which of" } else { "whether" };
-                let what = format!("only a start shows {which} {all} gets the command /{}", s.command);
-                (Of::Unseen(Box::new((s.clone(), late))), what)
-            }
+            None => (Of::Unseen(Box::new((s.clone(), late))), only_a_start_shows(s)),
         };
         return Err(Failure::seen(Reason::NeedsStart, of, what));
     }
@@ -1498,19 +1526,37 @@ fn look_for_commands(
     })
 }
 
+fn only_a_start_shows(shared: &Shared) -> String {
+    let which = if shared.of.len() > 1 {
+        "which of"
+    } else {
+        "whether"
+    };
+    format!(
+        "only a start shows {which} {} gets the command /{}",
+        all_of(shared),
+        shared.command
+    )
+}
+
 /// That a start gives `shared` to the plugin `to`, in words.
 fn given(shared: &Shared, to: &str) -> String {
-    let to = match to {
+    format!(
+        "a start gives the command /{} of {} to {}",
+        shared.command,
+        all_of(shared),
+        receiver(shared, to)
+    )
+}
+
+/// The plugin `to` that gets `shared`, in words.
+fn receiver<'a>(shared: &Shared, to: &'a str) -> &'a str {
+    match to {
         "" if shared.of.len() == 1 => "nobody",
         "" => "none of them",
         Shared::UNKNOWN => "one that nothing tells",
         to => to,
-    };
-    format!(
-        "a start gives the command /{} of {} to {to}",
-        shared.command,
-        all_of(shared)
-    )
+    }
 }
 
 /// Whether the log of the server at `vsock` says from `from` on, when the late plugins came, that one of them

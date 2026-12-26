@@ -19,7 +19,13 @@ prep = false
 
 /// Version `v` of plugin `name`.
 fn put(fx: &Fx, name: &str, v: u32) {
-    let yml = format!("name: {}\nmain: x.Y\nversion: {v}\n", name.to_uppercase());
+    put_after(fx, name, v, "");
+}
+
+/// The same, which names the plugins `after` as those to come after.
+fn put_after(fx: &Fx, name: &str, v: u32, after: &str) {
+    let name_it = name.to_uppercase();
+    let yml = format!("name: {name_it}\nmain: x.Y\nversion: {v}\nsoftdepend: [{after}]\n");
     let files = [("plugin.yml", yml.as_bytes(), true)];
     crate::jar::tests::write_jar(&fx.dir.join("plugins"), &format!("{name}.jar"), &files);
 }
@@ -565,6 +571,74 @@ fn a_command_that_two_plugins_have_is_whose_it_is_after_a_start() {
     let why = "no start has the command /x of A and B as a running server has it then";
     assert!(l.detail.unwrap().contains(why));
     assert_eq!(went(&fx, Some(never), 4), whole(is_open));
+}
+
+/// Whom a start enables first may depend on a plugin that names one of them. So two in the base may share a command
+/// that another one of them gets once such a late one starts with them, and the load, which doesn't touch it, says
+/// nothing of that.
+#[test]
+fn a_command_that_two_in_the_base_have_is_whose_it_is_after_a_start_with_the_late_one() {
+    let starts = |to| {
+        Some(Shares {
+            plugins: ["B", "C"],
+            start: Some(to),
+            late: None,
+            later: false,
+        })
+    };
+    // A base in which `to` gets it, once there was a whole build in which `with_a` does.
+    let made = |with_a, to| {
+        let fx = three(CloneFrom::Chunks);
+        fx.hv.shares.set(starts(with_a));
+        build(&fx);
+        put_after(&fx, "a", 2, "C");
+        let want = wanted(&build(&fx).0).unwrap();
+        fx.hv.shares.set(starts(to));
+        let base = try_base(&fx, &want).unwrap().unwrap();
+        assert_eq!(BaseOf::read(&base).unwrap().shared[0].has, to);
+        fx.hv.shares.set(starts(with_a));
+        (fx, base)
+    };
+    let try_a = |fx: &Fx, version, after| {
+        put_after(fx, "a", version, after);
+        let (before, l) = (counts(fx), how(&build(fx).0));
+        (counts(fx).1 - before.1, l)
+    };
+
+    let (fx, base) = made("C", "C");
+    let (_, l) = try_a(&fx, 3, "C");
+    assert_eq!(l.base, Some(base.id), "{l:?}");
+    fx.assert_clean();
+
+    let (fx, _) = made("C", "B");
+    let why = "a start gives the command /x of B and C to C, and one without A to B";
+    let (tries, l) = try_a(&fx, 3, "C");
+    assert_eq!(
+        (tries, l.reason.as_deref(), l.detail.as_deref()),
+        (0, Some("needs_start"), Some(why)),
+        "that is known before anything is restored"
+    );
+    let (_, l) = try_a(&fx, 4, "C");
+    assert_eq!(
+        l.reason.as_deref(),
+        Some("failed_before"),
+        "whichever version it is"
+    );
+    fx.assert_clean();
+
+    // Beside one more plugin no start has shown it yet. That only matters if a late one names one of the two.
+    let (fx, base) = made("C", "B");
+    put(&fx, "d", 1);
+    let (_, l) = try_a(&fx, 3, "");
+    assert_eq!(l.base, Some(base.id), "{l:?}");
+    let (fx, _) = made("C", "B");
+    put(&fx, "d", 1);
+    let (_, l) = try_a(&fx, 3, "C");
+    let why = "only a start shows which of B and C gets the command /x";
+    assert_eq!(l.detail.as_deref(), Some(why));
+    let (_, l) = try_a(&fx, 4, "C");
+    assert_eq!(l.reason.as_deref(), Some("needs_start"), "now one has");
+    fx.assert_clean();
 }
 
 /// [`THREE`] and what is in `plugins/`, without B.

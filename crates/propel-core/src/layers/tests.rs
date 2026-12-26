@@ -93,6 +93,7 @@ impl Jars {
             id: id.into(),
             recipe_hash: self.recipe("", lines).recipe_hash(),
             plugins: self.plugins(lines),
+            shared: Vec::new(),
         }
     }
 
@@ -118,6 +119,7 @@ pub(crate) fn a_base(without: &[&str]) -> BaseOf {
         without: without.iter().map(|n| (*n).to_owned()).collect(),
         at_ready: false,
         log_ready: 0,
+        shared: Vec::new(),
     }
 }
 

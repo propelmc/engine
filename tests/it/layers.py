@@ -7,8 +7,9 @@ ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on 
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
 built over and over, as somebody would who works on a plugin: a new version of it, another config, one
 that others need, one that another's code asks for, one less. Another one has plugins that a running server
-may not do right by: each time it has to have what a start gives, however it was built. A third is built
-from two recipes in turn, whose snapshots run a command first, and a fourth has 1 GiB. Then one with four plugins
+may not do right by: each time it has to have what a start gives, however it was built. In a third two plugins
+of the base share a command. The next is built from two recipes in turn, whose snapshots run a command first, and
+one has 1 GiB. Then one with four plugins
 from Modrinth, of which one changes as well.
 
 Of the first server and the last one, the same content is built layered and twice whole, and a plugin of a
@@ -16,7 +17,7 @@ server of each lists what is registered there: plugins, tasks, channels, handler
 services, recipes, and the files in plugins/. What two starts have in common a layered one has to have too
 (`compare`, which also says what may vary, and what nobody compares).
 
-With PARTs only these run: `layers`, the first server, `odd`, `two`, `small` or `real`, in the order from above.
+With PARTs only these run: `layers`, the first server, `odd`, `among`, `two`, `small` or `real`, in the order from above.
 The last line is JSON: how long the builds took, in seconds, and how much was compared.
 
 `shared` is a part of IT-24 (shared.sh), for a daemon whose servers share memory: two at once of a layered
@@ -628,6 +629,31 @@ def odd(e, scratch, jars):
     p.clear()
 
 
+def among(e, scratch, jars):
+    """Two in the base have one command, and the late plugin names one of them: a start enables that one earlier for it."""
+    p = Project(e, scratch, jars, "layers-among-it")
+    rob = {"was": 'api-version: "1.21"', "now": 'api-version: "1.21"\ncommands: {rob: {description: one that two have}}'}
+    names_it = {"was": "[LuckPerms]", "now": "[Works]"}
+    p.put("Lists")
+    p.put("Drops", **rob)
+    p.put("Works", was="works: {", now="rob: {description: one that two have}\n  works: {")
+    p.put("Mine", "1", **names_it)
+    p.whole("first_build")
+    p.put("Mine", "2", **names_it)
+    p.whole("no_base")
+    has_it = listed(p)["command", "rob"]
+    ok(has_it == ["Works rob"], "the plugin that Mine names doesn't come first, so this shows nothing", has_it)
+    p.await_base("Mine")
+    p.put("Mine", "3", **names_it)
+    p.whole("needs_start")
+    why = "a start gives the command /rob of Drops and Works to Works, and one without Mine to Drops"
+    ok(why in p.said, "why it was whole", p.said)
+    ok(listed(p)["command", "rob"] == has_it, f"/rob isn't {has_it} any more")
+    p.put("Mine", "4", **names_it)
+    p.whole("failed_before")
+    p.clear()
+
+
 def lent(p):
     """Whose /lent is in the last snapshot."""
     p.e.spawn(p.name, p.name)
@@ -731,7 +757,7 @@ def shared(e, scratch, jars):
 
 
 # By name, in the order in which they are run.
-PARTS = {part.__name__: part for part in (layers, odd, two, small, real)}
+PARTS = {part.__name__: part for part in (layers, odd, among, two, small, real)}
 
 
 def every(e, scratch, jars, parts=PARTS):

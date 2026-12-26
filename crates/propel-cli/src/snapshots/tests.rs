@@ -309,6 +309,7 @@ fn how_the_plugins_got_into_a_snapshot() {
         without: vec!["A".into(), "B".into()],
         at_ready: false,
         log_ready: 0,
+        shared: Vec::new(),
     };
     s.manifest.extend(base.mark());
     let r = Row::from_api(&s);

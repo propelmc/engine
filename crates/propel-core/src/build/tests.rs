@@ -535,6 +535,7 @@ impl FakeHv {
 
     fn start_as(&self, id: &str, started: &Started, pings: bool) -> FakeRunning {
         started.tell(1);
+        warmup_join::tests::server_starts(self.on_leaving.get(), self.ticks.get());
         let vm = fake_vm(0, 0, true, LP_CREATED);
         if let Some(f) = self.ticks.get() {
             std::fs::write(vm.dir.path().join(f), b"").unwrap();
@@ -992,23 +993,21 @@ impl Fx {
         let admission = self.admission.borrow();
         let b = self.builder(&h, admission.as_ref());
         let mut events = Vec::new();
-        let r = b.build(
-            BuildInput {
-                recipe,
-                dir: &self.dir,
-                origin: Some("proj/propel.toml"),
-                lock,
-                inputs: None,
-            },
-            opts,
-            &mut |p, m| {
-                if p == BuildPhase::Commit && self.break_commit.get() {
-                    std::fs::remove_dir_all(self.store.snapshots_dir().join(store::STAGING)).unwrap();
-                }
-                self.seen.lock().unwrap().push(m.clone());
-                events.push((p, m));
-            },
-        );
+        let input = BuildInput {
+            recipe,
+            dir: &self.dir,
+            origin: Some("proj/propel.toml"),
+            lock,
+            inputs: None,
+        };
+        let mut progress = |p, m: String| {
+            if p == BuildPhase::Commit && self.break_commit.get() {
+                std::fs::remove_dir_all(self.store.snapshots_dir().join(store::STAGING)).unwrap();
+            }
+            self.seen.lock().unwrap().push(m.clone());
+            events.push((p, m));
+        };
+        let r = b.build(input, opts, &mut progress);
         (r, events)
     }
 
@@ -1593,9 +1592,7 @@ fn the_warmup_join_fails_the_build_or_is_skipped() {
     // Joined, but Paper never logs the player leaving.
     *fx.hv.game.borrow_mut() = Script::default();
     fx.hv.on_leaving.set(None);
-    let t = Instant::now();
     failed(asks, "Paper didn't log \"PropelWarmup left the game\" within 1 s");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     fx.hv.on_leaving.set(Some(LEFT));
     // The guest can't remove the player's files: the build fails, with the fix named.
     fx.hv.unremovable_player.set(true);

@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 /// How long a build waits, after a visit, for Paper to log the player leaving (it has saved the player's
 /// files by then, so removing them now is final).
-const LEFT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const LEFT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Paper keeps a leaving player's chunks for 10 s (200 ticks) unless it is configured otherwise, then
 /// unloads and saves them.
 const UNLOAD_TICKS: u32 = 300;
@@ -49,12 +49,14 @@ const UNLOAD_TICKS: u32 = 300;
 /// only make the build take longer: the server hasn't sent the player all of those yet, so it generates them.
 const HOLD_RADIUS: u32 = 3;
 /// The most each `tick` command of [`unload`] takes.
-const UNLOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most a save takes. A server that still saves when the snapshot is taken goes on with it in every
 /// restore, before it does anything else.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a server has to answer after a visit that failed.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// What [`patience`] calls the wait for the player to leave.
+const LEAVES: &str = "leaves";
 /// The fix a failed warmup join names.
 const TURN_OFF: &str = "set `warmup_join = false` under [snapshot] to build without it";
 /// How much of a server's reason is told: a plugin's may be a page.
@@ -211,6 +213,17 @@ enum Answer {
     No,
 }
 
+/// How long to wait for what a server says to the console `line`, or to its player leaving ([`LEAVES`]): `limit`, or
+/// less in a test whose server never says it ([`tests::NEVER`]).
+fn patience(line: &str, limit: Duration) -> Duration {
+    #[cfg(test)]
+    if let Some(short) = tests::NEVER.with_borrow(|n| n.get(line).copied()) {
+        return short;
+    }
+    let _ = line;
+    limit
+}
+
 /// A running server and the build that prepares it.
 pub(super) struct Host<'a> {
     pub vm: &'a VmHandle,
@@ -307,7 +320,8 @@ impl Host<'_> {
         }
         let known = regex::Regex::new(&format!("players online|{UNKNOWN}")).map_err(PropelError::internal)?;
         let uds = self.vm.vsock();
-        let said = crate::vsock::console_exec(&uds, "list", Some(&known), WARMUP_IDLE, ANSWER_TIMEOUT);
+        let within = patience("list", ANSWER_TIMEOUT);
+        let said = crate::vsock::console_exec(&uds, "list", Some(&known), WARMUP_IDLE, within);
         let stands_still = |l: &String| l.contains(STANDS_STILL);
         Ok(match said {
             Ok(_) => Answer::Yes,
@@ -395,7 +409,8 @@ impl Host<'_> {
         // one that the connection is gone. The server saves and forgets the player right after that one.
         let left = format!("{WARMUP_PLAYER} left the game");
         let cut = format!("{WARMUP_PLAYER} lost connection");
-        let deadline = Instant::now() + LEFT_TIMEOUT;
+        let limit = patience(LEAVES, LEFT_TIMEOUT);
+        let deadline = Instant::now() + limit;
         let mut at = from;
         let (mut gone, mut is_cut) = (false, false);
         loop {
@@ -411,7 +426,7 @@ impl Host<'_> {
                 return Ok(Some((joined, held_ms)));
             }
             if Instant::now() >= deadline {
-                let what = format!("Paper didn't log \"{left}\" within {} s", LEFT_TIMEOUT.as_secs());
+                let what = format!("Paper didn't log \"{left}\" within {} s", limit.as_secs());
                 return Err(self.failed(from, &what, false));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -533,6 +548,7 @@ fn save(uds: &Path) -> Result<Option<String>> {
 /// Runs the console `line` until the server answers with `done`, and returns `None`; or why it didn't.
 fn ask(uds: &Path, line: &str, done: &str, timeout: Duration) -> Result<Option<String>> {
     boot::stop_checkpoint("after the warmup join")?;
+    let timeout = patience(line, timeout);
     let done = regex::Regex::new(done).map_err(PropelError::internal)?;
     let answer = regex::Regex::new(&format!("{done}|{UNKNOWN}")).map_err(PropelError::internal)?;
     let said = crate::vsock::console_exec(uds, line, Some(&answer), WARMUP_IDLE, timeout);
@@ -548,8 +564,44 @@ fn ask(uds: &Path, line: &str, done: &str, timeout: Duration) -> Result<Option<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// What the fake server that this thread builds with never says, and how long it is waited for all the same.
+        /// All else has the real limits, as a busy machine needs longer than that.
+        pub static NEVER: RefCell<BTreeMap<&'static str, Duration>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// The server that starts now logs `on_leaving` when its player left, and `how` changes what it answers
+    /// (`propel_guest_init::testkit`).
+    #[cfg(unix)]
+    pub fn server_starts(on_leaving: Option<&str>, how: Option<&str>) {
+        // Of these something else is to be seen before the wait is over.
+        const A_WHILE: Duration = Duration::from_secs(5);
+        const SHORT: Duration = Duration::from_secs(1);
+        let mut never = BTreeMap::new();
+        match how {
+            Some("silent") => never.extend([
+                ("tick sprint 300", SHORT),
+                ("tick sprint stop", SHORT),
+                ("list", SHORT),
+            ]),
+            Some("stuck") => never.extend([("tick sprint 300", SHORT)]),
+            Some("hung") => never.extend([("list", SHORT)]),
+            Some("own-list") => never.extend([("list", A_WHILE)]),
+            _ => {}
+        }
+        match on_leaving {
+            None => never.extend([(LEAVES, SHORT)]),
+            Some(l) if l.contains("left the game") => {}
+            // Its `list` says the rest.
+            Some(l) if l.contains("lost connection") && !never.contains_key("list") => {}
+            Some(_) => never.extend([(LEAVES, A_WHILE)]),
+        }
+        NEVER.set(never);
+    }
 
     /// A plugin's reason may be a page in colours.
     #[test]

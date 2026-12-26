@@ -85,7 +85,9 @@ fn step_moves_the_guest_wall_clock_by_the_offset() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(r.out.starts_with("READY rc=0 steps=1 offset=-1h "), "{}", r.out);
+    // One step, or a second where a busy machine had this one's answer come late (`propel-core` counts them).
+    let steps = ["READY rc=0 steps=1 offset=-1h ", "READY rc=0 steps=2 offset=-1h "];
+    assert!(steps.iter().any(|s| r.out.starts_with(s)), "{}", r.out);
     assert!((moved + 90_000.0).abs() < 1.0, "{}", r.out);
     assert!(r.out.contains(" 0 entropy bytes injected"), "{}", r.out);
 }

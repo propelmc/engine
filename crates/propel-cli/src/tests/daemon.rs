@@ -773,10 +773,23 @@ fn logs_print_the_paper_log() {
 #[test]
 fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
     let d = with_instances(1);
+    let soon = || std::thread::sleep(std::time::Duration::from_millis(5));
+    // Once the next follow has reached the daemon.
     let end = |state: InstanceState, error: Option<ErrorObject>| {
         let fake = d.fake.clone();
+        let follows = move || {
+            fake.state()
+                .calls
+                .iter()
+                .filter(|c| c.starts_with("logs "))
+                .count()
+        };
+        let (fake, before) = (d.fake.clone(), follows());
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let t = std::time::Instant::now();
+            while follows() == before && t.elapsed().as_secs() < 30 {
+                soon();
+            }
             let mut s = fake.state();
             let mut i = s.instances.remove(0);
             i.state = state;
@@ -820,7 +833,10 @@ fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
     let t = end(InstanceState::Ready, None);
     let fake = d.fake.clone();
     let late = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        while fake.state().exited.is_empty() {
+            soon();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
         fake.state().exited[0].state = InstanceState::Crashed;
     });
     let r = d.run(&["logs", "-f", &id]);

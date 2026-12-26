@@ -223,6 +223,12 @@ mod tests {
         let e = a.run(1, "GC.run", Duration::from_millis(50)).unwrap_err();
         assert!(e.contains("GC.run still ran after 0 s"), "{e}");
         drop(l);
+        // A program that another test started just now may hold it a moment longer.
+        let t = Instant::now();
+        while UnixStream::connect(d.path().join(".java_pid1")).is_ok() {
+            assert!(t.elapsed() < Duration::from_secs(10), "somebody listens");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let e = a.run(1, "GC.run", SOON).unwrap_err();
         assert!(e.starts_with("connect "), "{e}");
         // No directory to ask in.

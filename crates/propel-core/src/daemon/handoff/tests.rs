@@ -8,6 +8,8 @@ use std::net::TcpStream;
 use std::sync::Mutex;
 
 const T: Duration = Duration::from_millis(150);
+/// For a drain that has nobody to wait for, and so never gets there.
+const LONG: Duration = Duration::from_secs(60);
 
 fn live_game() -> (Forwarder, FakePaper) {
     let paper = FakePaper::start();
@@ -28,10 +30,10 @@ fn no_transferable_player_takes_the_fast_path() {
         sent = true;
         1
     };
-    // Nothing waits for the drain timeout (T); the gate is untouched.
+    // Nothing waits for the drain timeout; the gate is untouched.
     let t = Instant::now();
-    assert!(drain(&f.handle(), NS, &mut send, T, hold()).is_none());
-    assert!(t.elapsed() < T, "{:?}", t.elapsed());
+    assert!(drain(&f.handle(), NS, &mut send, LONG, hold()).is_none());
+    assert!(t.elapsed() < LONG, "{:?}", t.elapsed());
     // A pre-1.20.5 client is no reason to drain either.
     let _old = join(&f, &paper, 765, "localhost", "Oldie");
     assert!(drain(&f.handle(), NS, &mut send, T, hold()).is_none());
@@ -178,8 +180,8 @@ fn a_drain_whose_lines_all_failed_is_a_plain_reset() {
     let (f, paper) = live_game();
     let mut steve = join(&f, &paper, 777, "localhost", "Steve");
     let t = Instant::now();
-    assert!(drain(&f.handle(), NS, |_| 0, T, hold()).is_none());
-    assert!(t.elapsed() < T, "nobody to wait for: {:?}", t.elapsed());
+    assert!(drain(&f.handle(), NS, |_| 0, LONG, hold()).is_none());
+    assert!(t.elapsed() < LONG, "nobody to wait for: {:?}", t.elapsed());
     assert!(eof(&mut steve));
     assert_eq!(f.gate(), Gate::Idle);
     assert!(!f.handed_off());

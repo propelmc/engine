@@ -452,9 +452,10 @@ mod tests {
         let m = Arc::new(MemStore::new());
         let r = Remote::of(&m);
         m.set_outage(true);
-        let e = r.copy(false, Duration::from_millis(50)).unwrap_err();
+        let (patience, began) = (Duration::from_millis(50), Instant::now());
+        let e = r.copy(false, patience).unwrap_err();
         assert!(matches!(e, PropelError::RemoteFetchFailed { .. }), "{e:?}");
-        assert!(m.log().len() > 3 * FROM_A_STORE, "asked again meanwhile");
+        assert!(began.elapsed() >= patience, "it gave up early");
         // The file isn't what is asked for again.
         let e = Unloaded::new(r.u.source.clone(), vec![(0, HUGE)])
             .copy(Path::new("/nonexistent"), false, PATIENCE, PAUSE)

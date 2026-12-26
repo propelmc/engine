@@ -509,6 +509,10 @@ mod tests {
             begun_long_ago(&q, ago);
             std::thread::scope(|s| {
                 let b = s.spawn(|| q.make_way(&|what| *what == "a", &mut || waits += 1));
+                let t0 = Instant::now();
+                while vm.hurries.load(Ordering::SeqCst) == 0 && t0.elapsed() < Duration::from_secs(60) {
+                    std::thread::yield_now();
+                }
                 std::thread::sleep(3 * LOOK);
                 assert!(!b.is_finished() && !t.work.is_ended());
                 assert_eq!(vm.hurries.load(Ordering::SeqCst), 1, "somebody waits");

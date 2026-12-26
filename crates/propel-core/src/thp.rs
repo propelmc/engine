@@ -740,7 +740,7 @@ pub(crate) struct Mapping {
 }
 
 /// Memory to read and to write.
-const RW: libc::c_int = libc::PROT_READ | libc::PROT_WRITE;
+pub(crate) const RW: libc::c_int = libc::PROT_READ | libc::PROT_WRITE;
 
 impl Mapping {
     pub(crate) fn new(len: usize, prot: libc::c_int) -> io::Result<Mapping> {
@@ -997,35 +997,40 @@ mod tests {
     /// Untouched memory and memory in use become huge pages from outside, with nothing changed in them.
     #[test]
     fn a_booting_guests_memory_becomes_huge_pages_with_its_contents() {
-        let huge = match Huge::of(std::process::id()) {
-            Ok(h) => h,
-            Err(why) => return crate::logln!("skipped: {why}"),
-        };
-        let m = Mapping::new(9 * HUGE as usize, RW).unwrap();
-        let base = m.boundary() as u64;
-        // SAFETY: 8 blocks from the first boundary on are within the mapping.
-        let mem = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 8 * HUGE as usize) };
-        // Block 0 has data in its first page, block 1 in another; the rest was never touched.
-        mem[0] = 0xAB;
-        mem[4095] = 0xCD;
-        mem[HUGE as usize + 5 * 4096] = 0xEF;
-        let mut all = blocks(&[(base, base + 8 * HUGE)]).unwrap();
-        all.iter().for_each(|&at| huge.touch(at));
-        assert_eq!((mem[0], mem[4095], mem[2 * HUGE as usize]), (0xAB, 0xCD, 0));
-
-        // The last one comes later.
-        let last = all.pop().unwrap();
-        let (p, became) = keeping(all, move |at| huge.collapse(at), RETRY_FOR);
-        p.add(last);
-        for n in 0..8 {
-            became
-                .recv_timeout(Duration::from_secs(60))
-                .unwrap_or_else(|e| panic!("block {n}: {e}"));
+        if let Err(why) = Huge::of(std::process::id()) {
+            return crate::logln!("skipped: {why}");
         }
-        assert_eq!(crate::testkit::huge_bytes(base), 8 * HUGE);
-        assert_eq!(mem[HUGE as usize + 5 * 4096], 0xEF);
-        let set = mem.iter().filter(|b| **b != 0).count();
-        assert_eq!((mem[0], mem[4095], set), (0xAB, 0xCD, 3));
+        crate::testkit::given_huge_pages(8, || {
+            let huge = Huge::of(std::process::id()).unwrap();
+            let m = Mapping::new(9 * HUGE as usize, RW).unwrap();
+            let base = m.boundary() as u64;
+            // SAFETY: 8 blocks from the first boundary on are within the mapping.
+            let mem = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 8 * HUGE as usize) };
+            // Block 0 has data in its first page, block 1 in another; the rest was never touched.
+            mem[0] = 0xAB;
+            mem[4095] = 0xCD;
+            mem[HUGE as usize + 5 * 4096] = 0xEF;
+            let mut all = blocks(&[(base, base + 8 * HUGE)]).unwrap();
+            all.iter().for_each(|&at| huge.touch(at));
+            assert_eq!((mem[0], mem[4095], mem[2 * HUGE as usize]), (0xAB, 0xCD, 0));
+
+            // The last one comes later.
+            let last = all.pop().unwrap();
+            let (p, became) = keeping(all, move |at| huge.collapse(at), RETRY_FOR);
+            p.add(last);
+            let until = Instant::now() + crate::testkit::HUGE_PAGES_WITHIN;
+            for n in 0..8 {
+                let left = until.saturating_duration_since(Instant::now());
+                became
+                    .recv_timeout(left)
+                    .map_err(|e| format!("{n} of 8 blocks became one: {e}"))?;
+            }
+            assert_eq!(crate::testkit::huge_bytes(base), 8 * HUGE);
+            assert_eq!(mem[HUGE as usize + 5 * 4096], 0xEF);
+            let set = mem.iter().filter(|b| **b != 0).count();
+            assert_eq!((mem[0], mem[4095], set), (0xAB, 0xCD, 3));
+            Ok(())
+        });
     }
 
     #[test]
@@ -1077,12 +1082,15 @@ mod tests {
         let all = cpus();
 
         // Where small pages are slow, it goes on with less, and on one CPU until its guest's kernel is up.
+        let began = Instant::now();
         let (held, _over, is_up, told) = hold(Worth::SLOW);
         becomes(true);
         becomes(false);
+        // (What it says of that itself is from the first miss on.)
+        assert!(began.elapsed() >= HOLD_ROUND, "{:?}", began.elapsed());
         let (cost, left): &(Shortage, Vec<u64>) = told.get().unwrap();
         assert!(
-            cost.held >= HOLD_ROUND && cost.held < Duration::from_secs(30),
+            !cost.held.is_zero() && cost.held < Duration::from_secs(30),
             "{cost:?}"
         );
         assert_eq!((cost.missing, left.len()), (Duration::from_millis(2 * 21), 2));

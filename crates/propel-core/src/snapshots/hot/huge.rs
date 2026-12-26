@@ -350,21 +350,25 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             File::metadata(f).unwrap().blocks() * 512
         };
-        let held = blocks(&f);
-        let before = measure(&f).unwrap();
-        assert_eq!(before.blocks, 3);
-        assert_eq!(blocks(&f), held, "looking fills no hole");
-        let s = settle(&f, true).unwrap();
-        assert_eq!((s.before, s.after.blocks), (before, 3));
-        assert!(s.after.huge >= before.huge);
-        assert_eq!(whole(), data, "the same bytes, whatever pages they are in");
-        assert_eq!(measure(&f).unwrap(), s.after, "what it got, it has");
-        if crate::thp::collapses() == Some(true) {
-            assert!(s.after.huge > 0, "{s:?}");
-        }
-        if s.after.is_whole() {
-            assert_eq!(blocks(&f), 3 * PAGE, "and the holes are still holes");
-        }
+        let asked_for = || {
+            let held = blocks(&f);
+            let before = measure(&f).unwrap();
+            assert_eq!(before.blocks, 3);
+            assert_eq!(blocks(&f), held, "looking fills no hole");
+            let s = settle(&f, true).unwrap();
+            assert_eq!((s.before, s.after.blocks), (before, 3));
+            assert!(s.after.huge >= before.huge);
+            assert_eq!(whole(), data, "the same bytes, whatever pages they are in");
+            assert_eq!(measure(&f).unwrap(), s.after, "what it got, it has");
+            if s.after.is_whole() {
+                assert_eq!(blocks(&f), 3 * PAGE, "and the holes are still holes");
+            }
+            match crate::thp::collapses() {
+                Some(true) if s.after.huge == 0 => Err(format!("{s:?}")),
+                _ => Ok(()),
+            }
+        };
+        crate::testkit::given_huge_pages(1, asked_for);
         // Nothing there: nothing to ask for.
         f.set_len(0).unwrap();
         assert_eq!(settle(&f, true).unwrap().after, Share::default());

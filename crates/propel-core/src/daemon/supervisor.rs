@@ -362,6 +362,8 @@ impl std::fmt::Debug for Supervisor {
 /// memory is only in the object store, none: each restore pages it in lazily ([`Inner::pages`]).
 struct Plan {
     m: Manifest,
+    /// [`Instance::older_snapshot_reason`].
+    older: Option<String>,
     hot: Option<HotReady>,
     /// How its servers get their memory.
     on: On,
@@ -1314,7 +1316,7 @@ impl Inner {
         let store = &self.cfg.store;
         let lock = store.lock_shared()?;
         let now = jiff::Timestamp::now();
-        let mut m = snapshots::find(store, arg, Some(&self.cfg.host), now)?;
+        let (mut m, older) = snapshots::find_to_start(store, arg, Some(&self.cfg.host), now)?;
         self.yield_prewarm(Some(&m.id));
         let el = snapshots::eligibility(store, &m, Some(&self.cfg.host), now);
         if !el.is_eligible() {
@@ -1336,6 +1338,7 @@ impl Inner {
             self.require(features::SNAPSHOTS_REMOTE, "a restore paged from a remote tier")?;
             return Ok(Plan {
                 m,
+                older,
                 hot: None,
                 on: On {
                     backing: self.cfg.backing.mode,
@@ -1373,6 +1376,7 @@ impl Inner {
         let gvisor = self.gvisor_restore(&m)?;
         Ok(Plan {
             m,
+            older,
             on: On {
                 backing: hot.on,
                 reason: hot.instead.or(first.reason),
@@ -2884,9 +2888,14 @@ impl Backend for Supervisor {
             })
             .collect::<Result<Vec<_>>>()?;
         let r = inner.start_all(specs, Vec::new(), &k, &mut plan);
+        let older = plan.older.take();
         drop(plan);
         drop(claim);
-        r
+        let mut started = r?;
+        for i in &mut started {
+            i.older_snapshot_reason.clone_from(&older);
+        }
+        Ok(started)
     }
 
     fn list_instances(&self, all: bool) -> Vec<Instance> {

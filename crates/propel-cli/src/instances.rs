@@ -216,6 +216,16 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
                 s.dim(why)
             ));
         }
+        // Once for all of a spawn's, which are of the same.
+        if let Some(why) = &i.older_snapshot_reason
+            && i.id == v[0].id
+        {
+            out.push(format!(
+                "  {} {}",
+                s.warn("started from an older snapshot:"),
+                s.dim(why)
+            ));
+        }
         if let Some(why) = &i.memory_backing_reason {
             out.push(ui::in_small_pages(why, s));
         }

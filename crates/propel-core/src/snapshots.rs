@@ -270,13 +270,24 @@ pub fn eligibility(store: &Store, m: &Manifest, host: Option<&HostFacts>, now: T
 /// plus 4), or a name — the ready snapshot with it that was built last ([`last_built`]) and is eligible
 /// here, else the ready one built last (whose eligibility then explains why it can't be used).
 pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) -> Result<Manifest> {
+    find_to_start(store, arg, host, now).map(|(m, _)| m)
+}
+
+/// [`find`], for what is started from it: with the reason if `arg` is a name whose newest snapshot lost its
+/// memory, so that it is an older one ([`propel_proto::api::Instance::older_snapshot_reason`]).
+pub fn find_to_start(
+    store: &Store,
+    arg: &str,
+    host: Option<&HostFacts>,
+    now: Timestamp,
+) -> Result<(Manifest, Option<String>)> {
     if store::is_snapshot_id(arg) {
-        return load(store, arg);
+        return Ok((load(store, arg)?, None));
     }
     let all: Vec<Manifest> = list(store)?.into_iter().filter_map(Entry::ok).collect();
     if let Some(hits) = store::by_id_prefix(&all, |m| &m.id, store::SNAPSHOT_ID_PREFIX, arg) {
         match hits.as_slice() {
-            [m] => return Ok((*m).clone()),
+            [m] => return Ok(((*m).clone(), None)),
             [] => {}
             many => {
                 return Err(PropelError::InvalidArgument(format!(
@@ -288,22 +299,30 @@ pub fn find(store: &Store, arg: &str, host: Option<&HostFacts>, now: Timestamp) 
         }
     }
     let named = all.iter().filter(|m| m.name.as_deref() == Some(arg));
-    meant(store, named, host, now)
-        .cloned()
-        .ok_or_else(|| not_found(arg))
+    let (m, newest) = meant(store, named, host, now).ok_or_else(|| not_found(arg))?;
+    let lost = || memory_lost(&eligibility(store, newest, host, now).reasons);
+    let why = (newest.id != m.id && lost()).then(|| {
+        format!(
+            "the newest {arg}, {}, lost its memory, which was only in RAM when the machine went off \
+             (`propel-engine snapshots rm {}` removes it)",
+            newest.id, newest.id
+        )
+    });
+    Ok((m.clone(), why))
 }
 
 /// Of the snapshots of one name, the one that the name means: the one that was built last of those that can be
-/// restored here, or if none can, of all.
+/// restored here, or if none can, of all. With the one that was built last of all.
 fn meant<'a>(
     store: &Store,
     named: impl Iterator<Item = &'a Manifest>,
     host: Option<&HostFacts>,
     now: Timestamp,
-) -> Option<&'a Manifest> {
+) -> Option<(&'a Manifest, &'a Manifest)> {
     let ready = by_last_built(store, named.filter(|m| m.state == SnapshotState::Ready));
     let usable = |m: &&&Manifest| eligibility(store, m, host, now).is_eligible();
-    ready.iter().rev().find(usable).or(ready.last()).copied()
+    let newest = ready.last()?;
+    Some((ready.iter().rev().find(usable).unwrap_or(newest), newest))
 }
 
 /// [`find`] for a removal: a snapshot that can't be read, or whose files aren't this store's, is found too, by
@@ -2716,7 +2735,7 @@ fn prune_as(
         let built = built_or_saved(store, &survivors);
         for (_, mut idx) in groups {
             let named = idx.iter().map(|&i| &survivors[i]).filter(|m| m.name.is_some());
-            let meant = meant(store, named, host, now).map(|m| m.id.clone());
+            let meant = meant(store, named, host, now).map(|(m, _)| m.id.clone());
             idx.sort_by(|&a, &b| {
                 let by_age = || newest_first(&survivors[a], &survivors[b]);
                 built[b].cmp(&built[a]).then_with(by_age)

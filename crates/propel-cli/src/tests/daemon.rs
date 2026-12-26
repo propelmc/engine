@@ -143,6 +143,22 @@ fn the_only_instance_needs_no_name_in_the_next_commands() {
 }
 
 #[test]
+fn a_spawn_says_once_that_it_started_an_older_snapshot() {
+    let mut two = [1, 2].map(|n| propel_core::daemon::fake::instance(n, Some(format!("w-{n}")), "snp"));
+    let lines = |v: &[Instance]| crate::instances::spawned_lines(v, crate::ui::Style::PLAIN, false, false);
+    assert_eq!(lines(&two).len(), 2);
+    for i in &mut two {
+        i.older_snapshot_reason = Some("the newest w lost its memory".into());
+    }
+    let l = lines(&two);
+    assert_eq!(l.len(), 3, "{l:?}");
+    assert_eq!(
+        l[1],
+        "  started from an older snapshot: the newest w lost its memory"
+    );
+}
+
+#[test]
 fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_daemon() {
     let mut i: propel_proto::api::Instance = serde_json::from_value(instance(1, None)).unwrap();
     i.ports.push(propel_proto::api::InstancePort {

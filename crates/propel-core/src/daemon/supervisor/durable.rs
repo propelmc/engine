@@ -1376,6 +1376,7 @@ impl Inner {
             // Its world saved before a volume is made for this spawn (a failed save refuses it).
             self.save_worlds(std::slice::from_ref(&l.id))?;
         }
+        let mut older = None;
         let vol = match volume::find(store, &arg) {
             Ok(v) => v,
             Err(PropelError::NotFound { .. }) if !volume::is_volume_id(&arg) => {
@@ -1386,12 +1387,13 @@ impl Inner {
                 }
                 volume::check_name(&arg)?;
                 let _l = store.lock_shared()?;
-                let m = crate::snapshots::find(
+                let (m, why) = crate::snapshots::find_to_start(
                     store,
                     &req.snapshot,
                     Some(&self.cfg.host),
                     jiff::Timestamp::now(),
                 )?;
+                older = why;
                 crate::logln!("propel-engine serve: creating volume {arg:?} from {}", m.id);
                 self.new_volume(m, Some(&arg), propel_proto::api::DEFAULT_VOLUME_MIB, deadline)?
             }
@@ -1467,7 +1469,7 @@ impl Inner {
         };
         // A client that went away takes its spawn with it (as `start_all`): the instance is
         // stopped and forgotten, its volume kept (a world that got as far as `ready` is saved).
-        let i = match super::report_or_cancel(&id, &rx) {
+        let mut i = match super::report_or_cancel(&id, &rx) {
             Ok(r) => r?,
             Err(e) => {
                 if let Err(e) = self.forget_instance(&id, true) {
@@ -1477,6 +1479,7 @@ impl Inner {
             }
         };
         drop(claim);
+        i.older_snapshot_reason = older;
         Ok(vec![i])
     }
 

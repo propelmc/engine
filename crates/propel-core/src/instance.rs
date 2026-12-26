@@ -589,6 +589,7 @@ pub fn initial_record(spec: &SpawnSpec) -> Record {
             backend: spec.backend(),
             memory_backing: spec.memory_backing,
             memory_backing_reason: spec.backing_reason.clone(),
+            older_snapshot_reason: None,
             ports: Vec::new(),
             clock: None,
             timings_ms: propel_proto::api::Timings {
@@ -1372,6 +1373,7 @@ pub(crate) mod testing {
                 backend: Default::default(),
                 memory_backing: MemoryBacking::Hugetlb2m,
                 memory_backing_reason: None,
+                older_snapshot_reason: None,
                 ports: vec![],
                 clock: None,
                 timings_ms: Timings::default(),

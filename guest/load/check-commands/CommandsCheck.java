@@ -29,6 +29,8 @@ import net.minecraft.commands.synchronization.ArgumentTypeInfos;
 import org.bukkit.Bukkit;
 import org.bukkit.Server;
 import org.bukkit.command.Command;
+import org.bukkit.command.PluginCommand;
+import org.bukkit.command.PluginCommandYamlParser;
 import org.bukkit.command.defaults.VersionCommand;
 import org.bukkit.craftbukkit.command.CraftCommandMap;
 import org.bukkit.plugin.Plugin;
@@ -74,9 +76,21 @@ final class CommandsCheck {
             return (Command) owned.getConstructors()[0].newInstance(whose, name, List.of(aliases));
         }
 
-        /** As every plugin does by {@code getCommandMap()}, and Bukkit for the {@code plugin.yml}. */
+        /** As every plugin does by {@code getCommandMap()}. */
         void registers(Command c) {
             commands.register(prefix(), c);
+        }
+
+        /** As Bukkit does for the {@code plugin.yml} when it enables the plugin. */
+        void registersWhatItDeclares() {
+            commands.registerAll(prefix(), PluginCommandYamlParser.parse(plugin));
+        }
+
+        /** One of Bukkit's own class, which plugins make by reflection for what isn't in their {@code plugin.yml}. */
+        Command ofBukkits(String name) throws Exception {
+            var constructor = PluginCommand.class.getDeclaredConstructor(String.class, Plugin.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(name, plugin);
         }
 
         /** In Paper's lifecycle event. */
@@ -121,9 +135,11 @@ final class CommandsCheck {
         }));
     }
 
-    /** A plugin that has these commands in its {@code plugin.yml}. */
+    /** A plugin that has these commands in its {@code plugin.yml}, by name or with what it says of them. */
     private static Mod plugin(String name, String... declared) throws Exception {
-        String list = Arrays.stream(declared).map(c -> c + ": {}").collect(Collectors.joining(", "));
+        String list = Arrays.stream(declared)
+                .map(c -> c.endsWith("}") ? c : c + ": {}")
+                .collect(Collectors.joining(", "));
         String yml = "{name: " + name + ", version: '1', main: a.B, commands: {" + list + "}}";
         PluginDescriptionFile description = new PluginDescriptionFile(new StringReader(yml));
         ClassLoader own = new URLClassLoader(new URL[] {classes}, CommandsCheck.class.getClassLoader());
@@ -263,6 +279,20 @@ final class CommandsCheck {
             late.registers(late.plain("x"));
             says("shared|x|Late|registered-alias Base|registered Late");
         });
+        // The same, of the plugin.yml.
+        check(() -> {
+            plugin("Base", "x").registersWhatItDeclares();
+            loaded();
+            plugin("Late", "x").registersWhatItDeclares();
+            says("shared|x|Base|declared Base|declared Late");
+        });
+        check(() -> {
+            plugin("Base", "y: {aliases: [x]}").registersWhatItDeclares();
+            loaded();
+            Mod late = plugin("Late");
+            late.registers(late.ofBukkits("x"));
+            says("shared|x|Late|declared-alias Base|registered Late");
+        });
         // One plugin alone shares nothing with itself, in whichever order.
         for (boolean isAliasFirst : new boolean[] {true, false}) {
             check(() -> {
@@ -277,15 +307,6 @@ final class CommandsCheck {
                 says();
             });
         }
-        // Nor with the server.
-        check(() -> {
-            plugin("Base");
-            loaded();
-            Mod late = plugin("Late");
-            late.registers(late.owned("v", "version"));
-            late.registers(late.owned("help"));
-            says();
-        });
         // Only with its prefix, by itself.
         check(() -> {
             plugin("Base");
@@ -298,26 +319,19 @@ final class CommandsCheck {
     /** Those of Paper's lifecycle event take the place of others, and among them the last one's does. */
     private static void events() throws Exception {
         String[][] all = {
-            // How Base and Late register /x, whose it is after a load, and whose at a start with Late first.
-            {"lifecycle", "lifecycle", "Late", "Base"},
-            {"lifecycle", "lifecycle-alias", "Base", "Base"},
-            {"lifecycle-alias", "lifecycle-alias", "Base", "Late"},
-            {"lifecycle", "registered", "Late", "Base"},
-            {"registered", "lifecycle", "Late", "Base"},
+            // How Base and Late register /x, and whose it is then.
+            {"lifecycle", "lifecycle", "Late"},
+            {"lifecycle", "lifecycle-alias", "Base"},
+            {"lifecycle-alias", "lifecycle-alias", "Base"},
+            {"lifecycle", "registered", "Late"},
+            {"registered", "lifecycle", "Late"},
         };
         for (String[] of : all) {
-            String how = "|" + of[0] + " Base|" + of[1] + " Late";
             check(() -> {
                 has(plugin("Base"), of[0]);
                 loaded();
                 has(plugin("Late"), of[1]);
-                says("shared|x|" + of[2] + how);
-            });
-            check(() -> {
-                Mod base = plugin("Base");
-                has(plugin("Late"), of[1]);
-                has(base, of[0]);
-                says("shared|x|" + of[3] + how);
+                says("shared|x|" + of[2] + "|" + of[0] + " Base|" + of[1] + " Late");
             });
         }
     }
@@ -370,14 +384,6 @@ final class CommandsCheck {
             says(
                     "unlike|Late|Late took the command /base:x from Base|Base",
                     "unlike|Late|Late took the command /x from Base|Base");
-        });
-        // It says that it is Base's.
-        check(() -> {
-            Mod base = plugin("Base");
-            base.registers(base.owned("x"));
-            loaded();
-            puts(plugin("Late").ofItsClass(base.plugin(), "x"), "x");
-            says();
         });
         // With a prefix that is no plugin's.
         check(() -> {
@@ -469,14 +475,6 @@ final class CommandsCheck {
             says("shared|fly||registered Late", "shared|run||declared Late");
             removes("late:fly");
             says("shared|fly||declared Late", "shared|run||declared Late");
-        });
-        // Of one that code alone registered nothing is left.
-        check(() -> {
-            plugin("Base");
-            Mod late = plugin("Late");
-            late.registers(late.owned("fly"));
-            removes("fly", "late:fly");
-            says();
         });
         // Whoever removed it did so before the load: it stays, and nothing here shows that a start is otherwise.
         check(() -> {

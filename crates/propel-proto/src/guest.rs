@@ -236,7 +236,7 @@ pub enum GuestServer {
 /// How a durable guest saves its world before a hibernate (spec §2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushMechanism {
-    /// The `propel-flush` plugin: `World#save(true)` on the main thread.
+    /// The `propel-flush` plugin: everything, on the main thread (`guest/flush`).
     Plugin,
     /// Vanilla's console `save-all flush`, acknowledged by `Saved the game`.
     SaveAll,

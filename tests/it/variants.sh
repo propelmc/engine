@@ -379,7 +379,8 @@ cmd_it22net() {
   # The proxy's reset: no transfer to send, the player is kicked; the successor is the member.
   r=$IT/it22n-reset.json
   sp --json reset "$p" > "$r" 2> "$r.err" || { cat "$r.err" >&2; die "IT-22d: the proxy's reset"; }
-  jq -e '.state == "ready" and (has("transferred") | not)' "$r" > /dev/null || { jq . "$r" >&2; die "IT-22d: the proxy's reset"; }
+  jq -e '.state == "ready" and (has("transferred") | not) and .cut_off.players == 1' "$r" > /dev/null \
+    || { jq . "$r" >&2; die "IT-22d: the proxy's reset"; }
   wait "${pids[0]}" && die "IT-22d: the client stayed connected through the proxy's reset"
   pids=()
   jq -e -s 'any(.[]; .event == "error" or .event == "kicked")' "$c" > /dev/null || die "IT-22d: the client wasn't kicked"

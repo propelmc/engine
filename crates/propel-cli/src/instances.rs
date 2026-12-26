@@ -147,6 +147,17 @@ pub fn ls_lines(v: &[Instance], s: Style, verbose: bool, now: jiff::Timestamp) -
     ui::table(s, &header, &rows)
 }
 
+/// The players that the reset (or snap) before `i` cut off, and why.
+fn cut_off(s: Style, i: &Instance) -> Option<String> {
+    let c = i.cut_off.as_ref()?;
+    let players = if c.players == 1 { "player" } else { "players" };
+    Some(format!(
+        "  {} {}",
+        s.warn(format!("{} {players} cut off:", c.players)),
+        c.why
+    ))
+}
+
 /// Spawned (or, with `reset`, reset) instances for humans: one aligned row each — name,
 /// address, time to ready — then extra ports and clock offsets; the restore breakdown, backing,
 /// slot and full id with `verbose`.
@@ -183,6 +194,7 @@ pub fn spawned_lines(v: &[Instance], s: Style, verbose: bool, reset: bool) -> Ve
             }
         }
         out.push(row.trim_end().to_owned());
+        out.extend(cut_off(s, i));
         for p in i.ports.iter().skip(1) {
             out.push(format!(
                 "  {} {} → {}",
@@ -874,6 +886,7 @@ pub fn snapped_lines(r: &CheckpointResponse, s: Style, verbose: bool) -> Vec<Str
             row.push_str(&s.dim(format!(" · {} {players} transferred", r.transferred)));
         }
         out.push(row);
+        out.extend(cut_off(s, i));
     }
     if let Some(l) = r.memory.and_then(short_of_memory) {
         out.push(s.dim(format!("  {l}")));

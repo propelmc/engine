@@ -1567,7 +1567,12 @@ means that player is cut at the 500 ms drain timeout; it never fails the reset, 
 closes the held reconnects at once. The reconnects are held until the reset's `--timeout`. With
 nobody to transfer, or no transfer the console took, the reset takes the plain path at no extra
 cost. Otherwise the response also carries `transferred` (the players the console sent
-`/transfer`) and `timings_ms.drain`; the request and every other field are unchanged.
+`/transfer`, and who left for it) and `timings_ms.drain`; the request and every other field are unchanged.
+
+A player who isn't transferred is cut off, and the response says so: `cut_off` is `{"players": 2, "why": "…"}`, for a
+client that is too old, a server software without that command, and one that seems not to know it: its players are still
+there 500 ms later. There is no other way to keep them; they can join again once the new instance is ready. Players of a
+[network group](#network-groups) who come through its proxy aren't counted.
 
 #### `POST /v1/instances/{id}/checkpoint`
 
@@ -1614,10 +1619,10 @@ held meanwhile are closed, and the slot is free before the forks start.
 | field | type | |
 |---|---|---|
 | `snapshot` | [Snapshot](#snapshot) | the new one: `lifecycle: "ephemeral"`, `lineage: {"kind": "checkpoint", "parent_snapshot", "instance", "metadata_version"}`, the recipe and identity of its parent, `stats.checkpoint_*_ms` and, as in `memory`, `stats.checkpoint_hot`, `staging` and `checkpoint_changed_bytes` |
-| `instance` | [Instance](#instance), optional | absent with `restore_successor: false`; else the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred |
+| `instance` | [Instance](#instance), optional | absent with `restore_successor: false`; else the successor: a new `ins_` id with the old `name`, `slot` and `ports`, `snapshot` the new one. Like a reset's, it carries `transferred` and `timings_ms.drain` when players were transferred, and `cut_off` when some couldn't be |
 | `forks` | `[Instance]` | the forks, `[]` without `spawn` |
 | `fork_error` | [error object](#error-body), optional | the forks failed (all or none are kept); the snapshot and successor stand. The CLI exits with its code |
-| `transferred` | integer | players sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
+| `transferred` | integer | players sent `minecraft:transfer`, who left for it (`transfer` on Fabric and a vanilla jar; always 0 for a Velocity proxy) |
 | `timings_ms` | object | `admit`, `stage`, `prep` (with `prep: true`), `drain`, `snapshot`, `hot`, `commit`, `restore` and `blink` (the slot's dark time: drain → successor ready; both only with a successor) and `total`, in ms; each optional |
 | `memory` | object, optional | the [memory plan](#a-checkpoints-memory) it took: `hot` (`"fresh"` or `"parent"`), `staging` (`"ram"` or `"disk"`) and `changed_bytes`, the bytes written into the hot tier (for `"parent"`, only what differs). Absent from a daemon without the feature `instances.checkpoint_lean` |
 
@@ -2130,7 +2135,8 @@ group's links down (its members keep running) and returns the Network as it was.
 | `volume` | string, optional | the attached volume's id |
 | `volume_name` | string, optional | that volume's name |
 | `cold_boot_reason` | string, optional | volume-backed: why its VM booted the world on the volume rather than restore the server's saved memory (`hibernate snapshot snp_… is not eligible (fingerprint.host_kernel.release)`, `the restore failed: …`, `the instance stopped without a hibernate snapshot`): the world is the one last saved, whatever else the server had in memory is gone. For people. Absent when the memory was restored, on the volume's first start and while there is no VM |
-| `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; a Velocity proxy transfers nobody); a player who didn't follow it was cut at the drain timeout |
+| `transferred` | integer, optional | a zero-kick `reset`'s response only: the players the old instance's console sent `minecraft:transfer` (`transfer` on Fabric and a vanilla jar; a Velocity proxy transfers nobody), and who left for it within 500 ms |
+| `cut_off` | object, optional | a `reset`'s response, and a checkpoint's successor: `players`, how many were on the old instance and weren't transferred, and `why` |
 | `wake` | object, optional | volume-backed: `{policy, stats, gateway?}`. `policy` is the [WakePolicy](#wake-on-join); `stats` `{count, last_ms?, coalesced, held_max}` counts the wakes logins started (`last_ms`: the last one, from the login to the server ready), the logins that joined a running wake and the most held at once, since the daemon started or the instance last took its slot (letting it go — `on_join: false`, past `--max-asleep` — zeroes them); `gateway` is the address the gateway answers on while the instance has no VM |
 
 **Port:**

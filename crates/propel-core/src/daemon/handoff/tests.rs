@@ -22,6 +22,11 @@ fn hold() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 
+fn cut(players: u32, why: &str) -> Option<CutOff> {
+    let why = why.to_owned();
+    Some(CutOff { players, why })
+}
+
 #[test]
 fn no_transferable_player_takes_the_fast_path() {
     let (f, paper) = live_game();
@@ -32,11 +37,26 @@ fn no_transferable_player_takes_the_fast_path() {
     };
     // Nothing waits for the drain timeout; the gate is untouched.
     let t = Instant::now();
-    assert!(drain(&f.handle(), NS, &mut send, LONG, hold()).is_none());
+    assert!(
+        drain(&f.handle(), Some(NS), &mut send, LONG, hold())
+            .handoff
+            .is_none()
+    );
     assert!(t.elapsed() < LONG, "{:?}", t.elapsed());
     // A pre-1.20.5 client is no reason to drain either.
     let _old = join(&f, &paper, 765, "localhost", "Oldie");
-    assert!(drain(&f.handle(), NS, &mut send, T, hold()).is_none());
+    let d = drain(&f.handle(), Some(NS), &mut send, T, hold());
+    assert!(d.handoff.is_none());
+    let older = "their Minecraft is older than 1.20.5, or their name or the address they used can't be sent";
+    assert_eq!(d.cut_off, cut(1, older));
+    // Nor is anyone on a server that has no such command.
+    let _new = join(&f, &paper, 777, "localhost", "Newbie");
+    let d = drain(&f.handle(), None, &mut send, T, hold());
+    assert!(d.handoff.is_none());
+    assert_eq!(
+        d.cut_off,
+        cut(2, "this server software has no `transfer` command")
+    );
     assert!(!sent);
     assert!(matches!(f.gate(), Gate::Live { .. }), "untouched");
 }
@@ -51,7 +71,7 @@ fn players_are_transferred_held_and_released_to_the_next_instance() {
     let mut lines = Vec::new();
     let h = drain(
         &f.handle(),
-        NS,
+        Some(NS),
         |l| {
             // The gate drains before any line goes out.
             assert!(matches!(f.gate(), Gate::Draining { .. }));
@@ -67,8 +87,9 @@ fn players_are_transferred_held_and_released_to_the_next_instance() {
         },
         Duration::from_secs(5),
         hold(),
-    )
-    .expect("players to transfer");
+    );
+    assert_eq!(h.cut_off, None);
+    let h = h.handoff.expect("players to transfer");
     assert_eq!(
         lines,
         [
@@ -77,7 +98,6 @@ fn players_are_transferred_held_and_released_to_the_next_instance() {
         ]
     );
     assert_eq!(h.drained.transferred, 2);
-    assert_eq!(h.drained.cut, 0);
     assert!(h.drained.drain_ms < 1000.0, "{}", h.drained.drain_ms);
     assert!(f.handed_off() && matches!(f.gate(), Gate::Starting { .. }));
     // The old instance's teardown leaves them held.
@@ -107,10 +127,12 @@ fn a_failed_reset_idles_the_gate_and_an_ignored_transfer_is_cut() {
     let port = f.addrs()[0].port();
     let mut stuck = join(&f, &paper, 777, "localhost", "Stuck");
     let t = Instant::now();
-    let h = drain(&f.handle(), NS, |l| l.len(), T, hold()).unwrap();
+    let Drain { handoff, cut_off } = drain(&f.handle(), Some(NS), |l| l.len(), T, hold());
+    let h = handoff.unwrap();
     assert!(t.elapsed() >= T);
-    assert_eq!(h.drained.cut, 1);
-    assert_eq!(h.drained.transferred, 1);
+    let why = "they were still there 150 ms after `minecraft:transfer`, which this server may not know";
+    assert_eq!(cut_off, cut(1, why));
+    assert_eq!(h.drained.transferred, 0, "nobody left for it");
     assert!(h.drained.drain_ms >= 140.0);
     assert!(eof(&mut stuck));
     let mut held = connect_with(f.addrs()[0], &login(777, "localhost", port, 3, "Stuck"));
@@ -134,7 +156,6 @@ fn hold_keeps_new_connections_for_the_next_instance_or_idles_them() {
         h.drained,
         Drained {
             transferred: 0,
-            cut: 0,
             drain_ms: 0.0
         }
     );
@@ -180,7 +201,12 @@ fn a_drain_whose_lines_all_failed_is_a_plain_reset() {
     let (f, paper) = live_game();
     let mut steve = join(&f, &paper, 777, "localhost", "Steve");
     let t = Instant::now();
-    assert!(drain(&f.handle(), NS, |_| 0, LONG, hold()).is_none());
+    let d = drain(&f.handle(), Some(NS), |_| 0, LONG, hold());
+    assert!(d.handoff.is_none());
+    assert_eq!(
+        d.cut_off,
+        cut(1, "the server's console didn't take `minecraft:transfer`")
+    );
     assert!(t.elapsed() < LONG, "nobody to wait for: {:?}", t.elapsed());
     assert!(eof(&mut steve));
     assert_eq!(f.gate(), Gate::Idle);
@@ -197,19 +223,21 @@ fn a_name_two_sessions_claim_is_never_sent() {
     let _c = join(&f, &paper, 777, "evil.example", "sTEVE");
     let _alex = join(&f, &paper, 777, "localhost", "Alex");
     let mut lines = Vec::new();
-    let h = drain(
+    let d = drain(
         &f.handle(),
-        NS,
+        Some(NS),
         |l| {
             lines = l.to_vec();
             l.len()
         },
         T,
         hold(),
-    )
-    .unwrap();
+    );
     assert_eq!(lines, [format!("minecraft:transfer localhost {port} Alex")]);
-    assert_eq!((h.drained.transferred, h.drained.cut), (1, 4));
+    assert_eq!(d.handoff.unwrap().drained.transferred, 0);
+    let twice = "their name is on two connections, so nobody can say whose it is";
+    let stayed = "they were still there 150 ms after `minecraft:transfer`, which this server may not know";
+    assert_eq!(d.cut_off, cut(4, &format!("3: {twice}; 1: {stayed}")));
     // Nothing but duplicates: nothing sent, a plain reset.
     let (f, paper) = live_game();
     let _a = join(&f, &paper, 777, "localhost", "Steve");
@@ -219,7 +247,9 @@ fn a_name_two_sessions_claim_is_never_sent() {
         called = true;
         1
     };
-    assert!(drain(&f.handle(), NS, send, T, hold()).is_none());
+    let d = drain(&f.handle(), Some(NS), send, T, hold());
+    assert!(d.handoff.is_none());
+    assert_eq!(d.cut_off, cut(2, twice));
     assert!(!called);
     assert_eq!(f.gate(), Gate::Idle);
 }

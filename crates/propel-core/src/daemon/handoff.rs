@@ -13,9 +13,13 @@
 //! restore, a cancellation or a panic closes the held clients instead of leaving them hanging
 //! until the reset's deadline. A drain whose lines all failed is a plain reset: the gate idles.
 //!
+//! A server without that command cuts its players off, and so does a client that can't follow it: [`Drain`] counts
+//! them and says why, for whoever asked for the reset.
+//!
 //! No supervisor, pool or instance lock is held across [`drain`]: it sends over vsock and waits.
 
 use crate::net::forward::GateHandle;
+use propel_proto::api::CutOff;
 use std::time::{Duration, Instant};
 
 /// How long the old instance's players get to follow their `/transfer` before their sessions
@@ -40,10 +44,8 @@ pub fn transfer_verb(kind: &crate::recipe::ServerType) -> Option<&'static str> {
 /// What a drain did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drained {
-    /// Players sent a `transfer` (lines the console took).
+    /// Players sent a `transfer`, who left for it.
     pub transferred: u32,
-    /// Sessions still open at the drain timeout, cut.
-    pub cut: u32,
     /// Draining → lines sent → every player gone (ms).
     pub drain_ms: f64,
 }
@@ -73,20 +75,71 @@ impl Drop for Handoff {
     }
 }
 
-/// Drains `gate` for a reset: `None` when no connected player can be transferred, or no line
+/// What became of the players a gate was drained of.
+#[derive(Debug, Default)]
+pub struct Drain {
+    /// `None`: nobody follows, and the reset takes the plain path.
+    pub handoff: Option<Handoff>,
+    pub cut_off: Option<CutOff>,
+}
+
+/// Counts the players who are cut off, by why.
+#[derive(Default)]
+struct Cuts(Vec<(usize, String)>);
+
+impl Cuts {
+    fn add(&mut self, players: usize, why: impl Into<String>) {
+        if players > 0 {
+            self.0.push((players, why.into()));
+        }
+    }
+
+    fn said(self) -> Option<CutOff> {
+        let players: usize = self.0.iter().map(|(n, _)| n).sum();
+        let why = match self.0.as_slice() {
+            [] => return None,
+            [(_, why)] => why.clone(),
+            several => {
+                let each: Vec<String> = several.iter().map(|(n, why)| format!("{n}: {why}")).collect();
+                each.join("; ")
+            }
+        };
+        Some(CutOff {
+            players: u32::try_from(players).unwrap_or(u32::MAX),
+            why,
+        })
+    }
+}
+
+/// Drains `gate` for a reset: no [`Handoff`] when no connected player can be transferred, or no line
 /// went through. Each line is `verb` ([`transfer_verb`]) and its arguments; `send` gets every player's console line at once (one control connection),
 /// logs what fails and returns how many the console took: a failed transfer only means that
 /// player is cut at the drain timeout, never a failed reset. Reconnects are held until `until`
 /// (the reset's deadline; the new instance's restore re-arms it).
 pub fn drain(
     gate: &GateHandle,
-    verb: &str,
+    verb: Option<&str>,
     send: impl FnOnce(&[String]) -> usize,
     drain_timeout: Duration,
     until: Instant,
-) -> Option<Handoff> {
-    if !gate.players().iter().any(|p| p.transferable()) {
-        return None;
+) -> Drain {
+    let mut cuts = Cuts::default();
+    let nobody_follows = |cuts: Cuts| Drain {
+        handoff: None,
+        cut_off: cuts.said(),
+    };
+    let players = gate.players();
+    let Some(verb) = verb else {
+        cuts.add(players.len(), "this server software has no `transfer` command");
+        return nobody_follows(cuts);
+    };
+    let able = players.iter().filter(|p| p.transferable()).count();
+    cuts.add(
+        players.len() - able,
+        "their Minecraft is older than 1.20.5, or their name or the address they used can't be sent",
+    );
+    if able == 0 {
+        return nobody_follows(cuts);
     }
     let t0 = Instant::now();
     gate.draining(until);
@@ -95,7 +148,6 @@ pub fn drain(
         gate: Some(gate.clone()),
         drained: Drained {
             transferred: 0,
-            cut: 0,
             drain_ms: 0.0,
         },
     };
@@ -114,18 +166,37 @@ pub fn drain(
         })
         .filter_map(|p| p.transfer_command(verb))
         .collect();
+    cuts.add(
+        players.len() - lines.len(),
+        "their name is on two connections, so nobody can say whose it is",
+    );
     let sent = if lines.is_empty() { 0 } else { send(&lines) };
+    cuts.add(
+        lines.len() - sent,
+        format!("the server's console didn't take `{verb}`"),
+    );
     if sent == 0 {
         // Nobody will follow a transfer: a plain reset, nothing to hold.
         gate.idle();
-        return None;
+        return nobody_follows(cuts);
     }
-    handoff.drained.transferred = u32::try_from(sent).unwrap_or(u32::MAX);
-    let cut = gate.wait_drained(drain_timeout);
-    handoff.drained.cut = u32::try_from(cut).unwrap_or(u32::MAX);
+    // Those who weren't sent anything stay as well.
+    let stayed = gate.wait_drained(drain_timeout);
+    let stayed = stayed.saturating_sub(players.len() - sent).min(sent);
+    cuts.add(
+        stayed,
+        format!(
+            "they were still there {} ms after `{verb}`, which this server may not know",
+            drain_timeout.as_millis()
+        ),
+    );
+    handoff.drained.transferred = u32::try_from(sent - stayed).unwrap_or(u32::MAX);
     handoff.drained.drain_ms = crate::boot::ms(t0.elapsed());
     gate.hand_off(until);
-    Some(handoff)
+    Drain {
+        handoff: Some(handoff),
+        cut_off: cuts.said(),
+    }
 }
 
 /// Hands `gate` off with nobody drained (a checkpoint's blink with no transferable player): new
@@ -137,7 +208,6 @@ pub fn hold(gate: &GateHandle, until: Instant) -> Handoff {
         gate: Some(gate.clone()),
         drained: Drained {
             transferred: 0,
-            cut: 0,
             drain_ms: 0.0,
         },
     }

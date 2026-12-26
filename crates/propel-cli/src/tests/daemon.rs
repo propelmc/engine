@@ -193,6 +193,15 @@ fn a_spawned_instance_lists_its_extra_ports_and_a_bad_name_never_reaches_the_dae
         "{lines:?}"
     );
     assert!(lines[1].ends_with(" · drain 61 ms"), "{lines:?}");
+    // And how many it cut off, and why.
+    let mut r: propel_proto::api::Instance = serde_json::from_value(instance(2, Some("a"))).unwrap();
+    r.cut_off = Some(propel_proto::api::CutOff {
+        players: 2,
+        why: "this server software has no `transfer` command".into(),
+    });
+    let lines = crate::instances::spawned_lines(&[r], crate::ui::Style::PLAIN, false, true);
+    let want = "  2 players cut off: this server software has no `transfer` command";
+    assert_eq!(lines[1], want, "{lines:?}");
 
     let d = Daemon::start();
     let r = d.run(&["--json", "spawn", "lp-demo", "--name", "no spaces"]);

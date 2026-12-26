@@ -41,7 +41,7 @@ import traceback
 import late
 import layers as layered
 import macusage
-from engine import Engine, Failed, Player, game, ok, until
+from engine import Engine, Failed, Player, game, kept, mark, ok, until
 
 PLAIN, ONLINE = "mac-it", "mac-it-nat"
 RECIPE = '[server]\ntype = "paper@26.3#273"\neula = true\n\n[network]\n%s\n'
@@ -95,17 +95,6 @@ def by_a_link(e):
             yield
         finally:
             e.env["PROPEL_HOME"] = e.home
-
-
-def mark(e, name):
-    """Puts a block into the world of server `name`, for `kept` to find."""
-    e.run("exec", name, "forceload add 0 0", "--expect", "Marked chunk")
-    e.run("exec", name, "setblock 0 100 0 minecraft:diamond_block", "--expect", "Changed the block")
-
-
-def kept(e, name):
-    found = "execute if block 0 100 0 minecraft:diamond_block run say KEPT"
-    e.run("exec", name, found, "--expect", "KEPT")
 
 
 def listens(addr):

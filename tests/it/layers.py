@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds that load what changed into a running server instead of starting it anew (`build::layered`).
 
-  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [shared | pieces | PART …]
+  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [SERVER] [shared | pieces | PART …]
 
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
@@ -16,6 +16,8 @@ Of the first server and the last one, the same content is built layered and twic
 server of each lists what is registered there: plugins, tasks, channels, handlers, commands, permissions,
 services, recipes, and the files in plugins/. What two starts have in common a layered one has to have too
 (`compare`, which also says what may vary, and what nobody compares).
+
+With a SERVER (`purpur@26.3`) it is all done on that one, with the newest releases of the plugins from Modrinth.
 
 With PARTs only these run: `layers`, the first server, `odd`, `among`, `two`, `small` or `real`, in the order from above.
 The last line is JSON: how long the builds took, in seconds, and how much was compared.
@@ -38,10 +40,11 @@ import time
 import zipfile
 from collections import Counter
 
-from engine import Engine, ok, until
+from engine import Engine, ok, plugin_releases, until
 
-SERVER = """[server]
-type = "paper@26.3#273"
+PINNED = "paper@26.3#273"
+SERVER = f"""[server]
+type = "{PINNED}"
 eula = true
 
 [network]
@@ -68,7 +71,7 @@ REAL = {
     "worldedit": ("YFnqiUlL", "worldedit version", "WorldEdit"),
     "viaversion": ("kKCCUxhD", "viaversion", "ViaVersion 5.13.2"),
 }
-ESSENTIALS = {"2.22.0": "nY6VN1XH", "2.22.1": "B0EYVC8h"}
+ESSENTIALS = {"2.22.0": "nY6VN1XH", "2.22.1": "B0EYVC8h"}  # one, and the next one
 WARMUP = """
 [snapshot]
 warmup = [{ line = "mine" }]
@@ -375,7 +378,7 @@ def real(e, scratch, jars):
     """Four that many servers have, and somebody's own; the times. EssentialsX and WorldEdit share nine commands,
     which a start gives to the same ones as a late load of the first does."""
     p, took = Project(e, scratch, jars, "layers-real-it", "nat"), {"layered": []}
-    alone = p.recipe
+    alone, (old, new) = p.recipe, ESSENTIALS
     p.put("Lists")
     # Mine names all others, so it comes after them at a start too.
     after_all = {"was": "[LuckPerms]", "now": "[LuckPerms, WorldEdit, ViaVersion, Essentials, Lists]"}
@@ -394,28 +397,28 @@ def real(e, scratch, jars):
         e.run("kill", p.name)
 
     # Their own alone, as most of the time.
-    change(1, "2.22.0")
+    change(1, old)
     p.whole("first_build")
-    change(2, "2.22.0")
+    change(2, old)
     took["whole"] = p.whole("no_base")
     took["base"] = p.await_base("Mine")
-    change(3, "2.22.0")
+    change(3, old)
     took["layered"].append(p.layered("Mine"))
-    works(3, "2.22.0")
+    works(3, old)
     own_alone, whole = listed(p), whole_twice(p)
     took["same"] = [compare(p.name, own_alone, whole, ["Mine"])]
     ok(took["same"][0]["handlers"] == 0, "a plugin that names all others doesn't come after them at a start")
     # And one of the others.
     first = p.bases()
-    change(4, "2.22.1")
+    change(4, new)
     p.whole("no_base")
-    works(4, "2.22.1")
+    works(4, new)
     p.await_base("Essentials", "Mine")
     # The last one is what was built whole before. The first base has that version of Essentials, so a build would
     # take it, and load less.
     for base in first:
         e.run("snapshots", "rm", base["id"])
-    for own, essentials in ((5, "2.22.1"), (3, "2.22.0")):
+    for own, essentials in ((5, new), (3, old)):
         change(own, essentials)
         took["layered"].append(p.layered("Essentials", "Mine"))
         works(own, essentials)
@@ -789,6 +792,18 @@ def pieces(e, scratch, jars):
     return p.built + [base["id"] for base in p.bases()]
 
 
+def use(server):
+    """All of it is done on this server from now on, with the newest releases of what comes from Modrinth."""
+    global SERVER
+    for name, (_, command, says) in REAL.items():
+        version, number = plugin_releases(name, server)[0]
+        REAL[name] = (version, command, f"ViaVersion {number}" if name == "viaversion" else says)
+    last, before, *_ = plugin_releases("essentialsx", server)
+    ESSENTIALS.clear()
+    ESSENTIALS.update({number: version for version, number in (before, last)})
+    SERVER = SERVER.replace(PINNED, server)  # last, so it is still the pinned one if Modrinth didn't answer
+
+
 # By name, in the order in which they are run.
 PARTS = {part.__name__: part for part in (layers, odd, among, two, small, real)}
 
@@ -800,12 +815,15 @@ def every(e, scratch, jars, parts=PARTS):
 
 def main():
     e = Engine(os.path.realpath(sys.argv[1]))
-    if sys.argv[4:] == ["shared"]:
+    args = sys.argv[4:]
+    if args and "@" in args[0]:
+        use(args.pop(0))
+    if args == ["shared"]:
         print(json.dumps({"it": "layers", "snapshot": shared(e, sys.argv[2], sys.argv[3])}))
-    elif sys.argv[4:] == ["pieces"]:
+    elif args == ["pieces"]:
         print(json.dumps({"it": "layers", "snapshots": pieces(e, sys.argv[2], sys.argv[3])}))
     else:
-        parts = sys.argv[4:] or PARTS
+        parts = args or PARTS
         print(json.dumps({"it": "layers", "build_s": every(e, sys.argv[2], sys.argv[3], parts)}))
 
 

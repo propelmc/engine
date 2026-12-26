@@ -23,9 +23,12 @@ A Login `Disconnect` (the wake-on-join gateway's messages too) is `kicked` with 
 
 `t` is time.monotonic() in seconds. The packet ids are Paper 26.3's (protocol 777), from the
 server's own `--reports` (packets.json): a server on another protocol is refused, so a Paper bump
-fails here first, asking for this table to be updated.
+fails here first, asking for this table to be updated. With `--packets FILE` the ids are those of that
+packets.json, and the server may speak any protocol.
 
-Login: Handshake → Login Start → (Set Compression) → Login Success → Login Acknowledged.
+Login: Handshake → Login Start → (Set Compression) → Login Success → Login Acknowledged. Since Minecraft 26.4
+Set Compression only says from which size on, and it starts after Login Acknowledged, if Login Success says so
+(`ANNOUNCED`; online mode has changed too, which this client doesn't know).
 Configuration: Known Packs ↔ Known Packs, keep-alive/ping answered, Finish Configuration →
 Acknowledge Finish Configuration. Play: Login (join game) is "in Play".
 """
@@ -54,6 +57,40 @@ CS_CLIENT_INFORMATION, CS_COOKIE_RESPONSE, CS_FINISH, CS_KEEP_ALIVE, CS_PONG, CS
 # Play.
 P_DISCONNECT, P_KEEP_ALIVE, P_LOGIN, P_PING, P_TRANSFER = 0x20, 0x2D, 0x32, 0x3E, 0x84
 PS_KEEP_ALIVE, PS_PONG = 0x1C, 0x2D
+# Whether what a login turns on is announced first, and the bit in the last byte of Login Success for compression.
+ANNOUNCED, WITH_COMPRESSION = False, 2
+
+# What packets.json calls them, by phase and direction (`minecraft:…`): a `/` is before what 26.4 calls it.
+PACKETS = {
+    ("login", "clientbound"): "L_ DISCONNECT=login_disconnect HELLO=hello/key FINISHED=login_finished COMPRESSION=login_compression/setup_compression "
+                              "CUSTOM_QUERY=custom_query COOKIE_REQUEST=cookie_request",
+    ("login", "serverbound"): "LS_ HELLO=hello KEY=key CUSTOM_QUERY_ANSWER=custom_query_answer "
+                              "ACKNOWLEDGED=login_acknowledged COOKIE_RESPONSE=cookie_response",
+    ("configuration", "clientbound"): "C_ COOKIE_REQUEST=cookie_request DISCONNECT=disconnect FINISH=finish_configuration "
+                                      "KEEP_ALIVE=keep_alive PING=ping KNOWN_PACKS=select_known_packs "
+                                      "CODE_OF_CONDUCT=code_of_conduct",
+    ("configuration", "serverbound"): "CS_ CLIENT_INFORMATION=client_information COOKIE_RESPONSE=cookie_response "
+                                      "FINISH=finish_configuration KEEP_ALIVE=keep_alive PONG=pong "
+                                      "KNOWN_PACKS=select_known_packs ACCEPT_COC=accept_code_of_conduct",
+    ("play", "clientbound"): "P_ DISCONNECT=disconnect KEEP_ALIVE=keep_alive LOGIN=login PING=ping TRANSFER=transfer",
+    ("play", "serverbound"): "PS_ KEEP_ALIVE=keep_alive PONG=pong",
+}
+
+
+def packet_ids(path):
+    """The constants above, as the packets.json at `path` has them."""
+    with open(path) as f:
+        report = json.load(f)
+    ids = {}
+    for (phase, direction), names in PACKETS.items():
+        prefix, *names = names.split()
+        for ours, theirs in (n.split("=") for n in names):
+            there = report[phase][direction]
+            name = next((n for n in theirs.split("/") if "minecraft:" + n in there), None)
+            if not name:
+                raise ValueError(f"no {theirs} among the {direction} packets of {phase}: {', '.join(there)}")
+            ids[prefix + ours] = there["minecraft:" + name]["protocol_id"]
+    return {**ids, "ANNOUNCED": "minecraft:apply_options" in report["login"]["clientbound"]}
 
 
 class Kicked(Exception):
@@ -177,10 +214,11 @@ def emit(**kv):
     print(json.dumps(kv), flush=True)
 
 
-def status_protocol(host, port, timeout):
+def status_protocol(host, port, timeout, ours=-1):
+    """The server's protocol. A proxy that speaks several answers with `ours` if that is one of them."""
     c = Conn(host, port, timeout)
     try:
-        c.sock.sendall(frame(0, varint(-1) + string(host) + struct.pack(">H", port) + varint(1)) + frame(0))
+        c.sock.sendall(frame(0, varint(ours) + string(host) + struct.pack(">H", port) + varint(1)) + frame(0))
         pid, payload = c.recv()
         if pid != 0:
             raise ValueError("status answered with packet %#x" % pid)
@@ -254,13 +292,18 @@ def join(host, port, name, intent, timeout, n, online=None, ca=None):
     c.send(0x00, varint(PROTOCOL) + string(host) + struct.pack(">H", port) + varint(intent))
     c.send(LS_HELLO, string(name) + offline_uuid(name))
     # Login.
+    announced = -1
     while True:
         pid, p = c.recv()
         if pid == L_COMPRESSION:
-            c.threshold = read_varint(p)[0]
+            announced = read_varint(p)[0]
+            if not ANNOUNCED:
+                c.threshold = announced
         elif pid == L_FINISHED:
             emit(event="stage", n=n, stage="login_finished")
             c.send(LS_ACKNOWLEDGED)
+            if ANNOUNCED and p[-1] & WITH_COMPRESSION:
+                c.threshold = announced
             break
         elif pid == L_DISCONNECT:
             raise Kicked("login: " + read_string(p)[0])
@@ -354,6 +397,7 @@ def main():
     ap.add_argument("--online", help="the session server's URL (an online-mode server)")
     ap.add_argument("--ca", help="the CA the session server's certificate chains to")
     ap.add_argument("--no-slp", action="store_true", help="log in without a status ping first")
+    ap.add_argument("--packets", help="the server's packets.json, for another protocol than %d" % PROTOCOL)
     a = ap.parse_args()
     host, port = a.addr.rsplit(":", 1)
     port = int(port)
@@ -362,6 +406,8 @@ def main():
         return os.path.exists(a.stop)
 
     try:
+        if a.packets:
+            globals().update(packet_ids(a.packets), PROTOCOL=status_protocol(host, port, 10))
         if a.ping:
             ms, status = pings(host, port, a.ping, 10)
             emit(event="pings", ms=ms, status=status)
@@ -369,7 +415,7 @@ def main():
         proto = PROTOCOL
         if not a.no_slp:
             emit(event="stage", n=1, stage="slp")
-            proto = status_protocol(host, port, 10)
+            proto = status_protocol(host, port, 10, PROTOCOL)
             if proto != PROTOCOL:
                 raise RuntimeError("the server speaks protocol %d; this client's packet ids are for %d" % (proto, PROTOCOL))
         # A login woken on join waits for the server: give it the gateway's longest hold and then

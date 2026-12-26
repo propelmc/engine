@@ -1564,6 +1564,10 @@ pub struct Instance {
     /// The snapshot's name, when it has one (so a listing needs no second request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_name: Option<String>,
+    /// In a spawn's response: why that isn't the newest snapshot of the name it asked for, if that one lost its
+    /// memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_snapshot_reason: Option<String>,
     /// The spawn's `owner`. A reset's and a checkpoint's successor keep it, a checkpoint's forks
     /// don't have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

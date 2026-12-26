@@ -46,7 +46,8 @@ isn't from a Propel daemon").
 
 - A prefix that matches more than one object is `invalid_argument` (400).
 - A snapshot name resolves to the last built `ready` snapshot with that name that is eligible on this
-  host. If none is eligible, it resolves to the last built one with that name. A build that found its
+  host. If none is eligible, it resolves to the last built one with that name. A spawn by name says so
+  if the last built one lost its memory and an older one is started (`older_snapshot_reason`). A build that found its
   snapshot there already (`cached: true`) counts: with a change undone, the name means the old one again.
 - An instance name resolves to a live instance before an exited one, and to the newest one first.
 
@@ -2107,6 +2108,7 @@ group's links down (its members keep running) and returns the Network as it was.
 | `name` | string \| null | |
 | `snapshot` | string | the snapshot id it was restored from |
 | `snapshot_name` | string, optional | that snapshot's name, absent for an unnamed snapshot |
+| `older_snapshot_reason` | string, optional | only in the answer to a spawn by the snapshot's name: why it isn't the newest one of that name, if that one lost its memory (`the newest w, snp_…, lost its memory, which was only in RAM when the machine went off …`). For people |
 | `owner` | string, optional | the spawn's `owner` |
 | `state` | string | see [states](#instance-states) |
 | `slot` | integer \| null | the network slot (its netns and host-port block) |

@@ -22,6 +22,7 @@
 V22=$IT/it22
 # The Velocity ↔ Paper forwarding secret (both sides read the same file's content).
 V22_SECRET=it22-forwarding-secret-0123456789
+V22_VELOCITY=${V22_VELOCITY:-velocity@4.3.1}
 
 # `v22_recipe KIND`: writes $V22/KIND/propel.toml (snapshot `v-KIND`).
 v22_recipe() {
@@ -47,7 +48,7 @@ v22_recipe() {
 name = "v-velocity"
 
 [server]
-type = "velocity@4.3.1"
+type = "$V22_VELOCITY"
 
 [server.velocity]
 forwarding_secret_file = "secret.txt"

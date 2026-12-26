@@ -1324,8 +1324,22 @@ fn a_name_prefers_the_newest_eligible_snapshot() {
         old.id,
         "the newest lost its memory"
     );
+    // Whoever starts it by the name is told, and not who names it by its id.
+    let to_start = |arg: &str| find_to_start(&fx.store, arg, Some(&host), now()).unwrap();
+    let (m, why) = to_start("lp");
+    assert_eq!(m.id, old.id);
+    assert_eq!(
+        why.unwrap(),
+        format!(
+            "the newest lp, {0}, lost its memory, which was only in RAM when the machine went off \
+             (`propel-engine snapshots rm {0}` removes it)",
+            new.id
+        )
+    );
+    assert_eq!(to_start(&old.id).1, None);
     std::fs::remove_file(fx.store.shm_hot(&old.id)).unwrap();
     assert_eq!(find(&fx.store, "lp", Some(&host), now()).unwrap().id, new.id);
+    assert_eq!(to_start("lp").1, None, "it is the newest");
     let e = find(&fx.store, &new.id[..8], None, now()).unwrap_err();
     assert!(e.to_string().contains("propel-engine snapshots ls"), "{e}");
 }

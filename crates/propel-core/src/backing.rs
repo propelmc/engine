@@ -449,21 +449,21 @@ impl BackingDecision {
     /// - Where there aren't 2 MiB pages for all of that, it is enough that there are for one: each of the others is
     ///   let in by itself later, on small pages if need be.
     /// - Where one that is there (`hot`) would be [moved](BackingDecision::moves), any lack of room for that will do
-    ///   to leave it: beside it the servers may well fit.
+    ///   to leave it: beside it the servers may well fit. It is asked for after the refusal, as another start of the
+    ///   same may have made it while this one waited for that.
     pub fn first_or_for<T>(
         &self,
         first: MemoryBacking,
-        hot: Option<&crate::manifest::HotKind>,
+        hot: &dyn Fn() -> Option<crate::manifest::HotKind>,
         count: u32,
         take: &mut dyn FnMut(MemoryBacking, u32) -> crate::Result<T>,
     ) -> crate::Result<Got<T>> {
         let falls_back = self.fallback.is_some_and(|on| on != first);
-        let moves = self.moves(hot, first);
         self.first_or_if(
             first,
             &|e| match crate::hugepool::in_pieces(e) {
-                None if moves && e.code() == propel_proto::ErrorCode::CapacityExhausted => {
-                    Some(ITS_SNAPSHOT.to_owned())
+                None if e.code() == propel_proto::ErrorCode::CapacityExhausted => {
+                    self.moves(hot().as_ref(), first).then(|| ITS_SNAPSHOT.to_owned())
                 }
                 why => why,
             },

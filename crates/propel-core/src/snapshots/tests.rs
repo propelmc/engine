@@ -2655,6 +2655,47 @@ fn pin_hot_checks_room_for_a_warm_and_evicts_when_refused() {
     assert_eq!((e.code(), tries), (ErrorCode::CapacityExhausted, 3));
 }
 
+/// A hot tier in small pages would be better in 2 MiB ones, and its servers can have it as it is: no other snapshot's
+/// goes for that.
+#[test]
+fn pin_hot_evicts_nothing_to_move_a_tier_to_2_mib_pages() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let small = fx.with_disk(Some("a"), 1, 1);
+    let unread = {
+        let mut m = small.clone();
+        m.artifacts.mem.tiers.hot = None;
+        m
+    };
+    let evicted = |m: &Manifest, falls_back: bool| {
+        let env = Counting {
+            falls_back,
+            ..Counting::default()
+        };
+        let short = || PropelError::CapacityExhausted {
+            unit: "MiB".into(),
+            resource: "memory".into(),
+            need: 8,
+            available: 0,
+            retry_after_s: 1,
+        };
+        let mut asked = 0;
+        let evict = |_: &PropelError| {
+            asked += 1;
+            false
+        };
+        let want = Some(&HotKind::Hugetlbfs);
+        let e = pin_hot(s, &mut m.clone(), want, &env, |_| Err(short()), evict).unwrap_err();
+        assert_eq!(e, short());
+        asked == 1
+    };
+    assert!(!evicted(&small, true));
+    assert!(!evicted(&unread, true), "another start made it since");
+    assert!(evicted(&small, false), "its servers have to have 2 MiB pages");
+    std::fs::remove_file(s.shm_hot(&small.id)).unwrap();
+    assert!(evicted(&small, true), "it has to be made for any");
+}
+
 // ---- spawns queued together -----------------------------------------------------------------
 
 /// A tier's or an instance's RAM in the queue scenarios: what a 4-page Fx snapshot's hot file

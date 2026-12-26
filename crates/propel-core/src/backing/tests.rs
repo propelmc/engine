@@ -927,7 +927,7 @@ fn several_servers_at_once_do_not_all_go_to_small_pages_for_the_last_ones_sake()
     let pieces = || refused("memory (the host could make only 100 of 1088 2 MiB pages)");
     let of = |d: &BackingDecision, count, there: u32, e: &dyn Fn() -> PropelError| {
         let mut asked = Vec::new();
-        let got = d.first_or_for(Hugetlb2m, None, count, &mut |on, n| {
+        let got = d.first_or_for(Hugetlb2m, &|| None, count, &mut |on, n| {
             asked.push((on, n));
             if on == Uffd4k || n <= there {
                 Ok(())
@@ -958,9 +958,15 @@ fn a_hot_tier_in_small_pages_is_only_moved_where_there_is_room_for_that() {
     use MemoryBacking::{Hugetlb2m, Uffd4k};
     let (small, big) = (HotKind::file(), HotKind::Hugetlbfs);
     let auto = falling_back();
-    let of = |d: &BackingDecision, hot, e: PropelError| {
-        d.first_or_for(Hugetlb2m, hot, 2, &mut |on, _| match on {
-            Hugetlb2m => Err(e.clone()),
+    let of = |d: &BackingDecision, hot: Option<&HotKind>, e: PropelError| {
+        // As it is once the 2 MiB pages were refused: another start may make it meanwhile.
+        let refused = std::cell::Cell::new(false);
+        let hot = || hot.filter(|_| refused.get()).cloned();
+        d.first_or_for(Hugetlb2m, &hot, 2, &mut |on, _| match on {
+            Hugetlb2m => {
+                refused.set(true);
+                Err(e.clone())
+            }
             _ => Ok(()),
         })
     };

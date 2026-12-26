@@ -940,6 +940,12 @@ pub fn hot_there(m: &Manifest) -> Option<HotKind> {
         .map(|h| h.kind.clone())
 }
 
+/// [`hot_there`] of snapshot `id` as it is on disk now: another start may have made or moved it since this one read
+/// its manifest.
+pub fn hot_now(store: &Store, id: &str) -> Option<HotKind> {
+    hot_there(&load(store, id).ok()?)
+}
+
 /// How many times [`ensure_hot`] prepares a tier that is gone again before it holds it.
 const PREPARE_TRIES: u32 = 3;
 
@@ -1016,7 +1022,8 @@ fn ensure_hot(
 /// Pins snapshot `m`'s hot tier for a restore ([`ensure_hot`], as `want`): when it must be
 /// rehydrated or converted first, `room` checks that it fits beside what the restore needs. A
 /// refusal for capacity evicts (`evict`, which says whether something went) and tries again,
-/// else it is returned. A spawn pins it to plan and again under its turn in the capacity gate
+/// else it is returned: also where a tier that is there in small pages would only be moved to 2 MiB ones
+/// ([`BackingDecision::moves`](crate::backing::BackingDecision::moves)). A spawn pins it to plan and again under its turn in the capacity gate
 /// ([`crate::daemon::gate`]: a waiter holds nothing the head needs).
 pub fn pin_hot(
     store: &Store,
@@ -1024,9 +1031,16 @@ pub fn pin_hot(
     want: Option<&HotKind>,
     env: &dyn HotEnv,
     mut room: impl FnMut(&Manifest) -> Result<()>,
-    evict: impl FnMut(&PropelError) -> bool,
+    mut evict: impl FnMut(&PropelError) -> bool,
 ) -> Result<HotReady> {
-    crate::instance::with_eviction(|| ensure_hot(store, m, want, env, &mut room), evict)
+    let id = m.id.clone();
+    let big = HotKind::Hugetlbfs;
+    let moves =
+        || env.falls_back() && want == Some(&big) && hot_now(store, &id).is_some_and(|there| there != big);
+    crate::instance::with_eviction(
+        || ensure_hot(store, m, want, env, &mut room),
+        |e| !moves() && evict(e),
+    )
 }
 
 /// Records that an instance restored from snapshot `id` came up now ([`mark_restored_at`]).

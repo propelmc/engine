@@ -213,12 +213,12 @@ pub struct SpawnSpec {
 impl SpawnSpec {
     /// Has `take` get what it needs on the backing it is on, or where the 2 MiB pool can't grow for that, on what
     /// `backing` falls back to ([`BackingDecision::first_or_for`](crate::backing::BackingDecision::first_or_for);
-    /// `hot`: its snapshot's hot tier now, if there is one). There it asks for what a server on that needs, stays
-    /// on it, and says why. A refusal leaves it on the first.
+    /// `hot`: its snapshot's hot tier, if there is one, asked for after a refusal). There it asks for what a server
+    /// on that needs, stays on it, and says why. A refusal leaves it on the first.
     pub fn take<T>(
         &mut self,
         backing: &crate::backing::BackingDecision,
-        hot: Option<&crate::manifest::HotKind>,
+        hot: &dyn Fn() -> Option<crate::manifest::HotKind>,
         take: &mut dyn FnMut(&mut SpawnSpec) -> Result<T>,
     ) -> Result<T> {
         let first = (self.memory_backing, self.loads);

@@ -987,6 +987,8 @@ impl Model {
     /// once it has its turn): room for it and an instance checked first, then re-warmed if it was evicted, or
     /// is of the other kind than what that maps. `false`: lost (memory-only, its hot tier gone).
     fn ensure_warm(&self, m: &mut Manifest, backing: MemoryBacking) -> Result<bool> {
+        // As it is by now, as [`snapshots::pin_hot`](crate::snapshots::pin_hot) reads it.
+        *m = crate::snapshots::load(&self.store, &m.id)?;
         let kind = Self::kind(backing);
         let there = Self::hot_ready(m);
         let reads_any = backing == MemoryBacking::Uffd4k;
@@ -1021,14 +1023,19 @@ impl Model {
     /// Snapshot `id`'s hot tier made ready for a server of it ([`Model::ensure_warm`]), and what that one is
     /// tried on. `None`: gone or lost.
     fn plan(&self, id: &str) -> Result<Option<On>> {
-        let Ok(mut m) = crate::snapshots::load(&self.store, id) else {
-            return Ok(None);
-        };
+        match crate::snapshots::load(&self.store, id) {
+            Ok(m) => self.plan_of(m),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// [`Model::plan`] of the snapshot whose manifest was read as `m`, a while ago maybe.
+    fn plan_of(&self, mut m: Manifest) -> Result<Option<On>> {
         let first = self.first(&m, None);
-        let hot = crate::snapshots::hot_there(&m);
-        let got = (self.backing).first_or_for(first.backing, hot.as_ref(), 1, &mut |on, _| {
-            self.ensure_warm(&mut m, on)
-        })?;
+        let id = m.id.clone();
+        let hot = || crate::snapshots::hot_now(&self.store, &id);
+        let got =
+            (self.backing).first_or_for(first.backing, &hot, 1, &mut |on, _| self.ensure_warm(&mut m, on))?;
         Ok(got.it.then(|| On {
             backing: got.on,
             reason: got.instead.or(first.reason),

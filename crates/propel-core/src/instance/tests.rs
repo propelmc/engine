@@ -102,7 +102,7 @@ fn a_server_that_falls_back_takes_what_one_on_small_pages_needs() {
     assert_ne!(huge.loads, small.loads);
     let mut s = huge.clone();
     let mut asked = Vec::new();
-    let got = s.take(&backing, None, &mut |s| {
+    let got = s.take(&backing, &|| None, &mut |s| {
         asked.push((s.memory_backing, s.loads, s.reservation(RoomPolicy::Expected)));
         match s.memory_backing {
             MemoryBacking::Hugetlb2m => Err(refused.clone()),
@@ -118,20 +118,20 @@ fn a_server_that_falls_back_takes_what_one_on_small_pages_needs() {
 
     // In 2 MiB pages, or on small ones since its plan: as it is.
     let mut s = huge.clone();
-    assert_eq!(s.take(&backing, None, &mut |_| Ok(())), Ok(()));
+    assert_eq!(s.take(&backing, &|| None, &mut |_| Ok(())), Ok(()));
     assert_eq!(s, huge);
     let mut its = SpawnSpec {
         backing_reason: Some(crate::backing::ITS_SNAPSHOT.into()),
         ..small
     };
     let before = its.clone();
-    assert_eq!(its.take(&backing, None, &mut |_| Ok(())), Ok(()));
+    assert_eq!(its.take(&backing, &|| None, &mut |_| Ok(())), Ok(()));
     assert_eq!(its, before);
 
     // Refused there too: it waits, and is tried on 2 MiB pages again.
     let mut s = huge.clone();
     let short = PropelError::internal("short");
-    let got = s.take(&backing, None, &mut |s| {
+    let got = s.take(&backing, &|| None, &mut |s| {
         Err::<(), _>(match s.memory_backing {
             MemoryBacking::Hugetlb2m => refused.clone(),
             _ => short.clone(),
@@ -152,7 +152,7 @@ fn a_server_that_falls_back_takes_what_one_on_small_pages_needs() {
         (Some(HotKind::Hugetlbfs), Err(short.clone())),
     ] {
         let mut s = huge.clone();
-        let got = s.take(&backing, hot.as_ref(), &mut |s| match s.memory_backing {
+        let got = s.take(&backing, &|| hot.clone(), &mut |s| match s.memory_backing {
             MemoryBacking::Hugetlb2m => Err(short.clone()),
             _ => Ok(()),
         });

@@ -827,6 +827,32 @@ fn a_server_starts_beside_its_small_hot_tier_where_that_cant_be_copied() {
     assert!(hot(&m, &other), "nor does another one's go for that");
 }
 
+/// Two starts of a snapshot at once, whose hot tier isn't there: the second one waits until the first has made it, in
+/// small pages, and was refused for the room to make it in 2 MiB pages, as it still took it for missing.
+#[test]
+fn the_second_of_two_starts_has_the_hot_tier_that_the_first_made() {
+    for mib in [5000, 5750, 6500] {
+        let mut m = Model::new(16 * GIB, 0, 0, MemoryBacking::Hugetlb2m, 2 * GIB)
+            .counting(RoomPolicy::Expected)
+            .falling_back();
+        let id = m.commit_snapshot(true, HotKind::Tmpfs);
+        crate::snapshots::evict_idle(&m.store, &id, "a test", &m.env()).unwrap();
+        m.host.frag.set(PIECES);
+        let others = m.host.available() - (mib << 20);
+        beside(&mut m, others);
+        let read = crate::snapshots::load(&m.store, &id).unwrap();
+        assert_eq!(crate::snapshots::hot_there(&read), None);
+        m.spawn(&id).unwrap();
+        m.host.frag.set(u64::MAX);
+        let on = m.plan_of(read).unwrap().unwrap();
+        assert_eq!(
+            on.reason.as_deref(),
+            Some(crate::backing::ITS_SNAPSHOT),
+            "{mib} MiB"
+        );
+    }
+}
+
 /// Something else that has `bytes` of the host's memory.
 fn beside(m: &mut Model, bytes: u64) {
     let res = Reservation::Ram { bytes, fc_pid: None };

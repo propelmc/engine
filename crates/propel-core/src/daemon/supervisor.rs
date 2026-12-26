@@ -1314,8 +1314,10 @@ impl Inner {
         };
         let hot = retry_capacity(deadline, || {
             began = Instant::now();
-            let hot = snapshots::hot_there(&m);
-            (self.cfg.backing).first_or_for(first.backing, hot.as_ref(), count, &mut |on, count| {
+            let id = m.id.clone();
+            // As it is once this was refused: a start of the same may have been waited for.
+            let hot = || snapshots::hot_now(&self.cfg.store, &id);
+            (self.cfg.backing).first_or_for(first.backing, &hot, count, &mut |on, count| {
                 self.pin(&mut m, count, on)
             })
         })?;
@@ -1359,10 +1361,9 @@ impl Inner {
     /// admitted first with room for them (none: the instances' room is held already, and the
     /// hot file's own admission is the check), so a refused spawn never spends seconds
     /// rehydrating a hot tier for instances that can't run. Short of room, idle hot tiers but
-    /// `m`'s are evicted, unless it is only [moved](BackingDecision::moves).
+    /// `m`'s are evicted.
     fn pin(&self, m: &mut Manifest, count: u32, backing: MemoryBacking) -> Result<HotReady> {
         let want = Self::hot_want(m, backing);
-        let moves = (self.cfg.backing).moves(snapshots::hot_there(m).as_ref(), backing);
         let id = m.id.clone();
         snapshots::pin_hot(
             &self.cfg.store,
@@ -1373,7 +1374,7 @@ impl Inner {
                 0 => Ok(()),
                 n => self.precheck(m, want.as_ref(), n, backing),
             },
-            |e| !moves && self.evict_idle_hot(&[id.as_str()], e),
+            |e| self.evict_idle_hot(&[id.as_str()], e),
         )
     }
 
@@ -1854,12 +1855,9 @@ impl Inner {
         let (mut p, hot) = turn.admit(|| {
             began = Instant::now();
             // In small pages since it was planned, maybe.
-            let hot = snapshots::load(&self.cfg.store, &spec.snapshot).ok();
-            let hot = hot
-                .filter(|_| spec.maps_hot())
-                .as_ref()
-                .and_then(snapshots::hot_there);
-            spec.take(&self.cfg.backing, hot.as_ref(), &mut |spec| {
+            let from = spec.maps_hot().then(|| spec.snapshot.clone());
+            let hot = || snapshots::hot_now(&self.cfg.store, from.as_ref()?);
+            spec.take(&self.cfg.backing, &hot, &mut |spec| {
                 let hot = self.pin_for(spec, held.is_some())?;
                 let lease = self.pool.lease(&LeaseRequest {
                     want: spec.slot,

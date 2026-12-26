@@ -176,6 +176,13 @@ fn stop(b: &WslBridge, force: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
             "{DISTRO} runs {what}; stopping it ends them: `propel-engine vm stop --force`"
         )));
     }
+    let failed = b.health().ok().and_then(|h| h.disk_tiers_failed).unwrap_or(0);
+    if !force && failed > 0 {
+        return Err(PropelError::InvalidArgument(format!(
+            "{failed} snapshot(s) in {DISTRO} couldn't be copied to its disk, and stopping it loses them: \
+             `propel-engine snapshots ls` says why; `propel-engine vm stop --force` stops it anyway"
+        )));
+    }
     say(&format!("Stopping {DISTRO}…"));
     b.stop_distro()
 }

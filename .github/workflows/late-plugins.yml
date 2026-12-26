@@ -1,0 +1,72 @@
+# IT-30 (tests/it/uses.py): does a layered server do the same as a whole one with real plugins? A plugin of our own is
+# loaded late into servers with LuckPerms, VaultUnlocked, EssentialsX and WorldEdit, and uses each: a permission that a
+# group inherits, a payment, a change of the world that is undone and redone. The same runs on a whole build of the
+# same recipe, on Paper 26.3 and 1.21.11.
+#
+# It has a workflow of its own, as it takes some ten minutes and only what loads plugins late can break it. So it runs
+# for pull requests that change that, and each week for all that changed elsewhere. The plugins are downloaded as
+# it runs: none is kept or uploaded.
+name: late-plugins
+
+on:
+  pull_request:
+    paths:
+      - "guest/load/**"
+      - "guest/propel-load-agent.jar"
+      - "crates/propel-core/src/layers.rs"
+      - "crates/propel-core/src/late_plugins.rs"
+      - "crates/propel-core/src/build/layered.rs"
+      - "tests/fixtures/uses/**"
+      - "tests/it/uses.py"
+      - ".github/workflows/late-plugins.yml"
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: late-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  PAPER_URL: https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar
+  PAPER_SHA256: 2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364
+
+jobs:
+  uses:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/dist
+        with:
+          target: ${{ env.TARGET }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: ./.github/actions/setup-engine
+        timeout-minutes: 15
+        with:
+          binary-path: target/dist/${{ env.TARGET }}/propel-engine
+      - name: the plugin
+        timeout-minutes: 10
+        run: |
+          mkdir -p work/patch
+          curl -fsSL --retry 10 --retry-all-errors --retry-max-time 600 -o work/patch/paper.jar "$PAPER_URL"
+          echo "$PAPER_SHA256  work/patch/paper.jar" | sha256sum -c -
+          (cd work/patch && java -Dpaperclip.patchonly=true -jar paper.jar)
+          bash tests/fixtures/uses/build.sh work/patch work/uses
+      - name: IT-30 a plugin that uses real ones, in layered and whole builds
+        run: sudo python3 -B tests/it/uses.py "$(command -v propel-engine)" "$RUNNER_TEMP/uses" work/uses
+      - name: diagnostics
+        if: failure() || cancelled()
+        run: sudo journalctl -u propel.service -n 400 --no-pager

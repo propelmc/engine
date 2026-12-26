@@ -42,7 +42,7 @@ impl Fx {
 }
 
 pub(in crate::daemon) const A: &str = "snp_01JQ7Z0000000000000000000A";
-const B: &str = "snp_01JQ7Z0000000000000000000B";
+pub(in crate::daemon) const B: &str = "snp_01JQ7Z0000000000000000000B";
 
 #[test]
 fn a_pending_disk_tier_is_written_in_the_background() {
@@ -117,6 +117,84 @@ fn cancelling_stops_a_job_and_leaves_it_pending() {
     assert_eq!(jobs.resume(), u32::from(snapshots::disk_pending(&b)) + 1);
     jobs.wait();
     assert!(snapshots::disk_ready(&fx.load(A)) && snapshots::disk_ready(&fx.load(B)));
+}
+
+#[test]
+fn a_disk_tier_that_cant_be_written_says_why_until_it_is() {
+    let fx = Fx::new();
+    let m = fx.pending(A, 2);
+    let hot = m.artifacts.mem.tiers.hot.as_ref().unwrap().path.clone();
+    let aside = format!("{hot}.aside");
+    std::fs::rename(&hot, &aside).unwrap();
+    let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: false });
+    let shown = || {
+        let manifest = serde_json::to_value(fx.load(A)).unwrap();
+        let s = Snapshot {
+            manifest: manifest.as_object().unwrap().clone(),
+            ..crate::daemon::fake::snapshot()
+        };
+        let disk = jobs.shown(s).manifest["artifacts"]["mem"]["tiers"]["disk"].clone();
+        serde_json::from_value::<crate::manifest::DiskTier>(disk).unwrap()
+    };
+    assert_eq!((shown().state, jobs.failed()), (DiskTierState::Pending, 0));
+
+    // Whoever waits for it is told at once, and doesn't have it tried over and over.
+    let wait = |jobs: &Arc<DiskJobs>| jobs.written(&m, Duration::from_secs(30), &|| Ok(()));
+    let t0 = Instant::now();
+    let e = wait(&jobs).unwrap_err().to_string();
+    assert!(e.contains("hot tier is gone") && e.contains("try again"), "{e}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert_eq!(jobs.next.load(Ordering::SeqCst), 1, "one try");
+    assert!(
+        shown().failure().unwrap().contains("hot tier is gone"),
+        "{:?}",
+        shown()
+    );
+    assert_eq!((jobs.failed(), jobs.pending()), (1, 0));
+    assert!(
+        snapshots::disk_pending(&fx.load(A)),
+        "the store's manifest stays as it was"
+    );
+    // Asked again, it is tried again.
+    wait(&jobs).unwrap_err();
+    assert_eq!(jobs.next.load(Ordering::SeqCst), 2);
+
+    // What stood in the way is gone.
+    std::fs::rename(&aside, &hot).unwrap();
+    jobs.retry_failed();
+    jobs.wait();
+    wait(&jobs).unwrap();
+    assert_eq!(jobs.next.load(Ordering::SeqCst), 3, "nothing left to try");
+    assert_eq!((shown().state, jobs.failed()), (DiskTierState::Ready, 0));
+    // A snapshot that goes takes its failure along, and a prune that of all it doesn't keep.
+    std::fs::remove_file(&fx.pending(B, 2).artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    jobs.start(B);
+    jobs.wait();
+    assert_eq!(jobs.failed(), 1);
+    jobs.cancel(B);
+    assert_eq!(jobs.failed(), 0);
+    jobs.start(B);
+    jobs.wait();
+    jobs.cancel_all_but(&[B.to_owned()]);
+    assert_eq!(jobs.failed(), 1);
+    jobs.cancel_all();
+    assert_eq!(jobs.failed(), 0);
+    // A daemon that stops ends the wait.
+    let stops = || Err(PropelError::Internal("stopping".into()));
+    let e = jobs.written(&m, Duration::from_secs(30), &stops).unwrap_err();
+    assert!(e.to_string().contains("stopping"), "{e}");
+}
+
+#[test]
+fn the_cause_of_a_failure_is_shown_without_the_file() {
+    let full = "writing /s/.mem.chunks.1-0.tmp: chunk i/o: No space left on device (os error 28)";
+    assert_eq!(in_short(full), "No space left on device");
+    for whole in [
+        "less than 64 MiB left on the disk",
+        "the compression helper exited with signal 9 (SIGKILL)",
+    ] {
+        assert_eq!(in_short(whole), whole);
+    }
 }
 
 /// `m` as a checkpoint.
@@ -444,6 +522,18 @@ mod helper_process {
         )
         .unwrap_err();
         assert!(e.to_string().contains("exited with"), "{e}");
+        // One that says why.
+        let e = helper::compress(
+            &script(d.path(), "echo 'error[internal]: write /x: no room' >&2; exit 1"),
+            None,
+            &mem,
+            &out,
+            &AtomicBool::new(false),
+            &r,
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "internal error: write /x: no room");
         // Exits 0 but writes no index.
         let e = helper::compress(
             &script(d.path(), "exit 0"),

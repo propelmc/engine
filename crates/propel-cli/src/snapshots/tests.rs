@@ -220,6 +220,47 @@ fn the_table_shows_tiers_sizes_and_expiry_in_80_columns() {
     assert!(c[1].starts_with("\x1b[1;97mlp-demo\x1b[0m"), "{}", c[1]);
 }
 
+#[test]
+fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
+    let mut s = propel_core::daemon::fake::snapshot();
+    let disk = &mut s.manifest["artifacts"]["mem"]["tiers"]["disk"];
+    disk["state"] = "failed".into();
+    disk["error"] = "write /s/mem.chunks: No space left on device (os error 28)".into();
+    let r = Row::from_api(&s);
+    assert_eq!(tier(&r), ("hot (disk failed)".into(), Paint::Warn));
+    let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, false, now());
+    assert_eq!(l.len(), 3, "{l:?}");
+    assert!(l[1].contains(" 2.0 GiB "), "what it takes in RAM: {}", l[1]);
+    assert_eq!(
+        l[2],
+        format!(
+            "! lp-demo: No space left on device. Its copy on disk couldn't be written{}. Free some space if the \
+             disk is full; `propel-engine snapshots prune` tries again",
+            lost_when(None, cfg!(windows))
+        )
+    );
+    let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, true, now());
+    assert!(
+        l[2].contains("lp-demo: write /s/mem.chunks: No space left on device"),
+        "{}",
+        l[2]
+    );
+    assert!(lost_when(Some(&HotKind::Tmpfs), false).ends_with("when the machine goes off"));
+    assert!(lost_when(Some(&HotKind::Tmpfs), true).contains("when the `propel` distro stops"));
+    // A Mac's are in the store as they are.
+    let on_disk = Row {
+        hot_kind: Some(HotKind::Disk),
+        ..r
+    };
+    assert!(!ls_lines(&[on_disk], Style::PLAIN, false, now())[2].contains("lost"));
+    let s: Snapshot<Manifest> = parse(serde_json::to_value(&s).unwrap()).unwrap();
+    let i = inspect_lines(&s, false);
+    assert!(
+        i.contains(&"  disk      failed · No space left on device".to_owned()),
+        "{i:?}"
+    );
+}
+
 fn with_remote(public: bool) -> Snapshot {
     let mut s = propel_core::daemon::fake::snapshot();
     let id = s.manifest["id"].as_str().unwrap().to_owned();

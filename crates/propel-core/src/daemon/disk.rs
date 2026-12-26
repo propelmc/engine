@@ -21,15 +21,22 @@
 //! The disk tier of a base is there with it ([`crate::build::layered`]): whoever makes one has it compressed
 //! the same way ([`DiskJobs::compress`]).
 //!
+//! A job that fails (the disk is full, mostly) is tried again when somebody asks for it (a push, a request
+//! short of room), after an `rm` or a `prune` and by the next daemon, not by itself: each try reads all of the
+//! memory. Until then the daemon knows why ([`DiskJobs::failure`]) and answers it for `pending`
+//! ([`DiskJobs::shown`]). The manifest isn't changed for that, as a full disk may refuse it.
+//!
 //! A tier written makes its idle hot tier evictable: [`DiskJobs::on_written`] tells the daemon,
 //! whose capacity gate lets a request waiting for room try again.
 
-use crate::Result;
 use crate::behind::rank;
 use crate::chunks::ChunkIndex;
-use crate::manifest::Manifest;
+use crate::manifest::{DiskTierState, Manifest};
 use crate::snapshots;
 use crate::store::Store;
+use crate::{PropelError, Result};
+use propel_proto::api::Snapshot;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -212,6 +219,12 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// The cause alone of why a disk tier couldn't be written ([`DiskJobs::failure`]): not at which file.
+pub fn in_short(why: &str) -> &str {
+    let cause = why.rsplit(": ").next().unwrap_or(why);
+    cause.split(" (os error").next().unwrap_or(cause)
+}
+
 /// Called after each disk tier written.
 type OnWritten = Box<dyn FnMut() + Send>;
 
@@ -219,6 +232,8 @@ type OnWritten = Box<dyn FnMut() + Send>;
 pub struct DiskJobs {
     store: Store,
     jobs: Mutex<BTreeMap<String, Job>>,
+    /// Why the last job of a snapshot failed, by id. Noted before the job goes from `jobs`.
+    failed: Mutex<BTreeMap<String, String>>,
     line: Mutex<Line>,
     moved_up: Condvar,
     /// [`KEEP_FREE`], until the daemon ends: no server is left then that needs it.
@@ -244,6 +259,7 @@ impl DiskJobs {
         Arc::new(DiskJobs {
             store,
             jobs: Mutex::new(BTreeMap::new()),
+            failed: Mutex::new(BTreeMap::new()),
             line: Mutex::default(),
             moved_up: Condvar::new(),
             keep_free: AtomicU64::new(KEEP_FREE),
@@ -268,6 +284,48 @@ impl DiskJobs {
         self.jobs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn failures(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Why snapshot `id`'s disk tier couldn't be written, until it is tried again.
+    pub fn failure(&self, id: &str) -> Option<String> {
+        self.failures().get(id).cloned()
+    }
+
+    /// How many disk tiers couldn't be written.
+    pub fn failed(&self) -> u32 {
+        u32::try_from(self.failures().len()).unwrap_or(u32::MAX)
+    }
+
+    /// Tries those again that couldn't be written: there may be room for them now.
+    pub fn retry_failed(self: &Arc<Self>) {
+        let ids: Vec<String> = self.failures().keys().cloned().collect();
+        self.start_newest_first(ids);
+    }
+
+    /// Whether snapshot `id`'s disk tier is being written.
+    pub fn is_running(&self, id: &str) -> bool {
+        self.lock().contains_key(id)
+    }
+
+    /// `s` as the API answers it: a disk tier that couldn't be written is `failed`, with the `error`.
+    pub fn shown(&self, mut s: Snapshot) -> Snapshot {
+        let id = s.manifest.get("id").and_then(Value::as_str).unwrap_or_default();
+        let failure = self.failure(id);
+        let disk = s
+            .manifest
+            .get_mut("artifacts")
+            .and_then(|a| a.pointer_mut("/mem/tiers/disk"));
+        if let (Some(why), Some(disk)) = (failure, disk)
+            && disk["state"] == DiskTierState::Pending.as_str()
+        {
+            disk["state"] = DiskTierState::Failed.as_str().into();
+            disk["error"] = why.into();
+        }
+        s
+    }
+
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -277,7 +335,7 @@ impl DiskJobs {
         let mut l = self.line();
         while l.taken || l.next().is_some_and(|first| first != id) {
             if cancel.load(Ordering::SeqCst) {
-                return Err(crate::PropelError::Internal("cancelled".into()));
+                return Err(PropelError::Internal("cancelled".into()));
             }
             l = self
                 .moved_up
@@ -296,6 +354,7 @@ impl DiskJobs {
         if g.contains_key(id) {
             return;
         }
+        self.failures().remove(id);
         let generation = self.next.fetch_add(1, Ordering::SeqCst);
         self.line().waiting.insert(id.to_owned(), generation);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -316,6 +375,8 @@ impl DiskJobs {
             }
             Err(e) => {
                 crate::logln!("propel-engine serve: {id}: disk tier not started: {e}");
+                self.failures()
+                    .insert(id.to_owned(), format!("no thread for it: {e}"));
                 self.leave_line(id, generation);
             }
         }
@@ -352,7 +413,17 @@ impl DiskJobs {
                 }
             }
             Err(_) if cancel.load(Ordering::SeqCst) => {}
-            Err(e) => crate::logln!("propel-engine serve: {id}: disk tier failed: {e}"),
+            Err(e) => {
+                crate::logln!("propel-engine serve: {id}: disk tier failed: {e}");
+                // Not of one that was removed meanwhile, or that has its disk tier.
+                if snapshots::load(&self.store, id).is_ok_and(|m| snapshots::disk_pending(&m)) {
+                    let why = match e {
+                        PropelError::Internal(why) => why,
+                        e => e.to_string(),
+                    };
+                    self.failures().insert(id.to_owned(), why);
+                }
+            }
         }
         self.leave_line(id, generation);
         let mut g = self.lock();
@@ -424,6 +495,7 @@ impl DiskJobs {
         if let Some(j) = job {
             Self::stop(j);
         }
+        self.failures().remove(id);
     }
 
     /// Stops every job and waits for them; returns the snapshots they were writing.
@@ -449,6 +521,7 @@ impl DiskJobs {
         for (_, j) in jobs {
             Self::stop(j);
         }
+        self.failures().retain(|id, _| keep.contains(id));
         ids
     }
 
@@ -488,6 +561,47 @@ impl DiskJobs {
             std::thread::sleep(POLL);
         }
         true
+    }
+
+    /// Waits for `m`'s disk tier, up to `wait` and while `go_on`. Without a job it gets one, also if its last
+    /// one failed: how the one waited for fails is the answer.
+    pub fn written(
+        self: &Arc<Self>,
+        m: &Manifest,
+        wait: Duration,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let id = &m.id;
+        let shown = m.name.as_deref().unwrap_or(id);
+        let until = Instant::now() + wait;
+        let mut tried = false;
+        loop {
+            go_on()?;
+            // In this order: a job has noted how it failed before it goes.
+            let running = self.is_running(id);
+            let failure = self.failure(id).filter(|_| tried);
+            if !snapshots::disk_pending(&snapshots::load(&self.store, id)?) {
+                return Ok(());
+            }
+            if let Some(why) = failure {
+                return Err(PropelError::Internal(format!(
+                    "{shown}: {}. Its copy on disk couldn't be written: free some space if the disk is full, then \
+                     try again",
+                    in_short(&why)
+                )));
+            }
+            if Instant::now() >= until {
+                return Err(PropelError::Internal(format!(
+                    "{shown}'s copy on disk is still being written after {} s",
+                    wait.as_secs()
+                )));
+            }
+            if !running {
+                self.start(id);
+            }
+            tried = true;
+            std::thread::sleep(POLL);
+        }
     }
 
     /// The newest is first in line before another one can take its turn.
@@ -559,6 +673,7 @@ pub mod helper {
     use crate::chunks::ChunkIndex;
     use crate::fc::cgroup::IdleCgroup;
     use crate::{PropelError, Result};
+    use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -601,7 +716,9 @@ pub mod helper {
             .arg("--index")
             .arg(&index)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null());
+            .stdout(std::process::Stdio::null())
+            // Its one line on why it failed.
+            .stderr(std::process::Stdio::piped());
         // SAFETY: between fork and exec only async-signal-safe calls, nothing allocated: the
         // death signal, then `0` written to the cgroup's (already open) `cgroup.procs`, which
         // moves this process in.
@@ -650,10 +767,20 @@ pub mod helper {
             std::thread::sleep(POLL);
         };
         if !status.success() {
-            return Err(PropelError::Internal(format!(
-                "the compression helper ({}) exited with {status}",
-                exe.display()
-            )));
+            let mut said = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut said);
+            }
+            // As any command says it: `error[internal]: …`.
+            let why = said.lines().rfind(|l| !l.is_empty());
+            return Err(PropelError::Internal(match why {
+                Some(why) => why.trim_start_matches("error[internal]: ").to_owned(),
+                // Without a colon, which begins a cause ([`super::in_short`]).
+                None => format!(
+                    "the compression helper exited with {}",
+                    status.to_string().replace(':', "")
+                ),
+            }));
         }
         let raw = std::fs::read(&index).map_err(|e| PropelError::io("read", &index, e))?;
         ChunkIndex::from_json(&raw).map_err(|e| PropelError::Internal(format!("{}: {e}", index.display())))

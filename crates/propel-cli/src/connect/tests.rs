@@ -129,7 +129,7 @@ fn no_start_never_wakes_an_inactive_service() {
     let sd = Systemd::new(Some("inactive"));
     let ctx = || {
         let ctx = Ctx {
-            runner: Box::new(sd.clone()),
+            runner: std::sync::Arc::new(sd.clone()),
             ..d.ctx()
         };
         install_units(&ctx);
@@ -165,7 +165,7 @@ fn no_start_never_wakes_an_inactive_service() {
         let sd = Systemd::new(Some(state));
         let ctx = || {
             let ctx = Ctx {
-                runner: Box::new(sd.clone()),
+                runner: std::sync::Arc::new(sd.clone()),
                 ..d.ctx()
             };
             install_units(&ctx);
@@ -185,7 +185,7 @@ fn no_start_never_wakes_an_inactive_service() {
         let sd = Systemd::new(state);
         let ctx = || {
             let ctx = Ctx {
-                runner: Box::new(sd.clone()),
+                runner: std::sync::Arc::new(sd.clone()),
                 ..d.ctx()
             };
             install_units(&ctx);
@@ -197,7 +197,7 @@ fn no_start_never_wakes_an_inactive_service() {
     let sd = Systemd::new(Some("active"));
     let ctx = || {
         let ctx = Ctx {
-            runner: Box::new(sd.clone()),
+            runner: std::sync::Arc::new(sd.clone()),
             ..d.ctx()
         };
         install_units(&ctx);
@@ -263,7 +263,7 @@ fn no_start_asks_systemd_for_its_socket_named_by_host() {
     let sd = Systemd::new(Some("inactive"));
     let ctx = || {
         let ctx = Ctx {
-            runner: Box::new(sd.clone()),
+            runner: std::sync::Arc::new(sd.clone()),
             ..Ctx::for_tests(dir.path())
         };
         install_units(&ctx);

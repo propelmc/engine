@@ -154,7 +154,9 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
         Ok(Some((h, c))) => {
             let all: Vec<Snapshot> = c.with_timeout(limit).get("/v1/snapshots").unwrap_or_default();
             let its = doctor::pool_check(&h).into_iter().chain(doctor::room_check(&h));
-            let its = its.chain(doctor::lost_checkpoints_check(&all));
+            let its = its
+                .chain(doctor::disk_tiers_check(&h))
+                .chain(doctor::lost_checkpoints_check(&all));
             (doctor::DaemonChoices::of(&h), its.collect())
         }
         _ => Default::default(),

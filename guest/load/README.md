@@ -122,7 +122,11 @@ completion, permissions, help, listeners, services and pending tasks are the sam
 - One that is also a Paper plugin is Bukkit's here: it finds the classes of every plugin, and at a start only
   those of the plugins that it names. A build doesn't load such a one late.
 - Of two handlers of one event with the same priority, that of the plugin that loaded first is called first. The
-  late ones' always come second.
+  late ones' always come second. The agent doesn't put them where a start would have them, as nothing in the server
+  tells where that is. It takes the order in which a start would enable the plugins, which only a start shows, and even
+  that doesn't tell all: a plugin may register handlers in `onLoad`, or once more later. Tried on what six starts
+  with 22 plugins from Modrinth registered, each of them in turn as the late one: 570 of 846 times its handlers
+  belong elsewhere than at the end, and going by the order of enabling, 24 of them were still in a wrong place.
 - Between plugins that don't depend on each other the order is that of their file names. At a start it is
   that of the directory, which ext4 lists by the hashes of the names.
 - `permissions.yml` was read before these plugins. So it is at a start, unless `config/paper-global.yml`

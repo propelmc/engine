@@ -184,6 +184,37 @@ fn the_table_shows_tiers_sizes_and_expiry_in_80_columns() {
     assert!(c[1].starts_with("\x1b[1;97mlp-demo\x1b[0m"), "{}", c[1]);
 }
 
+#[test]
+fn a_copy_on_disk_that_failed_is_shown_with_its_reason() {
+    let mut s = propel_core::daemon::fake::snapshot();
+    let disk = &mut s.manifest["artifacts"]["mem"]["tiers"]["disk"];
+    disk["state"] = "failed".into();
+    disk["error"] = "write /s/mem.chunks: No space left on device".into();
+    let r = Row::from_api(&s);
+    assert_eq!(tier(&r), ("hot (disk failed)".into(), Paint::Warn));
+    let l = ls_lines(std::slice::from_ref(&r), Style::PLAIN, false, now());
+    assert_eq!(l.len(), 3, "{l:?}");
+    assert!(l[1].contains(" 2.0 GiB "), "what it takes in RAM: {}", l[1]);
+    assert_eq!(
+        l[2],
+        "! lp-demo's copy on disk couldn't be written, so it is lost when the machine goes off: write \
+         /s/mem.chunks: No space left on device. Free some space if the disk is full; `propel-engine snapshots \
+         prune` tries again"
+    );
+    // A Mac's are in the store as they are.
+    let on_disk = Row {
+        hot_kind: Some(HotKind::Disk),
+        ..r
+    };
+    assert!(!ls_lines(&[on_disk], Style::PLAIN, false, now())[2].contains("lost"));
+    let s: Snapshot<Manifest> = parse(serde_json::to_value(&s).unwrap()).unwrap();
+    let i = inspect_lines(&s, false);
+    assert!(
+        i.contains(&"  disk      failed · write /s/mem.chunks: No space left on device".to_owned()),
+        "{i:?}"
+    );
+}
+
 fn with_remote(public: bool) -> Snapshot {
     let mut s = propel_core::daemon::fake::snapshot();
     let id = s.manifest["id"].as_str().unwrap().to_owned();

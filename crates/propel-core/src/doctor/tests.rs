@@ -211,6 +211,21 @@ fn how_servers_are_counted_and_how_much_is_left() {
 }
 
 #[test]
+fn snapshots_that_couldnt_be_copied_to_the_disk_are_a_warning() {
+    use crate::daemon::Backend;
+    let mut h = crate::daemon::fake::FakeBackend::new().health();
+    for none in [None, Some(0)] {
+        h.disk_tiers_failed = none;
+        assert!(disk_tiers_check(&h).is_none());
+    }
+    h.disk_tiers_failed = Some(2);
+    let c = disk_tiers_check(&h).unwrap();
+    assert_eq!(c.status, Status::Warn);
+    assert_eq!(c.summary, "2 snapshot(s) couldn't be copied from RAM to the disk");
+    assert!(c.fix.unwrap().contains("snapshots prune"));
+}
+
+#[test]
 fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
     use crate::snapshots::hot::Share;
     let row = |huge, blocks| hot_files_row(Ok(Share { huge, blocks }));

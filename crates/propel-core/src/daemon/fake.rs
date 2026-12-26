@@ -74,6 +74,7 @@ pub struct FakeState {
     pub prepares_in_flight: u32,
     /// The background disk tiers `health` reports still being written.
     pub disk_tiers_pending: u32,
+    pub disk_tiers_failed: u32,
     /// `shutdown` panics (once recorded): a shutdown that never finishes.
     pub shutdown_panics: bool,
     pub volumes: Vec<Volume>,
@@ -456,6 +457,7 @@ impl Backend for FakeBackend {
             max_asleep: Some(64),
             capacity_waiters: Some(0),
             disk_tiers_pending: Some(s.disk_tiers_pending),
+            disk_tiers_failed: Some(s.disk_tiers_failed),
             reconcile: Some(propel_proto::api::ReconcileReport::default()),
             remote: (!s.remote_unset).then(|| propel_proto::api::RemoteInfo {
                 store: REMOTE_STORE.into(),

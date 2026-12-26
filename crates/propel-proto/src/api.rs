@@ -311,6 +311,9 @@ pub struct Health {
     /// Disk tiers still being written in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_tiers_pending: Option<u32>,
+    /// Disk tiers that couldn't be written (`failed`, with the `error`, in their snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_tiers_failed: Option<u32>,
     /// What the startup reconcile cleaned up after the previous daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<ReconcileReport>,

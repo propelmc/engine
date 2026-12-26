@@ -1045,6 +1045,7 @@ impl Inner {
         };
         // Even one that failed midway made room.
         self.gate.released();
+        self.disk.retry_failed();
         match r {
             Ok(r) => {
                 let what: Vec<&str> = r.removed.iter().map(|p| p.what.as_str()).collect();
@@ -2255,6 +2256,7 @@ impl Inner {
             max_asleep: Some(self.cfg.max_asleep),
             capacity_waiters: Some(self.gate.waiters()),
             disk_tiers_pending: Some(self.disk.pending()),
+            disk_tiers_failed: Some(self.disk.failed()),
             reconcile: Some(self.reconcile.clone()),
             remote: self.cfg.remote.as_ref().map(|r| r.info()),
             features: self.features.clone(),
@@ -2478,12 +2480,12 @@ impl Backend for Supervisor {
             )
         });
         let built = built.map_err(|e| hv.noted.explain(e))?;
-        let mut s = convert::snapshot(
+        let mut s = inner.disk.shown(convert::snapshot(
             &inner.cfg.store,
             &built.manifest,
             &inner.cfg.host,
             jiff::Timestamp::now(),
-        );
+        ));
         s.cached = built.cached;
         s.lock = serde_json::to_value(&built.lock).ok();
         s.lock_changed = built.lock_changed || req.lock.is_none();
@@ -2492,14 +2494,18 @@ impl Backend for Supervisor {
 
     fn list_snapshots(&self, bases: bool) -> Result<Vec<Snapshot>> {
         let c = &self.inner.cfg;
-        convert::list(&c.store, &c.host, jiff::Timestamp::now(), bases)
+        let v = convert::list(&c.store, &c.host, jiff::Timestamp::now(), bases)?;
+        Ok(v.into_iter().map(|s| self.inner.disk.shown(s)).collect())
     }
 
     fn get_snapshot(&self, arg: &str) -> Result<Snapshot> {
         let c = &self.inner.cfg;
         let now = jiff::Timestamp::now();
         let m = snapshots::find(&c.store, arg, Some(&c.host), now)?;
-        Ok(convert::snapshot(&c.store, &m, &c.host, now))
+        Ok(self
+            .inner
+            .disk
+            .shown(convert::snapshot(&c.store, &m, &c.host, now)))
     }
 
     fn delete_snapshot(&self, arg: &str, force: bool) -> Result<PruneResponse> {
@@ -2554,6 +2560,7 @@ impl Backend for Supervisor {
         match r {
             Ok((removed, freed)) => {
                 inner.gate.released();
+                inner.disk.retry_failed();
                 Ok(PruneResponse {
                     removed: vec![removed],
                     freed_bytes: freed,

@@ -375,6 +375,19 @@ pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
     })
 }
 
+/// What the daemon whose health is `h` couldn't copy to the disk, if there is any.
+pub fn disk_tiers_check(h: &propel_proto::api::Health) -> Option<Check> {
+    let n = h.disk_tiers_failed.filter(|n| *n > 0)?;
+    let summary = format!("{n} snapshot(s) couldn't be copied from RAM to the disk");
+    Some(
+        check("disk_tiers", "Snapshots on disk", Status::Warn, summary)
+            .detail(
+                "they are lost when the machine goes off; `propel-engine snapshots ls` says which, and why",
+            )
+            .fix("free some space if the disk is full, then `propel-engine snapshots prune` tries again"),
+    )
+}
+
 fn hugepages_check(f: &HostFacts, input: &BackingInput) -> Check {
     let h = &f.hugetlb;
     // A shortfall fails the check only where nothing else can back guest memory.

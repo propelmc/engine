@@ -8,7 +8,7 @@ use crate::{Ctx, Out, emit_json, line};
 use propel_core::assets::installed::InstalledAssets;
 use propel_core::duration::HumanDuration;
 use propel_core::layers;
-use propel_core::manifest::{Manifest, SnapshotState};
+use propel_core::manifest::{HotKind, Manifest, SnapshotState};
 use propel_core::snapshots::{HotState, PruneReport, Row, WarmReport};
 use propel_core::{PropelError, Result};
 use propel_proto::api::{
@@ -93,7 +93,14 @@ pub fn tier(r: &Row) -> (String, Paint) {
         _ if !parts.is_empty() => Paint::Plain,
         _ => Paint::Warn,
     };
-    if parts.is_empty() {
+    if r.disk_error.is_some() {
+        let hot = if parts.is_empty() {
+            "evicted".into()
+        } else {
+            parts.join("/")
+        };
+        (format!("{hot} (disk failed)"), Paint::Warn)
+    } else if parts.is_empty() {
         ("evicted".into(), paint)
     } else {
         (parts.join("/"), paint)
@@ -114,9 +121,9 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
         .map(|r| {
             let (tier, paint) = tier(r);
             let size = match r.disk_bytes {
-                Some(b) => human_bytes(b),
-                None if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
-                None => "–".into(),
+                Some(b) if r.disk_error.is_none() => human_bytes(b),
+                _ if r.memory_mib > 0 => human_bytes(u64::from(r.memory_mib) << 20),
+                _ => "–".into(),
             };
             // A daemon clock ahead of this one's gives no age: the time itself, then.
             let restored = match r.last_restored_at {
@@ -176,7 +183,24 @@ pub fn ls_lines(rows: &[Row], s: Style, verbose: bool, now: jiff::Timestamp) -> 
     } else {
         &["NAME", "SERVER", "TIER", "SIZE", "RESTORED", "EXPIRES"]
     };
-    ui::table(s, header, &cells)
+    let mut v = ui::table(s, header, &cells);
+    v.extend(rows.iter().filter_map(|r| {
+        let name = r
+            .name
+            .as_deref()
+            .unwrap_or_else(|| crate::instances::short_id(&r.id));
+        let lost = match r.hot_kind {
+            Some(HotKind::Disk) => "",
+            _ => ", so it is lost when the machine goes off",
+        };
+        Some(format!(
+            "{} {name}'s copy on disk couldn't be written{lost}: {}. Free some space if the disk is full; \
+             `propel-engine snapshots prune` tries again",
+            s.warn("!"),
+            r.disk_error.as_deref()?
+        ))
+    }));
+    v
 }
 
 /// How the plugins got into `m`, if there is something to say of that, and on further lines what may be
@@ -259,6 +283,9 @@ pub fn inspect_lines(s: &Snapshot<Manifest>, verbose: bool) -> Vec<String> {
         None => "  hot       none".into(),
     });
     v.push(match &mem.tiers.disk {
+        Some(d) if d.failure().is_some() => {
+            format!("  disk      {} · {}", d.state, d.failure().unwrap_or_default())
+        }
         Some(d) => format!(
             "  disk      {} · {} ({})",
             d.state,

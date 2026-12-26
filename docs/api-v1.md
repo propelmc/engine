@@ -1310,7 +1310,8 @@ chunk asked for later came in time and no other is late, it isn't the link, and 
 
 Uploads the snapshot (its `vmstate`, `mem.index.json`, disk tier `mem.chunks`, and `boot.log` and
 `mem.first.json` if it has them, then its `manifest.json`) and records `artifacts.mem.tiers.remote` locally. It waits for a disk
-tier still being written; a snapshot without one (`store: "memory"`) is `400`. A host that restores
+tier still being written, and has one that [failed](#a-failed-disk-tier) tried once more: failing again, that is
+the answer, `500 internal` with the reason. A snapshot without a disk tier (`store: "memory"`) is `400`. A host that restores
 it needs the same server image, which isn't uploaded, but for a [layered](recipe.md#layered-builds)
 snapshot's and that of its checkpoints: that is its base's, so no other host has it. Pushing a snapshot that is already there uploads only what is
 missing, that image too. A base itself is `400`: it is of use to the builds of its own host alone, and a pull refuses one as well. A different snapshot under the same id is refused. A public snapshot pulled without
@@ -2370,6 +2371,18 @@ it once their disk tiers are written: those are then finished first (unpaused, a
 weight, for up to 20 s) rather than refusing it. `lock_changed` is absent here because the request's lock
 matched.
 
+#### A failed disk tier
+
+Where the disk tier can't be written, say because the disk is full, its `state` is `"failed"` and its `error`
+says why: `{"state": "failed", "error": "write …/mem.chunks: No space left on device", …}`. The snapshot
+restores as before while its hot tier is there, but on Linux that is in RAM: it is lost when the machine goes
+off. Health counts them (`disk_tiers_failed`), and `propel-engine snapshots ls` and `propel-engine doctor` show
+them.
+
+It is tried again after a `DELETE` or a prune of snapshots (the daemon's own too), by a push of it, for a request short of room, when
+the machine is shut down (a checkpoint's) and by the next daemon. The daemon alone knows of the failure: the
+`manifest.json` in the store says `pending`.
+
 ### Volume
 
 | field | type | |
@@ -2416,6 +2429,7 @@ matched.
 | `max_asleep` | integer, optional | the most wake-on-join gateways at once (`--max-asleep`) |
 | `capacity_waiters` | integer, optional | spawns and builds queued for capacity (`wait_capacity_ms`) |
 | `disk_tiers_pending` | integer, optional | disk tiers still being written in the background |
+| `disk_tiers_failed` | integer, optional | disk tiers that [couldn't be written](#a-failed-disk-tier). Absent from a daemon that predates it |
 | `reconcile` | object, optional | what the startup reconcile cleaned up after the previous daemon (below) |
 | `remote` | object, optional | the [object store](#object-store), absent without one: `{store, prefix, signed, host_id, pushes_pending, leases}` (`pushes_pending`: background pushes queued or waiting to retry; `leases`: the remote leases this host renews) |
 | `features` | `[string]`, optional | the daemon's [capabilities](#capabilities-features), sorted; absent from a daemon that predates them |
@@ -2529,6 +2543,7 @@ all servers with it. The daemon's log says so when it starts.
   "max_instances": 8,
   "capacity_waiters": 0,
   "disk_tiers_pending": 0,
+  "disk_tiers_failed": 0,
   "reconcile": {"orphans_killed": 0, "instances_removed": 0, "staging_removed": 0, "scratch_removed": 0, "slots_torn_down": 0, "hot_files_removed": 0, "disk_tiers_resumed": 0}
 }
 ```

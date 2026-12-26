@@ -202,7 +202,11 @@ pub struct HotTier {
     pub extra: Extra,
 }
 
-open_enum!(pub DiskTierState { Pending => "pending", Ready => "ready" });
+open_enum!(
+    /// `failed` is only what a daemon answers of a `pending` one that it couldn't write
+    /// ([`crate::daemon::disk`]), with an `error` beside it: a manifest in the store never says so.
+    pub DiskTierState { Pending => "pending", Failed => "failed", Ready => "ready" }
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskTier {
@@ -214,6 +218,14 @@ pub struct DiskTier {
     pub index_sha256: Sha256Hex,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+impl DiskTier {
+    /// Why it is `failed`, as the daemon says.
+    pub fn failure(&self) -> Option<&str> {
+        (self.state == DiskTierState::Failed)
+            .then(|| self.extra.get("error").and_then(serde_json::Value::as_str))?
+    }
 }
 
 open_enum!(

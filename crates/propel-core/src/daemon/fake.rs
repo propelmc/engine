@@ -203,6 +203,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         backend: Default::default(),
         memory_backing: MemoryBacking::Hugetlb2m,
         memory_backing_reason: None,
+        older_snapshot_reason: None,
         ports: vec![InstancePort {
             guest: 25565,
             proto: PortProto::Tcp,

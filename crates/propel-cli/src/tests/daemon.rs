@@ -350,6 +350,13 @@ fn spawn_defaults_to_the_recipes_snapshot_then_the_only_one() {
     )
     .unwrap();
     assert_eq!(default_snapshot(&dir).unwrap().as_deref(), Some("lp-demo"));
+    // A `[dev]` table changes nothing, not even with a `name` in it.
+    std::fs::write(
+        dir.join("propel.toml"),
+        "name = \"lp-demo\"\n[server]\ntype = \"paper@26.3\"\neula = true\n[dev]\nname = \"x\"\n",
+    )
+    .unwrap();
+    assert_eq!(default_snapshot(&dir).unwrap().as_deref(), Some("lp-demo"));
     std::fs::write(dir.join("propel.toml"), "bogus").unwrap();
     assert_eq!(
         default_snapshot(&dir).unwrap_err().code(),
@@ -1399,6 +1406,31 @@ fn build_uploads_local_inputs_streams_progress_and_writes_the_lock() {
         "{}",
         r.err
     );
+}
+
+#[test]
+fn build_ignores_the_dev_table() {
+    let d = Daemon::start();
+    let dir = recipe_dir(&d);
+    let p = dir.to_str().unwrap();
+    let r = d.run(&["build", p]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let without = d.fake.state().last_build.clone().unwrap();
+    let lock = std::fs::read(dir.join("propel.lock")).unwrap();
+
+    let toml = dir.join("propel.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        format!("{text}[dev]\nname = \"x\"\nbuild = \"make jar\"\n"),
+    )
+    .unwrap();
+    // The lock from before still fits, and the daemon is sent the same recipe and name.
+    let r = d.run(&["build", p, "--locked"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let with = d.fake.state().last_build.clone().unwrap();
+    assert_eq!((with.recipe, with.name), (without.recipe, without.name));
+    assert_eq!(std::fs::read(dir.join("propel.lock")).unwrap(), lock);
 }
 
 #[test]

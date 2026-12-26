@@ -38,6 +38,21 @@ fn a_recipe_comes_as_toml_text_or_as_the_clis_json() {
 }
 
 #[test]
+fn a_recipes_dev_table_is_ignored_as_toml_text() {
+    let text = crate::recipe::tests::spec_example();
+    let with = format!("{text}\n{}", crate::recipe::tests::DEV);
+    assert_eq!(
+        recipe(&json!(with), None).unwrap(),
+        recipe(&json!(text), None).unwrap()
+    );
+    // Whoever sends JSON has parsed the file already: there it is an unknown key like any other.
+    let mut json = serde_json::to_value(recipe(&json!(text), None).unwrap()).unwrap();
+    json["dev"] = json!({});
+    let e = recipe(&json, None).unwrap_err();
+    assert!(e.to_string().contains("unknown field `dev`"), "{e}");
+}
+
+#[test]
 fn a_lock_comes_as_toml_text_or_json() {
     assert_eq!(lock(None).unwrap(), None);
     assert_eq!(lock(Some(&Value::Null)).unwrap(), None);

@@ -119,6 +119,16 @@ fn prune_and_warm_lines() {
         warm_line("x", &w, Style::PLAIN, true),
         "✓ x  already hot  0 chunks verified · tmpfs /run/propel/shm/hot/snp_x.mem"
     );
+    let small = WarmReport {
+        rehydrated: true,
+        hot_reason: Some("the host could make only 1776 of 2112 2 MiB pages".into()),
+        ..w
+    };
+    assert_eq!(
+        warm_line("x", &small, Style::PLAIN, false),
+        "✓ x  warmed  0 chunks verified · tmpfs\n  \
+         in 4 KiB pages, which is slower: the host could make only 1776 of 2112 2 MiB pages"
+    );
 }
 
 #[test]

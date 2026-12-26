@@ -201,6 +201,7 @@ pub fn instance(n: u32, name: Option<String>, snapshot: &str) -> Instance {
         slot: Some(slot),
         backend: Default::default(),
         memory_backing: MemoryBacking::Hugetlb2m,
+        memory_backing_reason: None,
         ports: vec![InstancePort {
             guest: 25565,
             proto: PortProto::Tcp,
@@ -415,6 +416,7 @@ impl Backend for FakeBackend {
             memory_backing: MemoryBackingInfo {
                 mode: MemoryBacking::Hugetlb2m,
                 reason: "fake".into(),
+                instead: None,
             },
             memory: Some(propel_proto::api::MemoryInfo {
                 room: Default::default(),
@@ -801,6 +803,7 @@ impl Backend for FakeBackend {
                 path: format!("/run/propel/hugetlbfs/{SNAPSHOT_ID}.mem"),
                 extra: Default::default(),
             },
+            hot_reason: None,
             verified_chunks: 3,
             timings_ms: [("warm".to_owned(), 120.0)].into_iter().collect(),
         };

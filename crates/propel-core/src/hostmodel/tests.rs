@@ -45,8 +45,18 @@ fn host_for(seed: u64) -> (Model, Rng) {
         true => RoomPolicy::Expected,
         false => RoomPolicy::Full,
     };
-    let m = Model::new(ram, os, baseline, backing, mem).counting(room);
-    m.host.holes.set(rng.below(mem * 2 / 3));
+    let holes = rng.below(mem * 2 / 3);
+    // Half of those in 2 MiB pages have small ones to go to, some of them beside an administrator's pool.
+    let falls_back = backing == MemoryBacking::Hugetlb2m && rng.chance(50);
+    let baseline = match falls_back && rng.chance(40) {
+        true => rng.below(ram / 2 / PAGE_BYTES),
+        false => baseline,
+    };
+    let mut m = Model::new(ram, os, baseline, backing, mem).counting(room);
+    if falls_back {
+        m = m.falling_back();
+    }
+    m.host.holes.set(holes);
     (m, rng)
 }
 
@@ -63,7 +73,7 @@ fn chaos_shard(shard: u64) {
             m.host.ram / MIB,
             m.host.os / MIB,
             m.host.baseline,
-            m.backing,
+            (m.backing.mode, m.backing.fallback),
             m.mem / MIB,
             m.room,
             m.host.holes.get() / MIB
@@ -268,8 +278,8 @@ fn two_queued_spawns_never_wait_on_each_other() {
         // The second build evicted the first's tier; both are cached again (as after two
         // earlier runs on a roomier moment), which fits beside no instance.
         assert!(!hot(&m, &a));
-        m.admit_hot(&[]).unwrap();
-        m.rewarm(&mut crate::snapshots::load(&m.store, &a).unwrap());
+        m.admit_hot(&[], &m.hot_kind()).unwrap();
+        m.rewarm(&mut crate::snapshots::load(&m.store, &a).unwrap(), m.hot_kind());
         m.check("both tiers hot");
         m.enqueue(&a).unwrap();
         m.enqueue(&b).unwrap();
@@ -716,4 +726,283 @@ fn a_build_goes_before_the_biggest_server() {
         fc_pid: None,
     };
     assert_eq!(m.victim(), Some(0));
+}
+
+/// Free memory in small pieces, with the daemon's own admissions: what can't have 2 MiB pages is counted as what
+/// it is on instead, and only as long as that is so. A host without the memory refuses it, as ever.
+#[test]
+fn servers_go_to_small_pages_only_while_the_pool_cant_grow() {
+    use crate::backing::BackingDecision;
+    use MemoryBacking::{Hugetlb2m, Uffd4k};
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let auto = BackingDecision {
+        fallback: Some(Uffd4k),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    let loads = Loads::Bytes(800 * MIB);
+    let admit = |h: &Host| {
+        auto.first_or(Hugetlb2m, &mut |on| {
+            let res = room::of_server(RoomPolicy::Expected, on, 2048, loads);
+            crate::instance::admit_on(h, &|| (0, 0), res, 0).map(|()| res)
+        })
+    };
+    let hot = |h: &Host| {
+        auto.first_or(Hugetlb2m, &mut |on| {
+            crate::snapshots::hot::admit_hot(h, &|| (0, 0), &crate::backing::hot_kind(on), 2 * GIB)
+        })
+    };
+    let host = |available| Host::new(&store, available + GIB, GIB, 0);
+
+    let h = host(8 * GIB);
+    h.frag.set(300);
+    let got = admit(&h).unwrap();
+    assert_eq!(got.on, Uffd4k);
+    assert!(
+        got.instead
+            .unwrap()
+            .starts_with("the host could make only 300 of ")
+    );
+    assert!(matches!(got.it, Reservation::Server { .. }), "{:?}", got.it);
+    assert_eq!(hot(&h).unwrap().on, Uffd4k);
+    assert_eq!((h.pool(), h.grown()), (0, 0), "nothing is left of the try");
+    // The next one that finds the pieces is in 2 MiB pages again.
+    h.frag.set(u64::MAX);
+    assert_eq!(
+        (admit(&h).unwrap().on, hot(&h).unwrap().on),
+        (Hugetlb2m, Hugetlb2m)
+    );
+
+    // Room for what a server is expected to use, not for all of it: small pages are counted by the first.
+    let h = host(2 * GIB);
+    let e = admit(&h).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::CapacityExhausted);
+    assert_eq!(
+        crate::hugepool::in_pieces(&e),
+        None,
+        "short of memory, not in pieces: {e}"
+    );
+    let small = room::of_server(RoomPolicy::Expected, Uffd4k, 2048, loads);
+    crate::instance::admit_on(&h, &|| (0, 0), small, 0).unwrap();
+    assert!(hot(&host(GIB)).is_err());
+}
+
+/// Free memory in so many pieces of 2 MiB, and no more.
+const PIECES: u64 = 300;
+
+/// A 2 GiB server and its snapshot on a host of `ram`, `baseline` pages of it an administrator's pool, where what
+/// can't have 2 MiB pages is in small ones. The pool can't grow (by more than [`PIECES`]) once the server is there, or
+/// even `before_the_build`.
+fn a_server_where_the_pool_cant_grow(ram: u64, baseline: u64, before_the_build: bool) -> Model {
+    let mut m = Model::new(ram, 410 * MIB, baseline, MemoryBacking::Hugetlb2m, 2 * GIB)
+        .counting(RoomPolicy::Expected)
+        .falling_back();
+    if before_the_build {
+        m.host.frag.set(PIECES);
+    }
+    // Only in RAM: its hot tier can't be evicted for anybody.
+    let id = m.build(false).unwrap();
+    m.spawn(&id).unwrap();
+    m.host.frag.set(PIECES);
+    m.check("a server");
+    m
+}
+
+/// The first start after a build in small pages, on a host without the memory to copy its hot tier once more: it
+/// was refused for that, on every try, though a server fits beside the tier as it is.
+#[test]
+fn a_server_starts_beside_its_small_hot_tier_where_that_cant_be_copied() {
+    let mut m = a_server_where_the_pool_cant_grow(8 * GIB, 0, true);
+    m.host.frag.set(u64::MAX);
+    m.kill(0);
+    let id = m.snapshots()[0].id.clone();
+    let other = m.commit_snapshot(true, HotKind::Tmpfs);
+    assert!(m.host.available() < 4 * GIB);
+    m.spawn(&id).unwrap();
+    m.check("a spawn");
+    assert_eq!(
+        m.holders[0].on.reason.as_deref(),
+        Some(crate::backing::ITS_SNAPSHOT)
+    );
+    assert!(hot(&m, &other), "nor does another one's go for that");
+}
+
+/// Two starts of a snapshot at once, whose hot tier isn't there: the second one waits until the first has made it, in
+/// small pages, and was refused for the room to make it in 2 MiB pages, as it still took it for missing.
+#[test]
+fn the_second_of_two_starts_has_the_hot_tier_that_the_first_made() {
+    for mib in [5000, 5750, 6500] {
+        let mut m = Model::new(16 * GIB, 0, 0, MemoryBacking::Hugetlb2m, 2 * GIB)
+            .counting(RoomPolicy::Expected)
+            .falling_back();
+        let id = m.commit_snapshot(true, HotKind::Tmpfs);
+        crate::snapshots::evict_idle(&m.store, &id, "a test", &m.env()).unwrap();
+        m.host.frag.set(PIECES);
+        let others = m.host.available() - (mib << 20);
+        beside(&mut m, others);
+        let read = crate::snapshots::load(&m.store, &id).unwrap();
+        assert_eq!(crate::snapshots::hot_there(&read), None);
+        m.spawn(&id).unwrap();
+        m.host.frag.set(u64::MAX);
+        let on = m.plan_of(read).unwrap().unwrap();
+        assert_eq!(
+            on.reason.as_deref(),
+            Some(crate::backing::ITS_SNAPSHOT),
+            "{mib} MiB"
+        );
+    }
+}
+
+/// Something else that has `bytes` of the host's memory.
+fn beside(m: &mut Model, bytes: u64) {
+    let res = Reservation::Ram { bytes, fc_pid: None };
+    let hold = m.hold(res);
+    m.vm_faults(hold, bytes);
+}
+
+/// Its server is told to start over when the pool can grow again, on a host with room for what it had but not for
+/// 2 GiB of 2 MiB pages: in those it was refused once the old one was gone.
+#[test]
+fn a_reset_of_a_server_on_small_pages_is_never_refused() {
+    let mut m = a_server_where_the_pool_cant_grow(6 * GIB, 0, true);
+    let was = m.holders[0].on.clone();
+    assert_eq!(was.backing, MemoryBacking::Uffd4k);
+    assert!(was.reason.is_some());
+    assert!(m.fault_holder(0, 900 * MIB));
+    beside(&mut m, 1800 * MIB);
+    m.host.frag.set(u64::MAX);
+    assert!(m.let_in("another", MemoryBacking::Hugetlb2m).is_err());
+    for build in [None, Some(true)] {
+        let i = m.holders.iter().position(Holder::is_instance).unwrap();
+        m.reset(i, build).unwrap();
+        m.check("a reset");
+        let now = m.holders.iter().find(|h| h.is_instance()).unwrap();
+        assert_eq!(now.on, was, "and it still says why");
+    }
+    assert_eq!(m.instances(), 1);
+}
+
+/// Its checkpoint's hot tier is in 2 MiB pages by then. The successor reads from it, on what its predecessor had.
+#[test]
+fn a_checkpoints_successor_stays_on_small_pages_if_the_server_was() {
+    let mut m = a_server_where_the_pool_cant_grow(8 * GIB, 0, true);
+    let was = m.holders[0].on.clone();
+    assert!(m.fault_holder(0, 900 * MIB));
+    beside(&mut m, 1700 * MIB);
+    m.host.frag.set(u64::MAX);
+    m.checkpoint(0, 0).unwrap();
+    m.check("a checkpoint");
+    let now = m.holders.iter().find(|h| h.is_instance()).unwrap();
+    assert_eq!(now.on, was);
+    let new = now.snapshot().unwrap().to_owned();
+    let hot = crate::snapshots::load(&m.store, &new)
+        .unwrap()
+        .artifacts
+        .mem
+        .tiers
+        .hot;
+    assert_eq!(hot.unwrap().kind, HotKind::Hugetlbfs);
+    assert!(m.let_in("another", MemoryBacking::Hugetlb2m).is_err());
+}
+
+/// The other way round: a server in 2 MiB pages, whose checkpoint's hot tier finds none. The successor maps small
+/// pages, so its predecessor's have to be the kernel's again before it starts: they are its room.
+#[test]
+fn a_successor_on_small_pages_has_what_its_predecessor_had_of_the_pool() {
+    let mut m = a_server_where_the_pool_cant_grow(8 * GIB, 0, false);
+    assert_eq!(m.holders[0].on.backing, MemoryBacking::Hugetlb2m);
+    beside(&mut m, 1000 * MIB);
+    let left = m.on(MemoryBacking::Uffd4k).need().1;
+    m.checkpoint(0, 0).unwrap();
+    m.check("a checkpoint");
+    let now = m.holders.iter().find(|h| h.is_instance()).unwrap();
+    assert_eq!(now.on.backing, MemoryBacking::Uffd4k);
+    assert_eq!(now.on.reason.as_deref(), Some(crate::backing::ITS_SNAPSHOT));
+    assert_eq!(
+        (m.host.free_pages(), m.host.hot_pages()),
+        (0, 1024),
+        "the parent's alone"
+    );
+    assert!(m.host.available() >= left && m.host.available() < left + 2 * GIB);
+}
+
+/// An administrator's pages stay in the pool: such a successor needs room beside them. Without it the checkpoint
+/// is refused with the server still there, not once that is gone.
+#[test]
+fn a_successor_on_small_pages_has_nothing_of_an_administrators_pool() {
+    let mut m = a_server_where_the_pool_cant_grow(9 * GIB, 2048, false);
+    let was = m.holders[0].on.clone();
+    assert_eq!((was.backing, m.host.grown.get()), (MemoryBacking::Hugetlb2m, 0));
+    let id = m.ids();
+    let other = 1000 * MIB;
+    beside(&mut m, other);
+    let before = m.state();
+    let e = m.checkpoint(0, 0).unwrap_err();
+    m.check_refusal("a checkpoint", &e, &before);
+    m.check("a refused checkpoint");
+    assert_eq!((m.ids(), &m.holders[0].on), (id, &was));
+
+    let hold = m.holders.iter().position(|h| h.hold.is_some()).unwrap();
+    m.end(hold);
+    m.host.anon.set(m.host.anon.get() - other);
+    m.checkpoint(0, 0).unwrap();
+    m.check("a checkpoint");
+    let now = m.holders.iter().find(|h| h.is_instance()).unwrap();
+    assert_eq!(now.on.backing, MemoryBacking::Uffd4k);
+    assert_eq!((m.host.pool(), m.host.free_pages()), (2048, 1024));
+}
+
+/// Nor does it count on pages of Propel's own that are free in such a pool: the admission hands them back for what it
+/// needs itself, and those that the old server leaves are the administrator's then.
+#[test]
+fn a_successor_doesnt_count_on_free_pages_beside_an_administrators() {
+    for room in [RoomPolicy::Full, RoomPolicy::Expected] {
+        let mut m = a_server_where_the_pool_cant_grow(20 * GIB, 2048, false).counting(room);
+        let was = m.holders[0].on.clone();
+        let snapshot = m.snapshots()[0].id.clone();
+        m.host.frag.set(u64::MAX);
+        m.spawn(&snapshot).unwrap();
+        m.kill(1);
+        m.host.frag.set(PIECES);
+        let free = (m.host.grown.get(), m.host.free_pages());
+        assert!(free.0 >= 1024 && free.1 >= 1024, "{free:?}");
+        // Room for the hot tier, its copy and a fork once those are the kernel's again, but not for the successor.
+        let other = m.host.available() - 2750 * MIB;
+        beside(&mut m, other);
+        let (ids, before) = (m.ids(), m.state());
+        let e = m.checkpoint(0, 1).unwrap_err();
+        m.check_refusal("a checkpoint", &e, &before);
+        m.check("a refused checkpoint");
+        assert_eq!((m.ids(), &m.holders[0].on), (ids, &was));
+
+        // With that it is there, and so are both.
+        let hold = m.holders.iter().position(|h| h.hold.is_some()).unwrap();
+        m.end(hold);
+        m.host.anon.set(m.host.anon.get() - other);
+        m.checkpoint(0, 1).unwrap();
+        m.check("a checkpoint");
+        assert_eq!(m.instances(), 2);
+        assert!(m.holders.iter().all(|h| h.on.backing == MemoryBacking::Uffd4k));
+    }
+}
+
+/// Two servers in turn, each with its snapshot in small pages: whoever starts asks for 2 MiB pages first, and the
+/// other one's hot tier, which makes none, stays for its next start.
+#[test]
+fn servers_in_turn_leave_each_others_small_hot_tiers_alone() {
+    let mut m = a_server_where_the_pool_cant_grow(16 * GIB, 0, true);
+    m.kill(0);
+    let ids = [m.build(true).unwrap(), m.build(true).unwrap()];
+    for id in ids.iter().cycle().take(6) {
+        m.spawn(id).unwrap();
+        m.check("a spawn");
+        assert_eq!(m.holders[0].on.backing, MemoryBacking::Uffd4k);
+        assert!(ids.iter().all(|id| hot(&m, id)));
+        m.kill(0);
+    }
+    // With pages to be had it is copied to them, by itself.
+    m.host.frag.set(u64::MAX);
+    m.spawn(&ids[0]).unwrap();
+    assert_eq!(m.holders[0].on.backing, MemoryBacking::Hugetlb2m);
+    assert_eq!(m.holders[0].on.reason, None);
 }

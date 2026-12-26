@@ -416,6 +416,8 @@ pub struct Builder<'a> {
     pub rootfs: &'a InstalledFile,
     pub host: &'a HostFacts,
     pub hot_kind: HotKind,
+    /// How the daemon's servers get their memory, and what a snapshot falls back to with them.
+    pub backing: &'a crate::backing::BackingDecision,
     pub hot_env: &'a dyn HotEnv,
     /// How the bake VM's and the snapshot VM's RAM is admitted ([`HotEnv::room`]): the daemon's
     /// capacity gate, which may wait for room; `None` asks once.
@@ -1788,7 +1790,7 @@ impl Builder<'_> {
             mem_bytes,
             nonzero_bytes: hot.as_ref().map_or(0, |h| h.nonzero_bytes),
             hot: hot.as_ref().map(|h| HotTier {
-                kind: self.hot_kind.clone(),
+                kind: h.kind.clone(),
                 path: h.path.to_string_lossy().into_owned(),
                 extra: Map::new(),
             }),
@@ -1859,26 +1861,48 @@ impl Builder<'_> {
             BuildPhase::Hot,
             format!("{} MiB → {}", mem_bytes >> 20, self.hot_kind),
         );
-        let path = self.store.hot_path(&self.hot_kind, id);
-        let mut guard = HotGuard {
-            path: path.clone(),
-            nonzero_bytes: 0,
-            is_kept: false,
-            kind: self.hot_kind.clone(),
-            store: self.store,
-            env: self.hot_env,
-        };
-        let hot =
-            snapshots::hot::install_with(self.hot_env, &self.hot_kind, dump, &path, room, &mut |len, vm| {
-                let mut create = || self.hot_env.create(&self.hot_kind, &path, len, vm);
+        let mut instead = None;
+        let hot = snapshots::hot::install_with(
+            self.hot_env,
+            &self.hot_kind,
+            dump,
+            &self.store.hot_path(&self.hot_kind, id),
+            room,
+            &mut |len, vm| {
+                let mut create = || {
+                    // Before it waits for anything: no memory that others give back makes 2 MiB pages.
+                    let got = self.backing.first_or(self.backing.mode, &mut |on| {
+                        let kind = match on == self.backing.mode {
+                            true => self.hot_kind.clone(),
+                            false => crate::backing::hot_kind(on),
+                        };
+                        let path = self.store.hot_path(&kind, id);
+                        self.hot_env.create(&kind, &path, len, vm)
+                    })?;
+                    instead = got.instead;
+                    Ok(got.it)
+                };
                 match self.admission {
                     Some(a) => a.hot(&mut create, &mut |line| progress(BuildPhase::Hot, line)),
                     None => create(),
                 }
-            })?;
+            },
+        )?;
         timings.insert("hot_copy".to_owned(), hot.ms);
         timings.insert("hot_alloc".to_owned(), hot.alloc_ms);
-        guard.nonzero_bytes = hot.nonzero_bytes;
+        let guard = HotGuard {
+            path: hot.path,
+            nonzero_bytes: hot.nonzero_bytes,
+            is_kept: false,
+            kind: hot.kind,
+            store: self.store,
+            env: self.hot_env,
+        };
+        if let Some(why) = instead {
+            let line = in_small_pages(&why, &guard.kind);
+            crate::logln!("build: snapshot {id}: {line}");
+            progress(BuildPhase::Hot, line);
+        }
         Ok(guard)
     }
 }
@@ -1893,6 +1917,14 @@ struct LastWords {
     uptime_ms: u64,
     /// The [`SHORT_OF_MEMORY`] line, if it is.
     short: Option<String>,
+}
+
+/// What a build says whose snapshot isn't in 2 MiB pages, for want of which it is on `kind`: `why`.
+fn in_small_pages(why: &str, kind: &HotKind) -> String {
+    format!(
+        "{why}, though it has the memory: the snapshot is in 4 KiB pages ({kind}); {}",
+        crate::backing::IN_SMALL_PAGES
+    )
 }
 
 /// What a snapshot's manifest is made of.

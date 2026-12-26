@@ -8,21 +8,46 @@
 
 use crate::{PropelError, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// `propel-engine serve --hugepages static`: the pool is the host's boot-time reservation; Propel
-/// never writes `nr_hugepages` and admits against what is free.
-static STATIC: AtomicBool = AtomicBool::new(false);
-
-/// Sets the process's pool policy (the daemon, once at startup).
-pub fn set_static(on: bool) {
-    STATIC.store(on, Ordering::SeqCst);
+/// How a process treats the host's pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// `propel-engine serve --hugepages static`: the pool is the host's boot-time reservation; Propel
+    /// never writes `nr_hugepages` and admits against what is free.
+    pub fixed: bool,
+    /// Requests that the pool can't grow for take small pages instead
+    /// ([`BackingDecision::fallback`](crate::backing::BackingDecision::fallback)).
+    pub does_without: bool,
 }
 
-pub fn is_static() -> bool {
-    STATIC.load(Ordering::SeqCst)
+impl Policy {
+    /// Of a daemon that decided on `backing`.
+    pub fn of(fixed: bool, backing: &crate::backing::BackingDecision) -> Policy {
+        Policy {
+            fixed,
+            does_without: backing.fallback.is_some(),
+        }
+    }
+
+    /// How often to defragment at most.
+    fn defragment_every(self) -> Duration {
+        match self.does_without {
+            true => DEFRAGMENT_SELDOM,
+            false => DEFRAGMENT_EVERY,
+        }
+    }
+}
+
+static POLICY: Mutex<Policy> = Mutex::new(Policy {
+    fixed: false,
+    does_without: false,
+});
+
+/// Sets this process's (the daemon, once at startup).
+pub fn set_policy(p: Policy) {
+    *POLICY.lock().unwrap_or_else(PoisonError::into_inner) = p;
 }
 
 /// One hugetlb page.
@@ -92,6 +117,11 @@ pub trait PoolSys {
     /// A short grow got its pages after all: the next short one may compact at once, rather than
     /// drop the caches or be refused within [`DEFRAGMENT_EVERY`].
     fn compacting_helps(&self);
+    /// How a grow ended: `Some` of the pages that were needed, when they couldn't be made though the
+    /// memory is there ([`in_pieces`]), `None` when they are there.
+    fn ended(&self, short_of: Option<u64>) {
+        let _ = short_of;
+    }
 }
 
 /// Where the kernel takes requests about its memory.
@@ -125,6 +155,35 @@ pub fn defragment(vm: &Path, how: Defragment) -> bool {
 /// room, would ask again each time with little to gain.
 pub const DEFRAGMENT_EVERY: Duration = Duration::from_secs(30);
 
+/// The same where a request that isn't granted them does without ([`Policy::does_without`]). Each start would
+/// have all of the host's memory moved about, and its caches dropped, for pages that weren't to be had
+/// a moment ago. Pages that are there meanwhile are granted without it.
+pub const DEFRAGMENT_SELDOM: Duration = Duration::from_secs(300);
+
+/// The pages that the last grow was short of ([`PoolSys::ended`]).
+static SHORT_OF: Mutex<Option<u64>> = Mutex::new(None);
+
+/// Whether the host's pool still can't grow as far as it was last asked to: that failed, and the host has
+/// no more free pieces of 2 MiB now. Of what the pool has the pages for it says nothing: a smaller request may get
+/// them all the while.
+pub fn cannot_grow(pool: &Pool) -> bool {
+    let need = *SHORT_OF.lock().unwrap_or_else(PoisonError::into_inner);
+    need.is_some_and(|need| short_still(need, pool.usable().unwrap_or(0), free_pieces()))
+}
+
+/// Whether `need` pages are more than the pool has to give (`usable`) and the host could add at once
+/// (`pieces`; `None`: the kernel doesn't say).
+fn short_still(need: u64, usable: u64, pieces: Option<u64>) -> bool {
+    pieces.is_none_or(|p| usable + p < need)
+}
+
+fn free_pieces() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return crate::thp::free_blocks();
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// How long a short grow goes on compacting while each try still gains pages. On a host whose
 /// memory other programs churn, one pass rarely frees enough blocks, though there are gigabytes
 /// to make them of: 25 passes once brought 350 of 832 pages to all of them in 1.6 s.
@@ -134,10 +193,10 @@ pub const DEFRAGMENT_FOR: Duration = Duration::from_millis(if cfg!(test) { 50 } 
 /// ([`PoolSys::compacting_helps`]).
 static COMPACTED: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether [`DEFRAGMENT_EVERY`] has passed since `last`, which is set to `now` if so.
-fn defragment_due(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+/// Whether `every` has passed since `last`, which is set to `now` if so.
+fn defragment_due(last: &Mutex<Option<Instant>>, now: Instant, every: Duration) -> bool {
     let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-    let due = last.is_none_or(|t| now.duration_since(t) >= DEFRAGMENT_EVERY);
+    let due = last.is_none_or(|t| now.duration_since(t) >= every);
     if due {
         *last = Some(now);
     }
@@ -304,15 +363,34 @@ pub fn ensure_usable(
     if free_now < need {
         let _ = sys.set_total(base);
         let _ = sys.set_grown(grown);
-        return Err(no_ram.unwrap_or_else(|| PropelError::CapacityExhausted {
-            unit: "pages".into(),
-            resource: format!("{MEMORY} (the host could make only {granted} of {target} 2 MiB pages)"),
-            need,
-            available: free_now,
-            retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+        return Err(no_ram.unwrap_or_else(|| {
+            sys.ended(Some(need));
+            PropelError::CapacityExhausted {
+                unit: "pages".into(),
+                resource: format!("{MEMORY} ({IN_PIECES} {granted} of {target} 2 MiB pages)"),
+                need,
+                available: free_now,
+                retry_after_s: propel_proto::error::DEFAULT_RETRY_AFTER_S,
+            }
         }));
     }
+    sys.ended(None);
     sys.set_grown(grown + granted.saturating_sub(base))
+}
+
+/// How the refusal of a grow begins whose memory is there, but in small pieces ([`in_pieces`]).
+const IN_PIECES: &str = "the host could make only";
+
+/// Whether `e` refuses a grow though the host has the memory: it is in pieces the kernel can't put together.
+/// Why, in words (`the host could make only 449 of 1088 2 MiB pages`). `None` for any other refusal, a real
+/// lack of memory first of all.
+pub fn in_pieces(e: &PropelError) -> Option<String> {
+    let PropelError::CapacityExhausted { resource, .. } = e else {
+        return None;
+    };
+    // More may have been noted behind it ([`PropelError::noting`]).
+    let why = &resource[resource.find(IN_PIECES)?..];
+    Some(why.split([';', ')']).next().unwrap_or(why).to_owned())
 }
 
 /// What a refusal over 2 MiB pages is short of: a person's word for them, whose numbers are in MiB
@@ -336,6 +414,12 @@ fn short_of_ram(need: u64, free: u64, avail: u64, promised: u64) -> PropelError 
 /// pages, such a record still claims some of them.
 fn recorded(sys: &dyn PoolSys, base: u64) -> u64 {
     sys.grown().min(base)
+}
+
+/// Whether `sys` has pages that Propel didn't grow, an administrator's: they stay in it, whoever had them last. Yes
+/// too where that can't be read.
+pub fn has_others(sys: &dyn PoolSys) -> bool {
+    !sys.persistent().is_ok_and(|pages| pages <= sys.grown())
 }
 
 /// The pages Propel grew that nothing uses now, beyond `keep` usable ones: what [`release`] hands
@@ -384,23 +468,30 @@ pub fn release_up_to(sys: &dyn PoolSys, keep: u64, most: u64) {
 pub struct Pool {
     pub sysfs: PathBuf,
     pub grown_file: PathBuf,
-    /// The static policy ([`set_static`]): never grown or shrunk.
+    /// The static policy ([`Policy::fixed`]): never grown or shrunk.
     pub fixed: bool,
     /// Where `MemAvailable` is read (`/proc/meminfo`); `None`: unknown, never checked.
     pub meminfo: Option<PathBuf>,
     /// Where the kernel is asked to defragment ([`PROC_VM`]); `None`: never.
     pub vm: Option<PathBuf>,
+    /// How often, at most: [`DEFRAGMENT_EVERY`] or [`DEFRAGMENT_SELDOM`].
+    pub defragment_every: Duration,
 }
 
 impl Pool {
-    /// The host's 2 MiB pool, with Propel's record under `run_dir`.
+    /// The host's 2 MiB pool, with Propel's record under `run_dir`, treated as [`set_policy`] says.
     pub fn host(run_dir: &Path) -> Pool {
+        Pool::treated(run_dir, *POLICY.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn treated(run_dir: &Path, how: Policy) -> Pool {
         Pool {
             sysfs: PathBuf::from(crate::probe::HUGEPAGES_2M_SYSFS),
             grown_file: run_dir.join("hugepages.grown"),
-            fixed: is_static(),
+            fixed: how.fixed,
             meminfo: Some(PathBuf::from("/proc/meminfo")),
             vm: Some(PathBuf::from(PROC_VM)),
+            defragment_every: how.defragment_every(),
         }
     }
 
@@ -483,9 +574,12 @@ impl PoolSys for Pool {
             Defragment::Compact => &COMPACTED,
             Defragment::DropCaches => &DROPPED,
         };
-        self.vm
-            .as_deref()
-            .is_some_and(|vm| defragment_due(last, Instant::now()) && defragment(vm, how))
+        self.vm.as_deref().is_some_and(|vm| {
+            defragment_due(last, Instant::now(), self.defragment_every) && defragment(vm, how)
+        })
+    }
+    fn ended(&self, short_of: Option<u64>) {
+        *SHORT_OF.lock().unwrap_or_else(PoisonError::into_inner) = short_of;
     }
     fn compacting_helps(&self) {
         *COMPACTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -520,6 +614,7 @@ mod tests {
             fixed: false,
             meminfo: None,
             vm: None,
+            defragment_every: DEFRAGMENT_EVERY,
         };
         (d, pool)
     }
@@ -656,6 +751,7 @@ mod tests {
             fixed: false,
             meminfo: None,
             vm: None,
+            defragment_every: DEFRAGMENT_EVERY,
         };
         assert!(p.total().is_err());
         assert!(p.usable().is_err());
@@ -670,6 +766,7 @@ mod tests {
             fixed: false,
             meminfo: None,
             vm: None,
+            defragment_every: DEFRAGMENT_EVERY,
         };
         assert!(p.total().unwrap_err().to_string().contains("nr_hugepages"));
     }
@@ -687,7 +784,7 @@ mod tests {
         std::fs::write(&p.grown_file, "50").unwrap();
         p.release(0);
         assert_eq!(p.total().unwrap(), 100, "nor shrunk");
-        assert!(!is_static());
+        assert!(!Pool::host(Path::new("/run/propel")).fixed);
         assert!(!Pool::host(Path::new("/run/propel")).fixed);
     }
 
@@ -709,6 +806,8 @@ mod tests {
         /// What `avail` becomes once more than `max` was asked for: another program took it.
         avail_after: Option<u64>,
         log: std::cell::RefCell<Vec<String>>,
+        /// What [`PoolSys::ended`] was told.
+        ended: std::cell::RefCell<Vec<Option<u64>>>,
     }
 
     impl Sim {
@@ -724,6 +823,7 @@ mod tests {
                 avail: avail_mib.map(|m| m << 20).into(),
                 avail_after: None,
                 log: Vec::new().into(),
+                ended: Vec::new().into(),
             }
         }
     }
@@ -779,6 +879,55 @@ mod tests {
         fn compacting_helps(&self) {
             self.log.borrow_mut().push("helps".into());
         }
+        fn ended(&self, short_of: Option<u64>) {
+            self.ended.borrow_mut().push(short_of);
+        }
+    }
+
+    /// Memory in small pieces is told from none at all: only then are small pages of any help.
+    #[test]
+    fn a_refusal_says_whether_the_memory_is_there() {
+        let refusal = |s: &Sim| {
+            let e = ensure_usable(s, &|| 100, &|| 0, 0).unwrap_err();
+            (
+                in_pieces(&e),
+                in_pieces(&e.noting("200 MiB for this server")),
+                s.ended.take(),
+            )
+        };
+        let s = Sim::new(0, 0, Some(8 << 10));
+        s.max.set(40);
+        let why = Some("the host could make only 40 of 100 2 MiB pages".to_owned());
+        assert_eq!(refusal(&s), (why.clone(), why, vec![Some(100)]));
+        // Too little memory, from the start or since then.
+        assert_eq!(refusal(&Sim::new(0, 0, Some(200))), (None, None, vec![]));
+        let mut s = Sim::new(0, 0, Some(8 << 10));
+        s.max.set(40);
+        s.defragmented = [Some(60), None];
+        s.avail_after = Some(100 << 20);
+        assert_eq!(refusal(&s), (None, None, vec![]));
+        // Nor is it a pool set aside.
+        let (_d, mut p) = fake(100, 40, 10);
+        p.fixed = true;
+        let e = p.ensure_usable(|| 31, || 0, 64).unwrap_err();
+        assert_eq!(in_pieces(&e), None);
+        assert_eq!(
+            in_pieces(&PropelError::internal("the host could make only a mess")),
+            None
+        );
+
+        // Once it can grow again, that is known.
+        let s = Sim::new(0, 0, Some(8 << 10));
+        ensure_usable(&s, &|| 100, &|| 0, 0).unwrap();
+        assert_eq!(s.ended.take(), [None]);
+    }
+
+    #[test]
+    fn a_pool_cant_grow_until_the_host_has_the_pieces() {
+        assert!(short_still(100, 40, Some(59)));
+        assert!(!short_still(100, 40, Some(60)));
+        assert!(!short_still(100, 100, Some(0)), "another gave its pages back");
+        assert!(short_still(100, 0, None), "nobody knows better");
     }
 
     #[test]
@@ -987,7 +1136,22 @@ mod tests {
     fn an_admission_defragments_at_most_once_per_interval() {
         let last = Mutex::new(None);
         let t = Instant::now();
-        let due = |after| defragment_due(&last, t + after);
+        // As the daemon decided ([`Policy::of`]).
+        use crate::backing::BackingDecision;
+        use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+        let only = BackingDecision::only(Hugetlb2m, "");
+        let auto = BackingDecision {
+            fallback: Some(Uffd4k),
+            ..only.clone()
+        };
+        let of = |fixed, backing| {
+            let p = Pool::treated(Path::new("/run/propel"), Policy::of(fixed, backing));
+            (p.fixed, p.defragment_every)
+        };
+        assert_eq!(of(false, &only), (false, DEFRAGMENT_EVERY));
+        assert_eq!(of(false, &auto), (false, DEFRAGMENT_SELDOM));
+        assert_eq!(of(true, &only), (true, DEFRAGMENT_EVERY));
+        let due = |after| defragment_due(&last, t + after, DEFRAGMENT_EVERY);
         assert!(due(Duration::ZERO));
         assert!(!due(Duration::ZERO));
         // Asking in vain doesn't put the next one off.

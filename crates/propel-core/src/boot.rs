@@ -520,20 +520,47 @@ pub fn ms(d: Duration) -> f64 {
 
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(unix)]
-extern "C" fn on_stop(_: libc::c_int) {
-    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
-}
+/// A SIGINT/SIGTERM that a daemon got ([`catch_early_stop`]).
+static EARLY_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Routes SIGINT and SIGTERM to [`stop_requested`] (the handler only sets a flag), so a held
-/// boot or a log follow ends cleanly.
+/// boot or a log follow ends cleanly. Not for a daemon ([`catch_early_stop`]).
 pub fn install_stop_signals() {
     // On Windows, Ctrl-C ends the process (nothing there holds a VM).
     #[cfg(unix)]
+    {
+        extern "C" fn on_stop(_: libc::c_int) {
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        on_stop_signals(on_stop);
+    }
+}
+
+/// Notes a SIGINT or SIGTERM for [`stopped_early`], until a daemon that starts listens for them itself.
+/// It must not count as [`stop_requested`]: every VM ends on that, and a daemon's shutdown saves the worlds
+/// first. As tokio's handlers call the one before them, that goes for every later signal as well.
+pub fn catch_early_stop() {
+    #[cfg(unix)]
+    {
+        extern "C" fn on_stop(_: libc::c_int) {
+            EARLY_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        on_stop_signals(on_stop);
+    }
+}
+
+/// A SIGINT or SIGTERM came since [`catch_early_stop`].
+pub fn stopped_early() -> bool {
+    EARLY_STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `handler` has to be async-signal-safe.
+#[cfg(unix)]
+fn on_stop_signals(handler: extern "C" fn(libc::c_int)) {
     // SAFETY: a plain sigaction with an async-signal-safe handler.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_stop as *const () as usize;
+        sa.sa_sigaction = handler as *const () as usize;
         libc::sigemptyset(&raw mut sa.sa_mask);
         libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());

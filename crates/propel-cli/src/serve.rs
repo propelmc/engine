@@ -442,7 +442,7 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     // Before the supervisor's threads start talking to VMs (reconcile re-binds gateways).
     propel_core::daemon::listen::ignore_sigpipe();
     // A stop from here on is an orderly one: `run` sees one that came before it listened.
-    propel_core::boot::install_stop_signals();
+    propel_core::boot::catch_early_stop();
     let p = plan(ctx, a)?;
     for w in &p.decision.warnings {
         propel_core::logln!("propel-engine serve: warning: {w}");

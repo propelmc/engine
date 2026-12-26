@@ -640,34 +640,70 @@ fn a_tcp_request_without_the_token_closes_its_connection() {
     assert_eq!(r.headers()[axum::http::header::CONNECTION], "close");
 }
 
-/// In a process of its own (this test again): the signal is for all of it.
+/// Whether this is the process of its own that the test `name` needs, as a signal is for all of it. If not,
+/// that has run by now, and well.
+#[cfg(unix)]
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "PROPEL_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("daemon::listen::tests::{name}")])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    false
+}
+
+#[cfg(unix)]
+fn signal_myself(sig: libc::c_int) {
+    // SAFETY: this process, which catches it.
+    unsafe { libc::kill(libc::getpid(), sig) };
+}
+
+/// Whether the daemon is told to end.
+#[cfg(unix)]
+async fn ends(stop: impl Future<Output = ()>) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), stop).await.is_ok()
+}
+
 #[cfg(unix)]
 #[test]
 fn a_stop_that_came_before_the_daemon_listened_is_seen() {
-    const CHILD: &str = "PROPEL_TEST_EARLY_STOP";
-    if std::env::var_os(CHILD).is_none() {
-        let me = "daemon::listen::tests::a_stop_that_came_before_the_daemon_listened_is_seen";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", me])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    if !in_own_process("a_stop_that_came_before_the_daemon_listened_is_seen") {
         return;
     }
-    crate::boot::install_stop_signals();
-    // SAFETY: this process, which catches it.
-    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-    crate::net::forward::testutil::wait_until(crate::boot::stop_requested);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    crate::boot::catch_early_stop();
+    signal_myself(libc::SIGTERM);
+    crate::net::forward::testutil::wait_until(crate::boot::stopped_early);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async { assert!(ends(signals().stop).await) });
+    assert!(!crate::boot::stop_requested(), "servers would end unsaved");
+}
+
+/// Every server ends on `stop_requested`: only the shutdown may set it, once the worlds are saved.
+#[cfg(unix)]
+#[test]
+fn a_signal_leaves_the_servers_to_the_shutdown() {
+    if !in_own_process("a_signal_leaves_the_servers_to_the_shutdown") {
+        return;
+    }
+    crate::boot::catch_early_stop();
+    let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let told = signals();
-        tokio::time::timeout(Duration::from_secs(5), told.stop)
-            .await
-            .unwrap();
+        signal_myself(libc::SIGTERM);
+        assert!(ends(told.stop).await);
+        assert!(!crate::boot::stop_requested(), "servers would end unsaved");
+        // Nor may one that comes while the worlds are being saved.
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let mut caught = tokio::signal::unix::signal(sig.into()).unwrap();
+            signal_myself(sig);
+            caught.recv().await.unwrap();
+            assert!(!crate::boot::stop_requested(), "signal {sig}");
+        }
     });
 }

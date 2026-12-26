@@ -514,8 +514,8 @@ fn signals() -> Told<impl Future<Output = ()>> {
             }
         });
     }
-    // One that came before these were caught ([`crate::boot::install_stop_signals`]).
-    let told_already = crate::boot::stop_requested();
+    // One that came before these were caught.
+    let told_already = crate::boot::stopped_early();
     let stop = async move {
         if told_already {
             return;

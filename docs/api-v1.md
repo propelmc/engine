@@ -107,6 +107,7 @@ or the token file can't be read or written, the daemon exits before serving any 
   daemon answers on is `in_use`.
 - On SIGTERM or SIGINT, or after `--idle-exit DUR` with no requests and nothing running (no
   instance, build or background disk tier), the daemon stops accepting connections. It then
+  saves the world of every server with a volume (up to 30 s; one that can't be saved is named in the log),
   cancels builds, kills every instance, drops every hot tier it can re-warm from a disk tier and
   returns the hugepage pool to its baseline: a stopped daemon holds no RAM but the hot tiers of
   memory-only snapshots and of those whose disk tier it was still writing. Open

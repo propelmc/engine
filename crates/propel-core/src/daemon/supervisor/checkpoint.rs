@@ -62,6 +62,8 @@ pub(super) struct Job {
     /// A hot file the VM maps that the dump will be refilled into: which of its pages the VM
     /// had of its own is read once they are dumped ([`crate::snapshots::hot::own_pages_of`]).
     own_of: Option<PathBuf>,
+    /// Its 2 MiB pages are its successor's RAM.
+    gives_pages_back: bool,
     /// How long new connections are held at most.
     hold_until: Instant,
     done: mpsc::Sender<std::result::Result<Capture, PropelError>>,
@@ -283,7 +285,7 @@ impl Inner {
     /// loop ends it; one without came after the pause.
     pub(super) fn capture(
         &self,
-        live: Vm,
+        mut live: Vm,
         job: &Job,
         mem_mib: u32,
     ) -> std::result::Result<Capture, (Option<Box<Vm>>, PropelError)> {
@@ -324,6 +326,9 @@ impl Inner {
         // Pause, snapshot, kill: the VM is gone either way from here, never resumed.
         let t = Instant::now();
         let pid = live.pid();
+        if job.gives_pages_back {
+            live.give_pages_back();
+        }
         let paused = live.into_vm(mem_mib).pause().map_err(|e| (None, e))?;
         // Read once the dump is complete, never before: `snapshot/create` itself writes guest
         // memory after the pause (the vsock's reset event), and a page read as the file's until
@@ -648,6 +653,7 @@ impl Inner {
         let job = Job {
             staging: staged.dir().clone(),
             own_of: mem_plan.takes_parent().then(|| hot_path.clone()),
+            gives_pages_back: carry_on && rules::leaves_the_pool(was.backing, successor_on.backing),
             hold_until,
             done: tx,
         };
@@ -672,9 +678,6 @@ impl Inner {
         };
         // Its thread ends right after the report: reaped, its slot left to the reservation.
         self.kill_id(&l.id);
-        if carry_on {
-            self.hand_over_ram(was.backing, successor_on.backing);
-        }
         timings.snapshot = Some(cap.snapshot_ms);
         // From here its VM is gone: a failure before the commit lists it `failed`.
         let failed = |e: PropelError| {
@@ -927,6 +930,7 @@ mod tests {
         let job = Job {
             staging: StagingDir::new("/x"),
             own_of: None,
+            gives_pages_back: false,
             hold_until: Instant::now(),
             done: tx,
         };

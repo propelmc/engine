@@ -1,5 +1,6 @@
 package dev.propel.load;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -55,11 +56,14 @@ public final class Answer {
     }
 
     /**
-     * What makes it another server than a start's, by the late {@code plugin}, or empty if nobody knows by whom. No
-     * {@link #problem} too.
+     * What makes it another server than a start's. {@code whose} it is: the late plugin, or empty if nobody knows, and
+     * then the others that have a part in it. No {@link #problem} too.
      */
-    public static String unlike(String plugin, String what) {
-        return line("unlike\t" + clean(plugin), what, MAX_PROBLEM);
+    public static String unlike(String what, List<String> whose) {
+        String line = line("unlike\t" + clean(whose.getFirst()), what, MAX_PROBLEM);
+        StringBuilder all = new StringBuilder(line.substring(0, line.length() - 1));
+        whose.stream().skip(1).forEach(other -> all.append('\t').append(clean(other)));
+        return all.append('\n').toString();
     }
 
     /** A plugin from before that doesn't run, and didn't before. It may at a start, beside the late ones. */

@@ -223,6 +223,8 @@ jobs:
           # The same classes with sqlite's arm64 native library, for the gvisor-arm64 job.
           bash tests/fixtures/probe/build.sh work/patch inputs/PropelProbe-aarch64.jar aarch64
           bash tests/fixtures/late/build.sh work/patch inputs/late  # IT-23's plugins
+          # What the load agent says of commands, with Paper's own classes and no server.
+          bash guest/load/check-commands/check.sh work/patch
       - uses: actions/upload-artifact@v7
         with:
           name: kvm-it-inputs

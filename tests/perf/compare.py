@@ -265,7 +265,9 @@ class Engine:
         build that finds a plugin changed: that one is whole, as the server's first one is."""
         self.change()
         how, _ = self.change()
-        if how["reason"] != "no_base":
+        if how["used"]:
+            return log(self.side, f"the second build was layered already, with base {how.get('base')}: none to wait for")
+        if how.get("reason") != "no_base":
             return self.not_layered(how)
         before, started = self.bases(), time.monotonic()
         while not (made := self.bases() - before):
@@ -277,7 +279,7 @@ class Engine:
 
     def not_layered(self, how):
         """HEAD has to load what changed into a base. BASE may be from before that, or what HEAD repairs."""
-        said = f"{self.side}: one plugin changed, and the whole server was started for it: {how['reason']}: {how.get('detail', '')}"
+        said = f"{self.side}: one plugin changed, and the whole server was started for it: {how.get('reason', 'it gives no reason')}: {how.get('detail', '')}"
         if self.side == "head":
             give_up(said)
         log(said)

@@ -1,7 +1,7 @@
 loaded	LuckPerms	5.5.71
 loaded	My_Plugin	1.0 "b"
 shared	ext	My_Plugin	put+registered-alias LuckPerms	declared My_Plugin
-unlike	My_Plugin	My_Plugin makes land
+unlike	My_Plugin	My_Plugin makes land	Shop
 unlike		somebody makes land
 off	Shop
 busy	Shop

@@ -16,7 +16,7 @@ use propel_core::manifest::Arch;
 use propel_core::probe::{self, HostFacts, KvmVerdict};
 use propel_core::setup::{self, IntegrateOptions, SystemReport};
 use propel_core::{PropelError, Result};
-use propel_proto::api::BackendId;
+use propel_proto::api::{BackendId, Snapshot};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::io::Write;
@@ -151,10 +151,16 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
     // One that doesn't answer is as good as none.
     let limit = std::time::Duration::from_secs(3);
     let daemon = || match crate::connect::awake_within(ctx, None, limit) {
-        Ok(Some((health, _))) => (doctor::DaemonChoices::of(&health), doctor::room_check(&health)),
+        Ok(Some((h, c))) => {
+            let all: Vec<Snapshot> = c.with_timeout(limit).get("/v1/snapshots").unwrap_or_default();
+            let its = doctor::room_check(&h)
+                .into_iter()
+                .chain(doctor::lost_checkpoints_check(&all));
+            (doctor::DaemonChoices::of(&h), its.collect())
+        }
         _ => Default::default(),
     };
-    let (host, (daemon, room)) = match ctx.probe(ProbeDepth::Quick) {
+    let (host, (daemon, its)): (_, (_, Vec<_>)) = match ctx.probe(ProbeDepth::Quick) {
         HostSnapshot::Linux(f) => match daemon() {
             // Trying how far the pool grows would push gigabytes around to size what servers don't take.
             d if doctor::shares_snapshots(&f, d.0) => (HostSnapshot::Linux(f), d),
@@ -175,13 +181,13 @@ pub fn doctor(ctx: &Ctx, a: &crate::cli::DoctorArgs, o: Out, out: &mut dyn Write
             let mut r = doctor::linux_report_for(&f, assets_status(ctx, f.arch, backend), backend, daemon);
             r.extend(no_such_backend(asked));
             r.extend(doctor::hot_files_check(&ctx.pools_run(), daemon));
-            r.extend(room);
+            r.extend(its);
             r
         }
         HostSnapshot::Macos(m) => {
             let mut r = crate::mac::doctor(ctx, &m);
             r.extend(no_such_backend(crate::mac::has_backend(a.backend)));
-            r.extend(room);
+            r.extend(its);
             r
         }
         HostSnapshot::Windows(wf) => {

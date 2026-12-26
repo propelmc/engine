@@ -375,6 +375,36 @@ pub fn room_check(h: &propel_proto::api::Health) -> Option<Check> {
     })
 }
 
+/// The checkpoints among `all` that lost their memory with the machine's RAM, if there are any.
+pub fn lost_checkpoints_check(all: &[propel_proto::api::Snapshot]) -> Option<Check> {
+    let lost: Vec<&propel_proto::api::Snapshot> = all
+        .iter()
+        .filter(|s| s.manifest.contains_key(crate::checkpoint::LINEAGE))
+        .filter(|s| crate::snapshots::Row::from_api(s).lost)
+        .collect();
+    let field = |s: &propel_proto::api::Snapshot, k| Some(s.manifest.get(k)?.as_str()?.to_owned());
+    let ids: Vec<String> = lost.iter().filter_map(|s| field(s, "id")).collect();
+    let names: Vec<String> = lost
+        .iter()
+        .filter_map(|s| field(s, "name").or_else(|| field(s, "id")))
+        .collect();
+    (!lost.is_empty()).then(|| {
+        check(
+            "lost_checkpoints",
+            "Lost checkpoints",
+            Status::Warn,
+            format!("{}: only in RAM when the machine went off", names.join(", ")),
+        )
+        // By id: a name may mean an older one that still starts.
+        .fix(
+            ids.iter()
+                .map(|id| format!("propel-engine snapshots rm {id}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })
+}
+
 fn hugepages_check(f: &HostFacts, input: &BackingInput) -> Check {
     let h = &f.hugetlb;
     // A shortfall fails the check only where nothing else can back guest memory.

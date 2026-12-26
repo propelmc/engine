@@ -514,7 +514,12 @@ fn signals() -> Told<impl Future<Output = ()>> {
             }
         });
     }
+    // One that came before these were caught ([`crate::boot::install_stop_signals`]).
+    let told_already = crate::boot::stop_requested();
     let stop = async move {
+        if told_already {
+            return;
+        }
         let (Ok(mut term), Ok(mut int)) = (term, int) else {
             // Without signal handlers the daemon can only be killed; wait forever.
             return std::future::pending::<()>().await;

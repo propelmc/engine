@@ -239,6 +239,43 @@ fn snapshots_in_ram_are_shown_with_the_pages_they_are_in() {
 }
 
 #[test]
+fn checkpoints_that_lost_their_memory_are_named_with_what_removes_them() {
+    use propel_proto::api::{IneligibleKind, IneligibleReason};
+    let snapshot = |id: &str, checkpoint: bool, kind| {
+        let mut s = crate::daemon::fake::snapshot();
+        s.manifest.insert("id".into(), id.into());
+        s.manifest.insert("name".into(), format!("name-{id}").into());
+        if checkpoint {
+            let lineage = serde_json::json!({"kind": "checkpoint"});
+            s.manifest.insert(crate::checkpoint::LINEAGE.into(), lineage);
+        }
+        s.eligible = false;
+        s.ineligible_reasons = vec![IneligibleReason {
+            field: "artifacts.mem.tiers".into(),
+            kind,
+            snapshot: None,
+            host: None,
+        }];
+        s
+    };
+    let lost = IneligibleKind::MemoryLost;
+    let others = [
+        snapshot("built", false, lost),
+        snapshot("stale", true, IneligibleKind::Mismatch),
+    ];
+    assert!(lost_checkpoints_check(&others).is_none());
+    let [built, stale] = others;
+    let c = lost_checkpoints_check(&[built, snapshot("a", true, lost), stale, snapshot("b", true, lost)])
+        .unwrap();
+    assert_eq!((c.id.as_str(), c.status), ("lost_checkpoints", Status::Warn));
+    assert_eq!(c.summary, "name-a, name-b: only in RAM when the machine went off");
+    assert_eq!(
+        c.fix.as_deref(),
+        Some("propel-engine snapshots rm a; propel-engine snapshots rm b")
+    );
+}
+
+#[test]
 fn unprivileged_runs_skip_what_needs_root_without_failing() {
     let mut f = aws_intel();
     f.is_root = false;
@@ -904,8 +941,6 @@ fn what_propel_needs_of_a_mac() {
 
 #[test]
 fn assets_status_evaluation() {
-    use crate::assets::installed::{InstalledAssets, InstalledFile};
-    use crate::assets::{AssetPlan, RuntimeAssets};
     let d = tempfile::tempdir().unwrap();
     let store = AssetStore::new(d.path());
     let lock = AssetLock::embedded();
@@ -920,24 +955,7 @@ fn assets_status_evaluation() {
     );
     assert_eq!((dev.state, dev.expected), (AssetsState::DevBuild, None));
 
-    std::fs::create_dir_all(&store.runtime).unwrap();
-    let f = |n: &str| {
-        let p = store.runtime.join(n);
-        std::fs::write(&p, n).unwrap();
-        InstalledFile::record(&p).unwrap()
-    };
-    let plan = AssetPlan::new(&lock, Arch::X86_64, payload().unwrap());
-    let rt = RuntimeAssets {
-        assets_hash: plan.assets_hash(),
-        firecracker: Some(f("fc")),
-        kernel: Some(f("k")),
-        runsc: None,
-        e2fsprogs: None,
-        rootfs: f("r"),
-    };
-    InstalledAssets::new(&plan, lock.provider, &rt)
-        .write(&store)
-        .unwrap();
+    crate::assets::tests::installed(&store).write(&store).unwrap();
     let s = AssetsStatus::evaluate(&store, &lock, Arch::X86_64, payload());
     assert_eq!(s.state, AssetsState::Installed);
     assert_eq!(s.expected, s.installed);

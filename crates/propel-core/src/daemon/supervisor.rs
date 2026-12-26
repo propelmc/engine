@@ -642,10 +642,6 @@ impl Supervisor {
             report.instances_stopped,
             sleeping.len()
         );
-        let table = Table {
-            sleeping: sleeping.into_iter().map(|r| (r.instance.id.clone(), r)).collect(),
-            ..Table::default()
-        };
         #[cfg(target_os = "linux")]
         let uncounted = cfg
             .cgroup
@@ -654,38 +650,16 @@ impl Supervisor {
             .inspect(|why| crate::logln!("propel-engine serve: {} ({why})", crate::doctor::UNCOUNTED));
         #[cfg(not(target_os = "linux"))]
         let uncounted = None;
+        let table = Table {
+            sleeping: sleeping.into_iter().map(|r| (r.instance.id.clone(), r)).collect(),
+            ..Table::default()
+        };
         let inner = Arc::new(Inner {
-            features: super::features(cfg.backend),
-            cfg,
-            gate,
-            pool,
-            disk,
             table: Mutex::new(table),
-            claimed: Mutex::new(BTreeSet::new()),
-            snap_names: Mutex::new(BTreeSet::new()),
-            builds: Mutex::new(BTreeMap::new()),
-            builds_done: Condvar::new(),
-            next_build: AtomicU64::new(0),
             reconcile: report,
-            broken_volumes: Mutex::default(),
             baseline,
-            shut: AtomicBool::new(false),
-            wakes_in_flight: AtomicUsize::new(0),
-            transfers_in_flight: AtomicUsize::new(0),
-            public_stores: super::remote::PublicStores::default(),
-            mds: super::inflight::InFlight::new(),
-            groups,
-            prewarm: Mutex::new(None),
-            bases: Default::default(),
-            base_maker: Mutex::new(None),
-            tending: Mutex::new(()),
-            unwanted: Mutex::default(),
-            keeper: Mutex::new(None),
-            keeper_stop: Stop::default(),
-            watch: Mutex::default(),
             uncounted,
-            last_work_ended: Mutex::new(Instant::now()),
-            _daemon_lock: daemon_lock,
+            ..Inner::new(cfg, gate, pool, disk, groups, daemon_lock)
         });
         if let Some(r) = &inner.cfg.remote {
             r.start_renewer();
@@ -1171,29 +1145,70 @@ impl Inner {
         }
     }
 
+    /// A daemon that has just begun, with nothing in it.
+    fn new(
+        cfg: DaemonConfig,
+        gate: Arc<Gate>,
+        pool: Arc<SlotPool>,
+        disk: Arc<DiskJobs>,
+        groups: Arc<Groups>,
+        daemon_lock: crate::store::DaemonLock,
+    ) -> Inner {
+        Inner {
+            features: super::features(cfg.backend),
+            cfg,
+            gate,
+            pool,
+            disk,
+            table: Mutex::default(),
+            claimed: Mutex::new(BTreeSet::new()),
+            snap_names: Mutex::new(BTreeSet::new()),
+            builds: Mutex::new(BTreeMap::new()),
+            builds_done: Condvar::new(),
+            next_build: AtomicU64::new(0),
+            reconcile: ReconcileReport::default(),
+            broken_volumes: Mutex::default(),
+            baseline: 0,
+            shut: AtomicBool::new(false),
+            wakes_in_flight: AtomicUsize::new(0),
+            transfers_in_flight: AtomicUsize::new(0),
+            public_stores: super::remote::PublicStores::default(),
+            mds: super::inflight::InFlight::new(),
+            groups,
+            prewarm: Mutex::new(None),
+            bases: Default::default(),
+            base_maker: Mutex::new(None),
+            tending: Mutex::new(()),
+            unwanted: Mutex::default(),
+            keeper: Mutex::new(None),
+            keeper_stop: Stop::default(),
+            watch: Mutex::default(),
+            uncounted: None,
+            last_work_ended: Mutex::new(Instant::now()),
+            _daemon_lock: daemon_lock,
+        }
+    }
+
     fn only_in_ram(&self) -> Vec<Manifest> {
         snapshots::checkpoints_only_in_ram(&self.cfg.store)
     }
 
-    /// What the daemon stops for, as far as the copies of checkpoints go ([`ending`]): with none to finish it
-    /// may as well be a restart, and systemd isn't asked.
-    fn why_it_stops(&self) -> ending::Why {
+    /// How long the daemon stays to finish the copies of checkpoints, once it stops for what `why` says
+    /// ([`ending`]). Without one to finish nobody is asked.
+    fn time_for_copies(&self, why: &dyn Fn() -> ending::Why) -> Duration {
         let in_ram = self.cfg.backing.hot_kind().takes_ram();
         // One whose server was stopped for it may not be committed yet.
         let making = !guard(&self.table).replacing.is_empty();
         if !in_ram || (!making && self.only_in_ram().is_empty()) {
-            return ending::Why::Restart;
+            return Duration::ZERO;
         }
-        let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        ending::why(&crate::setup::RealRunner, &cgroup)
+        ending::time_for_copies(why(), |d| {
+            ending::extend(std::env::var_os("NOTIFY_SOCKET").as_deref(), d)
+        })
     }
 
-    /// The last of a stop: the checkpoints that are only in RAM get their disk tier, for as long as
-    /// [`ending`] says.
-    fn finish_checkpoints(&self, why: ending::Why) {
-        let wait = ending::time_for_copies(why, |d| {
-            ending::extend(std::env::var_os("NOTIFY_SOCKET").as_deref(), d)
-        });
+    /// The last of a stop: the checkpoints that are only in RAM get their disk tier, for as long as `wait`.
+    fn finish_checkpoints(&self, wait: Duration) {
         if wait.is_zero() {
             return;
         }
@@ -1272,7 +1287,7 @@ impl Inner {
         let el = snapshots::eligibility(store, &m, Some(&self.cfg.host), now);
         if !el.is_eligible() {
             if !rebuild_stale || m.lifecycle == crate::manifest::Lifecycle::Durable {
-                el.into_result(&m.id)?;
+                return Err(snapshots::refused(store, &m, el, &self.cfg.host, now));
             }
             m = self.rebuild(&m, deadline)?;
         }
@@ -3157,6 +3172,16 @@ impl Backend for Supervisor {
     }
 
     fn shutdown(&self) {
+        self.shut_down(&request_stop, &|| {
+            let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            ending::why(&crate::setup::RealRunner, &cgroup)
+        });
+    }
+}
+
+impl Supervisor {
+    /// `stop_all` ends whatever this process still runs, and `why` says what the daemon stops for.
+    fn shut_down(&self, stop_all: &dyn Fn(), why: &dyn Fn() -> ending::Why) {
         let inner = &self.inner;
         inner.shut.store(true, Ordering::SeqCst);
         inner.gate.close();
@@ -3188,20 +3213,21 @@ impl Backend for Supervisor {
                 });
             }
         });
-        request_stop();
+        stop_all();
         for c in guard(&inner.builds).values() {
             c.store(true, Ordering::SeqCst);
         }
         inner.yield_prewarm(None);
         inner.bases.close();
         // The world saves above came first: the copies go on behind them, as they do beside servers.
-        let why = inner.why_it_stops();
-        inner.disk.cancel_all_but(&match why {
-            ending::Why::Restart => Vec::new(),
-            ending::Why::Stop | ending::Why::Unknown => {
-                inner.only_in_ram().into_iter().map(|m| m.id).collect()
-            }
-        });
+        // Asked for now: what comes in between takes some of the time that systemd gives.
+        let for_copies = inner.time_for_copies(why);
+        let kept: Vec<String> = if for_copies.is_zero() {
+            Vec::new()
+        } else {
+            inner.only_in_ram().into_iter().map(|m| m.id).collect()
+        };
+        inner.disk.cancel_all_but(&kept);
         let threads: Vec<JoinHandle<()>> = {
             let mut t = guard(&inner.table);
             t.live
@@ -3248,7 +3274,7 @@ impl Backend for Supervisor {
         if let Some(h) = guard(&inner.keeper).take() {
             let _ = h.join();
         }
-        inner.finish_checkpoints(why);
+        inner.finish_checkpoints(for_copies);
         inner.drop_hot_tiers();
         release_pool(inner.run(), 0);
         crate::logln!("propel-engine serve: stopped");
@@ -3265,13 +3291,107 @@ mod tests {
     #[test]
     fn the_service_stop_timeout_outlasts_a_full_shutdown() {
         // The flush's connect, then its call (its budget plus the control timeout).
-        let worst = CONTROL_TIMEOUT + durable::KILL_FLUSH + CONTROL_TIMEOUT + BUILD_STOP_WAIT;
+        let worst = CONTROL_TIMEOUT
+            + durable::KILL_FLUSH
+            + CONTROL_TIMEOUT
+            + 2 * Duration::from_secs(ending::ASK)
+            + BUILD_STOP_WAIT;
         let margin = Duration::from_secs(30);
         assert!(
             worst + margin <= Duration::from_secs(crate::setup::STOP_TIMEOUT_SECS),
             "{worst:?} + {margin:?} > TimeoutStopSec={}",
             crate::setup::STOP_TIMEOUT_SECS
         );
+    }
+
+    /// A daemon over `store` with no room for a server, which touches nothing outside `dir`.
+    #[cfg(target_os = "linux")]
+    fn idle_daemon(dir: &Path, store: &Store) -> Supervisor {
+        let f = crate::manifest::tests::sample().fingerprint;
+        let cfg = DaemonConfig {
+            store: store.clone(),
+            backend: propel_proto::api::BackendId::Firecracker,
+            assets: crate::assets::tests::installed(&crate::assets::AssetStore::new(dir)),
+            gvisor: None,
+            vmm: PathBuf::new(),
+            host: HostFacts {
+                vmm: f.vmm,
+                host_kernel: f.host_kernel,
+                cpu_fingerprint: f.cpu_fingerprint,
+                arch: crate::manifest::Arch::X86_64,
+                assets_hash: f.assets_hash,
+            },
+            summary: HostSummary {
+                arch: "x86_64".into(),
+                env: propel_proto::api::EnvClass::BareMetal,
+                kernel: String::new(),
+                cpu: String::new(),
+                kvm: true,
+            },
+            backing: BackingDecision {
+                mode: propel_proto::api::MemoryBacking::File4k,
+                reason: String::new(),
+                warnings: Vec::new(),
+            },
+            room: RoomPolicy::default(),
+            static_hugepages: true,
+            max_instances: 0,
+            max_asleep: 0,
+            net: SlotNet::default(),
+            transport: Arc::new(crate::assets::download::UreqTransport::default()),
+            version: String::new(),
+            build_id: String::new(),
+            cgroup: false,
+            uffd: false,
+            huge_blocks: false,
+            remote: None,
+            prewarm: false,
+        };
+        let runner = Arc::new(crate::setup::RealRunner);
+        let pool = PoolConfig {
+            net: cfg.net,
+            size: 0,
+            max_asleep: 0,
+            lock_dir: dir.join("slots"),
+            netns_dir: dir.join("netns"),
+            bind: Ipv4Addr::LOCALHOST,
+            ports_ahead: false,
+            runner: runner.clone(),
+        };
+        let pool = SlotPool::open(pool, Box::new(|| ())).unwrap();
+        let disk = DiskJobs::new(
+            store.clone(),
+            super::super::disk::Placement::Threads { nice: false },
+        );
+        let groups = Arc::new(Groups::new(cfg.net, runner));
+        let lock = store.claim(Duration::from_secs(5)).unwrap();
+        let inner = Inner::new(cfg, Gate::new(), pool, disk, groups, lock);
+        Supervisor {
+            inner: Arc::new(inner),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_finishes_the_copies_of_checkpoints_and_a_restart_leaves_them() {
+        use super::super::disk::tests::{A, Fx, checkpoint};
+        for why in [ending::Why::Stop, ending::Why::Unknown, ending::Why::Restart] {
+            let fx = Fx::new();
+            checkpoint(&fx, fx.pending(A, 2));
+            let sv = idle_daemon(fx.dir.path(), &fx.store);
+            // Its copy gets nowhere by itself: something restores.
+            let _restoring = sv.inner.disk.restores().begin();
+            sv.inner.disk.start(A);
+            sv.shut_down(&|| (), &|| why);
+            assert_eq!(sv.inner.disk.pending(), 0);
+            let ready = snapshots::disk_ready(&fx.load(A));
+            assert_eq!(ready, why != ending::Why::Restart, "{why:?}");
+        }
+        // Without a checkpoint nobody is asked.
+        let fx = Fx::new();
+        fx.pending(A, 2);
+        idle_daemon(fx.dir.path(), &fx.store).shut_down(&|| (), &|| panic!("asked"));
+        assert!(snapshots::disk_pending(&fx.load(A)));
     }
 
     #[test]

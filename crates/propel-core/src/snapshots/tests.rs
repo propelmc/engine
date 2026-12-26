@@ -1327,6 +1327,53 @@ fn a_name_prefers_the_newest_eligible_snapshot() {
 }
 
 #[test]
+fn a_checkpoint_that_lost_its_memory_says_so_and_what_to_do() {
+    let fx = Fx::new();
+    let s = &fx.store;
+    let saved = |name| {
+        let mut m = fx.snapshot(Some(name), 1, 1);
+        let lineage = serde_json::json!({"kind": "checkpoint"});
+        m.extra.insert(crate::checkpoint::LINEAGE.into(), lineage);
+        write_manifest(s, &m).unwrap();
+        m
+    };
+    let (old, new) = (saved("lp"), saved("lp"));
+    let host = host_for(&old);
+    let lose = |m: &Manifest| std::fs::remove_file(s.shm_hot(&m.id)).unwrap();
+    let why = |m: &Manifest| {
+        let e = refused(s, m, eligibility(s, m, Some(&host), now()), &host, now());
+        assert_eq!(e.code(), propel_proto::ErrorCode::SnapshotStale);
+        e.to_object()
+    };
+    lose(&new);
+    let lost = format!(
+        "checkpoint lp ({}) can't start: its memory was only in RAM when the machine went off",
+        new.id
+    );
+    let e = why(&new);
+    assert_eq!(
+        e.message,
+        format!("{lost}. `propel-engine spawn lp` starts the one from 2026-12-09 14:02 UTC")
+    );
+    let d = e.details.unwrap();
+    assert_eq!(d["hint"], format!("propel-engine snapshots rm {}", new.id));
+    assert_eq!(d["snapshot_id"], new.id);
+    // With no other to start, only that.
+    lose(&old);
+    assert_eq!(why(&new).message, lost);
+    // A build's is made again from its recipe: nothing of its own to say.
+    let built = fx.snapshot(Some("built"), 2, 2);
+    lose(&built);
+    let e = why(&built);
+    assert!(e.message.contains("stale"), "{}", e.message);
+    assert!(e.details.unwrap().get("hint").is_none());
+
+    // The list and doctor name it.
+    let all = rows(s, Some(&host), now()).unwrap();
+    assert!(all.iter().all(|r| r.lost && !r.eligible), "{all:?}");
+}
+
+#[test]
 fn helpers() {
     let fx = Fx::new();
     assert_eq!(disk_usage(&fx.store.home.join("missing")), 0);

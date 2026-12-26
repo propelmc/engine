@@ -2106,11 +2106,13 @@ impl Inner {
 
     /// Short of room (refusal `short`): drops the least recently used idle hot tier
     /// ([`snapshots::evict_one_for`]) but those in `except` (what the operation restores from).
-    /// Whether one went. Sooner than that a base that is being made gives way, and one that is there goes. The first
-    /// for want of 2 MiB pages alone too: its VM's memory is in such pages, if it got some ([`crate::thp`]), and they
-    /// are whole again once it is gone.
+    /// Whether one went. Sooner than that a base that is being made gives way, unless small pages do
+    /// ([`Queue::give_way_for`](super::bases::Queue::give_way_for)), and one that is there goes.
     fn evict_idle_hot(&self, except: &[&str], short: &PropelError) -> bool {
-        if self.bases.give_way() {
+        if self
+            .bases
+            .give_way_for(short, self.cfg.backing.fallback.is_some())
+        {
             return true;
         }
         let store = &self.cfg.store;

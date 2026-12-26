@@ -1639,8 +1639,13 @@ fn short_of(short: &PropelError, env: &dyn HotEnv) -> Short {
 /// small pages instead ([`HotEnv::falls_back`]), only what gives such pages back. RAM in small pages is what there is
 /// enough of, and the other snapshot's next start would have to load its memory again.
 fn kind_for(short: &PropelError, env: &dyn HotEnv) -> Option<&'static HotKind> {
-    let in_pieces = env.falls_back() && crate::hugepool::in_pieces(short).is_some();
-    in_pieces.then_some(&HotKind::Hugetlbfs)
+    small_pages_do(short, env.falls_back()).then_some(&HotKind::Hugetlbfs)
+}
+
+/// Whether small pages do for what `short` refuses 2 MiB ones: the memory is there, but in pieces, and what asked for
+/// it `falls_back`.
+pub fn small_pages_do(short: &PropelError, falls_back: bool) -> bool {
+    falls_back && crate::hugepool::in_pieces(short).is_some()
 }
 
 /// How much of `what` snapshot `m`, which nobody uses, takes in bytes.

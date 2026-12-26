@@ -1229,11 +1229,17 @@ impl Model {
         let _plan =
             crate::fsx::lock_file_shared(&crate::snapshots::tier_lock_path(&self.store, &snap)).unwrap();
         let held = self.hold_on(each, self.hot_file_of(&snap));
+        // Its memory is back once it is gone, but not what it filled of the hot file, which the successor maps too: that
+        // one goes on with what is left of what the server was counted with.
+        let left = self.holders[i].holes_credit.get();
+        self.held(held).holes_credit.set(left);
         self.kill(i);
         self.hand_over_ram(was.backing, first.backing);
         if let Some(durable) = build {
             let _ = self.build(durable);
         }
+        // More again if somebody was let in, beside all of it.
+        let left = self.held(held).holes_credit.get();
         self.end_hold(held);
         let on = (self.on_first_or(first, &mut |on| self.take_over(each, &snap, on))).unwrap_or_else(|e| {
             panic!(
@@ -1242,6 +1248,8 @@ impl Model {
             )
         });
         self.start_instance(&snap, on);
+        let successor = self.holders.last().expect("it was started");
+        successor.holes_credit.set(left);
         Ok(())
     }
 

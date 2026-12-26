@@ -109,7 +109,8 @@ The repository has real recipes in `examples/junit-ci/propel.toml`,
 
 **Strict keys.** Every table rejects unknown keys (`deny_unknown_fields`), including the top level,
 `[server]`, each `[[plugins]]` entry, `[[files]]`, `[world]`, `[vm]`, `[java]`, `[network]`,
-`[snapshot]` and each warmup step. A typo is an error, never a key that is silently ignored:
+`[snapshot]` and each warmup step. A typo is an error, never a key that is silently ignored (only a
+top-level [`[dev]` table](#top-level) is):
 
 ```text
 $ propel-engine build
@@ -164,6 +165,9 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `java` | table | defaults | See [`[java]`](#java). |
 | `network` | table | defaults | See [`[network]`](#network). |
 | `snapshot` | table | defaults | See [`[snapshot]`](#snapshot). |
+
+A top-level `[dev]` table is ignored, whatever is in it: it holds a plugin project's settings for its
+development tools and changes neither the snapshot nor `propel.lock`.
 
 ### `[server]`
 
@@ -783,6 +787,7 @@ The resolved recipe contains:
 
 - the recipe `name`, so renaming does not invalidate a snapshot;
 - TOML formatting, comments and key order;
+- a `[dev]` table;
 - plugin shorthand versus the full spelling;
 - the declaration order of plugins and files;
 - a file's `if_missing`;
@@ -920,12 +925,14 @@ errors that they logged, an order that came too late.
 at the latest. Until then the plugin is in the base, or there is none. The first time that a plugin fails,
 only that version of it is held back. The second time in a row it is the plugin, whatever its version, and so
 it is at once if the server refused it, wasn't done with it in time or was told that it came too late. If that
-was between it and another plugin, as with [a command that both have](#commands-that-two-plugins-have), it is
-over once the other one is gone. Another version of that one gets a try, and if that doesn't work either, no more do.
-What works is forgotten again. So is everything about the server with `build --force`. Nothing is held against a
-plugin that a start didn't have running either, or when it was the host that had no room or failed. Nor is it when
-the server ended for lack of memory, or lacked it in the step that failed. But if it got the plugins in spite of
-that, what goes wrong later is theirs, unless it only took too long.
+was between it and another plugin, as with [a command that both have](#commands-that-two-plugins-have), it doesn't
+hold without the other one, be that gone or not in another recipe of the server. Another version of that one gets a
+try, and if that doesn't work either, no more do. If the plugin fails by itself after that, it is the first time.
+What works is forgotten again, and what was between two plugins once they work together. So is everything about the
+server with `build --force`. Nothing is held against a plugin that a start didn't have running either, or when it was
+the host that had no room or failed. Nor is it when the server ended for lack of memory, or lacked it in the step
+that failed. But if it got the plugins in spite of that, what goes wrong later is theirs, unless it only took too
+long.
 
 What is different, and only told if it can be seen:
 
@@ -981,10 +988,11 @@ builds are layered as long as a late load gives the same ones the same. Essentia
 commands, for example, and get the same ones either way.
 
 If it goes another way, the late plugin belongs into the base, as long as the other one is there, and builds are
-layered again once there is one with it. The build stays whole, too, if a late plugin takes a command that nobody can tell the owner of, as after one that
-adds it to Minecraft's own dispatcher. And it does if the last start knew of something about a late plugin's command
-that doesn't show now: a plugin in the base may take commands away in the server's first tick, and that is over when
-the late one comes. If the start that follows says the same again, the late plugin belongs into the base, too.
+layered again once there is one with it. The build stays whole, too, if a late plugin takes a command that nobody
+can tell the owner of, as after one that adds it to Minecraft's own dispatcher. And it does if the last start knew
+of something about a late plugin's command that doesn't show now: a plugin in the base may take commands away in the
+server's first tick, and that is over when the late one comes. If the start that follows says the same again, the
+late plugin belongs into the base, too.
 
 Three cases stay open. A plugin that no start had beside the others yet may lose a command like that, and Propel
 learns of it with the next whole build. If the command goes with the prefix as well (`/itsname:spawn`), a start only

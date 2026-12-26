@@ -172,8 +172,8 @@ const RUNS_FOR: Duration = Duration::from_millis(if cfg!(test) {
     crate::recipe::SETTLE_UNVISITED.as_millis()
 });
 /// How long after the load a late plugin may have work running that the snapshot waits for: as long as the server of
-/// a whole build runs at least, with its visit.
-const WORKS_FOR: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
+/// a whole build runs at least, with its visit. In tests it is long enough for a disk that stands still for a second.
+const WORKS_FOR: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 10_000 });
 /// For how long a build has to have seen it at work itself before that counts as having no end. What came before, such
 /// as a long warmup, may have left it no more than one look.
 const WAITS_FOR: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 3_000 });
@@ -830,7 +830,7 @@ impl Builder<'_> {
                     }
                 }
             } else if let Ok(layer) = &layers.how {
-                record.loaded(&layer.late);
+                record.loaded(&plugins, &layer.late);
             }
             if let Some(why) = &layers.unable {
                 record.takes_none(why, now);

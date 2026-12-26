@@ -393,7 +393,7 @@ fn what_failed_is_tried_again_and_again_but_less_and_less() {
         t += lasts;
     }
     // Once it works, nothing is left of that.
-    record.loaded(&keys(&["a"]));
+    record.loaded(&now, &keys(&["a"]));
     assert!(record.trouble.is_empty());
     fails(&mut record, &now, Fault::Failed, t);
     assert_eq!(how(&now, &record, &bases, t + HOUR), "base0+A");
@@ -490,6 +490,45 @@ fn what_is_between_two_plugins_is_over_with_one_of_them() {
     // Nobody else has a part in it.
     failed(&mut record, &["A 2", "B 2", "C 1"], &["A"], 2 * HOUR);
     assert_eq!(how(&record, &["A 3", "C 1"], 2 * HOUR + 1), held);
+
+    // That A is loaded well without B, as in another recipe of the server, says nothing of the two together.
+    let mut record = j.after(&[&["A 1", "B 1", "C 1"]]);
+    failed(&mut record, &["A 2", "B 1", "C 1"], &["A", "B"], 0);
+    record.loaded(&j.plugins(&["A 3", "C 1"]), &keys(&["a"]));
+    assert_eq!(how(&record, &["A 4", "B 1", "C 1"], 1), held);
+    record.loaded(&j.plugins(&["A 4", "B 2", "C 1"]), &keys(&["a"]));
+    assert!(record.trouble.is_empty());
+}
+
+/// The trouble that it had with another plugin before says nothing of its own versions.
+#[test]
+fn the_first_failure_of_a_plugins_own_holds_that_version_alone() {
+    let j = Jars::default();
+    let bases = [j.base("base0", &["B 1"]), j.base("base1", &["B 2"])];
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let pair = ["A".to_owned(), "B".to_owned()];
+    let fails = |record: &mut Record, lines: &[&str], beside: &[String], fault, t| {
+        let (now, a) = (j.plugins(lines), keys(&["a"]));
+        record.failed(&now, &a, Some("A"), beside, "no", fault, false, None, at(t));
+        ["A 4", "A 5", "A 6"].map(|a| how(&j.plugins(&[a, "B 2"]), record, &bases, t + 1) != "base1+A")
+    };
+    assert_eq!(
+        fails(&mut record, &["A 3", "B 1"], &pair, Fault::Unfit, 0),
+        [false; 3]
+    );
+    assert_eq!(
+        fails(&mut record, &["A 4", "B 2"], &[], Fault::Failed, 1),
+        [true, false, false]
+    );
+    assert_eq!(
+        fails(&mut record, &["A 5", "B 2"], &[], Fault::Failed, 2),
+        [true; 3]
+    );
+    // Nor does it start again with each failure that the other one has a part in.
+    let mut record = j.after(&[&["A 1", "B 2"]]);
+    for (a, held) in [("A 4", [true, false, false]), ("A 5", [true; 3])] {
+        assert_eq!(fails(&mut record, &[a, "B 2"], &pair, Fault::Failed, 0), held);
+    }
 }
 
 /// Of a plugin whose work had no end the next version may be done after a while, and then has to be.
@@ -513,7 +552,7 @@ fn work_without_an_end_is_of_a_version_and_of_the_plugin_once_two_are_like_that(
     record.work_ends(&v2, "a", false, at(5 * HOUR));
     assert!(lasts(&record, &v3, 13 * HOUR));
     // That it is loaded late has nothing to do with it.
-    record.loaded(&keys(&["a"]));
+    record.loaded(&v3, &keys(&["a"]));
     assert!(record.is_endless(&v3, "a", at(5 * HOUR)));
     record.work_ends(&v3, "a", true, at(5 * HOUR));
     assert!(record.trouble.is_empty());
@@ -711,7 +750,7 @@ fn what_one_build_looks_for_in_the_log_holds_back_no_other() {
     // Nor does it end what has nothing to do with it.
     record.failed(&now, &a, None, &[], "it threw", Fault::Failed, false, None, at(0));
     record.look_for(others);
-    record.loaded(&a);
+    record.loaded(&now, &a);
     assert_eq!(said(&record, None), "base0+A");
     assert!(said(&record, its).starts_with("failed_before: A isn't loaded"));
 }

@@ -90,8 +90,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   `xtask agent`). Changing them reopens Gate B.
 - **Manifests are forward-compatible:** unknown fields are preserved (`extra`); unknown enum values
   parse as `Other(..)` and make a snapshot ineligible (`unsupported_snapshot`), never a parse error.
-- **Recipes are strict:** `deny_unknown_fields` everywhere (`xtask/src/policy.rs` checks);
-  `eula` is required and never implied.
+- **Recipes are strict:** `deny_unknown_fields` everywhere (`xtask/src/policy.rs` checks), except that
+  `Recipe::from_toml` removes a top-level `[dev]`; `eula` is required and never implied.
 - **Identity hashes go through `jcs`**, which refuses integers beyond 2^53.
 - **A VM is never resumed in place:** pause → snapshot → kill. `PausedVm` has no resume
   (`tests/typestate.rs` compile-fail cases), and the string for Firecracker's in-place resume

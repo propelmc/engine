@@ -1,8 +1,10 @@
 //! `propel.toml` — the recipe (spec §5.3).
 //!
 //! Parsing is strict (`deny_unknown_fields` everywhere): a typo in a recipe is an error, not a
-//! silently ignored key. [`Recipe::validate`] checks cross-field rules; [`Recipe::validate_for_build`]
-//! additionally requires the explicit EULA acceptance.
+//! silently ignored key. The one exception is the top-level table `[dev]`, which holds a plugin
+//! project's settings for its own tools: [`Recipe::from_toml`] removes it first, so it changes
+//! neither the `recipe_hash` nor the lock. [`Recipe::validate`] checks cross-field rules;
+//! [`Recipe::validate_for_build`] additionally requires the explicit EULA acceptance.
 //!
 //! The server is one string, `<software>@<version>[#<build>]`, and plugins may be shorthand
 //! strings:
@@ -848,7 +850,15 @@ impl Recipe {
                         .unwrap_or_default(),
             )
         };
-        let mut table: toml::Table = toml::from_str(text).map_err(at)?;
+        let mut doc = toml::de::DeTable::parse(text).map_err(at)?;
+        // Removed here, before anything looks at the recipe, so it can't reach the hash or the lock.
+        if let Some(dev) = doc.get_mut().remove("dev")
+            && !dev.get_ref().is_table()
+        {
+            let problem = format!("dev: must be a table, `[dev]` (at byte {})", dev.span().start);
+            return Err(PropelError::recipe_invalid(origin, problem));
+        }
+        let mut table = toml::Table::deserialize(toml::Deserializer::from(doc.clone())).map_err(at)?;
         let expanded = expand_shorthand(&mut table).map_err(|problems| PropelError::RecipeInvalid {
             path: origin.map(str::to_owned),
             problems,
@@ -865,7 +875,7 @@ impl Recipe {
             Recipe::deserialize(toml::Value::Table(table))
                 .map_err(|e| PropelError::recipe_invalid(origin, e.message().to_owned()))
         } else {
-            toml::from_str(text).map_err(at)
+            Recipe::deserialize(toml::Deserializer::from(doc)).map_err(at)
         }
     }
 

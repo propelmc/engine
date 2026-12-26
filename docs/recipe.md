@@ -109,7 +109,8 @@ The repository has real recipes in `examples/junit-ci/propel.toml`,
 
 **Strict keys.** Every table rejects unknown keys (`deny_unknown_fields`), including the top level,
 `[server]`, each `[[plugins]]` entry, `[[files]]`, `[world]`, `[vm]`, `[java]`, `[network]`,
-`[snapshot]` and each warmup step. A typo is an error, never a key that is silently ignored:
+`[snapshot]` and each warmup step. A typo is an error, never a key that is silently ignored (only a
+top-level [`[dev]` table](#top-level) is):
 
 ```text
 $ propel-engine build
@@ -164,6 +165,9 @@ also refused (`… resolves to … through a symlink, outside the recipe directo
 | `java` | table | defaults | See [`[java]`](#java). |
 | `network` | table | defaults | See [`[network]`](#network). |
 | `snapshot` | table | defaults | See [`[snapshot]`](#snapshot). |
+
+A top-level `[dev]` table is ignored, whatever is in it: it holds a plugin project's settings for its
+development tools and changes neither the snapshot nor `propel.lock`.
 
 ### `[server]`
 
@@ -770,6 +774,7 @@ The resolved recipe contains:
 
 - the recipe `name`, so renaming does not invalidate a snapshot;
 - TOML formatting, comments and key order;
+- a `[dev]` table;
 - plugin shorthand versus the full spelling;
 - the declaration order of plugins and files;
 - a file's `if_missing`;

@@ -202,6 +202,41 @@ fn unknown_keys_are_rejected_everywhere() {
     }
 }
 
+/// A `[dev]` table with keys that no recipe has, one of them in a table of its own.
+pub(crate) const DEV: &str = "[dev]\nbuild = \"make jar\"\n[dev.watch]\npaths = [\"src\"]\n";
+
+#[test]
+fn the_dev_table_is_ignored_and_nothing_else() {
+    for text in [spec_example(), minimal().to_owned()] {
+        let r = Recipe::from_toml(&text, None).unwrap();
+        // As a table and as dotted keys.
+        for with in [merge(&text, DEV), format!("dev.build = \"x\"\n{text}")] {
+            assert_eq!(Recipe::from_toml(&with, None).unwrap(), r, "{with}");
+        }
+    }
+    // One that isn't a table is a mistake, and the error says where.
+    for (bad, byte) in [("dev = true\n", 6), ("dev = [{ build = \"x\" }]\n", 6)] {
+        let e = Recipe::from_toml(&format!("{bad}{}", minimal()), Some("p.toml")).unwrap_err();
+        assert_eq!(e.code(), propel_proto::ErrorCode::RecipeInvalid);
+        assert_eq!(
+            e.to_string(),
+            format!("invalid recipe p.toml: dev: must be a table, `[dev]` (at byte {byte})")
+        );
+    }
+    // Next to it every other unknown key is still an error, with its place; so is a `dev` elsewhere.
+    for (extra, key) in [
+        ("[devel]\nbuild = 1\n", "devel"),
+        ("[vm]\ndev = 1\n", "dev"),
+        ("[vm.dev]\nbuild = 1\n", "dev"),
+    ] {
+        let text = merge(&merge(minimal(), DEV), extra);
+        let e = Recipe::from_toml(&text, None).unwrap_err().to_string();
+        assert!(e.contains(&format!("unknown field `{key}`")), "{e}");
+        let at = text.rfind(key).unwrap();
+        assert!(e.ends_with(&format!("(at byte {at})")), "{at}: {e}");
+    }
+}
+
 /// Appends `extra` tables to a recipe; a `[server]` fragment is spliced into the existing table.
 fn merge(base: &str, extra: &str) -> String {
     match extra.strip_prefix("[server]\n") {

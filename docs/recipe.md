@@ -999,6 +999,10 @@ of something about a late plugin's command that doesn't show now: a plugin in th
 server's first tick, and that is over when the late one comes. If the start that follows says the same again, the
 late plugin belongs into the base, too.
 
+Two plugins in the base may share a command as well. A late one doesn't touch it, but a start may give it to the other
+of the two if the late one names one of them: that one then [starts earlier](#the-order-in-which-plugins-start). Propel
+compares this with the last start too, and builds whole if it differs, or if no start has had these plugins yet.
+
 Three cases stay open. A plugin that no start had beside the others yet may lose a command like that, and Propel
 learns of it with the next whole build. If the command goes with the prefix as well (`/itsname:spawn`), a start only
 shows it if the `plugin.yml` has it under `commands`, and not if the plugin registers it by its code alone. And a

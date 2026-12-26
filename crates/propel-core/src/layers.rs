@@ -19,7 +19,8 @@
 //!   off after the next one, beside another version of a plugin, only that start can show
 //!   ([`Record::is_off`]). So as long as there is such a one every build is whole, and looks again.
 //! - Which of the plugins that have the same command gets it can only be told from a start too, one of the same
-//!   plugins ([`Record::gave`]). The build compares, as it needs a server with the late ones for that.
+//!   plugins ([`Record::gave`]). The build compares, as it needs a server with the late ones for that. What two in the
+//!   base share it knows from the base ([`BaseOf::shared`]).
 //!
 //! What a store remembers of a server ([`Record`]) is what its builds have shown, whichever recipes and
 //! branches of it they were of: which version of each plugin was the last, how all of them ran after a start, and
@@ -92,6 +93,8 @@ pub struct BaseOf {
     pub at_ready: bool,
     /// Where its log stood when it was ready.
     pub log_ready: u64,
+    /// The commands that more than one of its plugins wants, as its start gave them.
+    pub shared: Vec<Shared>,
 }
 
 impl BaseOf {
@@ -456,6 +459,16 @@ impl Plugins {
     /// Whom a starting server enables before the plugin called `key`, whatever their files are called: because
     /// one says so, or one of those in between; or as they come before the worlds, and that one after.
     fn enabled_before(&self, key: &str) -> BTreeSet<&str> {
+        let mut before = self.named_before(key);
+        if !self.list[key].info.is_early {
+            let early = self.list.iter().filter(|(_, p)| p.info.is_early);
+            before.extend(early.map(|(k, _)| k.as_str()));
+        }
+        before
+    }
+
+    /// Those of them that one says it of, or one of those in between.
+    fn named_before(&self, key: &str) -> BTreeSet<&str> {
         let mut before = BTreeSet::new();
         let mut open = vec![&self.list[key]];
         while let Some(p) = open.pop() {
@@ -466,11 +479,15 @@ impl Plugins {
                 }
             }
         }
-        if !self.list[key].info.is_early {
-            let early = self.list.iter().filter(|(_, p)| p.info.is_early);
-            before.extend(early.map(|(k, _)| k.as_str()));
-        }
         before
+    }
+
+    /// The name of one of the plugins called `late` that a starting server enables after one of `shared`'s, because of
+    /// what they say of each other. It enables that one earlier than without it, and maybe before another one of them.
+    pub fn moves(&self, late: &BTreeSet<String>, shared: &Shared) -> Option<String> {
+        let of: BTreeSet<_> = shared.of.keys().map(|name| plugin_key(name)).collect();
+        let is_after = |k: &&String| self.named_before(k).iter().any(|b| of.contains(*b));
+        late.iter().find(is_after).map(|k| self.list[k].info.name.clone())
     }
 
     /// Of the plugins called `late`, those whose code asks for one that isn't, though nothing says that this one
@@ -670,6 +687,8 @@ pub struct Base {
     pub id: String,
     pub recipe_hash: Digest,
     pub plugins: Plugins,
+    /// [`BaseOf::shared`].
+    pub shared: Vec<Shared>,
 }
 
 /// A base as to whether it is kept.
@@ -927,6 +946,11 @@ impl Record {
     /// The commands that the last start of these plugins, in whichever versions, said are shared.
     pub fn shared(&self, now: &Plugins) -> &[Shared] {
         self.last_run(now).map_or(&[], |r| &r.shared)
+    }
+
+    /// Whether a start of these plugins, in whichever versions, has shown how they run.
+    pub fn has_run(&self, now: &Plugins) -> bool {
+        self.last_run(now).is_some()
     }
 
     fn last_run(&self, now: &Plugins) -> Option<&Ran> {

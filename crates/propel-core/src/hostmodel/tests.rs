@@ -700,6 +700,30 @@ fn a_reset_is_never_refused_however_short_the_memory() {
     m.teardown();
 }
 
+/// What a server filled of its hot file stays filled when that server starts over, and nobody checks whether its
+/// successor could fill as much again. It is counted like the old one, though: whoever is let in next has to fit
+/// beside all that it may fill.
+#[test]
+fn a_reset_goes_on_with_what_the_server_was_counted_with_of_its_hot_file() {
+    let mut m = Model::new(8 * GIB, 0, 0, MemoryBacking::File4k, 2 * GIB).counting(RoomPolicy::Expected);
+    m.host.holes.set(1200 * MIB);
+    let id = m.build(true).unwrap();
+    m.spawn(&id).unwrap();
+    let promised = m.live().1;
+    assert_eq!(promised, 1024 * MIB, "to grow, and of the file");
+    let others = m.host.available() - promised - room::OVER_FROM;
+    beside(&mut m, others);
+    m.fill_holes(0, 500 * MIB);
+    m.check("a server fills its hot file");
+    for _ in 0..3 {
+        assert_eq!(m.live().1, promised);
+        let i = m.holders.iter().position(Holder::is_instance).unwrap();
+        m.reset(i, None).unwrap();
+        m.check("a reset");
+    }
+    assert_eq!(m.live().1, promised);
+}
+
 /// The kernel ends a build's VM before a server, however big that is, then the biggest server; never one
 /// in 2 MiB pages, whose end gives back nothing that is missing.
 #[test]

@@ -116,6 +116,10 @@ pub fn of_server(room: RoomPolicy, backing: MemoryBacking, mem_mib: u32, loads: 
 /// That a server fills no more than it grows is an assumption: one that writes a little in very many places
 /// fills 2 MiB for each, and can go past it. It matters where a file has one to three big servers on it: with
 /// more, all of its holes are promised.
+///
+/// Another is that a server which starts over goes to the places it went to before. What it filled stays filled,
+/// and its successor counts with as much as it did, for which nobody checks the RAM again. To count that one with
+/// less would only let others in sooner, while it may still fill as much as any server.
 pub fn of_holes<'a>(len: u64, holes: u64, servers: impl IntoIterator<Item = &'a Reservation>) -> u64 {
     let may_fill = |r: &Reservation| match r {
         Reservation::Server { .. } => to_grow(len),

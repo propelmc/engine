@@ -812,7 +812,7 @@ impl Builder<'_> {
                     }
                 }
             } else if let Ok(layer) = &layers.how {
-                record.loaded(&layer.late);
+                record.loaded(&plugins, &layer.late);
             }
             if let Some(why) = &layers.unable {
                 record.takes_none(why, now);

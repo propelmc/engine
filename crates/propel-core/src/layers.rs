@@ -807,8 +807,8 @@ struct Trouble {
     /// The plugins that this one was off without.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     without: BTreeSet<String>,
-    /// The others that had a part in it, in the version that each had, or in any (`None`). Without one of them it is
-    /// over.
+    /// The others that had a part in it, in the version that each had, or in any (`None`). It says nothing of a server
+    /// without one of them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     beside: BTreeMap<String, Option<Digest>>,
     /// How often in a row.
@@ -942,8 +942,8 @@ impl Record {
     /// The plugins `loaded` of the server `now` didn't do in a base, because of `whose`, if anybody knows.
     /// Else of those that changed since the last build, as the others have done before, or of all if that is
     /// none of them. A start of the server showed which are `off` anyway: that isn't for having come late.
-    /// `beside`: the names of others that had a part in it. Once one of them is gone, this is over. Another version of
-    /// one may do better, but not if that is no better either.
+    /// `beside`: the names of others that had a part in it. Without one of them it doesn't hold. Another version of one
+    /// may do better, but not if that is no better either.
     /// `is_in_the_log`: all that is wrong is a line that this build looks for.
     #[allow(clippy::too_many_arguments)]
     pub fn failed(
@@ -971,16 +971,18 @@ impl Record {
                 self.trouble.remove(&about);
             }
             let before = self.last_time(&about, t);
-            let version = (fault == Fault::Failed && before.is_none()).then(|| now.list[&k].digest());
             let part_of = |o: String| {
                 let digest = now.list.get(&o)?.digest();
                 let is_first = before.is_none_or(|u| !u.beside.contains_key(&o));
                 Some((o, is_first.then_some(digest)))
             };
             let others = beside.iter().map(|name| plugin_key(name)).filter(|o| *o != k);
+            let beside: BTreeMap<_, _> = others.filter_map(part_of).collect();
+            // What others had a part in before says nothing of its own versions.
+            let is_first = before.is_none_or(|u| beside.is_empty() && !u.beside.is_empty());
             let its = Trouble {
-                version,
-                beside: others.filter_map(part_of).collect(),
+                version: (fault == Fault::Failed && is_first).then(|| now.list[&k].digest()),
+                beside,
                 ..Trouble::new(why)
             };
             self.is_trouble(about, its, t);
@@ -1044,11 +1046,15 @@ impl Record {
         self.trouble.insert(about, Trouble { times, until, ..its });
     }
 
-    /// The plugins called `loaded` did what they should in a base.
-    pub fn loaded(&mut self, loaded: &BTreeSet<String>) {
+    /// The plugins called `loaded` of the server `now` did what they should in a base. That says nothing of what others
+    /// had a part in that aren't there, as in another recipe of this server.
+    pub fn loaded(&mut self, now: &Plugins, loaded: &BTreeSet<String>) {
         for k in loaded {
             for is_in_the_log in [true, false] {
-                self.trouble.remove(&self.about(&late(k), is_in_the_log));
+                let about = self.about(&late(k), is_in_the_log);
+                if self.trouble.get(&about).is_some_and(|u| u.has_others(now)) {
+                    self.trouble.remove(&about);
+                }
             }
         }
     }

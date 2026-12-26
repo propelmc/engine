@@ -141,6 +141,16 @@ impl Miss {
         }
     }
 
+    /// The error, whose log says that its lines are the server's.
+    fn into_error(mut self) -> PropelError {
+        if let PropelError::BootFailed { log_tail, .. } = &mut self.error {
+            for l in log_tail {
+                l.insert_str(0, boot::OF_SERVER);
+            }
+        }
+        self.error
+    }
+
     /// Writes that to the daemon's log, as `whose` goes.
     pub fn log(&self, whose: &str) {
         for l in self.log_tail() {
@@ -292,7 +302,7 @@ impl Host<'_> {
             Fault::Visit(miss) => miss,
         };
         if self.recipe.snapshot.warmup_join_required {
-            return Err(miss.error);
+            return Err(miss.into_error());
         }
         let answer = if miss.stood_still {
             Answer::No
@@ -302,7 +312,7 @@ impl Host<'_> {
         if answer == Answer::No {
             // The error has it too, but the terminal shows only its message.
             miss.log("the server that no longer answers");
-            return Err(miss.error);
+            return Err(miss.into_error());
         }
         let uuid = join::uuid_string(&join::offline_uuid(WARMUP_PLAYER));
         miss.is_clean = miss.is_clean && answer == Answer::Yes && self.forget(&uuid).is_ok();

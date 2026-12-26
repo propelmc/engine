@@ -514,8 +514,9 @@ impl Hypervisor for FakeHv {
                 Fail::BakeStarved => {
                     vec!["propel-guest-init: the server ran out of memory: it has 1024 MiB".into()]
                 }
-                _ => vec!["[ERROR] plugin crashed".into()],
+                _ => vec!["propel-guest-init: powering off".into()],
             },
+            server_log: vec!["\u{1b}[31m[ERROR] plugin crashed".into()],
         })
     }
 }
@@ -1816,7 +1817,8 @@ fn a_server_that_stood_still_during_the_warmup_join_fails_the_build() {
     match r.unwrap_err() {
         PropelError::BootFailed { message, log_tail } => {
             assert!(message.contains("main thread stood still"), "{message}");
-            assert!(log_tail.iter().any(|l| l.contains(watchdog)), "{log_tail:?}");
+            let said = |l: &String| l.starts_with("paper: ") && l.contains(watchdog);
+            assert!(log_tail.iter().any(said), "{log_tail:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -2311,13 +2313,24 @@ fn a_paper_that_exits_by_itself_fails_the_bake() {
     match r.unwrap_err() {
         PropelError::BootFailed { message, log_tail } => {
             assert!(message.contains("Paper exited 1 during the bake"), "{message}");
-            assert_eq!(log_tail, ["[ERROR] plugin crashed"]);
+            let (vm, server) = (
+                "serial: propel-guest-init: powering off",
+                "paper: [ERROR] plugin crashed",
+            );
+            assert_eq!(log_tail, [vm, server]);
         }
         other => panic!("{other:?}"),
     }
     fx.hv.fail.set(Fail::BakeStarved);
     let (r, _) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
-    let e = r.unwrap_err().to_string();
+    let e = r.unwrap_err();
+    let details = e.details().unwrap();
+    assert_eq!(details["lacked_memory"], true, "{details}");
+    assert_eq!(
+        details["server_log"],
+        serde_json::json!(["[ERROR] plugin crashed"])
+    );
+    let e = e.to_string();
     assert!(
         e.contains("ran out of memory: it has 1024 MiB; set a larger"),
         "{e}"

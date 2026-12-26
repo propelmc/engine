@@ -338,10 +338,14 @@ pub fn explained_exit(e: PropelError, dir: &Path) -> PropelError {
     explain(e, dir, None)
 }
 
+/// [`explained`] for the `e` of a build's first start of a server, which is stopped at its end.
+pub fn explained_first_start(e: PropelError, dir: &Path) -> PropelError {
+    explain(e, dir, Some("the end of its first start"))
+}
+
 /// That it exited is told as before `what`, if at all.
 fn explain(e: PropelError, dir: &Path, what: Option<&str>) -> PropelError {
-    let known = matches!(&e, PropelError::BootFailed { message, .. } if of_the_machine(message));
-    if known || stop_requested() {
+    if is_of_the_machine(&e) || stop_requested() {
         return e;
     }
     let serial = dir.join(crate::fc::config::SERIAL_LOG);
@@ -404,8 +408,13 @@ fn of_the_machine(message: &str) -> bool {
     message.starts_with(crate::oom::ENDED)
 }
 
+/// Whether `e` says that ([`of_the_machine`]).
+pub(crate) fn is_of_the_machine(e: &PropelError) -> bool {
+    matches!(e, PropelError::BootFailed { message, .. } if of_the_machine(message))
+}
+
 /// Why a server ended whose VM's console is `serial`: `message`, unless that says better.
-pub fn reason(message: String, serial: &[String]) -> String {
+fn reason(message: String, serial: &[String]) -> String {
     if of_the_machine(&message) {
         return message;
     }
@@ -416,6 +425,12 @@ pub fn reason(message: String, serial: &[String]) -> String {
 /// [`boot_failure`] for a reason that is known: the `message` stays as it is.
 pub fn known_failure(message: String, dir: &Path, paper_tail: &[String]) -> PropelError {
     failure(message, dir, paper_tail, |message, _| message)
+}
+
+/// [`boot_failure`] of a VM whose files are gone, of which the tails of its console (`serial`) and of the
+/// server's log are left.
+pub fn failure_after(message: String, serial: Vec<String>, paper_tail: &[String]) -> PropelError {
+    with_logs(reason(message, &serial), vec![], serial, paper_tail)
 }
 
 fn failure(
@@ -431,7 +446,10 @@ fn failure(
         };
     }
     let serial = tail(&dir.join(crate::fc::config::SERIAL_LOG), TAIL_LINES);
-    let message = explain(message, &serial);
+    with_logs(explain(message, &serial), fc, serial, paper_tail)
+}
+
+fn with_logs(message: String, fc: Vec<String>, serial: Vec<String>, paper_tail: &[String]) -> PropelError {
     let mut log_tail: Vec<String> = fc.into_iter().map(|l| format!("fc: {l}")).collect();
     log_tail.extend(serial.into_iter().map(|l| format!("serial: {l}")));
     log_tail.extend(paper_tail.iter().map(|l| format!("{OF_SERVER}{}", strip_ansi(l))));
@@ -632,6 +650,8 @@ pub type SlotRelease = Box<dyn FnOnce(Option<crate::net::forward::Forwarder>) + 
 
 #[cfg(unix)]
 pub mod host;
+#[cfg(unix)]
+mod server_log;
 pub mod signs;
 
 #[cfg(test)]

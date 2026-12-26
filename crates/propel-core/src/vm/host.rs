@@ -282,18 +282,20 @@ impl HostVms {
         during: &mut dyn FnMut(&VmHandle) -> Result<()>,
     ) -> Result<BakeReport> {
         // A failure drops (kills) the VM.
-        during(&handle(&inst))?;
+        during(&handle(&inst)).map_err(|e| inst.bake_failure("the warmup join failed", e))?;
         let dir = inst.booted.dir.clone();
         let (boot_ms, done) = (inst.booted.timings_ms.boot_ms, inst.booted.paper_done_secs);
-        let code = inst.finish_bake(BAKE_SHUTDOWN);
+        let ended = inst.finish_bake(BAKE_SHUTDOWN);
         // Read before the dir goes: the build reports it when Paper exited non-zero.
         let log_tail = crate::boot::tail(&dir.join(crate::fc::config::SERIAL_LOG), crate::boot::TAIL_LINES);
         let _ = std::fs::remove_dir_all(&dir);
+        let (paper_exit_code, server_log) = ended?;
         Ok(BakeReport {
             boot_ms,
             paper_done_secs: done,
-            paper_exit_code: code?,
+            paper_exit_code,
             log_tail,
+            server_log,
         })
     }
 }

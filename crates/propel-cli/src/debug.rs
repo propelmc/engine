@@ -365,7 +365,7 @@ fn hold(
         ),
     );
     if mode == GuestMode::Bake {
-        let exit_code = inst.finish_bake(dur(a.timeout))?;
+        let (exit_code, _) = inst.finish_bake(dur(a.timeout))?;
         let fsck = boot::fsck(&image)?;
         let report =
             json!({ "booted": b, "bake": { "image": image, "paper_exit_code": exit_code, "fsck": fsck } });

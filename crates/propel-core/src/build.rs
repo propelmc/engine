@@ -1513,10 +1513,7 @@ impl Builder<'_> {
                 report.paper_exit_code,
                 launch.server.stop_command()
             );
-            return Err(PropelError::BootFailed {
-                message: boot::reason(message, &report.log_tail),
-                log_tail: report.log_tail,
-            });
+            return Err(boot::failure_after(message, report.log_tail, &report.server_log));
         }
         boot::stop_checkpoint("after the bake")?;
         self.images.fsck(&tmp)?;

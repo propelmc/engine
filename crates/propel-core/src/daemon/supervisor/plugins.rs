@@ -392,6 +392,7 @@ mod tests {
             unlike: vec![Unlike {
                 plugin: "A".into(),
                 what: "A makes land".into(),
+                beside: vec![],
             }],
             off: vec!["Shop".into()],
             busy: vec!["A".into()],

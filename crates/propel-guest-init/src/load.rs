@@ -231,8 +231,9 @@ fn read_answer(s: &mut UnixStream, deadline: Instant) -> io::Result<String> {
 }
 
 /// The agent's answer, as `guest/load`'s `Answer` writes it: lines that begin with a word and a tab. When
-/// the plugins run: `loaded`, name and version of each, `shared` ([`shared`]), `unlike`, whose it is and what,
-/// `off` and a plugin from before, `busy` and one that is at work, `problem` and what it is, and at last `ok`.
+/// the plugins run: `loaded`, name and version of each, `shared` ([`shared`]), `unlike`, whose it is, what,
+/// and who else has a part in it, `off` and a plugin from before, `busy` and one that is at work, `problem`
+/// and what it is, and at last `ok`.
 /// Else one line, which may end with a tab and the plugin's name:
 ///
 /// | word | the server | the plugins' doing |
@@ -269,10 +270,13 @@ fn parse(text: &str, began: Instant) -> Result<LoadPluginsResult, Fail> {
             Some(("broken", why)) => return not_loaded(true, false, why),
             Some(("problem", what)) => all.problems.push(what.into()),
             Some(("shared", said)) if let Some(s) = shared(said) => all.shared.push(s),
-            Some(("unlike", said)) if let Some((plugin, what)) = said.split_once('\t') => {
+            Some(("unlike", said))
+                if let [plugin, what, beside @ ..] = &said.split('\t').collect::<Vec<_>>()[..] =>
+            {
                 all.unlike.push(Unlike {
-                    plugin: plugin.into(),
-                    what: what.into(),
+                    plugin: (*plugin).into(),
+                    what: (*what).into(),
+                    beside: beside.iter().map(|&p| p.into()).collect(),
                 });
             }
             Some(("off", plugin)) => all.off.push(plugin.into()),
@@ -438,11 +442,16 @@ mod tests {
         );
         // Each in one list alone.
         assert_eq!(l.problems, ["[LuckPerms] no database"]);
-        let land = ["My_Plugin", ""].map(|p| Unlike {
-            plugin: p.into(),
-            what: format!("{} makes land", if p.is_empty() { "somebody" } else { p }),
-        });
-        assert_eq!(l.unlike, land);
+        let land = |plugin: &str, what: &str, beside: &[&str]| Unlike {
+            plugin: plugin.into(),
+            what: what.into(),
+            beside: beside.iter().map(|&p| p.into()).collect(),
+        };
+        let both = [
+            land("My_Plugin", "My_Plugin makes land", &["Shop"]),
+            land("", "somebody makes land", &[]),
+        ];
+        assert_eq!(l.unlike, both);
         assert_eq!(
             (l.off, l.busy),
             (vec!["Shop".to_owned()], vec!["Shop".to_owned()])

@@ -145,3 +145,7 @@ with it and writes `SHA256`; `--check` (CI) requires byte identity. Guest init's
 `check/answers.txt` too, so both ends know the same words. Bukkit's API is called through the
 stubs, Paper's internals by reflection. `check/` has no server: what the agent does to one,
 `tests/it` checks on a real one.
+
+What it says of commands (`Commands`) has too many cases for that. `check-commands/check.sh <patched-paper-dir>`
+goes through them in seconds, with Paper's own command map and dispatchers and plugins that only register commands;
+`kvm-it.yml` runs it too, as it has a patched Paper. A new case belongs there first.

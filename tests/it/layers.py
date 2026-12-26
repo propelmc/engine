@@ -117,6 +117,7 @@ class Project:
         self.version = None  # of Mine
         self.config(None)
         self.built, self.awaited, self.others = [], set(), set()
+        self.told = 0  # so many builds said which base comes next
         self.others = {b["id"] for b in self.bases()}
 
     def put(self, name, version="1", was="", now=""):
@@ -172,8 +173,9 @@ class Project:
         how, took = self.build(*args)
         ok(how["used"] and sorted(how["late"]) == sorted(late), f"not {late} loaded late", how)
         ok(how["base"] in (b["id"] for b in self.bases()), "its base isn't there", how)
-        stats = self.e.json("snapshots", "inspect", self.built[-1])["stats"]
-        print(f"{self.name}: {stats.get('never_loaded_bytes', 0) >> 20} MiB as they were in the base, never loaded", flush=True)
+        if sys.platform != "darwin":  # no Mac's VM tells
+            never = self.stats().get("never_loaded_bytes", 0) >> 20
+            print(f"{self.name}: {never} MiB as they were in the base, never loaded", flush=True)
         return took
 
     def whole(self, reason, *args):
@@ -181,13 +183,21 @@ class Project:
         ok(not how["used"] and how["reason"] == reason, f"not whole for {reason}", how)
         return took
 
+    def stats(self):
+        """Those of the last build."""
+        return self.e.json("snapshots", "inspect", self.built[-1])["stats"]
+
     def bases(self):
         """Those of this server."""
         return [b for b in self.e.json("snapshots", "ls", "--bases") if "base" in b and b["id"] not in self.others]
 
     def await_base(self, *without):
-        """Until there is a new base without these."""
-        began, want = time.monotonic(), sorted(without)
+        """Until there is a new base without these, as the last build says, unless there was no room just then."""
+        began, want, said = time.monotonic(), sorted(without), sorted(self.how.get("next_late", []))
+        ok(said in (want, []), f"it says that another base comes than one without {want}", self.how)
+        self.told += bool(said)
+        if not said:
+            print(f"{self.name}: it doesn't say which base comes: there was no room for it", flush=True)
         is_it = lambda b: b["id"] not in self.awaited and sorted(b["base"]["without"]) == want
         # As any build, but behind everything else that the host does.
         until(lambda: any(map(is_it, self.bases())), f"a base without {want}", 600, every=1)
@@ -544,14 +554,20 @@ def odd(e, scratch, jars):
     p.layered(*changing)
     p.runs()
 
-    # One that has work aside when all others are done: it is waited for, if not for as long as it likes.
-    for secs, problems in (("5", []), ("30", ["Works still had work running when the snapshot was made"])):
+    # One that has work aside when all others are done, for so many seconds: it is waited for, if not for as long as it
+    # likes, and that version not once more. But the next one is, and its work is in the snapshot.
+    waited, at_work = [], "Works had work running when the snapshot was made"
+    unwaited = f"{at_work}. Nobody waited for Works, whose work had no end the last time: `build --force` does"
+    for secs, others, problems in (("5", "6", []), ("30", "6", [at_work]), ("30", "6.01", [unwaited]), ("7", "6.01", [])):
+        change(others)
         p.put("Works", secs)
         p.layered(*changing, "Works")
+        waited.append(p.stats()["settle_ms"])
         ok(p.how.get("problems", []) == problems, "what may be otherwise", p.how)
         e.spawn(p.name, p.name)
         e.run("exec", p.name, "works", "--expect", "at work" if problems else "done")
         e.run("kill", p.name)
+    ok(waited[2] < waited[1] / 2, "work without an end was waited for once more", waited)
     # Rids, which is in the base, takes a command of its and one of Drops' away in the first tick, and that was before
     # they came. Only a start shows it: of /rob, nothing is left there but what the plugin.yml says.
     rid = {"was": "works: {", "now": "rid: {description: soon gone}\n  works: {"}
@@ -589,20 +605,25 @@ def odd(e, scratch, jars):
         ok(lent(p) == has_it, f"a start gave /lent to {has_it}, and not to", lent(p))
     else:
         ok(f"a start gives the command /lent of Begs and Borrows to {has_it}" in p.said, "why it was whole", p.said)
-    p.remove("Begs")  # which is the one of the two that is held back now
+    p.remove("Begs")
     # With the first one again: the other one takes the place of its command, or gets something added to its own.
     p.put("Grafts")
     p.whole("needs_start")
     either = "Borrows took the command /lent from Grafts|nothing tells whose the command /lent is, which Borrows registered"
     ok(re.search(either, p.said), "why it was whole", p.said)
+    # That was between the two. At once, as the next base would have the one that is held back.
+    p.remove("Grafts")
+    change("8")
+    p.layered(*changing, "Lends", "Borrows")
     p.runs()
-    for name in ("Borrows", "Lends", "Grafts"):
+    for name in ("Borrows", "Lends"):
         p.remove(name)
 
     # A Paper plugin, whatever it has besides.
     p.put("Both")
     p.whole("needs_start")
     p.runs()
+    ok(p.told, "no build said which base comes next")
     p.clear()
 
 

@@ -2288,18 +2288,28 @@ instance whose hibernate snapshot is ineligible for that reason alone (a daemon 
 `--remote-url`) is refused its wake (`invalid_argument`, naming the flag) and stays asleep, rather
 than cold-booting without the RAM it slept with.
 
-**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, reason?, detail?}`. With
+**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, reason?, detail?, next_late?}`. With
 `used: true` this is a [layered build](recipe.md#layered-builds): the plugins `late` (their names, in the
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
 start (an order that came too late, events around the spawn that a plugin would have heard of, a plugin of the
-base that a late one uses and doesn't name, work that one still had running), a line each. Else every plugin started with the server, for the `reason` (a word, see
-[the list](recipe.md#layered-builds); expect ones that aren't in it) that `detail` puts in a sentence:
+base that a late one uses and doesn't name, work that one still had running, which comes first), a line each.
+Else every plugin started with the server, for the `reason` (a word, see [the list](recipe.md#layered-builds);
+expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json
 "layering": {"used": true, "base": "snp_01MAKAGPJMXAMDFY902NNYZPTH", "late": ["MyPlugin"]}
-"layering": {"used": false, "reason": "no_base", "detail": "there is no base without MyPlugin yet"}
+"layering": {"used": false, "reason": "no_base", "detail": "there is no base without MyPlugin yet", "next_late": ["MyPlugin"]}
 ```
+
+`next_late` are the names of the plugins that the next builds load late: the daemon makes a base without them as
+soon as this build is over. It is there only where that is so. `no_base` can come without it (this start has shown
+that one of them can't be loaded late), and other reasons and `used: true` can come with it (another base suits the
+next builds better). It is never there if the host had no room for that base when the build ended: nobody knows when
+there will be some, and the base is made then. Take the names from here, not out of `detail`. Like `reason` it tells
+of the build that made the snapshot, so a cached answer (`cached: true`) repeats it. Whether the base is there by
+now, `GET /v1/snapshots?bases=true` says. Don't wait for it without an end: a daemon that restarts before has
+forgotten it, and the next build says `no_base` again. If the base couldn't be made, that one says `base_not_made`.
 
 **`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
 store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?,

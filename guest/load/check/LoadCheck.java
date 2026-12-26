@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.lang.instrument.Instrumentation;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -41,8 +42,8 @@ final class LoadCheck {
                 + Answer.shared("ext", "My_Plugin", new TreeMap<>(Map.of(
                         "LuckPerms", new TreeSet<>(Set.of("registered-alias", "put")),
                         "My_Plugin", Set.of("declared"))))
-                + Answer.unlike("My_Plugin", "My_Plugin makes land")
-                + Answer.unlike("", "somebody makes land")
+                + Answer.unlike("My_Plugin makes land", List.of("My_Plugin", "Shop"))
+                + Answer.unlike("somebody makes land", List.of(""))
                 + Answer.off("Shop")
                 + Answer.busy("Shop")
                 + Answer.problem("[LuckPerms] no database")

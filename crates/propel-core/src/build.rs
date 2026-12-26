@@ -901,13 +901,13 @@ impl Builder<'_> {
         }
         boot::stop_checkpoint("before the bake")?;
         let mut layers = self.layers(r, lock, eff, reuse == Reuse::No, timings, progress)?;
-        if let Some((manifest, disk)) = self.layered(r, &fp, eff, &mut layers, timings, progress)? {
+        if let Some((mut manifest, disk)) = self.layered(r, &fp, eff, &mut layers, timings, progress)? {
             return Ok(Prepared {
+                bases: self.built(layers, r, lock, eff, &mut manifest),
                 manifest,
                 disk,
                 cached: false,
                 bake_cached: true,
-                bases: self.built(layers, r, lock, eff),
             });
         }
         let (image, bake_cached) = self.image(r, false, timings, progress)?;
@@ -919,13 +919,13 @@ impl Builder<'_> {
         let ready = ready.and_then(|()| self.prep(r, &subject, PREP_TIMEOUT, timings, progress));
         ready.map_err(|e| subject.explained(e))?;
         self.see_how_they_ran(&mut layers, &subject, timings);
-        let (manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
+        let (mut manifest, disk) = self.take(r, fp, subject, eff, marks, timings, progress)?;
         Ok(Prepared {
+            bases: self.built(layers, r, lock, eff, &mut manifest),
             manifest,
             disk,
             cached: false,
             bake_cached,
-            bases: self.built(layers, r, lock, eff),
         })
     }
 

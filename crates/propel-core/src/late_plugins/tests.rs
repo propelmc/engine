@@ -57,7 +57,7 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
             b"x: 1\n"
         );
         assert_eq!(std::fs::read(dir.join("plugins/A/empty")).unwrap(), b"");
-        "loaded\tA\t1.0\nunlike\tA\tA makes land\noff\tShop\nproblem\t[A] no database\nok\n".into()
+        "loaded\tA\t1.0\nunlike\tA\tA makes land\tB\noff\tShop\nproblem\t[A] no database\nok\n".into()
     });
     let files = [
         file(d.path(), "plugins/A.jar", &jar),
@@ -77,6 +77,7 @@ fn the_server_gets_the_files_and_loads_the_plugins() {
     let land = Unlike {
         plugin: "A".into(),
         what: "A makes land".into(),
+        beside: vec!["B".into()],
     };
     assert_eq!((l.unlike, l.off), (vec![land], vec!["Shop".to_owned()]));
     assert_eq!(l.log_offset, before);
@@ -285,7 +286,7 @@ fn what_a_guest_says_is_plain_text() {
         "plugins": [{"name": "\x1b[31mA", "version": "1\r"}],
         "problems": ["[A] \x1b]0;title\x07no\n database"],
         "shared": [{"command": "a\rb", "has": "A\x07", "of": {"A\x07": "x\x07"}}],
-        "unlike": [{"plugin": "A\x1b[0m", "what": "\u{9b}2JA makes land"}],
+        "unlike": [{"plugin": "A\x1b[0m", "what": "\u{9b}2JA makes land", "beside": ["B\x07"]}],
         "off": ["Sh\x08op"],
         "load_ms": 1,
     }}});
@@ -304,6 +305,7 @@ fn what_a_guest_says_is_plain_text() {
         &l.shared[0].of["A"],
         &l.unlike[0].plugin,
         &l.unlike[0].what,
+        &l.unlike[0].beside[0],
         &l.off[0],
     ];
     assert!(!said.iter().any(|s| s.contains(char::is_control)), "{said:?}");

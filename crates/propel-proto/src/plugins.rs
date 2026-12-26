@@ -114,6 +114,9 @@ pub struct Unlike {
     /// Which of the new ones it is about, by name. Empty if nobody knows.
     pub plugin: String,
     pub what: String,
+    /// The others that have a part in it, by name: without them, or beside other versions of them, it may not be so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

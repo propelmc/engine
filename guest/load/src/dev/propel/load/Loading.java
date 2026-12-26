@@ -80,7 +80,7 @@ public final class Loading {
         StringBuilder answer = new StringBuilder();
         start.loaded().forEach(p -> answer.append(loaded(p)));
         answer.append(start.shared());
-        start.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
+        start.unlike().forEach((what, whose) -> answer.append(Answer.unlike(what, whose)));
         start.off().forEach(p -> answer.append(Answer.off(p.getName())));
         start.problems().stream().limit(MOST_PROBLEMS).forEach(p -> answer.append(Answer.problem(p)));
         return answer.append(Answer.OK).toString();
@@ -104,7 +104,7 @@ public final class Loading {
                 Commands now = new Commands(server);
                 now.compare(before);
                 answer.append(now.shared());
-                now.unlike().forEach((what, plugin) -> answer.append(Answer.unlike(plugin, what)));
+                now.unlike().forEach((what, whose) -> answer.append(Answer.unlike(what, whose)));
                 server.bukkit.getScheduler().getActiveWorkers().stream()
                         .map(w -> w.getOwner().getName())
                         .distinct()

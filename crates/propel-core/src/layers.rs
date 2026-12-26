@@ -744,8 +744,8 @@ pub struct Record {
     /// How its plugins ran, the last of each [`Plugins::line_up`], the newest last: [`RUNS_KEPT`] at most.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runs: Vec<Run>,
-    /// What didn't work, by what it is about: a plugin loaded late ([`late`]) or in a base without another
-    /// ([`in_a_base`]), a base, by its id or its recipe's hash, or the server itself ([`SERVER`]).
+    /// What didn't work, by what it is about: a plugin loaded late ([`late`]), its work ([`work`]), a plugin in a base
+    /// without another ([`in_a_base`]), a base, by its id or its recipe's hash, or the server itself ([`SERVER`]).
     trouble: BTreeMap<String, Trouble>,
     /// The runtime that it didn't work with: another one may do better.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -807,6 +807,10 @@ struct Trouble {
     /// The plugins that this one was off without.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     without: BTreeSet<String>,
+    /// The others that had a part in it, in the version that each had, or in any (`None`). Without one of them it is
+    /// over.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    beside: BTreeMap<String, Option<Digest>>,
     /// How often in a row.
     times: u32,
     until: Timestamp,
@@ -834,6 +838,11 @@ fn in_the_log(about: &str, looks_for: &Digest) -> String {
 /// What it has of the plugin called `key`, as it was loaded late. No key has a space.
 fn late(key: &str) -> String {
     format!("late {key}")
+}
+
+/// What it has of that plugin's work, which had no end.
+fn work(key: &str) -> String {
+    format!("work {key}")
 }
 
 /// What it has of that plugin in a base without others.
@@ -933,6 +942,8 @@ impl Record {
     /// The plugins `loaded` of the server `now` didn't do in a base, because of `whose`, if anybody knows.
     /// Else of those that changed since the last build, as the others have done before, or of all if that is
     /// none of them. A start of the server showed which are `off` anyway: that isn't for having come late.
+    /// `beside`: the names of others that had a part in it. Once one of them is gone, this is over. Another version of
+    /// one may do better, but not if that is no better either.
     /// `is_in_the_log`: all that is wrong is a line that this build looks for.
     #[allow(clippy::too_many_arguments)]
     pub fn failed(
@@ -940,6 +951,7 @@ impl Record {
         now: &Plugins,
         loaded: &BTreeSet<String>,
         whose: Option<&str>,
+        beside: &[String],
         why: &str,
         fault: Fault,
         is_in_the_log: bool,
@@ -955,9 +967,23 @@ impl Record {
         blamed.retain(|k| off.is_none_or(|off| !off.contains(k)));
         for k in blamed {
             let about = self.about(&late(&k), is_in_the_log);
-            let is_first = !self.trouble.contains_key(&about);
-            let version = (fault == Fault::Failed && is_first).then(|| now.list[&k].digest());
-            self.is_trouble(about, version, why, BTreeSet::new(), t);
+            if self.trouble.get(&about).is_some_and(|u| !u.has_others(now)) {
+                self.trouble.remove(&about);
+            }
+            let before = self.last_time(&about, t);
+            let version = (fault == Fault::Failed && before.is_none()).then(|| now.list[&k].digest());
+            let part_of = |o: String| {
+                let digest = now.list.get(&o)?.digest();
+                let is_first = before.is_none_or(|u| !u.beside.contains_key(&o));
+                Some((o, is_first.then_some(digest)))
+            };
+            let others = beside.iter().map(|name| plugin_key(name)).filter(|o| *o != k);
+            let its = Trouble {
+                version,
+                beside: others.filter_map(part_of).collect(),
+                ..Trouble::new(why)
+            };
+            self.is_trouble(about, its, t);
         }
     }
 
@@ -975,23 +1001,28 @@ impl Record {
             let (key, version) = (in_a_base(k), base.list[k].digest());
             let mut all = without.clone();
             all.extend(
-                self.trouble_with(&key, &version, t)
+                self.trouble_with(&key, &version, base, t)
                     .into_iter()
                     .flat_map(|u| u.without.clone()),
             );
-            self.is_trouble(key, Some(version), why, all, t);
+            let its = Trouble {
+                version: Some(version),
+                without: all,
+                ..Trouble::new(why)
+            };
+            self.is_trouble(key, its, t);
         }
     }
 
     /// The base called `id` didn't do, or no other of the recipe `id` would. `is_in_the_log` as for
     /// [`Record::failed`].
     pub fn broken(&mut self, id: &str, why: &str, is_in_the_log: bool, t: Timestamp) {
-        self.is_trouble(self.about(id, is_in_the_log), None, why, BTreeSet::new(), t);
+        self.is_trouble(self.about(id, is_in_the_log), Trouble::new(why), t);
     }
 
     /// The server takes no plugins once it runs, whichever they are.
     pub fn takes_none(&mut self, why: &str, t: Timestamp) {
-        self.is_trouble(SERVER.to_owned(), None, why, BTreeSet::new(), t);
+        self.is_trouble(SERVER.to_owned(), Trouble::new(why), t);
     }
 
     fn about(&self, what: &str, is_in_the_log: bool) -> String {
@@ -999,27 +1030,18 @@ impl Record {
         looks_for.map_or(what.to_owned(), |p| in_the_log(what, p))
     }
 
-    fn is_trouble(
-        &mut self,
-        about: String,
-        version: Option<Digest>,
-        why: &str,
-        without: BTreeSet<String>,
-        t: Timestamp,
-    ) {
-        // For as long as the next time would still be one more in a row.
-        self.trouble
-            .retain(|_, u| later(u.until, LONGEST) > t && !u.is_ahead(t));
+    /// What `about` had before, if trouble now is one more in a row.
+    fn last_time(&self, about: &str, t: Timestamp) -> Option<&Trouble> {
+        self.trouble.get(about).filter(|u| u.is_in_a_row(t))
+    }
+
+    /// Notes `its` trouble with `about`, for longer each time in a row.
+    fn is_trouble(&mut self, about: String, its: Trouble, t: Timestamp) {
+        self.trouble.retain(|_, u| u.is_in_a_row(t));
         let times = self.trouble.get(&about).map_or(1, |u| u.times + 1);
         let lasts = FIRST_FOR.saturating_mul(1 << (times - 1).min(10)).min(LONGEST);
-        let trouble = Trouble {
-            why: why.to_owned(),
-            version,
-            without,
-            times,
-            until: later(t, lasts),
-        };
-        self.trouble.insert(about, trouble);
+        let until = later(t, lasts);
+        self.trouble.insert(about, Trouble { times, until, ..its });
     }
 
     /// The plugins called `loaded` did what they should in a base.
@@ -1029,6 +1051,36 @@ impl Record {
                 self.trouble.remove(&self.about(&late(k), is_in_the_log));
             }
         }
+    }
+
+    /// A build of `now` has waited for the work of the plugin called `key`, which had come late, in vain (`false`), or
+    /// has seen that it ends. What begins again and again has no end either. That holds for this version, and once
+    /// another one is like it for all of them: work that is done after a while has to be in the snapshot.
+    pub fn work_ends(&mut self, now: &Plugins, key: &str, does: bool, t: Timestamp) {
+        let (about, version) = (work(key), now.list[key].digest());
+        if does {
+            self.trouble.remove(&about);
+            return;
+        }
+        let is_like_another = |u: &Trouble| u.version != Some(version);
+        let is_its_nature = self.last_time(&about, t).is_some_and(is_like_another);
+        let its = Trouble {
+            version: (!is_its_nature).then_some(version),
+            ..Trouble::new("its work had no end")
+        };
+        self.is_trouble(about, its, t);
+    }
+
+    /// Whether nobody waits for now for the work of the plugin called `key`, as it is in `now`
+    /// ([`Record::work_ends`]).
+    pub fn is_endless(&self, now: &Plugins, key: &str, t: Timestamp) -> bool {
+        let version = now.list[key].digest();
+        self.trouble_with(&work(key), &version, now, t).is_some()
+    }
+
+    /// Whether that plugin's work had no end the last time that a build waited for it, in whichever version.
+    pub fn was_endless(&self, key: &str) -> bool {
+        self.trouble.contains_key(&work(key))
     }
 
     /// The base of the recipe `hash` with the plugins `base` is there, and they run without those called
@@ -1056,10 +1108,10 @@ impl Record {
         let mut told = now.clone();
         for (k, p) in &mut told.list {
             let version = p.digest();
-            if let Some(u) = self.trouble_with(&in_a_base(k), &version, t) {
+            if let Some(u) = self.trouble_with(&in_a_base(k), &version, now, t) {
                 p.needs.clone_from(&u.without);
             }
-            if let Some(u) = self.trouble_with(&late(k), &version, t) {
+            if let Some(u) = self.trouble_with(&late(k), &version, now, t) {
                 let (name, why) = (&p.info.name, &u.why);
                 let why = format!("{name} isn't loaded into a running server for now. The last time: {why}");
                 p.stays.get_or_insert(Whole::new(Reason::FailedBefore, why));
@@ -1093,8 +1145,8 @@ impl Record {
         self.is_broken(&b.id, t).is_none() && self.is_broken(&b.recipe_hash.to_string(), t).is_none()
     }
 
-    fn trouble_with(&self, about: &str, version: &Digest, t: Timestamp) -> Option<&Trouble> {
-        let is_its = |u: &&Trouble| u.version.is_none_or(|v| v == *version);
+    fn trouble_with(&self, about: &str, version: &Digest, now: &Plugins, t: Timestamp) -> Option<&Trouble> {
+        let is_its = |u: &&Trouble| u.version.is_none_or(|v| v == *version) && u.is_beside(now);
         self.trouble_now(about, t).find(is_its)
     }
 
@@ -1109,6 +1161,35 @@ impl Record {
 }
 
 impl Trouble {
+    /// What was seen, of any version and beside any others. [`Record::is_trouble`] knows for how long.
+    fn new(why: &str) -> Trouble {
+        Trouble {
+            why: why.to_owned(),
+            version: None,
+            without: BTreeSet::new(),
+            beside: BTreeMap::new(),
+            times: 0,
+            until: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    /// Whether all that had a part in it are there, in versions that it is about.
+    fn is_beside(&self, now: &Plugins) -> bool {
+        let is_one = |p: &Plugin, digest: &Option<Digest>| digest.is_none_or(|d| d == p.digest());
+        let mut all = self.beside.iter();
+        all.all(|(k, digest)| now.list.get(k).is_some_and(|p| is_one(p, digest)))
+    }
+
+    /// Whether they are there, in whichever versions.
+    fn has_others(&self, now: &Plugins) -> bool {
+        self.beside.keys().all(|k| now.list.contains_key(k))
+    }
+
+    /// Whether the next time would be one more in a row.
+    fn is_in_a_row(&self, t: Timestamp) -> bool {
+        later(self.until, LONGEST) > t && !self.is_ahead(t)
+    }
+
     /// Whether it is of a time to come: the clock was ahead, and nobody waits for that.
     fn is_ahead(&self, t: Timestamp) -> bool {
         self.until > later(t, LONGEST)

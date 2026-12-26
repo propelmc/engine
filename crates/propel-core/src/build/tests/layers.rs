@@ -574,6 +574,7 @@ fn without_b(fx: &Fx) -> Layering {
 }
 
 /// The two of a pair may both change, or one of them between two versions. Each new one may do better, but not for ever.
+/// Nor does it say anything of the two that one is loaded well by a recipe without the other.
 #[test]
 fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
     let shares = Shares {
@@ -582,24 +583,33 @@ fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
         late: Some("A"),
         later: false,
     };
-    type Versions = fn(u32) -> (u32, u32);
-    let in_turn: Versions = |i| (3 + i / 2, 1 + i.div_ceil(2));
-    let branches: Versions = |i| (3 + i, 1 + i % 2);
-    let both: Versions = |i| (3 + i, 2 + i);
-    for (what, versions, times) in [
-        ("in turn", in_turn, 5),
-        ("two branches", branches, 3),
-        ("both", both, 2),
+    // Which A and which B a build has.
+    type Versions = fn(u32) -> (u32, Option<u32>);
+    let in_turn: Versions = |i| (3 + i / 2, Some(1 + i.div_ceil(2)));
+    let branches: Versions = |i| (3 + i, Some(1 + i % 2));
+    let both: Versions = |i| (3 + i, Some(2 + i));
+    let one_without: Versions = |i| (3 + i, (i % 2 == 0).then_some(1));
+    for (what, versions, times, layered) in [
+        ("in turn", in_turn, 5, 0),
+        ("two branches", branches, 3, 0),
+        ("both", both, 2, 0),
+        ("a recipe without B", one_without, 2, 5),
     ] {
         let (fx, _) = with_base(CloneFrom::Chunks);
         fx.hv.shares.set(Some(shares));
+        let mut used = 0;
         let in_vain = |i| {
             let (av, bv) = versions(i);
             put(&fx, "a", av);
-            put(&fx, "b", bv);
+            match bv {
+                Some(bv) => put(&fx, "b", bv),
+                None => std::fs::remove_file(fx.dir.join("plugins/b.jar")).unwrap(),
+            }
             let before = counts(&fx).1;
             let b = build(&fx).0;
-            let is_one = !how(&b).used && counts(&fx).1 > before;
+            let is_used = how(&b).used;
+            used += usize::from(is_used);
+            let is_one = !is_used && counts(&fx).1 > before;
             // As the daemon does before the next one.
             if let Some(want) = wanted(&b) {
                 try_base(&fx, &want).unwrap().unwrap();
@@ -613,6 +623,7 @@ fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
             in_vain == times && !tries[6..].contains(&true),
             "{what}: {tries:?}"
         );
+        assert_eq!(used, layered, "{what}");
         fx.assert_clean();
     }
 }
@@ -797,7 +808,7 @@ fn a_late_plugin_that_is_at_work_is_waited_for() {
 fn a_build_that_hardly_waited_for_a_plugin_says_nothing_of_its_work() {
     let (fx, _) = with_base(CloneFrom::Chunks);
     let late = r#"{ line = "late", expect = "late", timeout = "5s" }, "#;
-    let slow = format!("warmup = [ {late}{late}");
+    let slow = format!("warmup = [ {}", late.repeat(4));
     let long = THREE.replace("warmup = [ ", &slow);
     let one = vec![AT_WORK.to_owned(), NO_DATABASE.to_owned()];
     assert_eq!(at_work(&fx, &long, 3, FOR_EVER), (one.clone(), 0));

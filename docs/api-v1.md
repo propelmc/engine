@@ -1887,8 +1887,8 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 
 **Phases**, in order: `prep` (GC and dropped caches, left out where the machine has no room for all of the server's memory; a server too busy to finish it in time stays up,
 `503 server_busy`), `drain` (only with players to kick), `flush` (new connections wait from here, and
-the state is `hibernating`; the guest saves every world
-— the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
+the state is `hibernating`; the guest saves every world, the players, and what belongs to no world
+(scoreboards, teams, command storage, boss bars) — the `propel-flush` plugin on Paper and Purpur, `save-all flush` until `Saved the game` then a
 `list` as a best-effort tick barrier on Fabric (≤ 2 s; its lapse doesn't fail the flush) — then `syncfs`es the volume
 and drops its caches once more; `flush_failed` leaves the instance `ready`), `pause`, `snapshot` (the VM state and memory are
 written, then the VM is killed: never resumed in place; short of RAM for the memory, idle hot tiers

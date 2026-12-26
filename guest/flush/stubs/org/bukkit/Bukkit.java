@@ -8,6 +8,18 @@ public final class Bukkit {
         throw new UnsupportedOperationException();
     }
 
+    public static org.bukkit.command.CommandSender createCommandSender(java.util.function.Consumer<?> feedback) {
+        throw new UnsupportedOperationException();
+    }
+
+    public static boolean dispatchCommand(org.bukkit.command.CommandSender sender, String commandLine) {
+        throw new UnsupportedOperationException();
+    }
+
+    public static org.bukkit.scheduler.BukkitScheduler getScheduler() {
+        throw new UnsupportedOperationException();
+    }
+
     public static java.util.List<World> getWorlds() {
         throw new UnsupportedOperationException();
     }

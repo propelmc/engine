@@ -1506,6 +1506,23 @@ mounted_rw() {
 marker() { sp exec "$1" --shell -- sh -c "echo $2 >> /srv/server/propel-it-marker.txt" > /dev/null || die "$1: marker $2"; }
 markers() { sp exec "$1" --shell -- cat /srv/server/propel-it-marker.txt | paste -sd' '; }
 
+# `server_data TAG ID`: a score, a team, command storage and a boss bar. They belong to no world: saving
+# every world leaves them out. `server_data_ok TAG ID`: they are all there.
+server_data() {
+  local c
+  for c in "scoreboard objectives add propel_it dummy" "scoreboard players set someone propel_it 5" "team add propel_it" \
+    "data modify storage propel:it kept set value 7" "bossbar add propel:it \"propel-it-bar\""; do
+    sp exec "$2" "minecraft:$c" > /dev/null || die "$1: $c"
+  done
+  server_data_ok "$1 (just made)" "$2"
+}
+server_data_ok() {
+  sp exec "$2" "minecraft:scoreboard players get someone propel_it" --expect "has 5" --timeout 10s > /dev/null || die "$1: the score is lost"
+  sp exec "$2" "minecraft:team list" --expect "\[propel_it\]" --timeout 10s > /dev/null || die "$1: the team is lost"
+  sp exec "$2" "minecraft:data get storage propel:it" --expect "kept: 7" --timeout 10s > /dev/null || die "$1: the command storage is lost"
+  sp exec "$2" "minecraft:bossbar list" --expect "\[propel-it-bar\]" --timeout 10s > /dev/null || die "$1: the boss bar is lost"
+}
+
 # `noise ID MIB`: puts MIB of random bytes into the server's memory and prints their sum, which `noise_sum ID`
 # works out anew: what the server doesn't ask for in between shows whether its snapshots have all of it.
 noise() {
@@ -1619,6 +1636,7 @@ cmd_it14() {
   want_db=$((want_db + 1))
   probe "$f" /bump | jq -e --argjson d "$want_db" '.dbBump == $d' > /dev/null || die "IT-14: the last /bump"
   marker "$id" final
+  server_data "IT-14" "$id"
   sp kill "$id" > /dev/null
   vol_json "$vol" | jq -e '.lease == null and .committed_snapshot == null and .instance == null' > /dev/null \
     || die "IT-14: the killed instance's lease or snapshot survived"
@@ -1630,6 +1648,7 @@ cmd_it14() {
     || die "IT-14: after kill → re-attach: $(probe "$f" /state) (dbBump $want_db expected)"
   [ "$(markers "$id")" = "c0 c1 $(seq -f 'm%g' 1 "$n" | paste -sd' ') final" ] || die "IT-14: markers after the cold boot: $(markers "$id")"
   sp exec "$id" "lp listgroups" --expect "it14g$n" --timeout 20s > /dev/null || die "IT-14: LuckPerms lost it14g$n"
+  server_data_ok "IT-14: after kill → re-attach" "$id"
   sp kill "$id" > /dev/null
   sp volumes rm "$vol" > /dev/null
   if sp --json snapshots inspect "$prev" > /dev/null 2>&1; then die "IT-14: the volume's hibernate snapshot $prev outlived it"; fi
@@ -1684,6 +1703,7 @@ cmd_it15() {
   id=$(id_of "$f")
   probe "$f" /bump | jq -e '.dbBump == 2' > /dev/null || die "IT-15: /bump after the re-attach"
   marker "$id" d
+  server_data "IT-15" "$id"
   h=$IT/it15-h2.json
   hibernate_into "$h" "$id"
   snap=$(jq -r .snapshot "$h")
@@ -1697,6 +1717,7 @@ cmd_it15() {
   woke_cold "$w" || { jq . "$w" >&2; die "IT-15: no cold boot without the snapshot"; }
   probe "$w" /state | jq -e '.mem == 0 and .dbBump == 2' > /dev/null || die "IT-15: after the cold boot: $(probe "$w" /state)"
   [ "$(markers "$id")" = "a d" ] || die "IT-15: markers after the cold boot: $(markers "$id")"
+  server_data_ok "IT-15: asleep, woken without its memory" "$id"
   log "IT-15: a deleted hibernate snapshot → cold boot in $(jq .timings_ms.api_to_ready "$w") ms, the flushed world intact"
   # (e) SIGKILL the daemon while the instance is live, after a hibernate → wake: its committed
   # snapshot is now stale RAM, never to be restored.

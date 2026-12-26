@@ -137,6 +137,7 @@ public final class ProbePlugin extends JavaPlugin {
                 case "/bench" -> body = bench(params);
                 case "/benchstatus" -> body = benchStatus();
                 case "/clock" -> body = String.format(Locale.ROOT, "{\"wallMs\":%d,\"nanos\":%d}", System.currentTimeMillis(), System.nanoTime());
+                case "/noflush" -> body = noFlush();
                 case "/rng" -> body = rng();
                 case "/fonts" -> body = fonts();
                 case "/dns" -> body = dns(params.getOrDefault("host", ""));
@@ -243,6 +244,13 @@ public final class ProbePlugin extends JavaPlugin {
             }
         });
         return "{\"started\":true,\"mobs\":" + mobs + ",\"chunks\":" + chunks + "}";
+    }
+    /** Takes Propel's flush command away, as on a server whose flush plugin failed to load. */
+    private String noFlush() throws Exception {
+        return Bukkit.getScheduler().callSyncMethod(this, () -> {
+            Map<String, Command> known = Bukkit.getCommandMap().getKnownCommands();
+            return "{\"gone\":" + (known.remove("propel:flush") != null) + "}";
+        }).get(10, TimeUnit.SECONDS);
     }
     private String benchStatus() {
         long end = benchEndNanos;

@@ -9,6 +9,7 @@ The Gate A probe plugin, used by `kvm-it.yml` as the boot ladder and by the rest
 - `GET :8123/spark`: the bundled spark API and its threads;
 - `GET :8123/mspt`, `/bench`, `/benchstatus`: tick times and the MSPT bench (cows + async
   chunk generation);
+- `GET :8123/noflush`: takes the console command of Propel's flush plugin away;
 - `GET :8123/clock`: `System.currentTimeMillis()` and `System.nanoTime()`;
 - `GET :8123/rng`: 16 bytes each of `/dev/urandom`, a `NativePRNG` and a `DRBG` created at
   enable, a `UUID.randomUUID()`, and the next number of what else was seeded before the snapshot:

@@ -4,8 +4,12 @@
 # (a) It never logs `Done (`. The build goes by its answers to status pings, and says so once; a server of it
 #     starts.
 # (b) It answers no pings either: the build goes by the line that the recipe names.
+# (c) A world of it: it never says `Saved the game`. It sleeps, and what it was given is on the volume.
+# (d) It can't save any more: neither a sleep nor a stop calls the world saved, and it goes on running.
 #
 # And a player on it when it is reset: it knows no `transfer`, so they are cut off, and the answer says so.
+#
+# And for IT-14, `without_flush_plugin`: Paper without Propel's flush plugin.
 #
 # REALM is its jar. The recipes land under $IT/it29.
 
@@ -79,16 +83,70 @@ realm_visitor() {
   kill_checked "$r"
 }
 
+# `told ID LINE WORDS`: the server's answer to LINE on its console has WORDS.
+told() { sp exec "$1" "$2" --expect "$3" --timeout 10s > /dev/null || die "$1: \"$2\" isn't answered with \"$3\""; }
+
+# `cold_from_disk FILE ID SNAPSHOT`: wakes ID without its saved memory, into FILE: it has what is on the volume.
+cold_from_disk() {
+  sp snapshots rm --force "$3" > /dev/null || die "$2: snapshots rm $3"
+  wake_into "$1" "$2"
+  woke_cold "$1" || { jq . "$1" >&2; die "$2: not cold-booted from its volume"; }
+}
+
+realm_world() {
+  local f=$IT/it29-world.json h=$IT/it29-h.json id t0
+  spawn_into "$f" it29-words --name it29-world --volume it29-world || die "IT-29 (c): spawn --volume"
+  id=$(id_of "$f")
+  told "$id" "name Harbour" "So be it"
+  hibernate_into "$h" "$id"
+  daemon_said "$id" "the server never said \`Saved the game\`; saved by \`save-all flush\`"
+  log "IT-29 (c): asleep in $(jq .timings_ms.hibernate "$h") ms (flush $(jq .timings_ms.flush "$h"))"
+  cold_from_disk "$f" "$id" "$(jq -r .snapshot "$h")"
+  told "$id" who "This is Harbour"
+
+  told "$id" "name Island" "So be it"
+  told "$id" "lose the pen" "It is gone"
+  t0=$(mono_ms)
+  refused_code "IT-29 (d) hibernate" 9 flush_failed "$IT/it29-hibernate" sudo "$P" --json hibernate "$id"
+  told "$id" who "This is Island"
+  refused_code "IT-29 (d) kill" 9 flush_failed "$IT/it29-kill" sudo "$P" --json kill "$id"
+  told "$id" who "This is Island"
+  log "IT-29 (d): two refusals in $(($(mono_ms) - t0)) ms, and it runs on"
+  sp kill --force "$id" > /dev/null || die "IT-29 (d): kill --force"
+  sp volumes rm it29-world > /dev/null || die "IT-29: volumes rm"
+}
+
+# `daemon_said ID WORDS`: the daemon's log has WORDS about ID.
+daemon_said() {
+  sudo journalctl -u propel.service --no-pager | grep -F "$1" | grep -qF "$2" || die "$1: the daemon's log doesn't say \"$2\""
+}
+
+# `without_flush_plugin FILE ID`: IT-14's live server ID (its API object in FILE) sleeps without the flush
+# plugin's command. A block set just before is on the volume.
+without_flush_plugin() {
+  local f=$1 id=$2 h=$IT/it14-noflush.json at="3 100 3"
+  sp exec "$id" "forceload add 0 0" --expect "to be force loaded" --timeout 20s > /dev/null || die "IT-14: forceload"
+  told "$id" "setblock $at minecraft:diamond_block" "Changed the block"
+  probe "$f" /noflush | jq -e .gone > /dev/null || die "IT-14: the flush plugin's command is still there"
+  hibernate_into "$h" "$id"
+  daemon_said "$id" "the flush plugin isn't there (the server doesn't know \`propel:flush\`); saved by \`save-all flush\`"
+  log "IT-14: asleep without the flush plugin in $(jq .timings_ms.hibernate "$h") ms (flush $(jq .timings_ms.flush "$h"))"
+  cold_from_disk "$f" "$id" "$(jq -r .snapshot "$h")"
+  sp exec "$id" "execute if block $at minecraft:diamond_block run list" --expect "players online" --timeout 20s > /dev/null \
+    || die "IT-14: the block isn't on the volume"
+}
+
 cmd_it29() {
   local REALM=${1:?usage: run.sh it29 REALM_JAR} f=$IT/it29-server.json s
   daemon_flags
-  trap 'sp kill --all > /dev/null 2>&1; true' EXIT
+  trap 'sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it29-world > /dev/null 2>&1; true' EXIT
   realm it29-words slp
   realm_build it29-words 'it answered status pings for'
   spawn_into "$f" it29-words --name it29 || die "IT-29: spawn"
   sp exec "$(id_of "$f")" hello --expect 'Nobody here knows hello' --timeout 10s > /dev/null || die "IT-29: its console"
   kill_checked "$f"
   realm_visitor
+  realm_world
 
   realm it29-mute 'log:The realm is open' status=off
   # shellcheck disable=SC2016 # the log's own backticks

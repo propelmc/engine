@@ -1239,6 +1239,10 @@ impl Inner {
             f.sync_ms,
             f.mechanism
         );
+        if let Some(why) = f.instead {
+            crate::logln!("propel-engine serve: hibernate {id}: {why}");
+            job.phase(HibernatePhase::Flush, Some(why));
+        }
 
         // What that read and wrote is in the page cache again.
         let t = Instant::now();
@@ -1297,7 +1301,7 @@ impl Inner {
     /// hibernate that hasn't paused its VM yet is called off. `Ok` when there is nothing to save (no
     /// volume, not up yet, a hibernate past its pause, its JVM already gone, or its VM ended
     /// meanwhile); `flush_failed` when the world could not be saved and its VM hasn't ended. A save
-    /// covers the world up to its end: what players do in the moments between it and the VM stopping
+    /// covers the world up to its end: what players do between it and the VM stopping
     /// is not kept.
     pub(super) fn flush_before_kill(&self, id: &str) -> Result<()> {
         let dir = instance::dir_of(self.run(), id);
@@ -1320,7 +1324,12 @@ impl Inner {
             },
         );
         match r {
-            Ok(_) => Ok(()),
+            Ok(f) => {
+                if let Some(why) = f.instead {
+                    crate::logln!("propel-engine serve: {id} is about to stop: {why}");
+                }
+                Ok(())
+            }
             // No JVM left to save anything: what the volume holds is all there is.
             Err(PropelError::GuestCrashed { .. }) => Ok(()),
             Err(e) => {

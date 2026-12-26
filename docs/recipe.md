@@ -222,7 +222,7 @@ are refused with the replacement spelled out:
 | bake egress | none: Paperclip's vanilla jar is seeded from the jar's own download context; `nat` with any plugin (many fetch their libraries on first start) | none (same; `nat` with a plugin) | `nat`: Fabric's launcher downloads the game and its libraries, which are verified against the lock after the bake | none; `nat` with a plugin |
 | ready | SLP and `Done (` | SLP and `Done (` | SLP and `Done (` (no Paper timing) | SLP and `Done (` |
 | `warmup_join` | as configured | as configured | as configured | always off (a proxy has no world) |
-| volumes (`spawn --volume`) | yes (the flush plugin) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game` and one more tick) | refused, `durable_ineligible` (stateless) |
+| volumes (`spawn --volume`) | yes (the flush plugin, else [as below](#a-world-that-is-saved-in-another-way)) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game` and one more tick) | refused, `durable_ineligible` (stateless) |
 | zero-kick `reset` / `snap` | transfers the players (`minecraft:transfer`) | transfers the players | transfers the players (plain `transfer`: vanilla has no namespaced commands) | no transfer: its players are cut off, and the answer says so |
 
 #### `[server.velocity]`
@@ -458,6 +458,34 @@ that moment. Another server software may say it in other words. A build of one g
 The line alone isn't enough, as a plugin may say that it is ready long before its server is. The build says what it
 went by: ``this server logs no `Done (` line, and counts as up because it answered status pings for 5 s``. The first
 start of a [bake](#bake-cache-the-server-image) waits for the same, but not for the line of `ready` if the server is up without it.
+
+#### A world that is saved in another way
+
+Before a server with a volume sleeps or stops, Propel has it save its world and waits until that is done. Paper and
+Purpur say so through Propel's `propel-flush` plugin, Fabric and vanilla with `Saved the game`. Without that answer
+Propel says `save-all flush` on the console: at once if the server doesn't know the plugin's command, else after a
+third of the time (20 s before a sleep, 10 s before a stop), and only if the server answers `list` then. One that
+doesn't may still be saving, and a second save right behind the first could take so long that Paper's watchdog ends
+the server. The world then counts as saved
+
+- on Paper and Purpur, once the server says `Saved the game` and none of its worlds' files changes for 5 s;
+- on a server software that says it in other words (or if that word doesn't come), once the same `level.dat` was
+  written anew for each of two `save-all flush` in a row, and none of the worlds' files changed for 5 s after either.
+
+On Fabric and vanilla its answer to `list` has to follow; where a mod has made something else of that answer, no
+file of its worlds may change for 5 s instead.
+
+On Paper and Purpur the server has to answer `minecraft:list` after its word too. With an error in the server's log
+since `save-all flush` the world doesn't count as saved, whatever the error is about. A world is a directory with a
+`level.dat`, at most three levels below the server's (`worlds/survival/nether`).
+
+A server that is stopped this way loses what happened since: on Paper and Purpur what came after its `Saved the
+game`, at least the last 5 s and longer if its files went on changing; on another one what came after it was first
+asked. One that sleeps doesn't, as its memory has it, unless it can't be woken from that. What is said about the
+save says how long ago the world was as it is on the volume.
+
+If nothing shows that the world is saved, it isn't put to sleep or stopped: `flush_failed`, and the server goes on
+running. If it was saved in another way than usual, `propel-engine hibernate` and the daemon's log say why and by what.
 
 #### The warmup join
 

@@ -10,6 +10,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Properties;
@@ -21,9 +22,12 @@ import java.util.Properties;
  * <ul>
  *   <li>`status=off`: it closes every connection unanswered, as Minecraft with `enable-status=false` does.
  * </ul>
+ *
+ * Its world is what `name NAME` calls it, which `who` tells. `save-all flush` writes it, until `lose the pen`.
  */
 public final class Realm {
   private static final Properties OPTIONS = new Properties();
+  private static final Path WORLD = Path.of("world/level.dat");
 
   public static void main(String[] args) throws Exception {
     Path options = Path.of("realm.properties");
@@ -46,9 +50,27 @@ public final class Realm {
       }
     });
     log("The realm is open");
+    String name = Files.exists(WORLD) ? Files.readString(WORLD) : "nameless";
+    boolean hasPen = true;
     var console = new BufferedReader(new InputStreamReader(System.in));
     for (String line; (line = console.readLine()) != null && !line.equals("stop"); ) {
-      log("Nobody here knows " + line);
+      if (line.startsWith("name ")) {
+        name = line.substring(5);
+        log("So be it");
+      } else if (line.equals("who")) {
+        log("This is " + name);
+      } else if (line.equals("lose the pen")) {
+        hasPen = false;
+        log("It is gone");
+      } else if (line.equals("save-all flush") && hasPen) {
+        // The new file takes the old one's place, as in Minecraft.
+        Files.createDirectories(WORLD.getParent());
+        Path draft = Files.writeString(WORLD.resolveSibling("draft"), name);
+        Files.move(draft, WORLD, StandardCopyOption.REPLACE_EXISTING);
+        log("It is written down");
+      } else {
+        log("Nobody here knows " + line);
+      }
     }
     log("The realm is closed");
     System.exit(0);

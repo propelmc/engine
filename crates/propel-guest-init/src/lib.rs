@@ -29,6 +29,7 @@ pub mod netlink;
 pub mod pid1;
 pub mod reaper;
 pub mod renew;
+pub mod save;
 pub mod step;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;

@@ -1407,7 +1407,6 @@ impl Model {
         let (a, successor_room, kind, new_hot) = got.it;
         let successor_on = follows(&kind);
         let plan = a.plan;
-        let grown = self.host.grown.get();
         let rehomed = match a.hot {
             NewHot::Fresh(()) => None,
             NewHot::Parent(r) => Some(r),
@@ -1444,6 +1443,8 @@ impl Model {
             self.refused_before_the_pause(i, &new_hot, &kind, rehomed);
             return Ok(plan);
         }
+        // The parent that was restored meanwhile may have made the pool larger, for a hot tier of its own.
+        let grown = self.host.grown.get();
         // Pause, snapshot into the staging file, kill.
         let res = self.on(successor_on.backing);
         let maps = (successor_on.backing == MemoryBacking::File4k).then(|| new_hot.clone());

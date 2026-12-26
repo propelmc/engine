@@ -1,8 +1,11 @@
 //! The filesystem half of the daemon's startup reconcile (spec §3.2 steps 3 and 5): what an
-//! interrupted build or a previous daemon left in the store. v0.1 instances never survive a
+//! interrupted build or a previous daemon left in the store, and checkpoints whose memory went with the
+//! machine's RAM. v0.1 instances never survive a
 //! restart, so nothing here is in use when it runs (the daemon holds its lock).
 
-use crate::manifest::{HotKind, SnapshotState};
+use crate::checkpoint::is_checkpoint;
+use crate::manifest::{HotKind, Manifest, SnapshotState};
+use crate::snapshots::hot::PlainDirs;
 use crate::snapshots::{self, Unusable};
 use crate::store::{self, Store};
 use std::collections::HashSet;
@@ -101,8 +104,33 @@ pub fn dumps(store: &Store) -> u32 {
     )
 }
 
+/// Removes the checkpoints that the end of the machine left without their memory: it was in RAM, and its copy
+/// to disk wasn't done ([`super::ending`]). A build in the same state stays, as `rebuild_stale` makes it again.
+fn lost_checkpoints(store: &Store) {
+    let lost = |m: &Manifest| is_checkpoint(m) && snapshots::disk_pending(m) && snapshots::is_lost(m);
+    for m in snapshots::list(store)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(snapshots::Entry::ok)
+        .filter(lost)
+    {
+        let name = m.name.as_deref().unwrap_or_default();
+        match snapshots::remove(store, &m.id, Some(&m), &PlainDirs) {
+            Ok(_) => crate::logln!(
+                "propel-engine serve: removed checkpoint {name} ({}): its memory was only in RAM when the machine went off",
+                m.id
+            ),
+            Err(e) => crate::logln!(
+                "propel-engine serve: checkpoint {name} ({}) stays, without its memory: {e}",
+                m.id
+            ),
+        }
+    }
+}
+
 /// Sweeps `store` (see the module docs).
 pub fn run(store: &Store) -> Swept {
+    lost_checkpoints(store);
     let staging = dumps(store) + count(children(&store.snapshots_dir().join(store::STAGING)));
     let temp = |p: &PathBuf| crate::fsx::is_temp_sibling(&name(p));
     let mut scratch: Vec<PathBuf> = children(&store.images_dir())

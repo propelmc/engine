@@ -416,6 +416,21 @@ pub fn disk_pending(m: &Manifest) -> bool {
         .is_some_and(|d| d.state == DiskTierState::Pending)
 }
 
+/// The checkpoints whose memory is only in RAM so far, which the end of the machine loses. Nothing makes one
+/// again, as a build does its snapshot.
+pub fn checkpoints_only_in_ram(store: &Store) -> Vec<Manifest> {
+    list(store)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(Entry::ok)
+        .filter(|m| crate::checkpoint::is_checkpoint(m) && disk_pending(m))
+        .filter(|m| {
+            let hot = m.artifacts.mem.tiers.hot.as_ref();
+            hot.is_some_and(|h| h.kind.takes_ram()) && hot_state(m) == HotState::Present
+        })
+        .collect()
+}
+
 /// What compresses a memory file into a disk tier's `mem.chunks`: writes the chunks of `mem`
 /// to the new file `out` and returns their index, stopping (an error) once `cancel` is set. The
 /// daemon's background jobs run it in a helper process of an idle cgroup

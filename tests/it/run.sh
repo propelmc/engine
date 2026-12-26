@@ -2291,6 +2291,33 @@ drops() {
   done | awk '{ n += $1 } END { print n + 0 }'
 }
 
+# The machine goes off right after a snap (`systemctl stop`, then everything in RAM gone): the daemon finishes
+# the copy to disk first, and the next one starts servers from it. A restart doesn't wait for that copy: the
+# next daemon makes it.
+snap_then_off() {
+  local f=$IT/it17-off.json s=$IT/it17-off-snap.json since
+  spawn_it "IT-17" "$f"
+  probe "$f" /bump > /dev/null
+  sp --json snap "$(id_of "$f")" --name it17-off > "$s" 2> "$s.err" || { cat "$s.err"; die "IT-17: the snap before the end failed"; }
+  sudo systemctl stop propel.service
+  systemctl show -p Result --value propel.service | grep -qx success || die "IT-17: the daemon didn't end well"
+  sudo umount /run/propel/hugetlbfs /run/propel/shm /run/propel/dump 2> /dev/null || true
+  [ -z "$(sudo find /run/propel -name '*.mem')" ] || die "IT-17: memory outlived the machine"
+  daemon_wait
+  spawn_into "$f" it17-off || die "IT-17: a snap didn't survive the end of the machine"
+  probe "$f" /bump | jq -e '.mem == 2' > /dev/null || die "IT-17: it isn't at the snap's state"
+  since=$(date +%s)
+  sp --json snap "$(id_of "$f")" --name it17-again > "$s" 2> "$s.err" || { cat "$s.err"; die "IT-17: the snap before a restart failed"; }
+  sudo systemctl restart propel.service
+  daemon_wait
+  if sudo journalctl -u propel.service --since "@$since" --no-pager -o cat | grep 'finishing its copy'; then
+    die "IT-17: a restart waited for a copy"
+  fi
+  disk_ready it17-again
+  sp snapshots rm it17-off > /dev/null
+  sp snapshots rm it17-again > /dev/null
+}
+
 # (a) `propel-engine snap --name midgame --fork 1` with Alice and Bob in Play: both transferred and
 # spliced into the successor (same slot and address), whose state is the checkpoint's; a reset of
 # the successor, the fork and a fresh `spawn midgame` all start at the checkpoint, not the
@@ -2309,6 +2336,7 @@ cmd_it17() {
     sp kill --all > /dev/null 2>&1; sp volumes rm --force it17-world > /dev/null 2>&1
     sp snapshots rm --force midgame > /dev/null 2>&1; sp snapshots rm --force it17-layer > /dev/null 2>&1
     sp snapshots rm --force it17-owned > /dev/null 2>&1
+    sp snapshots rm --force it17-off > /dev/null 2>&1; sp snapshots rm --force it17-again > /dev/null 2>&1
     for n in $(seq 1 "${IT17_SNAPS:-8}"); do sp snapshots rm --force "it17p-$n" > /dev/null 2>&1; done; true' EXIT
   daemon_flags
 
@@ -2400,6 +2428,7 @@ cmd_it17() {
   # Its disk tier is written in the background, as a build's.
   disk_ready midgame
   sp snapshots rm midgame > /dev/null || die "IT-17: snapshots rm midgame"
+  snap_then_off
   log "IT-17 (a): reset, fork and a fresh spawn all start at the checkpoint; snap of a volume-backed instance is durable_ineligible"
 
   # (a2) $IT17_SNAPS (8) snaps in a row with no player: each one's blink (the paused window)

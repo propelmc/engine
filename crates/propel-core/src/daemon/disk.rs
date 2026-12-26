@@ -4,7 +4,9 @@
 //! One job per snapshot. `snapshots rm` cancels that snapshot's job and `prune` and shutdown
 //! cancel them all — each waits for the job to stop (within one page), and a cancelled job leaves
 //! no chunk file behind. The manifest still says `pending`, so the next start (or the end of a
-//! prune) resumes it.
+//! prune) resumes it. A shutdown after which the hot tier may be gone finishes those of checkpoints
+//! instead ([`super::ending`]); one cut off all the same leaves a checkpoint that can't start, which
+//! [`super::sweep`] removes.
 //!
 //! A job is zstd-1 on 4 threads ([`crate::chunks::write_chunks_parallel`]): a 2 GiB guest in
 //! ~0.4 s on an idle host. It never competes with live VMs ([`Placement`]): where an idle cgroup
@@ -22,6 +24,7 @@
 use crate::Result;
 use crate::behind::rank;
 use crate::chunks::ChunkIndex;
+use crate::manifest::Manifest;
 use crate::snapshots;
 use crate::store::Store;
 use std::collections::BTreeMap;
@@ -31,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a paused job looks for its cancel (and a helper's job for its exit).
 const POLL: Duration = Duration::from_millis(10);
@@ -318,7 +321,19 @@ impl DiskJobs {
 
     /// Stops every job and waits for them; returns the snapshots they were writing.
     pub fn cancel_all(&self) -> Vec<String> {
-        let jobs = std::mem::take(&mut *self.lock());
+        self.cancel_all_but(&[])
+    }
+
+    /// [`DiskJobs::cancel_all`], but for the jobs of the snapshots in `keep`.
+    pub fn cancel_all_but(&self, keep: &[String]) -> Vec<String> {
+        let jobs: BTreeMap<String, Job> = {
+            let mut g = self.lock();
+            let (kept, jobs) = std::mem::take(&mut *g)
+                .into_iter()
+                .partition(|(id, _)| keep.contains(id));
+            *g = kept;
+            jobs
+        };
         let ids = jobs.keys().cloned().collect();
         for (_, j) in jobs {
             Self::stop(j);
@@ -348,14 +363,38 @@ impl DiskJobs {
             return true;
         }
         let _rushing = self.hurry();
-        let until = std::time::Instant::now() + wait;
+        let until = Instant::now() + wait;
         while running() {
-            if std::time::Instant::now() >= until {
+            if Instant::now() >= until {
                 return false;
             }
             std::thread::sleep(POLL);
         }
         true
+    }
+
+    /// Finishes the disk tiers of `left`, checkpoints that are only in RAM, as the daemon stops: until they are
+    /// written, or `until`. What isn't written by then is cut off, and the log says what that means.
+    pub fn finish(self: &Arc<Self>, left: &[Manifest], until: Instant) {
+        let shown = |m: &Manifest| format!("{} ({})", m.name.as_deref().unwrap_or_default(), m.id);
+        for m in left {
+            crate::logln!(
+                "propel-engine serve: checkpoint {}: finishing its copy to disk before the stop",
+                shown(m)
+            );
+        }
+        let ids: Vec<String> = left.iter().map(|m| m.id.clone()).collect();
+        self.rush(&ids, until.saturating_duration_since(Instant::now()));
+        self.cancel_all();
+        for m in left {
+            if snapshots::load(&self.store, &m.id).is_ok_and(|m| snapshots::disk_pending(&m)) {
+                crate::logln!(
+                    "propel-engine serve: checkpoint {}: stays only in RAM: it is lost if the machine goes off before \
+                     the daemon runs again",
+                    shown(m)
+                );
+            }
+        }
     }
 
     /// Jobs running now.

@@ -52,6 +52,7 @@ mod slept;
 
 use super::convert;
 use super::disk::DiskJobs;
+use super::ending;
 use super::gate::{BuildAdmission, Gate, Order, Turn, deadline};
 use super::handoff;
 use super::keeper::{self, Keeper, Limits, Memory, Resource, Why};
@@ -1168,6 +1169,39 @@ impl Inner {
         for t in snapshots::hot_tiers(store).into_iter().filter(|t| t.idle) {
             snapshots::evict_idle(store, &t.id, "the daemon stops", &self.hot_env());
         }
+    }
+
+    fn only_in_ram(&self) -> Vec<Manifest> {
+        snapshots::checkpoints_only_in_ram(&self.cfg.store)
+    }
+
+    /// What the daemon stops for, as far as the copies of checkpoints go ([`ending`]): with none to finish it
+    /// may as well be a restart, and systemd isn't asked.
+    fn why_it_stops(&self) -> ending::Why {
+        let in_ram = self.cfg.backing.hot_kind().takes_ram();
+        // One whose server was stopped for it may not be committed yet.
+        let making = !guard(&self.table).replacing.is_empty();
+        if !in_ram || (!making && self.only_in_ram().is_empty()) {
+            return ending::Why::Restart;
+        }
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        ending::why(&crate::setup::RealRunner, &cgroup)
+    }
+
+    /// The last of a stop: the checkpoints that are only in RAM get their disk tier, for as long as
+    /// [`ending`] says.
+    fn finish_checkpoints(&self, why: ending::Why) {
+        let wait = ending::time_for_copies(why, |d| {
+            ending::extend(std::env::var_os("NOTIFY_SOCKET").as_deref(), d)
+        });
+        if wait.is_zero() {
+            return;
+        }
+        let until = Instant::now() + wait;
+        while !guard(&self.table).replacing.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.disk.finish(&self.only_in_ram(), until);
     }
 
     fn listed(&self) -> Vec<Listed> {
@@ -3160,7 +3194,14 @@ impl Backend for Supervisor {
         }
         inner.yield_prewarm(None);
         inner.bases.close();
-        inner.disk.cancel_all();
+        // The world saves above came first: the copies go on behind them, as they do beside servers.
+        let why = inner.why_it_stops();
+        inner.disk.cancel_all_but(&match why {
+            ending::Why::Restart => Vec::new(),
+            ending::Why::Stop | ending::Why::Unknown => {
+                inner.only_in_ram().into_iter().map(|m| m.id).collect()
+            }
+        });
         let threads: Vec<JoinHandle<()>> = {
             let mut t = guard(&inner.table);
             t.live
@@ -3207,6 +3248,7 @@ impl Backend for Supervisor {
         if let Some(h) = guard(&inner.keeper).take() {
             let _ = h.join();
         }
+        inner.finish_checkpoints(why);
         inner.drop_hot_tiers();
         release_pool(inner.run(), 0);
         crate::logln!("propel-engine serve: stopped");

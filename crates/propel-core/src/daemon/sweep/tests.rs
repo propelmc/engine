@@ -107,3 +107,38 @@ fn the_sweep_removes_what_interrupted_work_left_and_keeps_ready_hot_tiers() {
     assert!(!legacy.exists());
     assert_eq!(run(&store), Swept::default(), "idempotent");
 }
+
+/// The memory of all of these was in RAM when the machine went off.
+#[test]
+fn checkpoints_that_lost_their_memory_go_as_a_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(&d.path().join("home"), &d.path().join("run"));
+    let make = |id: &str, checkpoint: bool, pending: bool, hot: bool| {
+        let mut m = snapshot(&store, id, 4096);
+        if checkpoint {
+            m.extra.insert(
+                crate::checkpoint::LINEAGE.into(),
+                serde_json::json!({"kind": "checkpoint"}),
+            );
+        }
+        if pending {
+            snapshots::mark_disk_pending(&mut m);
+        }
+        snapshots::write_manifest(&store, &m).unwrap();
+        if !hot {
+            std::fs::remove_file(&m.artifacts.mem.tiers.hot.unwrap().path).unwrap();
+        }
+    };
+    make(A, true, true, false);
+    make(B, true, true, true); // the daemon only started again
+    make(C, true, false, false); // its copy was done
+    make(D, false, true, false); // a build: `rebuild_stale` makes it again
+    run(&store);
+    let left: Vec<String> = snapshots::list(&store)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(left, [B, C, D]);
+    assert!(!store.snapshot_dir(A).exists());
+}

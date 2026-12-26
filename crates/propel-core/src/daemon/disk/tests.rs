@@ -119,6 +119,50 @@ fn cancelling_stops_a_job_and_leaves_it_pending() {
     assert!(snapshots::disk_ready(&fx.load(A)) && snapshots::disk_ready(&fx.load(B)));
 }
 
+/// `m` as a checkpoint.
+fn checkpoint(fx: &Fx, mut m: Manifest) -> Manifest {
+    m.extra.insert(
+        crate::checkpoint::LINEAGE.into(),
+        serde_json::json!({"kind": "checkpoint"}),
+    );
+    snapshots::write_manifest(&fx.store, &m).unwrap();
+    m
+}
+
+#[test]
+fn a_stop_finishes_the_checkpoints_that_are_only_in_ram() {
+    let fx = Fx::new();
+    let ids = || -> Vec<String> {
+        let left = snapshots::checkpoints_only_in_ram(&fx.store);
+        left.into_iter().map(|m| m.id).collect()
+    };
+    checkpoint(&fx, fx.pending(A, 8));
+    fx.pending(B, 8); // a build's
+    let c = "snp_01JQ7Z0000000000000000000C";
+    let gone = checkpoint(&fx, fx.pending(c, 2)); // nothing to copy from
+    std::fs::remove_file(&gone.artifacts.mem.tiers.hot.as_ref().unwrap().path).unwrap();
+    assert_eq!(ids(), [A]);
+
+    let jobs = DiskJobs::new(fx.store.clone(), Placement::Threads { nice: false });
+    // Neither gets further while something restores.
+    let restoring = jobs.restores().begin();
+    jobs.start(A);
+    jobs.start(B);
+    assert_eq!(jobs.cancel_all_but(&[A.to_owned()]), [B]);
+    assert_eq!(jobs.pending(), 1, "the checkpoint's goes on");
+    // Out of time: cut off, and as pending as before.
+    jobs.finish(&snapshots::checkpoints_only_in_ram(&fx.store), Instant::now());
+    assert_eq!(jobs.pending(), 0);
+    assert_eq!(ids(), [A]);
+    // With time it is written, whether its job still runs or not.
+    let soon = Instant::now() + Duration::from_secs(30);
+    jobs.finish(&snapshots::checkpoints_only_in_ram(&fx.store), soon);
+    drop(restoring);
+    assert!(snapshots::disk_ready(&fx.load(A)));
+    assert!(snapshots::disk_pending(&fx.load(B)));
+    assert!(ids().is_empty());
+}
+
 #[test]
 fn a_disk_tier_being_written_counts_as_pending_and_keeps_the_daemon_busy() {
     let fx = Fx::new();

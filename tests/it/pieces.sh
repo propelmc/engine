@@ -42,8 +42,21 @@ pin_down() {
   die "pin: still there after 10 s"
 }
 
-# `left MIB`: the host has MIB left, whatever it was held to before (`all`: all it has). A balloon's end takes a moment
-# to give its memory back, and the next one is sized by what is there.
+# `tidy`: what is free is in large pieces again. It isn't by itself once `pin_down` let go: what was read and allocated
+# meanwhile lies all over it, and the daemon moves memory together every 5 minutes at most.
+tidy() {
+  local was
+  was=$(pieces)
+  sync
+  echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+  echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
+  log "tidied: $was free pieces of 2 MiB before, $(pieces) now: $(mem_line)"
+}
+# How many pieces of 2 MiB are free (the last two columns are those of 2 and of 4 MiB).
+pieces() { awk '{ n += $(NF - 1) + 2 * $NF } END { print n + 0 }' /proc/buddyinfo; }
+
+# `left MIB`: the host has MIB left, whatever it was held to before (`all`: all it has), in large pieces. A balloon's end
+# takes a moment to give its memory back, and the next one is sized by what is there.
 left() {
   local pid _
   pid=$(cat "$BALLOON_PID" 2> /dev/null || true)
@@ -53,6 +66,7 @@ left() {
     sleep 0.1
   done
   [ "$1" = all ] || balloon_up "$1"
+  tidy
 }
 
 # `backed TAG FILE FILTER BACKING [REASON]`: the instance at FILTER in FILE is ready, on BACKING, and says REASON (how

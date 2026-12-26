@@ -76,11 +76,9 @@ final class Staged {
             }
         }
         for (PluginJar jar : jars) jar.yml.getProvides().forEach(n -> names.add(key(n)));
-        for (String generator : generators()) {
-            if (names.contains(generator)) {
-                throw new Refusal("bukkit.yml has " + generator + " make a world, and the worlds are there already");
-            }
-        }
+        // Paper moves them from the first to the second at its first start since 26.4.
+        refuseGenerators(names, Path.of("bukkit.yml"), "worlds");
+        refuseGenerators(names, Path.of("config", "paper-global.yml"), "world-generators");
         for (PluginJar jar : jars) {
             for (String needed : jar.yml.getDepend()) {
                 if (!names.contains(key(needed)) && plugin(server, needed) == null) {
@@ -91,21 +89,20 @@ final class Staged {
         }
     }
 
-    /** The plugins that {@code bukkit.yml} names as a world's {@code generator} or {@code biome-provider}. */
-    private static List<String> generators() throws IOException {
-        Path file = Path.of("bukkit.yml");
-        if (!Files.exists(file)) return List.of();
-        List<String> named = new ArrayList<>();
-        if (Yml.read(Files.newInputStream(file)).get("worlds") instanceof Map<?, ?> worlds) {
-            for (Object world : worlds.values()) {
-                if (!(world instanceof Map<?, ?> settings)) continue;
-                for (String by : List.of("generator", "biome-provider")) {
-                    // `Plugin:what of it`
-                    if (settings.get(by) != null) named.add(key(settings.get(by).toString().split(":")[0]));
+    /** Refuses if {@code table} in {@code file} has one of {@code names} as a world's {@code generator} or {@code biome-provider}. */
+    private static void refuseGenerators(Set<String> names, Path file, String table) throws IOException, Refusal {
+        if (!Files.exists(file) || !(Yml.read(Files.newInputStream(file)).get(table) instanceof Map<?, ?> worlds)) return;
+        for (Object world : worlds.values()) {
+            if (!(world instanceof Map<?, ?> settings)) continue;
+            for (String by : List.of("generator", "biome-provider")) {
+                if (settings.get(by) == null) continue;
+                // `Plugin:what of it`
+                String generator = key(settings.get(by).toString().split(":")[0]);
+                if (names.contains(generator)) {
+                    throw new Refusal(file + " has " + generator + " make a world, and the worlds are there already");
                 }
             }
         }
-        return named;
     }
 
     private static Plugin plugin(Internals server, String name) {

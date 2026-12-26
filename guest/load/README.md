@@ -95,7 +95,8 @@ beside the late ones, for want of which they may have disabled themselves. A bui
   that only one of them can say, such as commands or libraries, is a refusal.
 - A plugin whose `plugin.yml` defines a permission that the server has. At a start the plugin's comes
   first and stays; here the server's would.
-- A plugin that `bukkit.yml` names as a `generator` or `biome-provider`: the world is there already.
+- A plugin that `bukkit.yml` names as a `generator` or `biome-provider`, or `config/paper-global.yml`, where Paper
+  moves that since 26.4: the world is there already.
 - A plugin that makes a world in `onLoad`, or with `load: STARTUP` in `onEnable`. A starting server
   doesn't let it either.
 - Another version of a plugin that is loaded. Nothing is unloaded either.

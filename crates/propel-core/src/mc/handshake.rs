@@ -330,12 +330,13 @@ fn parse(buf: &[u8]) -> Result<Option<Sniffed>, SniffError> {
 }
 
 /// The host a `minecraft:transfer` should send the client back to, from the handshake's raw
-/// server address, as a console token: suffixes after `\0` (Forge, FML, Bungee) and a trailing
-/// `.` dropped; an IPv6 literal (bracketed or not) quoted; any other host outside brigadier's
+/// server address, as a console token: suffixes after `\0` (Forge, FML, Bungee), what a client since
+/// Minecraft 26.4 adds after a `?` (`_o=` and the address that was typed, where a DNS record led elsewhere) and a
+/// trailing `.` dropped; an IPv6 literal (bracketed or not) quoted; any other host outside brigadier's
 /// unquoted set quoted. `None` for an empty or overlong host or one with whitespace, a control
 /// character, a quote or a backslash — nothing that could end the console line or the argument.
 pub fn transfer_host(raw: &str) -> Option<String> {
-    let host = raw.split('\0').next().unwrap_or_default();
+    let host = raw.split(['\0', '?']).next().unwrap_or_default();
     let host = host.strip_suffix('.').unwrap_or(host);
     if host.is_empty() || host.chars().count() > MAX_ADDRESS_CHARS {
         return None;

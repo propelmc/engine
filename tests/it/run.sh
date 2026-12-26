@@ -79,7 +79,7 @@
 #                                #   ladder (load→SLP gated), a Play join, exec, logs, metadata and
 #                                #   control, a zero-kick reset with a player, RB rollbacks, the
 #                                #   refusals, RAM admission N+1; no runsc, null-netns, propel-g left
-#   run.sh it23 DIR              # plugins loaded into running servers (late.py), Paper 26.3,
+#   run.sh it23 DIR [SERVER …]   # plugins loaded into running servers (late.py), Paper 26.3,
 #                                #   1.21.11 and 1.21.4: four real ones and those that
 #                                #   tests/fixtures/late/build.sh made in DIR; refusals, a snap, a reset,
 #                                #   failures
@@ -88,7 +88,7 @@
 #                                #   world's sleep and wake, a layered build with a plugin from DIR and 2
 #                                #   servers of it, a build; the hot files of the backing before go at
 #                                #   the daemon's start, there and back
-#   run.sh it25 DIR              # layered builds (layers.py): one server built over and over as its plugins,
+#   run.sh it25 DIR [SERVER]     # layered builds (layers.py): one server built over and over as its plugins,
 #                                #   from DIR, change; what each build has to have, a world made of one;
 #                                #   plugins that a running server may not do right by; two recipes in
 #                                #   turn; one of 1 GiB, also with its heap full; a server with four real

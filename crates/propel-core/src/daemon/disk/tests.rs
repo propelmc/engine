@@ -282,6 +282,8 @@ fn memories_are_copied_one_after_the_other_the_newest_first() {
     assert!(ready(B) && !ready(c));
 }
 
+/// (Windows, where no daemon runs, doesn't say how much is free.)
+#[cfg(unix)]
 #[test]
 fn a_copy_leaves_room_for_the_servers_but_not_at_the_daemons_end() {
     let fx = Fx::new();

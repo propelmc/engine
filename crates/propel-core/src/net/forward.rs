@@ -445,7 +445,7 @@ impl Listener {
     }
 
     /// A port that is taken is waited for if this process had it a moment ago; somebody else's never is.
-    fn open(at: SocketAddrV4) -> io::Result<Listener> {
+    pub fn open(at: SocketAddrV4) -> io::Result<Listener> {
         let copy_until = closed()
             .iter()
             .filter(|(a, _)| *a == at.into())
@@ -546,7 +546,7 @@ impl Forwarder {
     }
 
     /// Listens on `more` as well, which come after those it has. None of those closes meanwhile, and the gate
-    /// keeps whom it holds.
+    /// keeps whom it holds. (If no thread can be started for them, all are closed.)
     pub fn add(&mut self, more: Vec<Listener>) -> io::Result<()> {
         let mut all = self.halt();
         all.extend(more);

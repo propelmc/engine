@@ -282,6 +282,7 @@ fn whom_the_next_server_doesnt_let_in_is_asked_for_once_per_version() {
     assert_eq!(strangers(&[776, 777], |p| Some(i64::from(p))), 0);
     // Nobody is said to be cut off by a guess.
     assert_eq!(strangers(&[776, 777], |_| None), 0);
+    assert_eq!(strangers(&[776, 777], |_| Some(-1)), 0);
     assert_eq!(strangers(&[], |_| Some(777)), 0);
 }
 

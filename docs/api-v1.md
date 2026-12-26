@@ -1589,6 +1589,10 @@ instance's `snapshot` is the one that a later plain reset rolls back to.
 or is a hibernate snapshot, there is too little room, or a port is taken. The old server then runs on with its players on it.
 So it does if the client leaves before that.
 
+**What only its start shows comes too late for that.** The old server ends before the new one starts, as at any reset. If
+that fails, the error says why, the old one is gone and its players are disconnected: spawn again. So spawn a new snapshot
+once before you reset into it.
+
 - **Room.** What the old server leaves is the new one's. What it needs beyond that has to be free while the old one still
   runs: snapshots that nothing uses leave RAM for it, then it is waited for, `wait_capacity_ms` at most, then it is
   `503 capacity_exhausted`. The start gets all of `timeout_ms` after that.
@@ -1598,7 +1602,9 @@ So it does if the client leaves before that.
 - **Another Minecraft version.** The old server's software sends its players over, whatever the new one is. Whom the new
   server lets in, it says itself: a proxy, or a plugin for other versions, may let in more than one. Propel asks it
   once it is ready, as each client's server list would. Whom it turns away reads there which version it wants, and counts in
-  `cut_off`, not in `transferred`. The reset takes place all the same.
+  `cut_off`, not in `transferred`. The reset takes place all the same. The answer is taken at its word: with a plugin that
+  shows a made-up version in the server list, players may count in `cut_off` who were let in. Only a number below 1 is
+  known to be none.
 - **Online mode** is the new snapshot's. A player who came to a server without it, and has no account, is turned away by one with it.
 - **Network groups.** The new instance takes the old one's place, as at any reset. Whether its software fits that place
   isn't checked, as it isn't when a group is made.

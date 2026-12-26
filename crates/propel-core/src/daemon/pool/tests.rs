@@ -639,9 +639,13 @@ fn a_successors_further_ports_are_opened_ahead_and_a_taken_one_refuses_it() {
     // Another program has the third port. Refused by its name, and nothing of the old server's changed.
     let theirs = TcpListener::bind(at(2)).unwrap();
     let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
-    let e = pool.prepare(&r, 3, LaunchEgress::None).unwrap_err();
+    let e = pool
+        .prepare(&r, &[25565, 8123, 8124], LaunchEgress::None)
+        .unwrap_err();
     assert_eq!(e.code(), propel_proto::ErrorCode::InUse, "{e}");
-    assert!(e.to_string().contains(&at(2).port().to_string()), "{e}");
+    let which = format!("host port \"{}\" is in use by another program", at(2).port());
+    assert!(e.to_string().starts_with(&which), "{e}");
+    assert!(e.to_string().contains("needs it for its port 8124"), "{e}");
     drop(r);
     wait_until(|| forward::is_free(Ipv4Addr::LOCALHOST, at(1).port()));
     assert_eq!(f.players().len(), 1);
@@ -649,14 +653,16 @@ fn a_successors_further_ports_are_opened_ahead_and_a_taken_one_refuses_it() {
 
     // Opened, for as long as the slot is reserved.
     let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
-    pool.prepare(&r, 3, LaunchEgress::None).unwrap();
+    pool.prepare(&r, &[25565, 8123, 8124], LaunchEgress::None)
+        .unwrap();
     assert!(TcpListener::bind(at(1)).is_err() && TcpListener::bind(at(2)).is_err());
     drop(r);
     wait_until(|| [1, 2].map(|i| forward::is_free(Ipv4Addr::LOCALHOST, at(i).port())) == [true; 2]);
 
     // The successor gets them, and the players that are held for it.
     let r = pool.reserve(0, "ins_b", "ins_a").unwrap();
-    pool.prepare(&r, 3, LaunchEgress::None).unwrap();
+    pool.prepare(&r, &[25565, 8123, 8124], LaunchEgress::None)
+        .unwrap();
     r.gate.draining(Instant::now() + Duration::from_secs(30));
     let mut back = connect_with(at(0), &login(777, "localhost", at(0).port(), 3, "Steve"));
     r.gate.hand_off(Instant::now() + Duration::from_secs(30));
@@ -671,7 +677,7 @@ fn a_successors_further_ports_are_opened_ahead_and_a_taken_one_refuses_it() {
 
     // Fewer: nothing is opened, and nothing is closed under the players that are held.
     let r = pool.reserve(0, "ins_c", "ins_b").unwrap();
-    pool.prepare(&r, 1, LaunchEgress::None).unwrap();
+    pool.prepare(&r, &[25565], LaunchEgress::None).unwrap();
     f.release();
     release(Some(f));
     let c = pool.lease(&of("ins_c", 1)).unwrap();

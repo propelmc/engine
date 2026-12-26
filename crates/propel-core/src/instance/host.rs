@@ -363,9 +363,10 @@ pub fn hold_room_after(
         used_for,
     )
     .map_err(|e| {
-        what.res
-            .explains(e, holes)
-            .noting("beyond what the server leaves that it replaces")
+        let more = (ram + holes).div_ceil(1 << 20) + pages * crate::backing::HUGEPAGE_MIB;
+        e.noting(format_args!(
+            "the new server needs {more} MiB more than the old one frees; the old server runs on"
+        ))
     })?;
     placeholder(&root, what)
 }

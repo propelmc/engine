@@ -209,19 +209,20 @@ pub fn drain(
 /// Why [`strangers`] are cut off by `new`.
 pub fn another_version(new: &crate::manifest::ServerInfo) -> String {
     format!(
-        "they were sent to the new server, but it doesn't take their Minecraft version ({} {})",
+        "they were sent to the new server, which says that it takes another Minecraft version ({} {})",
         new.kind.as_str(),
         new.version
     )
 }
 
 /// How many of the clients that speak `protocols` the new server doesn't let in. `offers` asks it which protocol
-/// it offers a client of one ([`crate::mc::slp::protocol_for`]); who gets no answer isn't counted.
+/// it offers a client of one ([`crate::mc::slp::protocol_for`]); who gets no answer isn't counted, nor who gets
+/// a number below 1, which no version has: a plugin shows a text of its own in the server list by it.
 pub fn strangers(protocols: &[i32], offers: impl Fn(i32) -> Option<i64>) -> usize {
     let mut of = protocols.to_vec();
     of.sort_unstable();
     of.chunk_by(|a, b| a == b)
-        .filter(|same| offers(same[0]).is_some_and(|p| p != i64::from(same[0])))
+        .filter(|same| offers(same[0]).is_some_and(|p| p > 0 && p != i64::from(same[0])))
         .map(<[i32]>::len)
         .sum()
 }

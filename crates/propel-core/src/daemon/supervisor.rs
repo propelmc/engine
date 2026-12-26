@@ -3016,12 +3016,14 @@ impl Backend for Supervisor {
         // No pre-check: the old instance's reservation goes to its successor, which is on what that one is.
         let was = On::of(&r.instance);
         let own = &r.instance.snapshot;
-        let mut plan = inner.plan(
-            req.snapshot.as_deref().unwrap_or(own),
-            false,
-            room_by,
-            Whose::Held(&was),
-        )?;
+        let mut plan = inner
+            .plan(
+                req.snapshot.as_deref().unwrap_or(own),
+                false,
+                room_by,
+                Whose::Held(&was),
+            )
+            .map_err(|e| e.noting("the old server runs on"))?;
         let other = plan.m.id != *own;
         // Its players are sent by the old server, which may be another software than the new one.
         let verb = match other {
@@ -3057,7 +3059,7 @@ impl Backend for Supervisor {
         // Refused if the old instance no longer holds the slot (it died, and a spawn took it).
         let reserved = inner.pool.reserve(slot, &spec.id, &l.id).map_err(thaw)?;
         if other {
-            (inner.pool.prepare(&reserved, spec.ports.len(), spec.egress)).map_err(thaw)?;
+            (inner.pool.prepare(&reserved, &spec.ports, spec.egress)).map_err(thaw)?;
         }
         // The last look at whether anybody still waits for it: from here on players are away from the old server,
         // or it is gone, and only a new one helps.
@@ -3696,6 +3698,7 @@ mod tests {
         sv: Supervisor,
         id: String,
         dir: PathBuf,
+        slot: crate::net::slots::Slot,
         host: Arc<Nothing>,
         guest: propel_guest_init::testkit::FakeVm,
         _player: std::net::TcpStream,
@@ -3734,7 +3737,8 @@ mod tests {
             sv.inner.pool.adopt(0, &id, 1).unwrap();
             let paper = FakePaper::start();
             sv.inner.pool.gate(0).unwrap().live(vec![Some(paper.addr)]);
-            let port = net.slot(0).unwrap().host_port(0);
+            let slot = net.slot(0).unwrap();
+            let port = slot.host_port(0);
             let login = crate::mc::handshake::wire::login(777, "localhost", port, 2, "Steve");
             let mut player = connect_with((Ipv4Addr::LOCALHOST, port).into(), &login);
             expect_welcome(&mut player);
@@ -3743,6 +3747,7 @@ mod tests {
                 sv,
                 id,
                 dir,
+                slot,
                 host,
                 guest,
                 _player: player,
@@ -3846,10 +3851,12 @@ mod tests {
         });
         let e = refused(B);
         assert_eq!(e.code(), Code::CapacityExhausted, "{e}");
-        assert!(
-            e.to_string().contains("the server leaves that it replaces"),
-            "{e}"
-        );
+        for said in [
+            "MiB more than the old one frees; the old server runs on",
+            " needs ",
+        ] {
+            assert!(e.to_string().contains(said), "{e}");
+        }
         // Room is waited for as long as the start may take, or as long as asked.
         let took = |timeout, wait| {
             let asked = Instant::now();
@@ -3861,6 +3868,21 @@ mod tests {
         assert!(took(1, Some(300)) >= ms(300));
         let at_once = took(60_000, Some(0));
         assert!(at_once < ms(30_000), "{at_once:?}");
+
+        // A port that the other one needs more, and another program has.
+        s.other(&|m| {
+            let last = m.guest.ports.last().unwrap().clone();
+            m.guest
+                .ports
+                .push(crate::manifest::GuestPort { guest: 8124, ..last });
+        });
+        let ports = s.fx.load(B).guest.ports.len() as u16;
+        let last = (Ipv4Addr::LOCALHOST, s.slot.host_port(ports - 1));
+        let theirs = std::net::TcpListener::bind(last).unwrap();
+        let e = s.refused(B, 30_000, None);
+        assert_eq!(e.code(), Code::InUse, "{e}");
+        assert!(e.to_string().contains("needs it for its port 8124"), "{e}");
+        drop(theirs);
 
         // A server with a volume, whose world the other snapshot doesn't have.
         s.runs(Some("vol_x"));
@@ -3913,6 +3935,19 @@ mod tests {
             assert!(s.sv.get_instance(&s.id).is_err(), "{e}");
             assert_eq!(s.sv.list_instances(true)[0].name.as_deref(), Some("dev"));
         }
+    }
+
+    /// The other snapshot's server may know another command, or none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn players_are_sent_with_the_old_servers_command() {
+        use super::super::disk::tests::B;
+        let s = OneServer::new();
+        s.other(&|m| m.guest.server.kind = crate::recipe::ServerType::Velocity);
+        s.reset(B, 30_000, None);
+        let port = s.slot.host_port(0);
+        let sent = format!("minecraft:transfer localhost {port} Steve");
+        crate::net::forward::testutil::wait_until(|| s.console().contains(&sent));
     }
 
     #[test]

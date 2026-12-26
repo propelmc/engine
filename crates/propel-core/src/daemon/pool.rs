@@ -28,7 +28,7 @@ use crate::net::slots::{MAX_SLOTS, PORTS_PER_SLOT, Slot, SlotLock, SlotManager, 
 use crate::setup::Runner;
 use crate::{PropelError, Result};
 use propel_proto::guest::LaunchEgress;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -675,16 +675,29 @@ impl SlotPool {
     }
 
     /// Gets for `r`'s instance, while its predecessor still has the slot, what that one didn't need and what may
-    /// be refused: `ports` host ports, opened now, and the host's side of `egress`.
-    pub fn prepare(&self, r: &Reserved, ports: usize, egress: LaunchEgress) -> Result<()> {
+    /// be refused: host ports for the guest's `ports`, opened now, and the host's side of `egress`.
+    pub fn prepare(&self, r: &Reserved, ports: &[u16], egress: LaunchEgress) -> Result<()> {
         if egress == LaunchEgress::Nat {
             self.ensure_host_nat(&self.mgr())?;
         }
         let mut g = self.lock();
         let e = g.entries.iter_mut().find(|e| e.slot.n == r.slot);
         let e = e.expect("a reserved slot is the pool's");
-        let more = e.slot.host_ports(ports).split_off(e.open_ports().min(ports));
-        e.ahead = Listener::open_all(self.cfg.bind, &more).map_err(|x| e.slot.cannot_listen(&x))?;
+        let open = |(host, guest): (u16, &u16)| {
+            Listener::open(SocketAddrV4::new(self.cfg.bind, host)).map_err(|x| match x.kind() {
+                std::io::ErrorKind::AddrInUse => PropelError::InUse {
+                    kind: "host port".into(),
+                    id: host.to_string(),
+                    dependents: vec![format!(
+                        "another program, and the new snapshot needs it for its port {guest}: stop that program and \
+                         reset again (the old server runs on)"
+                    )],
+                },
+                _ => e.slot.cannot_listen(&x),
+            })
+        };
+        let needed = e.slot.host_ports(ports.len()).into_iter().zip(ports);
+        e.ahead = needed.skip(e.open_ports()).map(open).collect::<Result<_>>()?;
         Ok(())
     }
 

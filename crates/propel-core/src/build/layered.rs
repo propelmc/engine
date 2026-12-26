@@ -426,8 +426,8 @@ impl Failure {
         Failure::new(reason, of, error)
     }
 
-    /// What a user reads of it. `base`: its id. `late`: the names of the plugins that it got.
-    fn detail(&self, base: &str, late: &[String]) -> String {
+    /// What a user reads of it, who needn't know what a base is. `late`: the names of the plugins that it got.
+    fn detail(&self, late: &[String]) -> String {
         let error = warmup_join::without_the_fix(&self.error);
         match (self.reason, &self.of) {
             (Reason::NeedsStart | Reason::NeedsBake, _) => error,
@@ -450,8 +450,15 @@ impl Failure {
                 };
                 format!("a running server has too little memory for {more}: {error}")
             }
-            (Reason::SnapshotFailed, _) => format!("no snapshot could be made of base {base}: {error}"),
-            _ => format!("base {base} can't be used: {error}"),
+            (Reason::SnapshotFailed, _) if late.is_empty() => {
+                format!("no snapshot could be made of a server that was restored from one: {error}")
+            }
+            (Reason::SnapshotFailed, _) => format!(
+                "no snapshot could be made of a server that got {} while it ran: {error}",
+                late.join(", ")
+            ),
+            _ if late.is_empty() => format!("the snapshot with all plugins can't be used: {error}"),
+            _ => format!("the snapshot without {} can't be used: {error}", late.join(", ")),
         }
     }
 }
@@ -665,7 +672,7 @@ impl Builder<'_> {
             let base = layers::base_recipe(r, &plugins.files(late)).recipe_hash();
             if let Some(why) = record.is_broken(&base.to_string(), now) {
                 let without = plugins.names(late).join(", ");
-                let detail = format!("there is no base without {without}: {why}");
+                let detail = format!("there is no snapshot without {without}: {why}");
                 *w = Whole::new(Reason::BaseNotMade, detail);
             } else if let Some(full) = self.no_room_for_a_base(r) {
                 *w = Whole::new(
@@ -929,10 +936,7 @@ impl Builder<'_> {
         if matches!(why.of, Of::Room) || self.hv.out_of_memory() {
             return Err(why.error);
         }
-        let whole = Whole::new(
-            why.reason,
-            why.detail(&layer.base.id, &server.plugins.names(&layer.late)),
-        );
+        let whole = Whole::new(why.reason, why.detail(&server.plugins.names(&layer.late)));
         if whole.reason.is_worth_saying() {
             progress(BuildPhase::Boot, format!("whole build: {}", whole.detail));
         }
@@ -1142,9 +1146,10 @@ impl Builder<'_> {
             );
             if !endless.is_empty() {
                 what += &format!(
-                    ". Nobody waited for {}, whose work had no end the last time: `build --force` does",
+                    ". Nobody waited for {}, whose work had no end the last time",
                     endless.join(", ")
                 );
+                loaded.layering.unwaited = endless;
             }
             progress(BuildPhase::Settle, format!("late plugins: {what}"));
             loaded.layering.problems.insert(0, what);

@@ -149,13 +149,19 @@ fn what_is_late_and_which_base_is_wanted() {
     let cases: &[Case<'_>] = &[
         // The first build, and one without a change.
         (&[], &[], &["A 1"], "first_build: ", ""),
-        (&[&["A 1"]], &[], &["A 1"], "no_base: no base has", ""),
+        (
+            &[&["A 1"]],
+            &[],
+            &["A 1"],
+            "no_base: no snapshot that a build could start from has",
+            "",
+        ),
         // The second is whole and wants a base, the third has one.
         (
             &[&["A 1", "B 1"]],
             &[],
             &["A 2", "B 1"],
-            "no_base: there is no base without A yet",
+            "no_base: there is no snapshot without A yet",
             "A",
         ),
         (&[&["A 1", "B 1"]], &[&["B 1"]], &["A 2", "B 1"], "base0+A", ""),
@@ -200,7 +206,7 @@ fn what_is_late_and_which_base_is_wanted() {
             &[&["A 1", "A/config.yml 1", "B 1"]],
             &[],
             &["A 1", "B 1"],
-            "no_base: there is no base without A",
+            "no_base: there is no snapshot without A",
             "A",
         ),
         // A file that is nobody's is in the base as it is, or there is none.
@@ -1049,6 +1055,7 @@ fn every_reason_is_explained() {
     };
     let l = Whole::new(Reason::NoRoom, "the disk is nearly full").layering();
     assert_eq!(worth_saying(&l), Some("the disk is nearly full"));
+    assert!(!l.lacked_memory);
     assert_eq!(worth_saying(&said("first_build", Some("x"), false)), None);
     assert_eq!(worth_saying(&said("disabled", None, false)), None);
     // A later version's.

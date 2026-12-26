@@ -393,7 +393,7 @@ fn what_failed_is_tried_again_and_again_but_less_and_less() {
         t += lasts;
     }
     // Once it works, nothing is left of that.
-    record.loaded(&keys(&["a"]));
+    record.loaded(&now, &keys(&["a"]));
     assert!(record.trouble.is_empty());
     fails(&mut record, &now, Fault::Failed, t);
     assert_eq!(how(&now, &record, &bases, t + HOUR), "base0+A");
@@ -490,6 +490,45 @@ fn what_is_between_two_plugins_is_over_with_one_of_them() {
     // Nobody else has a part in it.
     failed(&mut record, &["A 2", "B 2", "C 1"], &["A"], 2 * HOUR);
     assert_eq!(how(&record, &["A 3", "C 1"], 2 * HOUR + 1), held);
+
+    // That A is loaded well without B, as in another recipe of the server, says nothing of the two together.
+    let mut record = j.after(&[&["A 1", "B 1", "C 1"]]);
+    failed(&mut record, &["A 2", "B 1", "C 1"], &["A", "B"], 0);
+    record.loaded(&j.plugins(&["A 3", "C 1"]), &keys(&["a"]));
+    assert_eq!(how(&record, &["A 4", "B 1", "C 1"], 1), held);
+    record.loaded(&j.plugins(&["A 4", "B 2", "C 1"]), &keys(&["a"]));
+    assert!(record.trouble.is_empty());
+}
+
+/// The trouble that it had with another plugin before says nothing of its own versions.
+#[test]
+fn the_first_failure_of_a_plugins_own_holds_that_version_alone() {
+    let j = Jars::default();
+    let bases = [j.base("base0", &["B 1"]), j.base("base1", &["B 2"])];
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let pair = ["A".to_owned(), "B".to_owned()];
+    let fails = |record: &mut Record, lines: &[&str], beside: &[String], fault, t| {
+        let (now, a) = (j.plugins(lines), keys(&["a"]));
+        record.failed(&now, &a, Some("A"), beside, "no", fault, false, None, at(t));
+        ["A 4", "A 5", "A 6"].map(|a| how(&j.plugins(&[a, "B 2"]), record, &bases, t + 1) != "base1+A")
+    };
+    assert_eq!(
+        fails(&mut record, &["A 3", "B 1"], &pair, Fault::Unfit, 0),
+        [false; 3]
+    );
+    assert_eq!(
+        fails(&mut record, &["A 4", "B 2"], &[], Fault::Failed, 1),
+        [true, false, false]
+    );
+    assert_eq!(
+        fails(&mut record, &["A 5", "B 2"], &[], Fault::Failed, 2),
+        [true; 3]
+    );
+    // Nor does it start again with each failure that the other one has a part in.
+    let mut record = j.after(&[&["A 1", "B 2"]]);
+    for (a, held) in [("A 4", [true, false, false]), ("A 5", [true; 3])] {
+        assert_eq!(fails(&mut record, &[a, "B 2"], &pair, Fault::Failed, 0), held);
+    }
 }
 
 /// Of a plugin whose work had no end the next version may be done after a while, and then has to be.
@@ -513,7 +552,7 @@ fn work_without_an_end_is_of_a_version_and_of_the_plugin_once_two_are_like_that(
     record.work_ends(&v2, "a", false, at(5 * HOUR));
     assert!(lasts(&record, &v3, 13 * HOUR));
     // That it is loaded late has nothing to do with it.
-    record.loaded(&keys(&["a"]));
+    record.loaded(&v3, &keys(&["a"]));
     assert!(record.is_endless(&v3, "a", at(5 * HOUR)));
     record.work_ends(&v3, "a", true, at(5 * HOUR));
     assert!(record.trouble.is_empty());
@@ -639,6 +678,68 @@ fn a_server_that_takes_no_plugins_is_built_whole_and_gets_no_base() {
     assert_eq!(how(&now, &record, &bases, HOUR), "base0+A", "another version may");
 }
 
+/// Whether a player can join is no matter of the plugins, so it changes nothing of what is loaded into what.
+#[test]
+fn a_server_that_no_player_can_join_gets_no_visit_for_a_while() {
+    let j = Jars::default();
+    let mut record = j.after(&[&["A 1", "B 1"]]);
+    let (now, bases) = (j.plugins(&["A 2", "B 1"]), [j.base("base0", &["B 1"])]);
+    let mut r = crate::resolved::tests::resolved(&crate::recipe::tests::spec_example());
+    r.snapshot.warmup_join = true;
+    r.snapshot.warmup_join_required = false;
+    assert_eq!(record.no_visit(&r, at(0)), None);
+    record.unvisited("kicked", true, at(0));
+    assert_eq!(record.no_visit(&r, at(1)), Some("kicked"));
+    assert_eq!(how(&now, &record, &bases, 1), "base0+A");
+    let kept: Record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+    assert_eq!(kept.no_visit(&r, at(1)), Some("kicked"));
+    // The recipe asks for it, or for none.
+    for (is_on, is_required) in [(true, true), (false, false)] {
+        let mut r = r.clone();
+        (r.snapshot.warmup_join, r.snapshot.warmup_join_required) = (is_on, is_required);
+        assert_eq!(record.no_visit(&r, at(1)), None);
+    }
+    // It is tried again after an hour, then after two, at once with `--force`, and always once it worked.
+    assert_eq!(record.no_visit(&r, at(HOUR)), None);
+    record.unvisited("kicked", true, at(HOUR));
+    assert_eq!(record.no_visit(&r, at(2 * HOUR)), Some("kicked"));
+    assert_eq!(record.no_visit(&r, at(3 * HOUR)), None);
+    let mut forced = record.clone();
+    forced.forget_trouble();
+    record.visited(true, at(HOUR));
+    for r1 in [&forced, &record] {
+        assert_eq!(r1.no_visit(&r, at(2 * HOUR)), None);
+    }
+}
+
+/// A build an edit, and each fails the same way: that is one thing to know, not one more each time.
+#[test]
+fn a_visit_that_fails_again_while_that_is_known_holds_nothing_back_for_longer() {
+    let mut r = crate::resolved::tests::resolved(&crate::recipe::tests::spec_example());
+    r.snapshot.warmup_join = true;
+    r.snapshot.warmup_join_required = false;
+    let mut record = Record::default();
+    for t in 0..6 {
+        record.unvisited("kicked", true, at(t));
+    }
+    assert!(record.is_unvisited(at(HOUR - 1)) && !record.is_unvisited(at(HOUR)));
+    // What it says and what it costs is as it was last. If it costs nothing, it is tried.
+    record.unvisited("banned", false, at(10));
+    assert!(record.is_unvisited(at(11)));
+    assert_eq!(record.no_visit(&r, at(11)), None);
+    record.unvisited("stuck", true, at(12));
+    assert_eq!(record.no_visit(&r, at(13)), Some("stuck"));
+    assert!(!record.is_unvisited(at(HOUR)));
+    // The next recipe's plugins may still turn the player away. Once it is over, they are tried as any others.
+    let mut whole = record.clone();
+    whole.visited(true, at(14));
+    record.visited(false, at(14));
+    assert!(record.is_unvisited(at(15)) && !whole.is_unvisited(at(15)));
+    record.visited(false, at(HOUR));
+    record.unvisited("kicked", true, at(HOUR));
+    assert!(!record.is_unvisited(at(2 * HOUR)));
+}
+
 /// A build with `--fail-on-log` finds a line in a base that no other build minds.
 #[test]
 fn what_one_build_looks_for_in_the_log_holds_back_no_other() {
@@ -677,7 +778,7 @@ fn what_one_build_looks_for_in_the_log_holds_back_no_other() {
     // Nor does it end what has nothing to do with it.
     record.failed(&now, &a, None, &[], "it threw", Fault::Failed, false, None, at(0));
     record.look_for(others);
-    record.loaded(&a);
+    record.loaded(&now, &a);
     assert_eq!(said(&record, None), "base0+A");
     assert!(said(&record, its).starts_with("failed_before: A isn't loaded"));
 }

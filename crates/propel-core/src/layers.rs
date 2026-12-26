@@ -807,10 +807,13 @@ struct Trouble {
     /// The plugins that this one was off without.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     without: BTreeSet<String>,
-    /// The others that had a part in it, in the version that each had, or in any (`None`). Without one of them it is
-    /// over.
+    /// The others that had a part in it, in the version that each had, or in any (`None`). It says nothing of a server
+    /// without one of them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     beside: BTreeMap<String, Option<Digest>>,
+    /// Seeing it again would take a wait, or another start of the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_costly: bool,
     /// How often in a row.
     times: u32,
     until: Timestamp,
@@ -828,6 +831,8 @@ pub enum Fault {
 
 /// What [`Record::trouble`] has of a server that takes no plugins once it runs.
 const SERVER: &str = "server";
+/// What it has of one that no player could join in the last whole build.
+const VISIT: &str = "visit";
 
 /// What it has of `about` for the builds alone that look for the same in the log: to others the line that was
 /// found there is as good as any.
@@ -942,8 +947,8 @@ impl Record {
     /// The plugins `loaded` of the server `now` didn't do in a base, because of `whose`, if anybody knows.
     /// Else of those that changed since the last build, as the others have done before, or of all if that is
     /// none of them. A start of the server showed which are `off` anyway: that isn't for having come late.
-    /// `beside`: the names of others that had a part in it. Once one of them is gone, this is over. Another version of
-    /// one may do better, but not if that is no better either.
+    /// `beside`: the names of others that had a part in it. Without one of them it doesn't hold. Another version of one
+    /// may do better, but not if that is no better either.
     /// `is_in_the_log`: all that is wrong is a line that this build looks for.
     #[allow(clippy::too_many_arguments)]
     pub fn failed(
@@ -971,16 +976,18 @@ impl Record {
                 self.trouble.remove(&about);
             }
             let before = self.last_time(&about, t);
-            let version = (fault == Fault::Failed && before.is_none()).then(|| now.list[&k].digest());
             let part_of = |o: String| {
                 let digest = now.list.get(&o)?.digest();
                 let is_first = before.is_none_or(|u| !u.beside.contains_key(&o));
                 Some((o, is_first.then_some(digest)))
             };
             let others = beside.iter().map(|name| plugin_key(name)).filter(|o| *o != k);
+            let beside: BTreeMap<_, _> = others.filter_map(part_of).collect();
+            // What others had a part in before says nothing of its own versions.
+            let is_first = before.is_none_or(|u| beside.is_empty() && !u.beside.is_empty());
             let its = Trouble {
-                version,
-                beside: others.filter_map(part_of).collect(),
+                version: (fault == Fault::Failed && is_first).then(|| now.list[&k].digest()),
+                beside,
                 ..Trouble::new(why)
             };
             self.is_trouble(about, its, t);
@@ -1025,6 +1032,47 @@ impl Record {
         self.is_trouble(SERVER.to_owned(), Trouble::new(why), t);
     }
 
+    /// A player couldn't join the server of a whole build: whatever plugins it is given while it runs, that says
+    /// nothing of them. As long as that is known already, another time makes it last no longer.
+    pub fn unvisited(&mut self, why: &str, is_costly: bool, t: Timestamp) {
+        let its = Trouble {
+            is_costly,
+            ..Trouble::new(why)
+        };
+        match self.trouble.get_mut(VISIT).filter(|u| u.holds(t)) {
+            Some(u) => {
+                *u = Trouble {
+                    times: u.times,
+                    until: u.until,
+                    ..its
+                }
+            }
+            None => self.is_trouble(VISIT.to_owned(), its, t),
+        }
+    }
+
+    /// One could. In a layered build that says nothing of the server that another recipe's plugins start with.
+    pub fn visited(&mut self, is_whole: bool, t: Timestamp) {
+        if is_whole || !self.is_unvisited(t) {
+            self.trouble.remove(VISIT);
+        }
+    }
+
+    /// Whether no player could join the server of a whole build a while ago, so that a layered one that has the same
+    /// needn't look further.
+    pub fn is_unvisited(&self, t: Timestamp) -> bool {
+        self.trouble_now(VISIT, t).next().is_some()
+    }
+
+    /// Why no player is sent to a server of `r` that is made of a base, nor to that of a base, though its recipe has
+    /// it so: because of what that cost a whole build. Not if the recipe asks for it itself. Where the server turns a
+    /// player away at once it is tried each time: another recipe's plugins, or their next version, may let it in.
+    pub fn no_visit(&self, r: &ResolvedRecipe, t: Timestamp) -> Option<&str> {
+        let is_open = r.snapshot.warmup_join && !r.snapshot.warmup_join_required;
+        let mut trouble = self.trouble_now(VISIT, t).filter(|u| is_open && u.is_costly);
+        trouble.next().map(|u| &*u.why)
+    }
+
     fn about(&self, what: &str, is_in_the_log: bool) -> String {
         let looks_for = self.looks_for.as_ref().filter(|_| is_in_the_log);
         looks_for.map_or(what.to_owned(), |p| in_the_log(what, p))
@@ -1044,11 +1092,15 @@ impl Record {
         self.trouble.insert(about, Trouble { times, until, ..its });
     }
 
-    /// The plugins called `loaded` did what they should in a base.
-    pub fn loaded(&mut self, loaded: &BTreeSet<String>) {
+    /// The plugins called `loaded` of the server `now` did what they should in a base. That says nothing of what others
+    /// had a part in that aren't there, as in another recipe of this server.
+    pub fn loaded(&mut self, now: &Plugins, loaded: &BTreeSet<String>) {
         for k in loaded {
             for is_in_the_log in [true, false] {
-                self.trouble.remove(&self.about(&late(k), is_in_the_log));
+                let about = self.about(&late(k), is_in_the_log);
+                if self.trouble.get(&about).is_some_and(|u| u.has_others(now)) {
+                    self.trouble.remove(&about);
+                }
             }
         }
     }
@@ -1153,14 +1205,16 @@ impl Record {
     /// What didn't work of `about` and isn't tried again yet, for the build that asks.
     fn trouble_now(&self, about: &str, t: Timestamp) -> impl Iterator<Item = &Trouble> {
         let entries = [false, true].map(|is_in_the_log| self.trouble.get(&self.about(about, is_in_the_log)));
-        entries
-            .into_iter()
-            .flatten()
-            .filter(move |u| u.until > t && !u.is_ahead(t))
+        entries.into_iter().flatten().filter(move |u| u.holds(t))
     }
 }
 
 impl Trouble {
+    /// Whether it isn't tried again yet.
+    fn holds(&self, t: Timestamp) -> bool {
+        self.until > t && !self.is_ahead(t)
+    }
+
     /// What was seen, of any version and beside any others. [`Record::is_trouble`] knows for how long.
     fn new(why: &str) -> Trouble {
         Trouble {
@@ -1168,6 +1222,7 @@ impl Trouble {
             version: None,
             without: BTreeSet::new(),
             beside: BTreeMap::new(),
+            is_costly: false,
             times: 0,
             until: Timestamp::UNIX_EPOCH,
         }

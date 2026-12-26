@@ -4,7 +4,7 @@
 use crate::testkit::{Daemon, json, run_ctx};
 use propel_core::daemon::fake::{self, SNAPSHOT_ID};
 use propel_proto::ErrorCode;
-use propel_proto::api::{CreateInstanceRequest, InstanceState, PruneResponse, WaitMode};
+use propel_proto::api::{CreateInstanceRequest, Instance, InstanceState, PruneResponse, WaitMode};
 use propel_proto::error::ErrorObject;
 use serde_json::{Value, json};
 
@@ -854,6 +854,21 @@ fn a_follow_ends_with_its_instance_and_fails_when_it_crashed() {
     t.join().unwrap();
     assert_eq!(r.code, ErrorCode::GuestCrashed.exit_code(), "{}", r.err);
     assert!(r.err.contains("exited: its log ended"), "{}", r.err);
+}
+
+#[test]
+fn a_server_in_small_pages_for_want_of_big_ones_says_so() {
+    let plain = crate::ui::Style::PLAIN;
+    let mut i = fake::instance(1, Some("a".into()), SNAPSHOT_ID);
+    let lines = |i: &Instance| crate::instances::spawned_lines(std::slice::from_ref(i), plain, false, false);
+    let usual = lines(&i);
+    i.memory_backing_reason = Some("the host could make only 1776 of 2112 2 MiB pages".into());
+    let told = lines(&i);
+    assert_eq!(told[..usual.len()], usual[..]);
+    assert_eq!(
+        told[usual.len()..],
+        ["  in 4 KiB pages, which is slower: the host could make only 1776 of 2112 2 MiB pages"]
+    );
 }
 
 #[test]

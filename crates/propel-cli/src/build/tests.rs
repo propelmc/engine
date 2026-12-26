@@ -191,6 +191,16 @@ fn the_summary_reads_well() {
         |reason: &str| serde_json::json!({"used": false, "reason": reason, "detail": "there is none"});
     assert_eq!(second(whole("no_base"), false), "  whole build: there is none");
     assert_eq!(second(whole("first_build"), false), "");
+    let mut alone = m.clone();
+    alone.artifacts.mem.tiers.disk = with_disk.clone();
+    alone.extra.insert(
+        "warmup_join".into(),
+        serde_json::json!({"problem": "nobody could"}),
+    );
+    let told = "  nobody could";
+    assert_eq!(summary(&alone, false, None, took, p, false)[1..], [told]);
+    assert!(summary(&alone, false, None, took, p, true).contains(&told.to_owned()));
+    assert_eq!(summary(&alone, true, None, took, p, false)[1..], [told]);
     assert!(v[3].ends_with("hot none"), "{}", v[3]);
     assert_eq!(v[4], "  disk tier none (--store memory: lost on reboot)");
     let terse = summary(&m, false, None, took, p, false);

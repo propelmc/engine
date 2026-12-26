@@ -299,6 +299,11 @@ impl Cell {
     }
 }
 
+/// Under what is on 4 KiB pages where the daemon's servers are on 2 MiB ones, for `why`.
+pub fn in_small_pages(why: &str, s: Style) -> String {
+    format!("  {} {}", s.warn("in 4 KiB pages, which is slower:"), s.dim(why))
+}
+
 /// Columns aligned on their widest cell, two spaces apart; the header dim, the last column
 /// unpadded (no trailing blanks).
 pub fn table(style: Style, header: &[&str], rows: &[Vec<Cell>]) -> Vec<String> {

@@ -242,13 +242,19 @@ impl Connections {
 /// The stand-in server: prints Paper's Done line, answers each console line with the real
 /// LuckPerms line (for `lp …`) or an echo, and exits 0 on `stop`. It sprints and saves as Paper does.
 /// A file in its directory changes that: with `no-ticks` it knows neither command (Folia), with `stuck`
-/// its sprint ends only when it is stopped, and with `silent` it answers none of them.
+/// its sprint ends only when it is stopped, and with `silent` it answers none of them, nor `list`. With `hung`
+/// Paper's watchdog says so instead of the last, and with `own-list` a plugin does it its own way.
 const SERVER: &str = r#"echo "[12:00:00 INFO]: Done (1.0s)! For help, type \"help\""
 while read -r l; do
   case "$l" in
     lp*) cat "$LP_LINE" ;;
     stop) exit 0 ;;
     quiet) ;;
+    list)
+      if [ -e silent ]; then :
+      elif [ -e hung ]; then echo "[12:00:01 ERROR]: The server has not responded for 10 seconds! Creating thread dump"
+      elif [ -e own-list ]; then echo "[12:00:01 INFO]: Niemand da"
+      else echo "[12:00:01 INFO]: There are 0 of a max of 20 players online: "; fi ;;
     late) sleep 0.6; echo "[12:00:01 INFO]: late" ;;
     tick\ sprint*|save-all*)
       ended="[12:00:01 INFO]: Sprint completed with 5000 ticks per second, or 0.2 ms per tick"

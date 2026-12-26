@@ -62,6 +62,11 @@ use crate::backing::Shortage;
 use one_cpu::OneCpu;
 use pieces::Room;
 
+/// How many blocks of 2 MiB the host has free in one piece each; `None`: the kernel doesn't say.
+pub(crate) fn free_blocks() -> Option<u64> {
+    pieces::free()
+}
+
 /// What a huge page is here, in bytes. A kernel without them has no such file.
 const PMD_SIZE: &str = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size";
 

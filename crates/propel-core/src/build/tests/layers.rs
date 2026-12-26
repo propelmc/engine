@@ -574,6 +574,7 @@ fn without_b(fx: &Fx) -> Layering {
 }
 
 /// The two of a pair may both change, or one of them between two versions. Each new one may do better, but not for ever.
+/// Nor does it say anything of the two that one is loaded well by a recipe without the other.
 #[test]
 fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
     let shares = Shares {
@@ -582,24 +583,33 @@ fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
         late: Some("A"),
         later: false,
     };
-    type Versions = fn(u32) -> (u32, u32);
-    let in_turn: Versions = |i| (3 + i / 2, 1 + i.div_ceil(2));
-    let branches: Versions = |i| (3 + i, 1 + i % 2);
-    let both: Versions = |i| (3 + i, 2 + i);
-    for (what, versions, times) in [
-        ("in turn", in_turn, 5),
-        ("two branches", branches, 3),
-        ("both", both, 2),
+    // Which A and which B a build has.
+    type Versions = fn(u32) -> (u32, Option<u32>);
+    let in_turn: Versions = |i| (3 + i / 2, Some(1 + i.div_ceil(2)));
+    let branches: Versions = |i| (3 + i, Some(1 + i % 2));
+    let both: Versions = |i| (3 + i, Some(2 + i));
+    let one_without: Versions = |i| (3 + i, (i % 2 == 0).then_some(1));
+    for (what, versions, times, layered) in [
+        ("in turn", in_turn, 5, 0),
+        ("two branches", branches, 3, 0),
+        ("both", both, 2, 0),
+        ("a recipe without B", one_without, 2, 5),
     ] {
         let (fx, _) = with_base(CloneFrom::Chunks);
         fx.hv.shares.set(Some(shares));
+        let mut used = 0;
         let in_vain = |i| {
             let (av, bv) = versions(i);
             put(&fx, "a", av);
-            put(&fx, "b", bv);
+            match bv {
+                Some(bv) => put(&fx, "b", bv),
+                None => std::fs::remove_file(fx.dir.join("plugins/b.jar")).unwrap(),
+            }
             let before = counts(&fx).1;
             let b = build(&fx).0;
-            let is_one = !how(&b).used && counts(&fx).1 > before;
+            let is_used = how(&b).used;
+            used += usize::from(is_used);
+            let is_one = !is_used && counts(&fx).1 > before;
             // As the daemon does before the next one.
             if let Some(want) = wanted(&b) {
                 try_base(&fx, &want).unwrap().unwrap();
@@ -613,6 +623,7 @@ fn a_pair_that_wants_one_command_is_tried_in_vain_a_few_times_at_most() {
             in_vain == times && !tries[6..].contains(&true),
             "{what}: {tries:?}"
         );
+        assert_eq!(used, layered, "{what}");
         fx.assert_clean();
     }
 }
@@ -797,7 +808,7 @@ fn a_late_plugin_that_is_at_work_is_waited_for() {
 fn a_build_that_hardly_waited_for_a_plugin_says_nothing_of_its_work() {
     let (fx, _) = with_base(CloneFrom::Chunks);
     let late = r#"{ line = "late", expect = "late", timeout = "5s" }, "#;
-    let slow = format!("warmup = [ {late}{late}");
+    let slow = format!("warmup = [ {}", late.repeat(4));
     let long = THREE.replace("warmup = [ ", &slow);
     let one = vec![AT_WORK.to_owned(), NO_DATABASE.to_owned()];
     assert_eq!(at_work(&fx, &long, 3, FOR_EVER), (one.clone(), 0));
@@ -977,6 +988,190 @@ fn a_warmup_that_fails_says_so() {
     r.unwrap_err();
     let why = "whole build: the warmup failed in a running server that had just got A: ";
     assert!(events.iter().any(|m| m.starts_with(why)), "{events:?}");
+}
+
+/// What a snapshot of `fx` says of its warmup join.
+fn unjoined(b: &Built) -> Option<String> {
+    warmup_join::said(&b.manifest).problem
+}
+
+/// The same for a tool.
+fn in_short(b: &Built) -> [String; 2] {
+    let said = warmup_join::said(&b.manifest);
+    [said.reason, said.detail].map(Option::unwrap)
+}
+
+/// A plugin that came late may be what turns the player away, so the first build that this happens to is whole. If
+/// the player can't join that one either, no build after it is whole for that. Each tries, and has the visit as soon as
+/// the server lets the player in.
+#[test]
+fn a_server_that_turns_the_player_away_is_still_built_in_layers() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    *fx.hv.game.borrow_mut() = kicks("no");
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"), "{events:?}");
+    assert!(unjoined(&b).unwrap().starts_with("the warmup join failed, so"));
+    // The build went on, so there is nothing to do for that.
+    let detail = how(&b).detail.unwrap();
+    assert!(detail.ends_with("disconnected during login: no"), "{detail}");
+    // Of the same plugins, and of others.
+    for v in [3, 4, 5] {
+        put(&fx, "a", v);
+        let (b, events) = build_again(&fx, &BuildOptions::default());
+        assert!(how(&b).used, "{events:?}");
+        let why = unjoined(&b).unwrap();
+        assert!(
+            why.starts_with("the warmup join failed, so") && why.contains("login: no"),
+            "{why}"
+        );
+        assert_eq!(in_short(&b), ["failed", "disconnected during login: no"]);
+        assert!(events.contains(&why));
+        assert!(b.manifest.stats["settle_ms"].as_f64().unwrap() >= 20.0);
+    }
+
+    // The recipe asks for it: no build goes without.
+    let asks = asks_for_the_join(THREE);
+    let clones = counts(&fx).1;
+    let (r, events) = try_build(&fx, &asks, &BuildOptions::default());
+    r.unwrap_err();
+    assert_eq!(counts(&fx).1, clones + 1, "{events:?}");
+
+    // A repaired plugin, or another recipe of this server that has none like that. The first is still there.
+    for (game, is_joined) in [(Script::default(), true), (kicks("no"), false)] {
+        *fx.hv.game.borrow_mut() = game;
+        let (b, events) = build_again(&fx, &BuildOptions::default());
+        assert!(how(&b).used, "{events:?}");
+        assert_eq!(unjoined(&b).is_none(), is_joined);
+        assert_eq!(b.manifest.stats.contains_key("warmup_join_ms"), is_joined);
+    }
+    fx.assert_clean();
+}
+
+/// Where a visit that fails costs another start of the server, the builds after a whole one don't even try, until a
+/// whole one has it.
+#[test]
+fn a_visit_that_costs_a_start_is_not_tried_in_layers_for_a_while() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    fx.hv.on_leaving.set(None);
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"), "{events:?}");
+    let goes_without = |v| {
+        put(&fx, "a", v);
+        let (b, events) = build_again(&fx, &BuildOptions::default());
+        assert!(how(&b).used, "{events:?}");
+        assert!(
+            events.iter().all(|m| !m.starts_with("warmup join as")),
+            "{events:?}"
+        );
+        let why = unjoined(&b).unwrap();
+        assert!(
+            why.starts_with("there was no warmup join, as it failed in") && why.contains("left the game"),
+            "{why}"
+        );
+        let [reason, detail] = in_short(&b);
+        assert_eq!(reason, "failed_before");
+        assert!(detail.starts_with("Paper didn't log"), "{detail}");
+        assert!(events.contains(&why));
+        assert!(b.manifest.stats["settle_ms"].as_f64().unwrap() >= 20.0);
+    };
+    goes_without(4);
+    // A base is made the same way, and nobody minds.
+    put(&fx, "b", 2);
+    let want = wanted(&build(&fx).0).unwrap();
+    let base = try_base_and(&fx, &want, &mut |_| ()).unwrap();
+    assert!(base.is_some());
+    put(&fx, "b", 1);
+
+    fx.hv.on_leaving.set(Some(LEFT));
+    goes_without(5);
+    // This one is whole, as there is no base with this C.
+    put(&fx, "c", 2);
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("no_base"));
+    assert!(unjoined(&b).is_none());
+    put(&fx, "c", 1);
+    put(&fx, "a", 6);
+    let (b, events) = build(&fx);
+    assert!(how(&b).used, "{events:?}");
+    assert!(unjoined(&b).is_none() && b.manifest.stats.contains_key("warmup_join_ms"));
+
+    // `--force` has it tried again too.
+    fx.hv.on_leaving.set(None);
+    put(&fx, "a", 7);
+    assert_eq!(how(&build(&fx).0).reason.as_deref(), Some("warmup_failed"));
+    fx.hv.on_leaving.set(Some(LEFT));
+    goes_without(8);
+    let force = BuildOptions {
+        force: true,
+        ..Default::default()
+    };
+    let (b, _) = build_again(&fx, &force);
+    assert!(how(&b).used && unjoined(&b).is_none());
+    fx.assert_clean();
+}
+
+/// The whole build's visit fails at once, and cost no more than that. A layered one's does each time.
+#[test]
+fn a_visit_that_only_costs_a_layered_build_is_not_tried_there_either() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    *fx.hv.game.borrow_mut() = kicks("no");
+    fx.hv.late_game.replace(Some(Script {
+        online: true,
+        ..Script::default()
+    }));
+    assert_eq!(how(&build(&fx).0).reason.as_deref(), Some("warmup_failed"));
+    let (b, events) = build_again(&fx, &BuildOptions::default());
+    assert!(how(&b).used, "{events:?}");
+    assert!(
+        events.iter().all(|m| !m.starts_with("warmup join as")),
+        "{events:?}"
+    );
+}
+
+/// The recipe only lost a plugin, so there is none that could be blamed.
+#[test]
+fn a_visit_that_fails_where_no_plugin_was_loaded_is_no_plugins_doing() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    std::fs::remove_file(fx.dir.join("plugins/a.jar")).unwrap();
+    fx.hv.late_game.replace(Some(kicks("no")));
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("snapshot_failed"), "{events:?}");
+    assert!(unjoined(&b).is_none());
+}
+
+/// Its next version is tried, and no build goes without the visit for it.
+#[test]
+fn a_late_plugin_that_turns_the_player_away_is_told_from_a_server_that_does() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    // Only servers that A is loaded into turn the player away.
+    fx.hv.late_game.replace(Some(kicks("no")));
+    let (b, _) = build(&fx);
+    assert_eq!(how(&b).reason.as_deref(), Some("warmup_failed"));
+    assert!(unjoined(&b).is_none() && b.manifest.stats.contains_key("warmup_join_ms"));
+    let (b, _) = build_again(&fx, &BuildOptions::default());
+    assert_eq!(how(&b).reason.as_deref(), Some("failed_before"));
+    assert!(unjoined(&b).is_none());
+    fx.hv.late_game.replace(None);
+    put(&fx, "a", 4);
+    let (b, _) = build(&fx);
+    assert!(how(&b).used && unjoined(&b).is_none());
+}
+
+/// A base for a recipe without warmup lines has the visit, if it can be had.
+#[test]
+fn a_base_of_a_server_that_no_player_can_join_is_made_without_one() {
+    let (fx, _) = with_base(CloneFrom::Chunks);
+    fx.hv.on_leaving.set(None);
+    let build = |recipe: &str| try_build(&fx, recipe, &BuildOptions::default()).0.unwrap();
+    let b = build(&bare());
+    assert!(unjoined(&b).is_some());
+    let mut events = Vec::new();
+    let base = try_base_and(&fx, &wanted(&b).unwrap(), &mut |m| events.push(m.to_owned()));
+    assert!(!BaseOf::read(&base.unwrap().unwrap()).unwrap().at_ready);
+    assert!(
+        events.iter().all(|m| !m.starts_with("warmup join as")),
+        "{events:?}"
+    );
 }
 
 /// The server had too little memory, or a full heap. A plugin that came late may be what fails then, but another one
@@ -1239,6 +1434,39 @@ fn a_base_stays_while_a_build_has_it_and_not_a_moment_longer() {
     assert_eq!(l.reason.as_deref(), Some("no_room"));
     assert!(l.detail.unwrap().ends_with("it was removed meanwhile"));
     assert_eq!(wanted(&b).unwrap().without, ["A"]);
+    fx.assert_clean();
+}
+
+/// Nothing of a base is in RAM, so where the host has no more 2 MiB pages it neither needs any nor goes for them. Only
+/// the snapshot that is made from it is in small ones then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_layered_build_whose_2_mib_pages_cant_be_made_is_in_small_ones_and_its_base_stays() {
+    use crate::backing::BackingDecision;
+    use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+    let mut fx = three(CloneFrom::Chunks);
+    fx.hot_kind = HotKind::Hugetlbfs;
+    fx.backing = BackingDecision {
+        fallback: Some(Uffd4k),
+        ..BackingDecision::only(Hugetlb2m, "")
+    };
+    build(&fx);
+    put(&fx, "a", 2);
+    let (b, _) = build(&fx);
+    fx.pool.in_pieces.set(true);
+    let hot_files = || fx.pool.created.borrow().len();
+    let before = hot_files();
+    let base = try_base(&fx, &wanted(&b).unwrap()).unwrap().unwrap();
+    assert_eq!((hot_files(), &base.artifacts.mem.tiers.hot), (before, &None));
+
+    put(&fx, "a", 3);
+    let (b, events) = build(&fx);
+    assert_eq!(how(&b).base.as_ref(), Some(&base.id), "{events:?}");
+    let hot = b.manifest.artifacts.mem.tiers.hot.as_ref().unwrap();
+    assert_eq!((hot_files(), &hot.kind), (before + 1, &HotKind::Tmpfs));
+    let says = |what: &str| events.iter().any(|m| m.contains(what));
+    assert!(says(crate::backing::IN_SMALL_PAGES), "{events:?}");
+    assert!(snapshots::load(&fx.store, &base.id).is_ok());
     fx.assert_clean();
 }
 

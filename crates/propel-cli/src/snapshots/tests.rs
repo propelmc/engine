@@ -119,6 +119,16 @@ fn prune_and_warm_lines() {
         warm_line("x", &w, Style::PLAIN, true),
         "✓ x  already hot  0 chunks verified · tmpfs /run/propel/shm/hot/snp_x.mem"
     );
+    let small = WarmReport {
+        rehydrated: true,
+        hot_reason: Some("the host could make only 1776 of 2112 2 MiB pages".into()),
+        ..w
+    };
+    assert_eq!(
+        warm_line("x", &small, Style::PLAIN, false),
+        "✓ x  warmed  0 chunks verified · tmpfs\n  \
+         in 4 KiB pages, which is slower: the host could make only 1776 of 2112 2 MiB pages"
+    );
 }
 
 #[test]
@@ -297,9 +307,12 @@ fn how_the_plugins_got_into_a_snapshot() {
     assert_eq!(lines(late.clone()), said);
     let mut s = propel_core::daemon::fake::snapshot();
     s.manifest.insert(layers::LAYERING.into(), late);
+    let join = serde_json::json!({"problem": "nobody could"});
+    s.manifest.insert("warmup_join".into(), join);
     let m: Snapshot<Manifest> = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
     let v = inspect_lines(&m, false);
     assert!(v.contains(&"            A is late".into()), "{v:?}");
+    assert!(v.contains(&"  join      nobody could".into()), "{v:?}");
 
     let mut s = propel_core::daemon::fake::snapshot();
     s.manifest.insert("name".into(), Value::Null);

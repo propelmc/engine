@@ -61,6 +61,7 @@ pub const COPY_THREADS: usize = 8;
 /// cleanup guard to remove.
 #[derive(Debug)]
 pub struct HotFile {
+    kind: HotKind,
     path: PathBuf,
     len: u64,
     inner: Inner,
@@ -256,6 +257,7 @@ impl HotFile {
             }
         };
         Ok(HotFile {
+            kind: kind.clone(),
             path: path.to_path_buf(),
             len,
             inner,
@@ -297,6 +299,7 @@ impl HotFile {
             }
         };
         Ok(HotFile {
+            kind: kind.clone(),
             path: path.to_path_buf(),
             len,
             inner,
@@ -860,6 +863,7 @@ pub fn fs_space(_: &Path) -> Option<FsSpace> {
 /// What installing a hot tier did.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HotInstall {
+    pub kind: HotKind,
     pub path: PathBuf,
     pub bytes: u64,
     pub nonzero_bytes: u64,
@@ -1105,7 +1109,8 @@ pub fn id_of(path: &Path) -> String {
 }
 
 /// [`install`] for a build, which no player waits for: a copied dump's file is made by `create(bytes, vm)`
-/// (it waits for room), taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]).
+/// (it waits for room), taking over `vm`, the room of the VM it was dumped from ([`HotEnv::create`]). That may
+/// be one of another kind than `kind`, elsewhere than at `dst`: what is returned says where the tier is.
 pub fn install_with(
     env: &dyn HotEnv,
     kind: &HotKind,
@@ -1151,7 +1156,7 @@ fn install_as(
 ) -> Result<HotInstall> {
     let t = Instant::now();
     let mut alloc_ms = 0.0;
-    let (bytes, nonzero_bytes) = match (kind, dump) {
+    let ((bytes, nonzero_bytes), kind, path) = match (kind, dump) {
         (HotKind::Tmpfs | HotKind::Disk, Dump::InPlace { path: mem, .. }) => {
             drop(vm);
             env.check(kind)?;
@@ -1171,7 +1176,7 @@ fn install_as(
             }
             env.settle(kind, dst, &id_of(dst), waits);
             guard.disarm();
-            counted
+            (counted, kind.clone(), dst.to_path_buf())
         }
         _ => {
             let len = std::fs::metadata(dump.path())
@@ -1180,15 +1185,19 @@ fn install_as(
             let guard = Unfinished::new(dst);
             let ta = Instant::now();
             let hot = create(len, &mut vm)?;
-            alloc_ms = crate::boot::ms(ta.elapsed());
-            let counted = fill(hot, dump)?;
-            env.settle(kind, dst, &id_of(dst), waits);
             guard.disarm();
-            counted
+            alloc_ms = crate::boot::ms(ta.elapsed());
+            let (kind, path) = (hot.kind.clone(), hot.path.clone());
+            let guard = Unfinished::new(&path);
+            let counted = fill(hot, dump)?;
+            env.settle(&kind, &path, &id_of(&path), waits);
+            guard.disarm();
+            (counted, kind, path)
         }
     };
     Ok(HotInstall {
-        path: dst.to_path_buf(),
+        kind,
+        path,
         bytes,
         nonzero_bytes,
         ms: crate::boot::ms(t.elapsed()),
@@ -1793,6 +1802,11 @@ pub trait HotEnv {
     }
     /// A hot file of `kind` and `bytes` was removed: hand back what nothing uses now.
     fn release(&self, kind: &HotKind, bytes: u64);
+    /// Whether what the 2 MiB pool can't grow for though the memory is there gets small pages instead
+    /// ([`BackingDecision::fallback`](crate::backing::BackingDecision::fallback)).
+    fn falls_back(&self) -> bool {
+        false
+    }
     /// What comes back once the idle hot file that `hot` records goes.
     fn given_back_by(&self, hot: &crate::manifest::HotTier) -> u64 {
         super::given_back_by(hot)
@@ -1867,6 +1881,8 @@ pub struct SystemHot {
     /// A hot file that goes takes only its own pages out of the pool: the others nothing holds
     /// stay for the next instance (the daemon's own cleanup). `false`: all of them go back.
     pub lingering: bool,
+    /// [`HotEnv::falls_back`].
+    pub falls_back: bool,
 }
 
 /// What a hot file of `kind` and `bytes` takes: `(2 MiB pages, RAM bytes)`.
@@ -1911,6 +1927,18 @@ pub fn tmpfs_admits(meminfo: &str, outstanding: u64, bytes: u64) -> Result<()> {
 
 #[cfg(unix)]
 impl SystemHot {
+    /// The hot tier of a daemon that decided on `backing`.
+    pub fn of_daemon(store: &crate::store::Store, backing: &crate::backing::BackingDecision) -> SystemHot {
+        SystemHot {
+            store: store.clone(),
+            // A tmpfs hot file is RAM on either backend: admitted like a guest, never overcommitted.
+            admit_ram: true,
+            evict: true,
+            lingering: false,
+            falls_back: backing.fallback.is_some(),
+        }
+    }
+
     /// [`HotEnv::room`], short of room evicting with `evict` (the daemon's own eviction, which
     /// finishes pending disk tiers first) until it frees nothing more.
     pub fn room_evicting(
@@ -2069,6 +2097,9 @@ impl HotEnv for SystemHot {
             u64::MAX
         };
         crate::instance::host::release_up_to(&self.store.run, most);
+    }
+    fn falls_back(&self) -> bool {
+        self.falls_back
     }
     fn stage(&self, to: &StagingDir, bytes: u64) -> Result<bool> {
         self.stage_evicting(to, bytes, &mut |e| {
@@ -2811,6 +2842,7 @@ garbage
             admit_ram: false,
             evict: true,
             lingering: false,
+            falls_back: false,
         };
         env.mount(&HotKind::Hugetlbfs).unwrap();
         let nr = format!("{}/nr_hugepages", crate::probe::HUGEPAGES_2M_SYSFS);
@@ -2846,6 +2878,22 @@ garbage
         }
     }
 
+    /// By which it leaves other snapshots' small hot tiers alone ([`HotEnv::falls_back`]).
+    #[cfg(unix)]
+    #[test]
+    fn a_daemons_hot_tier_knows_whether_there_are_small_pages_to_go_to() {
+        use crate::backing::BackingDecision;
+        use propel_proto::api::MemoryBacking::{Hugetlb2m, Uffd4k};
+        let store = crate::store::Store::new(Path::new("/var/lib/propel"), Path::new("/run/propel"));
+        let only = BackingDecision::only(Hugetlb2m, "");
+        assert!(!SystemHot::of_daemon(&store, &only).falls_back());
+        let auto = BackingDecision {
+            fallback: Some(Uffd4k),
+            ..only
+        };
+        assert!(SystemHot::of_daemon(&store, &auto).falls_back());
+    }
+
     /// The real thing: both tier filesystems mounted under a temp run dir, the 2 MiB pool grown
     /// for the file, a hugetlbfs copy through the shared mapping, and the pool handed back.
     #[cfg(target_os = "linux")]
@@ -2859,6 +2907,7 @@ garbage
             admit_ram: false,
             evict: true,
             lingering: false,
+            falls_back: false,
         };
         let pool = || {
             let r = |f: &str| {
@@ -2938,6 +2987,12 @@ garbage
     #[test]
     #[ignore = "needs root and a kernel with huge pages on tmpfs"]
     fn a_tmpfs_hot_tier_that_servers_map_on_the_real_host() {
+        crate::testkit::given_huge_pages(4, tmpfs_hot_tier_that_servers_map);
+    }
+
+    /// The error is that a file wasn't given its 2 MiB pages.
+    #[cfg(target_os = "linux")]
+    fn tmpfs_hot_tier_that_servers_map() -> Result<(), String> {
         struct Undo(PathBuf);
         impl Drop for Undo {
             fn drop(&mut self) {
@@ -2955,6 +3010,7 @@ garbage
             admit_ram: true,
             evict: false,
             lingering: false,
+            falls_back: false,
         };
         let options = || linux::shm_mount(&store.shm()).unwrap().options;
         let taken = |p: &Path| taken(&std::fs::metadata(p).unwrap());
@@ -2970,6 +3026,13 @@ garbage
             p
         };
 
+        let is_huge = |what: &str, taken: u64, want: u64| {
+            assert!(taken <= want, "{what}: {taken} of {want}");
+            (taken == want)
+                .then_some(())
+                .ok_or(format!("{what}: {taken} of {want}"))
+        };
+
         // Files that are only read: small pages, and of each no more than its data.
         env.mount(&HotKind::Tmpfs).unwrap();
         assert!(!options().contains("huge="), "{}", options());
@@ -2983,7 +3046,7 @@ garbage
         assert!(options().contains("huge=within_size"), "{}", options());
         assert_eq!(std::fs::read(&old).unwrap(), bytes);
         let p = write(&id("B"));
-        assert_eq!(taken(&p), 2 * PAGE, "whole blocks, and holes between them");
+        is_huge("whole blocks, and holes between them", taken(&p), 2 * PAGE)?;
         assert_eq!(std::fs::read(&p).unwrap(), bytes);
         // What is missing of one is promised while it is written, no more and no less, and then nothing:
         // nobody is there to fill it.
@@ -2993,7 +3056,7 @@ garbage
         let mut h = env.create(&HotKind::Tmpfs, &big, 1 << 30, &mut None).unwrap();
         assert_eq!(promised(), (0, 1 << 30));
         h.write_at(3 * PAGE, &[1; 4096]).unwrap();
-        assert_eq!(promised(), (0, (1 << 30) - PAGE));
+        is_huge("what was promised", (1 << 30) - promised().1, PAGE)?;
         h.finish().unwrap();
         assert_eq!(promised(), (0, 0));
         std::fs::remove_file(&big).unwrap();
@@ -3003,7 +3066,7 @@ garbage
         }
         let share = mapped_share(&store).unwrap();
         assert_eq!(share.blocks, 4);
-        assert!(share.is_whole(), "{share}");
+        is_huge("those of the hot files", u64::from(share.is_whole()), 1)?;
         // A dump's file is asked into 2 MiB pages before it is written, so what is written is in them. (By a
         // mount that gives it none: here there may be plenty.)
         linux::remount_shm(&store.shm(), &["huge=never"]).unwrap();
@@ -3011,7 +3074,7 @@ garbage
         std::fs::create_dir_all(to.path()).unwrap();
         assert!(env.stage(&to, 4 * PAGE).unwrap());
         env.prepare(&to);
-        assert_eq!(taken(&to.mem()), 4 * PAGE);
+        is_huge("a dump's file", taken(&to.mem()), 4 * PAGE)?;
         // Data in the second and the fourth of four blocks.
         let dump = std::fs::OpenOptions::new().write(true).open(to.mem()).unwrap();
         for at in [PAGE, 3 * PAGE + 4096] {
@@ -3021,9 +3084,10 @@ garbage
         let hot = store.shm_hot(&id("D"));
         let r = install(&env, &HotKind::Tmpfs, Dump::in_ram(&to.mem()), &hot).unwrap();
         assert_eq!((r.bytes, r.nonzero_bytes), (4 * PAGE, 2 * PAGE));
-        assert_eq!(taken(&hot), 2 * PAGE);
+        is_huge("the file it becomes", taken(&hot), 2 * PAGE)?;
         let share = huge::measure(&std::fs::File::open(&hot).unwrap()).unwrap();
-        assert!(share.blocks == 2 && share.is_whole(), "{share}");
+        assert_eq!(share.blocks, 2);
+        is_huge("those of that file", u64::from(share.is_whole()), 1)?;
         std::fs::remove_dir_all(to.path()).unwrap();
         std::fs::remove_file(&hot).unwrap();
         env.mount(&HotKind::Tmpfs).unwrap();
@@ -3057,6 +3121,7 @@ garbage
         assert_eq!(std::fs::read(&p).unwrap(), bytes);
         assert_eq!(taken(&write(&id("C"))), 3 * 4096);
         assert_eq!(promised(), (0, 0));
+        Ok(())
     }
 
     #[test]
@@ -3577,6 +3642,7 @@ garbage
             admit_ram: true,
             evict: true,
             lingering: false,
+            falls_back: false,
         };
         let to = StagingDir::beside(&HotKind::Disk, d.path());
         let mut asked = 0;

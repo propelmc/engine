@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds that load what changed into a running server instead of starting it anew (`build::layered`).
 
-  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [shared | PART …]
+  sudo python3 tests/it/layers.py ENGINE DIR PLUGINS [shared | pieces | PART …]
 
 ENGINE is the `propel-engine` of a Linux host with a daemon of the system's; on a Mac, mac.py runs
 the same. The recipes are written to DIR. PLUGINS is what tests/fixtures/late/build.sh made. One server is
@@ -20,7 +20,8 @@ With PARTs only these run: `layers`, the first server, `odd`, `two`, `small` or 
 The last line is JSON: how long the builds took, in seconds, and how much was compared.
 
 `shared` is a part of IT-24 (shared.sh), for a daemon whose servers share memory: two at once of a layered
-snapshot. Its JSON has that one's id.
+snapshot. Its JSON has that one's id. `pieces` is one of IT-28 (pieces.sh), for a host that can make no 2 MiB pages:
+one server of such a snapshot, which it leaves there. Its JSON has the ids of all that is to be removed.
 """
 
 import base64
@@ -695,28 +696,37 @@ def small(e, scratch, jars):
     return took
 
 
-def shared(e, scratch, jars):
-    """Two servers at once of one layered snapshot, on one file in RAM (`file-4k`); its id."""
-    p = Project(e, scratch, jars, "layers-shared-it")
+def tiers(e, snapshot):
+    return e.json("snapshots", "inspect", snapshot)["artifacts"]["mem"]["tiers"]
+
+
+def one_layered(e, scratch, jars):
+    """A project whose last build is layered. It has checked that nothing of a base is in RAM. Only its last snapshot
+    stays: a base is made where there is plenty of memory, and beside two of them there may not be for minutes."""
+    p = Project(e, scratch, jars, "layers-shared-it", keeps=1)
     for name in ("First", "Second", "Mine"):
         p.put(name)
     p.whole("first_build")
     p.put("Mine", "2")
     p.whole("no_base")
     p.await_base("Mine")
-    memory = lambda snapshot: e.json("snapshots", "inspect", snapshot)["artifacts"]["mem"]["tiers"]
     for base in p.bases():
-        ok(not memory(base["id"]).get("hot"), "a base takes RAM", memory(base["id"]))
+        ok(not tiers(e, base["id"]).get("hot"), "a base takes RAM", base)
     p.put("Mine", "3")
     p.layered("Mine")
+    hot = tiers(e, p.built[-1])["hot"]["path"]
+    ok(hot.startswith("/run/propel/shm/hot/"), "its hot file is elsewhere", hot)
+    return p
 
+
+def shared(e, scratch, jars):
+    """Two servers at once of one layered snapshot, on one file in RAM (`file-4k`); its id."""
+    p = one_layered(e, scratch, jars)
     names = [p.name, f"{p.name}-2"]
     has_it = lambda name: e.run("exec", name, "mine", "--expect", "version 3, ", "--timeout", "60s")
     for name in names:
         server = e.spawn(p.name, name, "--timeout", "180s")
         ok(server["memory_backing"] == "file-4k", "its memory isn't shared", server)
-    hot = memory(p.built[-1])["hot"]["path"]
-    ok(hot.startswith("/run/propel/shm/hot/"), "its hot file is elsewhere", hot)
     for name in names:
         has_it(name)
     e.run("reset", names[1], "--timeout", "180s")
@@ -726,6 +736,15 @@ def shared(e, scratch, jars):
         e.run("kill", name)
     p.clear()
     return p.built[-1]
+
+
+def pieces(e, scratch, jars):
+    """A server of a layered snapshot, both in 4 KiB pages as there are no others. The ids of the snapshots to remove."""
+    p = one_layered(e, scratch, jars)
+    server = e.spawn(p.name, p.name, "--timeout", "180s")
+    ok(server["memory_backing"] == "uffd-4k", "it isn't in small pages", server)
+    e.run("exec", p.name, "mine", "--expect", "version 3, ", "--timeout", "60s")
+    return p.built + [base["id"] for base in p.bases()]
 
 
 # By name, in the order in which they are run.
@@ -741,6 +760,8 @@ def main():
     e = Engine(os.path.realpath(sys.argv[1]))
     if sys.argv[4:] == ["shared"]:
         print(json.dumps({"it": "layers", "snapshot": shared(e, sys.argv[2], sys.argv[3])}))
+    elif sys.argv[4:] == ["pieces"]:
+        print(json.dumps({"it": "layers", "snapshots": pieces(e, sys.argv[2], sys.argv[3])}))
     else:
         parts = sys.argv[4:] or PARTS
         print(json.dumps({"it": "layers", "build_s": every(e, sys.argv[2], sys.argv[3], parts)}))

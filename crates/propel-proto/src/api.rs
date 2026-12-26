@@ -242,6 +242,10 @@ pub struct HostSummary {
 pub struct MemoryBackingInfo {
     pub mode: MemoryBacking,
     pub reason: String,
+    /// What a snapshot or server gets at the moment rather than `mode` if it needs more 2 MiB pages than the pool
+    /// has: that couldn't grow for the last one that needed it to, and still can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<MemoryBacking>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +520,26 @@ impl Layering {
     pub fn is_disabled(&self) -> bool {
         self.reason.as_deref() == Some(Self::DISABLED)
     }
+}
+
+/// What there is to say of a snapshot's warmup join: `warmup_join` in the snapshot and its manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WarmupJoin {
+    /// The recipe itself says `warmup_join = true`: a build of it fails without the join.
+    #[serde(skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// The snapshot was made without it, though it was to have it: why, what that costs, and how to say that
+    /// it is meant, for whoever uses `propel-engine` itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// How that came, in a word: `failed` in this build, or `failed_before`, so that this one didn't try it.
+    /// Expect one that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What went wrong and no more, for a tool that has words of its own for the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// `POST /v1/snapshots`.
@@ -1538,6 +1562,12 @@ pub struct Instance {
     #[serde(default)]
     pub backend: BackendId,
     pub memory_backing: MemoryBacking,
+    /// Why that isn't the daemon's (`Health.memory_backing.mode`): the 2 MiB pool couldn't grow for it, for
+    /// its snapshot, or for the server whose place it took. Absent when it is, and for one that is on `uffd-4k`
+    /// by design: a volume-backed instance, whose wakes have a way of their own, and one whose memory is paged
+    /// in from an object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_backing_reason: Option<String>,
     pub ports: Vec<InstancePort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<ClockInfo>,

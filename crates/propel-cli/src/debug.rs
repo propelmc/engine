@@ -356,9 +356,10 @@ fn hold(
     progress(
         err,
         format!(
-            "Ready in {:.0} ms (Paper Done {:.3} s): direct {}{}",
+            "Ready in {:.0} ms{}: direct {}{}",
             b.timings_ms.boot_ms,
-            b.paper_done_secs.unwrap_or(0.0),
+            b.paper_done_secs
+                .map_or_else(String::new, |s| format!(" (Paper Done {s:.3} s)")),
             b.direct,
             b.host.map(|h| format!(", host {h}")).unwrap_or_default()
         ),

@@ -500,7 +500,8 @@ pub struct Warmup {
     pub timeout: HumanDuration,
 }
 
-/// `ready = "slp"` or `ready = "log:<regex>"`; both also require Paper's `Done (` line.
+/// `ready = "slp"` or `ready = "log:<regex>"`; both also need the server's `Done (` line, or what goes for
+/// it ([`crate::boot::signs`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ReadyCondition {
     #[default]

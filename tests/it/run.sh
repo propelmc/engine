@@ -108,6 +108,9 @@
 #                                #   checkpoint's successor stay on them where there is too little memory
 #                                #   for others; a checkpoint, and a start beside its hot tier, in small
 #                                #   pages; 2 MiB pages again
+#   run.sh it29 REALM            # a server software that Propel doesn't know (tests/it/other.sh; REALM is its
+#                                #   jar, of tests/fixtures/realm): it never logs `Done (`, and is built by its
+#                                #   answers to status pings, or by the line that the recipe names
 #   run.sh upgrade               # IT-upgrade: the upgrade sequence starts the daemon over a killed
 #                                #   one's hot snapshot (counted as Propel's; a spawn at once); with
 #                                #   memory held outside Propel it evicts the older of two hot tiers
@@ -154,6 +157,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/small.sh"
 # shellcheck source=tests/it/pieces.sh
 . "$here/pieces.sh"
+# shellcheck source=tests/it/other.sh
+. "$here/other.sh"
 
 SNAP=it
 FAKE_PROBE=crates/propel-core/tests/golden/fake-probe
@@ -3085,7 +3090,7 @@ deadline() {
     it23) echo 1200 ;;
     it24 | it26 | it28) echo 1800 ;;
     it25) echo 3000 ;;
-    it27) echo 900 ;;
+    it27 | it29) echo 900 ;;
     it6) echo 2400 ;;
     it7 | it7-native | it11) echo 600 ;;
     upgrade) echo 900 ;;
@@ -3112,7 +3117,7 @@ case $cmd in
     preflight
     cmd_it7_native "$@"
     ;;
-  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | it27 | it28 | upgrade | tight)
+  build | rebuild | it1 | it2 | it3 | it4 | it4snap | it5 | it6 | it7 | it8 | it9 | it10 | it11 | it12 | it13 | it14 | it15 | it15w | it16 | it17 | it18 | it22 | it22net | it14fabric | it19a | it19b | it19c | it21 | it23 | it24 | it25 | it26 | it27 | it28 | it29 | upgrade | tight)
     preflight
     t0=$(mono_ms)
     "cmd_$cmd" "$@"

@@ -63,6 +63,8 @@ struct Calls {
     bake_egress: Vec<LaunchEgress>,
     /// Every boot's [`VmSpec::fast_boot`], the bakes' included, in order.
     fast_boots: Vec<bool>,
+    /// What each bake waited for.
+    bakes_ready: Vec<Ready>,
     boots: Vec<VmSpec>,
     clones: Vec<CloneSpec>,
     /// The files that each clone was to load.
@@ -99,6 +101,8 @@ struct FakeHv {
     gvisor: Cell<bool>,
     /// A bake boots a serving fake VM for its `during` (a pre-join).
     bake_serves: Cell<bool>,
+    /// The server never logs `Done (`.
+    no_done: Cell<bool>,
     /// What every boot says of itself.
     note: Cell<Option<&'static str>>,
     /// What a clone's load agent answers: that it loaded every jar, without this. `unable` is any server's word.
@@ -200,6 +204,7 @@ impl FakeHv {
             works: Cell::new((0, 0)),
             asks_first: Cell::new(None),
             collects: Cell::new(false),
+            no_done: Cell::new(false),
             slow_gc: Arc::default(),
             says: Cell::default(),
             never_asked_for: Cell::new(0),
@@ -453,6 +458,7 @@ impl Hypervisor for FakeHv {
         self.calls.lock().unwrap().fast_boots.push(spec.fast_boot);
         assert!(spec.id.starts_with("bake-"), "{}", spec.id);
         self.calls.lock().unwrap().bakes.push(spec.server_image.clone());
+        self.calls.lock().unwrap().bakes_ready.push(spec.ready.clone());
         if self.fail.get() == Fail::Bake {
             return Err(PropelError::BootFailed {
                 message: "the server exited with 1 before it was ready".into(),
@@ -489,7 +495,7 @@ impl Hypervisor for FakeHv {
         f.write_all(b"\nversions/26.3/paper-26.3.jar\n").unwrap();
         Ok(BakeReport {
             boot_ms: 9000.0,
-            paper_done_secs: Some(8.0),
+            paper_done_secs: (!self.no_done.get()).then_some(8.0),
             paper_exit_code: match self.fail.get() {
                 Fail::BakeExit => 1,
                 Fail::BakeStarved => 137,
@@ -590,7 +596,7 @@ impl FakeHv {
             direct: game,
             log_offset: vm.guest.logs.end(),
             boot_ms: 1500.0,
-            paper_done_secs: Some(1.0),
+            paper_done_secs: (!self.no_done.get()).then_some(1.0),
             // A log readiness never pinged: the warmup join pings for the protocol itself.
             slp: pings.then(|| SlpResult {
                 address: game.to_string(),
@@ -1688,6 +1694,29 @@ fn bad_inputs_fail_before_anything_runs() {
 }
 
 #[test]
+fn a_server_without_a_done_line_is_built_and_no_figure_made_up() {
+    for (no_done, said) in [
+        (
+            false,
+            [
+                "baked: Paper Done in 8.0 s, exit 0",
+                "ready in 1.5 s (Paper Done 1.0 s)",
+            ],
+        ),
+        (true, ["baked: Paper up in 9.0 s, exit 0", "ready in 1.5 s"]),
+    ] {
+        let fx = Fx::new();
+        fx.hv.no_done.set(no_done);
+        let (r, events) = fx.build_with(online(), &fx.recipe(RECIPE), None, &BuildOptions::default());
+        let figure = r.unwrap().manifest.stats["paper_done_s"].clone();
+        assert_eq!(figure.is_null(), no_done, "{figure}");
+        for line in said {
+            assert!(events.iter().any(|(_, m)| m == line), "{line}: {events:?}");
+        }
+    }
+}
+
+#[test]
 fn a_log_ready_condition_and_extra_ports_reach_the_vm() {
     let fx = Fx::new();
     let text = RECIPE.replace(
@@ -1705,7 +1734,10 @@ fn a_log_ready_condition_and_extra_ports_reach_the_vm() {
     );
     let b = r.unwrap();
     let calls = fx.calls();
-    assert!(matches!(&calls.boots[0].ready, Ready::Log(re) if re.as_str() == "Timings Reset"));
+    // The bake's too: in a server without `Done (` it says that it is up.
+    for ready in [&calls.boots[0].ready, &calls.bakes_ready[0]] {
+        assert!(matches!(ready, Ready::Log(re) if re.as_str() == "Timings Reset"));
+    }
     assert_eq!(calls.boots[0].extra_ports, [8123]);
     let ports: Vec<(u16, Option<PortRole>)> = b
         .manifest

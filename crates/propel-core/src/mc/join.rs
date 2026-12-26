@@ -173,6 +173,25 @@ impl fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
+impl JoinError {
+    /// Whether the server itself ended the connection before the player was in its world. It is then done with it:
+    /// nothing was loaded for the player, and no connection is left half open.
+    pub fn is_turned_away(&self) -> bool {
+        use Stage::{Configuration, Login};
+        use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        match self {
+            JoinError::Kicked { stage, .. } | JoinError::Closed(stage) => {
+                matches!(stage, Login | Configuration)
+            }
+            JoinError::Io { stage, error } => {
+                matches!(stage, Login | Configuration)
+                    && matches!(error.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What a join did; times are from the start of the connect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinReport {
@@ -309,16 +328,32 @@ pub fn resource_pack_id(payload: &[u8]) -> Option<[u8; 16]> {
     }
 }
 
+/// What is told of a reason without a word in it.
+const NO_REASON: &str = "no reason given";
+
 /// The text of a disconnect reason: a JSON text component (login) or an NBT one
-/// (configuration), reduced to its readable runs.
+/// (configuration), reduced to its readable runs. Minecraft's own reasons are the key of a translation.
 pub fn reason_text(payload: &[u8]) -> String {
     let mut cur = payload;
     if let Some(s) = take_string(&mut cur)
         && cur.is_empty()
     {
-        let flat =
-            serde_json::from_str(s).map_or_else(|_| s.to_owned(), |v| crate::mc::slp::flatten_text(&v));
-        return flat;
+        let Ok(v) = serde_json::from_str(s) else {
+            return s.to_owned();
+        };
+        let text = crate::mc::slp::flatten_text(&v);
+        return if text.trim().is_empty() {
+            translation(&v).unwrap_or(NO_REASON).to_owned()
+        } else {
+            text
+        };
+    }
+    // An NBT string alone.
+    if let [8, a, b, text @ ..] = payload
+        && text.len() == usize::from(u16::from_be_bytes([*a, *b]))
+        && !text.trim_ascii().is_empty()
+    {
+        return String::from_utf8_lossy(text).into_owned();
     }
     let runs: Vec<String> = payload
         .split(|b| !(0x20..0x7f).contains(b))
@@ -327,9 +362,21 @@ pub fn reason_text(payload: &[u8]) -> String {
         .filter(|r| r != "text" && r != "translate" && r != "extra")
         .collect();
     if runs.is_empty() {
-        format!("{} bytes", payload.len())
+        NO_REASON.to_owned()
     } else {
         runs.join(" ")
+    }
+}
+
+/// The first key of a translation in a text component.
+fn translation(v: &serde_json::Value) -> Option<&str> {
+    match v {
+        serde_json::Value::Array(all) => all.iter().find_map(translation),
+        serde_json::Value::Object(o) => {
+            let key = o.get("translate").and_then(serde_json::Value::as_str);
+            key.or_else(|| o.get("extra").and_then(translation))
+        }
+        _ => None,
     }
 }
 

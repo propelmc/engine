@@ -811,6 +811,9 @@ struct Trouble {
     /// without one of them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     beside: BTreeMap<String, Option<Digest>>,
+    /// Seeing it again would take a wait, or another start of the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_costly: bool,
     /// How often in a row.
     times: u32,
     until: Timestamp,
@@ -828,6 +831,8 @@ pub enum Fault {
 
 /// What [`Record::trouble`] has of a server that takes no plugins once it runs.
 const SERVER: &str = "server";
+/// What it has of one that no player could join in the last whole build.
+const VISIT: &str = "visit";
 
 /// What it has of `about` for the builds alone that look for the same in the log: to others the line that was
 /// found there is as good as any.
@@ -1027,6 +1032,47 @@ impl Record {
         self.is_trouble(SERVER.to_owned(), Trouble::new(why), t);
     }
 
+    /// A player couldn't join the server of a whole build: whatever plugins it is given while it runs, that says
+    /// nothing of them. As long as that is known already, another time makes it last no longer.
+    pub fn unvisited(&mut self, why: &str, is_costly: bool, t: Timestamp) {
+        let its = Trouble {
+            is_costly,
+            ..Trouble::new(why)
+        };
+        match self.trouble.get_mut(VISIT).filter(|u| u.holds(t)) {
+            Some(u) => {
+                *u = Trouble {
+                    times: u.times,
+                    until: u.until,
+                    ..its
+                }
+            }
+            None => self.is_trouble(VISIT.to_owned(), its, t),
+        }
+    }
+
+    /// One could. In a layered build that says nothing of the server that another recipe's plugins start with.
+    pub fn visited(&mut self, is_whole: bool, t: Timestamp) {
+        if is_whole || !self.is_unvisited(t) {
+            self.trouble.remove(VISIT);
+        }
+    }
+
+    /// Whether no player could join the server of a whole build a while ago, so that a layered one that has the same
+    /// needn't look further.
+    pub fn is_unvisited(&self, t: Timestamp) -> bool {
+        self.trouble_now(VISIT, t).next().is_some()
+    }
+
+    /// Why no player is sent to a server of `r` that is made of a base, nor to that of a base, though its recipe has
+    /// it so: because of what that cost a whole build. Not if the recipe asks for it itself. Where the server turns a
+    /// player away at once it is tried each time: another recipe's plugins, or their next version, may let it in.
+    pub fn no_visit(&self, r: &ResolvedRecipe, t: Timestamp) -> Option<&str> {
+        let is_open = r.snapshot.warmup_join && !r.snapshot.warmup_join_required;
+        let mut trouble = self.trouble_now(VISIT, t).filter(|u| is_open && u.is_costly);
+        trouble.next().map(|u| &*u.why)
+    }
+
     fn about(&self, what: &str, is_in_the_log: bool) -> String {
         let looks_for = self.looks_for.as_ref().filter(|_| is_in_the_log);
         looks_for.map_or(what.to_owned(), |p| in_the_log(what, p))
@@ -1159,14 +1205,16 @@ impl Record {
     /// What didn't work of `about` and isn't tried again yet, for the build that asks.
     fn trouble_now(&self, about: &str, t: Timestamp) -> impl Iterator<Item = &Trouble> {
         let entries = [false, true].map(|is_in_the_log| self.trouble.get(&self.about(about, is_in_the_log)));
-        entries
-            .into_iter()
-            .flatten()
-            .filter(move |u| u.until > t && !u.is_ahead(t))
+        entries.into_iter().flatten().filter(move |u| u.holds(t))
     }
 }
 
 impl Trouble {
+    /// Whether it isn't tried again yet.
+    fn holds(&self, t: Timestamp) -> bool {
+        self.until > t && !self.is_ahead(t)
+    }
+
     /// What was seen, of any version and beside any others. [`Record::is_trouble`] knows for how long.
     fn new(why: &str) -> Trouble {
         Trouble {
@@ -1174,6 +1222,7 @@ impl Trouble {
             version: None,
             without: BTreeSet::new(),
             beside: BTreeMap::new(),
+            is_costly: false,
             times: 0,
             until: Timestamp::UNIX_EPOCH,
         }

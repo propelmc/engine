@@ -36,6 +36,8 @@ pub(crate) struct Script {
     pub uuid: Option<[u8; 16]>,
     /// Server List Pings are closed unanswered.
     pub refuse_status: bool,
+    /// The server is gone with the player.
+    pub dies: bool,
 }
 
 impl Default for Script {
@@ -56,6 +58,7 @@ impl Default for Script {
             garbage: None,
             uuid: None,
             refuse_status: false,
+            dies: false,
         }
     }
 }
@@ -160,8 +163,8 @@ pub(crate) fn resource_pack(id: &[u8; 16], prompt: Option<&[u8]>) -> Vec<u8> {
     v
 }
 
-/// A fake Paper on 127.0.0.1 serving one connection by `script`; `on_close` runs once the
-/// client has gone (the build tests log "left the game" from it). It ends without as somebody connects who says
+/// A fake Paper on 127.0.0.1 serving one player by `script`; `on_close` runs once the
+/// client has gone (the build tests log "left the game" from it). It ends as somebody connects who says
 /// nothing.
 pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'static) -> (SocketAddr, Seen) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -169,11 +172,11 @@ pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'stat
     let seen: Seen = Arc::default();
     let log = seen.clone();
     std::thread::spawn(move || {
-        // Server List Pings are answered (protocol 777) until a login arrives.
-        let mut srv = loop {
+        // Server List Pings are answered (protocol 777), before a login and after it.
+        let login = || loop {
             let (s, _) = l.accept().unwrap();
             let mut srv = Srv { s, threshold: None };
-            let Some(hs) = srv.recv() else { return };
+            let hs = srv.recv()?;
             if hs.1.last() == Some(&1) {
                 if script.refuse_status {
                     continue;
@@ -186,9 +189,10 @@ pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'stat
                 }
                 continue;
             }
-            log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
-            break srv;
+            return Some((srv, hs));
         };
+        let Some((mut srv, hs)) = login() else { return };
+        log.lock().unwrap().push((Stage::Connect, hs.0, hs.1));
         run(&mut srv, &script, &log);
         if script.hold {
             // Until the client hangs up.
@@ -197,6 +201,9 @@ pub(crate) fn fake_server(script: Script, on_close: impl FnOnce() + Send + 'stat
         }
         drop(srv);
         on_close();
+        if !script.dies {
+            assert!(login().is_none(), "one player is all it serves");
+        }
     });
     (addr, seen)
 }
@@ -715,6 +722,42 @@ fn a_server_that_closes_is_reported_at_its_stage_but_ends_a_dwell_cleanly() {
     assert!(r.total_ms < 4000.0, "{r:?}");
 }
 
+/// Only then is nothing left of the player: it was never in the world, and the server is done with it.
+#[test]
+fn a_server_turned_the_player_away_if_it_ended_the_connection_before_the_world() {
+    use Stage::{Configuration, Connect, Login, Play};
+    let io = |stage, kind: io::ErrorKind| JoinError::Io {
+        stage,
+        error: kind.into(),
+    };
+    let kicked = |stage| JoinError::Kicked {
+        stage,
+        reason: "no".into(),
+    };
+    let garbled = JoinError::Protocol {
+        stage: Login,
+        message: "x".into(),
+    };
+    for (e, is_away) in [
+        (kicked(Login), true),
+        (kicked(Configuration), true),
+        (JoinError::Closed(Login), true),
+        (JoinError::Closed(Configuration), true),
+        (io(Login, io::ErrorKind::ConnectionReset), true),
+        (io(Configuration, io::ErrorKind::BrokenPipe), true),
+        (JoinError::Closed(Play), false),
+        (io(Play, io::ErrorKind::ConnectionReset), false),
+        (io(Connect, io::ErrorKind::ConnectionReset), false),
+        (io(Login, io::ErrorKind::Other), false),
+        (JoinError::Timeout(Login), false),
+        (garbled, false),
+        (JoinError::OnlineMode, false),
+        (JoinError::Unsupported(1), false),
+    ] {
+        assert_eq!(e.is_turned_away(), is_away, "{e:?}");
+    }
+}
+
 // The warmup join runs in the Linux daemon; Windows retries a refused loopback SYN past the
 // deadline, so the connect times out there instead.
 #[cfg(unix)]
@@ -768,7 +811,24 @@ fn reasons_read_as_text() {
         "ab"
     );
     assert_eq!(reason_text(&string("plain, not JSON")), "plain, not JSON");
-    assert_eq!(reason_text(&[0x0a, 0x00, 0x01]), "3 bytes");
+    for (json, text) in [
+        (
+            r#"{"translate":"multiplayer.disconnect.server_full"}"#,
+            "multiplayer.disconnect.server_full",
+        ),
+        (
+            r#"{"text":"","extra":[{"text":""},{"translate":"a.b","with":["c"]}]}"#,
+            "a.b",
+        ),
+        (r#"["",{"translate":"a.b"}]"#, "a.b"),
+        (r#"{"text":""}"#, "no reason given"),
+        (r#"" ""#, "no reason given"),
+    ] {
+        assert_eq!(reason_text(&string(json)), text, "{json}");
+    }
+    assert_eq!(reason_text(&[0x0a, 0x00, 0x01]), "no reason given");
+    assert_eq!(reason_text(b"\x08\x00\x04no \xf0"), "no \u{fffd}");
+    assert_eq!(reason_text(b"\x08\x00\x00"), "no reason given");
     let mut nbt = vec![0x0a, 0x08, 0x00, 0x09];
     nbt.extend(b"translate");
     nbt.extend([0x00, 0x18]);

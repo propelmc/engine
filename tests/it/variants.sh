@@ -8,7 +8,7 @@
 #                              #   bake; (c) zero-kick reset with a player on each Minecraft type,
 #                              #   a volume refused on Folia, a plugin without folia-supported refused
 #   run.sh it22net             # (d) a network group: Velocity proxy → Paper backend (MODERN
-#                              #   forwarding), one-way, non-members kept out, a backend transfer
+#                              #   forwarding, so built without the warmup join), one-way, non-members kept out, a backend transfer
 #                              #   through the proxy ≤ 500 ms, the proxy's reset a kick, the rules
 #                              #   down on rm; then two backends that can't reach each other, one
 #                              #   killed (its rules down, the other's up)
@@ -70,10 +70,6 @@ EOF
       printf '\n[[files]]\nsrc = "paper-global.yml"\ndest = "config/paper-global.yml"\n'
     fi
     printf '\n[server]\n%s\neula = true\nproperties = { level-seed = "propel-it" }\n' "$server"
-    # Modern forwarding refuses a direct login, the warmup join's included.
-    if [ "$k" = backend ]; then
-      printf '\n[snapshot]\nwarmup_join = false\n'
-    fi
   } > "$d/propel.toml"
 }
 
@@ -312,6 +308,11 @@ cmd_it22net() {
   daemon_flags
   trap 'sp network rm it22 > /dev/null 2>&1; sp kill --all > /dev/null 2>&1; true' EXIT
   v22_build backend
+  # Modern forwarding refuses a direct login, the warmup join's too: built without it, and said.
+  jq -e '(.warmup_join.problem | contains("Velocity") and contains("warmup_join = false"))
+    and .warmup_join.reason == "failed" and (.warmup_join.detail | contains("Velocity"))
+    and (.stats | has("warmup_join_ms") | not) and .stats.settle_ms >= 3000' "$IT/it22-backend-build.json" > /dev/null \
+    || { jq '{warmup_join, stats}' "$IT/it22-backend-build.json" >&2; die "IT-22d: the backend isn't built without the warmup join"; }
   v22_build velocity
   fb=$IT/it22n-backend.json
   fp=$IT/it22n-proxy.json
@@ -321,6 +322,9 @@ cmd_it22net() {
   v22_spawn backend "$fo" --name other
   b=$(id_of "$fb") p=$(id_of "$fp") o=$(id_of "$fo")
   bs=$(jq .slot "$fb") ps=$(jq .slot "$fp") os=$(jq .slot "$fo")
+  # Nothing is left of the player that was turned away.
+  sp exec "$b" --shell -- sh -c "! find /srv/server -name 'eb5abcb6-ece6-3229-9839-f210e856f29f*' | grep . && ! grep -q PropelWarmup /srv/server/usercache.json" \
+    > /dev/null || die "IT-22d: the backend has PropelWarmup's files or usercache entry"
   # Positive controls: every guest's own server answers its connect, so a refusal below is the
   # network's.
   for c in "$b" "$p" "$o"; do reach "$c" 127.0.0.1:25565 || die "IT-22d: $c can't reach its own game port"; done

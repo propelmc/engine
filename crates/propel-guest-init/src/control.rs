@@ -3,12 +3,14 @@
 //! and its log drained, or the host hangs up; `load_plugins` takes its files off it.
 
 use crate::attach::Attach;
+use crate::disk::{self, Disk};
+use crate::flush;
 use crate::java::Java;
 use crate::load::EXIT_GRACE;
 use crate::logstore::{LogStore, MAX_READ};
 use crate::memory::Watch;
 use crate::reaper::Reaper;
-use crate::save::{Save, Step, Worlds};
+use crate::save::{LOOK_EVERY, Save, Step, Worlds};
 use propel_proto::control::{
     ConsoleResult, ControlErrorCode as Code, Event, ExecResult, FLUSH_TIMEOUT, FlushResult,
     ForgetPlayerResult, GuestFrame, GuestMode, HOLD_TIMEOUT, HealthResult, HelloResult, HoldChunksResult,
@@ -185,7 +187,24 @@ pub struct Guest {
     pub watch: Arc<Watch>,
     /// Held while plugins are loaded, until the reply is out: one request at a time.
     pub loading: Mutex<()>,
+    /// The volume's, in durable mode.
+    pub disk: Arc<Disk>,
+    /// A save that was given up, and that the server may still be at.
+    pub given_up: Mutex<Option<GivenUp>>,
 }
+
+/// A save whose time was up before the server answered `list`.
+#[derive(Debug)]
+pub struct GivenUp {
+    /// When it was asked for.
+    since: Instant,
+    /// Up to where the log has no answer.
+    at: u64,
+}
+
+/// For how long no other save is asked for behind one that was given up. After that the server may have answered in
+/// a way that nobody understands, and one that is sound must not be refused for good.
+const GIVEN_UP_FOR: Duration = Duration::from_secs(120);
 
 /// `MemTotal`/`MemFree`/`MemAvailable` in bytes.
 pub fn parse_meminfo(text: &str) -> MemInfo {
@@ -382,13 +401,40 @@ impl Guest {
     }
 
     fn health(&self) -> HealthResult {
+        let refusal = || self.disk.refusal().or_else(|| self.still_saving());
+        let unsaveable = (self.mode == GuestMode::Durable).then(refusal);
         let mem = std::fs::read_to_string(&self.paths.meminfo).unwrap_or_default();
         HealthResult {
             uptime_ms: self.started.elapsed().as_millis() as u64,
             java: self.java.status(),
             mem: parse_meminfo(&mem),
             ov_upper_bytes: tree_bytes(&self.paths.ov_upper),
+            unsaveable: unsaveable.flatten(),
         }
+    }
+
+    /// Why no other save is asked for now: the server hasn't answered since the last one. Two slow saves are one after
+    /// the other in the same tick, and Paper's watchdog ends a server whose tick takes 60 s.
+    fn still_saving(&self) -> Option<String> {
+        let mut given_up = self.given_up.lock().unwrap_or_else(|e| e.into_inner());
+        let it = given_up.as_mut()?;
+        while let Ok((lines, next)) = self.logs.read(it.at, MAX_READ)
+            && !lines.is_empty()
+        {
+            if lines.iter().any(|l| flush::listed(&l.text)) {
+                *given_up = None;
+                return None;
+            }
+            it.at = next;
+        }
+        let ago = it.since.elapsed();
+        (ago < GIVEN_UP_FOR && !self.logs.is_closed()).then(|| {
+            format!(
+                "the server was asked to save it {} ago and hasn't answered since: it hangs, or is still saving. Try \
+                 again once it answers",
+                disk::span(ago)
+            )
+        })
     }
 
     fn console(&self, line: &str) -> Result<ConsoleResult, Fail> {
@@ -545,7 +591,8 @@ impl Guest {
     /// Durable mode's `flush`: the server's save on the console — `propel:flush <nonce>` for
     /// the plugin, `save-all flush` on Fabric and where the plugin doesn't answer — a wait (bounded by
     /// `timeout_ms`, 0 = [`FLUSH_TIMEOUT`]) for what shows that it is done ([`crate::save`]), then `syncfs(2)`
-    /// of the volume (a writeback error is `flush_failed`). A server with no live save (Folia, Velocity) is `unsupported`.
+    /// of the volume. `flush_failed` too if the volume didn't take all of it, whatever the server says
+    /// ([`crate::disk`]). A server with no live save (Folia, Velocity) is `unsupported`.
     ///
     /// A save that fails (a frozen or dead JVM, no acknowledgement, the plugin's error) still
     /// `syncfs`es the volume before it answers: the host kills the VM next (`kill --force`), and
@@ -555,16 +602,21 @@ impl Guest {
         let mechanism = self.flush_mechanism()?;
         let saved = self.save(mechanism, timeout_ms);
         let s = Instant::now();
-        let synced = crate::flush::sync_fs(&self.paths.server_dir);
-        let dir = self.paths.server_dir.display();
-        match (saved, synced) {
-            (Ok(mut r), Ok(())) => {
-                r.sync_ms = s.elapsed().as_millis() as u64;
-                Ok(r)
+        let synced = self.disk.sync();
+        let sync_ms = s.elapsed().as_millis() as u64;
+        self.disk.look();
+        match (saved, self.disk.lost().or(synced.err())) {
+            (Ok(r), None) => Ok(FlushResult { sync_ms, ..r }),
+            (Ok(_), Some(why)) => Err((Code::FlushFailed, why)),
+            (Err((Code::FlushFailed, e)), None) => {
+                let when = match self.still_saving() {
+                    Some(_) => "Try again once it answers",
+                    None => "Trying again may help",
+                };
+                Err((Code::FlushFailed, format!("{e}. {when}")))
             }
-            (Ok(_), Err(e)) => Err((Code::FlushFailed, format!("syncfs {dir}: {e}"))),
-            (Err(f), Ok(())) => Err(f),
-            (Err((code, why)), Err(e)) => Err((code, format!("{why} (and syncfs {dir} failed too: {e})"))),
+            (Err(f), None) => Err(f),
+            (Err((code, e)), Some(why)) => Err((code, format!("{why}; and {e}"))),
         }
     }
 
@@ -587,7 +639,8 @@ impl Guest {
         })
     }
 
-    /// [`Guest::flush`] past its mechanism: the save and its acknowledgement (the caller syncs).
+    /// [`Guest::flush`] past its mechanism: the save and its acknowledgement (the caller syncs, and asks
+    /// what the volume lost).
     fn save(&self, mechanism: FlushMechanism, timeout_ms: u64) -> Result<FlushResult, Fail> {
         self.java_running()?;
         let timeout = match timeout_ms {
@@ -599,6 +652,7 @@ impl Guest {
         let (mut save, lines) = Save::begin(mechanism == FlushMechanism::Plugin, timeout);
         lines.iter().try_for_each(|l| self.console_write(l))?;
         loop {
+            self.disk.look();
             let (lines, next) = self
                 .logs
                 .read(at, MAX_READ)
@@ -618,7 +672,11 @@ impl Guest {
             for step in steps {
                 match step {
                     Step::Say(line) => self.console_write(&line)?,
-                    Step::Failed(why) => return Err((Code::FlushFailed, why)),
+                    Step::Failed(why) => {
+                        let given_up = save.is_unanswered().then_some(GivenUp { since: t, at: next });
+                        *self.given_up.lock().unwrap_or_else(|e| e.into_inner()) = given_up;
+                        return Err((Code::FlushFailed, why));
+                    }
                     Step::Saved(s) => {
                         return Ok(FlushResult {
                             flush_ms: s.at.as_millis() as u64,
@@ -634,7 +692,7 @@ impl Guest {
                 if self.logs.is_closed() {
                     return Err((Code::JavaNotRunning, "the JVM exited during the flush".into()));
                 }
-                self.logs.wait_beyond(at, save.wait(t.elapsed()));
+                self.logs.wait_beyond(at, save.wait(t.elapsed()).min(LOOK_EVERY));
             }
         }
     }
@@ -890,10 +948,12 @@ fn peer_closed(s: &UnixStream) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{Left, ROOM};
     use crate::java::tests::FAKE_SERVER;
     use crate::save::QUIET;
     use crate::testkit::{fake_java, jvm, wait_for_line};
     use propel_proto::control::ControlError;
+    use std::fs::File;
     use std::io::BufRead;
 
     struct Fixture {
@@ -1827,21 +1887,21 @@ done"#;
         );
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
         assert_eq!(e.code, Code::FlushFailed);
-        assert!(e.message.contains("disk full"), "{e}");
+        assert!(e.message.ends_with("disk full. Trying again may help"), "{e}");
 
-        // The plugin saved, but the volume didn't take it: never a success.
+        // The plugin saved, but the volume can't be written back: never a success.
         let (_d, g) = durable(FLUSHING);
         std::fs::remove_dir(&g.paths.server_dir).unwrap();
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
         assert_eq!(e.code, Code::FlushFailed);
-        assert!(e.message.contains("syncfs"), "{e}");
+        assert!(e.message.contains("can't be written back"), "{e}");
 
         let (_d, g) = durable(r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#);
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
         assert_eq!(e.code, Code::FlushFailed);
         assert!(e.message.contains("within 300 ms"), "{e}");
         assert!(
-            !e.message.contains("syncfs"),
+            !e.message.contains("volume"),
             "a sync that worked isn't news: {e}"
         );
 
@@ -1854,6 +1914,198 @@ done"#;
         g.mode = GuestMode::Durable;
         let e = Host::connect(&Arc::new(g)).fail(Op::Flush { timeout_ms: 0 });
         assert_eq!(e.code, Code::JavaNotRunning);
+    }
+
+    #[test]
+    fn a_save_that_was_given_up_is_over_before_another_one_is_asked_for() {
+        // As a server whose save takes longer than the time.
+        let (_d, g) = durable(
+            r#"echo "Done (1s)"; while read -r l; do case "$l" in propel:flush*) read -r list; read -r go; echo "[12:00:00 INFO]: There are 0 of a max of 20 players online: "; ;; esac; done"#,
+        );
+        let mut h = Host::connect(&g);
+        let refusal = |h: &mut Host| {
+            let health: HealthResult = h.ok(Op::Health);
+            health.unsaveable
+        };
+        assert_eq!(refusal(&mut h), None);
+        let e = h.fail(Op::Flush { timeout_ms: 600 });
+        assert!(
+            e.message
+                .ends_with("the server hangs, or is still saving. Try again once it answers"),
+            "{e}"
+        );
+        for _ in 0..2 {
+            let why = refusal(&mut h).unwrap();
+            assert!(why.contains("hasn't answered since"), "{why}");
+        }
+        // Not for good.
+        let since = Instant::now().checked_sub(GIVEN_UP_FOR).unwrap();
+        let began = std::mem::replace(&mut g.given_up.lock().unwrap().as_mut().unwrap().since, since);
+        assert_eq!(refusal(&mut h), None);
+        g.given_up.lock().unwrap().as_mut().unwrap().since = began;
+        assert!(refusal(&mut h).is_some());
+        let _: ConsoleResult = h.ok(Op::Console { line: "go".into() });
+        wait_for_line(&g.logs, "There are 0");
+        assert_eq!(refusal(&mut h), None);
+        assert!(g.given_up.lock().unwrap().is_none());
+    }
+
+    /// What the volume of a test has free, for as long as the test runs.
+    macro_rules! room {
+        ($free:ident) => {
+            static $free: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 30);
+        };
+    }
+
+    /// `g` on a volume that has `left`.
+    fn on(
+        g: Arc<Guest>,
+        left: fn(&std::path::Path) -> io::Result<Left>,
+        sync: fn(&File) -> io::Result<()>,
+    ) -> Arc<Guest> {
+        let mut g = Arc::into_inner(g).unwrap();
+        let mut disk = Disk::of(g.paths.server_dir.clone());
+        (disk.left, disk.sync) = (left, sync);
+        g.disk = Arc::new(disk);
+        g.logs.tell(g.disk.clone());
+        Arc::new(g)
+    }
+
+    fn free(bytes: u64) -> io::Result<Left> {
+        Ok(Left {
+            bytes,
+            files: None,
+            is_read_only: false,
+        })
+    }
+
+    #[test]
+    fn a_save_that_could_not_write_everything_is_none_whatever_the_server_says() {
+        const NO_ROOM: &str = "java.io.IOException: No space left on device";
+        let plugin = r#"echo "Done (1s)"; while read -r l; do echo "$SAYS"; echo "[PropelFlush] done ${l#propel:flush } ms=1"; done"#;
+        let vanilla = r#"echo "Done (1s)"; while read -r l; do echo "$SAYS"; echo "[12:00:00] [Server thread/INFO]: Saved the game"; echo "[12:00:00] [Server thread/INFO]: There are 0 of a max of 20 players online: "; done"#;
+        for (script, server) in [(plugin, GuestServer::Paper), (vanilla, GuestServer::Fabric)] {
+            let (_d, g) = durable_as(&script.replace("$SAYS", NO_ROOM), server);
+            // Enough for a chunk at each look, and not for what the server wrote.
+            let g = on(g, |_| free(2 * ROOM), |_| Ok(()));
+            // It doesn't write that again: the next save counts as little.
+            for _ in 0..2 {
+                let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
+                assert_eq!(e.code, Code::FlushFailed);
+                assert!(e.message.contains(NO_ROOM), "{e}");
+            }
+            // A player who says so ends no save.
+            let chat = format!("[12:00:00] [Async Chat Thread - #0/INFO]: <Bob> {NO_ROOM}");
+            let (_d, g) = durable_as(&script.replace("$SAYS", &chat), server);
+            let g = on(g, |_| free(2 * ROOM), |_| Ok(()));
+            let _: FlushResult = Host::connect(&g).ok(Op::Flush { timeout_ms: 5000 });
+        }
+    }
+
+    #[test]
+    fn a_write_that_failed_before_a_save_counts_with_room_again() {
+        room!(FREE);
+        // It fails to write as somebody says `save-all`, and all is well in each save after that.
+        let (_d, g) = durable(
+            r#"echo "Done (1s)"; while read -r l; do case "$l" in save-all) echo "java.io.IOException: No space left on device" ;; *) echo "[PropelFlush] done ${l#propel:flush } ms=1" ;; esac; done"#,
+        );
+        let g = on(g, |_| free(FREE.load(Ordering::SeqCst)), |_| Ok(()));
+        let mut h = Host::connect(&g);
+        let is_well = |h: &mut Host| {
+            let health: HealthResult = h.ok(Op::Health);
+            health.unsaveable
+        };
+        assert_eq!(is_well(&mut h), None);
+        let _: FlushResult = h.ok(Op::Flush { timeout_ms: 5000 });
+        FREE.store(0, Ordering::SeqCst);
+        let _: ConsoleResult = h.ok(Op::Console {
+            line: "save-all".into(),
+        });
+        wait_for_line(&g.logs, "No space left");
+        FREE.store(1 << 30, Ordering::SeqCst);
+        for _ in 0..2 {
+            let e = h.fail(Op::Flush { timeout_ms: 5000 });
+            assert_eq!(e.code, Code::FlushFailed);
+            assert!(e.message.contains("No space left"), "{e}");
+            assert!(e.message.ends_with("trying again doesn't help"), "{e}");
+            assert!(is_well(&mut h).unwrap().contains("No space left"));
+        }
+        // One that is full before anybody asks for a save lost nothing: with room again all is well.
+        room!(AGAIN);
+        AGAIN.store(0, Ordering::SeqCst);
+        let (_d, g) = durable(FLUSHING);
+        let g = on(g, |_| free(AGAIN.load(Ordering::SeqCst)), |_| Ok(()));
+        let mut h = Host::connect(&g);
+        assert!(is_well(&mut h).unwrap().contains("Make room on it and try again"));
+        AGAIN.store(1 << 30, Ordering::SeqCst);
+        assert_eq!(is_well(&mut h), None);
+        let _: FlushResult = h.ok(Op::Flush { timeout_ms: 5000 });
+        // Only a volume counts.
+        let (_d, g) = durable(FLUSHING);
+        let mut g = Arc::into_inner(on(g, |_| free(0), |_| Ok(()))).unwrap();
+        g.mode = GuestMode::Run;
+        assert_eq!(is_well(&mut Host::connect(&Arc::new(g))), None);
+    }
+
+    #[test]
+    fn a_volume_that_was_full_for_a_moment_of_the_save_has_no_world_saved() {
+        room!(FREE);
+        const FULL: &str = "s ago it was full (0 KiB free)";
+        const SLOW: &str = r#"echo "Done (1s)"; while read -r l; do echo "saving"; sleep 1; echo "[PropelFlush] done ${l#propel:flush } ms=1"; done"#;
+        let slow = || {
+            let (d, g) = durable(SLOW);
+            (d, on(g, |_| free(FREE.load(Ordering::SeqCst)), |_| Ok(())))
+        };
+        let flush = |g: &Arc<Guest>, timeout_ms| Host::connect(g).fail(Op::Flush { timeout_ms });
+        // Whatever it lost then it doesn't write again.
+        let is_lost = |g: &Arc<Guest>| {
+            FREE.store(1 << 30, Ordering::SeqCst);
+            let e = flush(g, 5000);
+            assert!(e.code == Code::FlushFailed && e.message.contains(FULL), "{e}");
+        };
+        // Full all the time, and the server's own trouble beside it.
+        FREE.store(0, Ordering::SeqCst);
+        let (_d, g) = slow();
+        let e = flush(&g, 100);
+        assert!(e.message.contains(FULL) && e.message.contains("; and no "), "{e}");
+        is_lost(&g);
+        // Full as it began, with room again long before the server is done.
+        FREE.store(0, Ordering::SeqCst);
+        let (_d, g) = slow();
+        let made_room = std::thread::spawn({
+            let g = g.clone();
+            move || {
+                wait_for_line(&g.logs, "saving");
+                FREE.store(1 << 30, Ordering::SeqCst);
+            }
+        });
+        assert!(flush(&g, 5000).message.contains(FULL));
+        made_room.join().unwrap();
+        is_lost(&g);
+        // Full only in the middle.
+        let (_d, g) = slow();
+        let filled = std::thread::spawn({
+            let g = g.clone();
+            move || {
+                wait_for_line(&g.logs, "saving");
+                FREE.store(0, Ordering::SeqCst);
+                std::thread::sleep(2 * LOOK_EVERY);
+                FREE.store(1 << 30, Ordering::SeqCst);
+            }
+        });
+        assert!(flush(&g, 5000).message.contains(FULL));
+        filled.join().unwrap();
+        // Full only once all of it is written back.
+        let (_d, g) = durable(SLOW);
+        let g = on(
+            g,
+            |_| free(FREE.load(Ordering::SeqCst)),
+            |_| {
+                FREE.store(0, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(flush(&g, 5000).message.contains(FULL));
     }
 
     #[test]
@@ -1878,15 +2130,14 @@ done"#;
     fn a_failed_save_still_syncs_what_the_server_wrote() {
         // The host kills the VM after a failed save (`kill --force`): the volume is synced
         // first, whatever failed. With its dir gone the sync fails, which the error names.
+        const GONE: &str = "the volume can't be written back: ";
         let silent = r#"echo "Done (1s)"; while read -r l; do echo "> $l"; done"#;
         let (_d, g) = durable(silent);
         std::fs::remove_dir(&g.paths.server_dir).unwrap();
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
         assert_eq!(e.code, Code::FlushFailed);
         assert!(
-            e.message.contains("within 300 ms")
-                && e.message.contains("syncfs")
-                && e.message.contains("failed too"),
+            e.message.starts_with(GONE) && e.message.contains("; and no `[PropelFlush] done"),
             "{e}"
         );
         // The plugin's own failure, and a JVM already gone, sync too.
@@ -1896,7 +2147,7 @@ done"#;
         std::fs::remove_dir(&g.paths.server_dir).unwrap();
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 5000 });
         assert!(
-            e.message.contains("disk full") && e.message.contains("failed too"),
+            e.message.starts_with(GONE) && e.message.contains("disk full"),
             "{e}"
         );
         let f = fixture(false, false);
@@ -1908,10 +2159,7 @@ done"#;
         let (_d, g) = durable_as(silent, GuestServer::Folia);
         std::fs::remove_dir(&g.paths.server_dir).unwrap();
         let e = Host::connect(&g).fail(Op::Flush { timeout_ms: 300 });
-        assert!(
-            e.code == Code::Unsupported && !e.message.contains("syncfs"),
-            "{e}"
-        );
+        assert!(e.code == Code::Unsupported && !e.message.contains(GONE), "{e}");
     }
 
     /// [`durable`] with `server` in its launch config.

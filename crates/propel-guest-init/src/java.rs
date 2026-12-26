@@ -6,7 +6,7 @@
 use crate::logstore::{self, LogStore};
 use crate::reaper::Reaper;
 use propel_proto::control::{JavaState, JavaStatus};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
@@ -68,6 +68,26 @@ fn write_all_by(fd: BorrowedFd<'_>, mut buf: &[u8], deadline: Instant) -> io::Re
     Ok(())
 }
 
+/// How many files a server may have open. The kernel's own limit is 4096, and a server that reaches it can't write its
+/// world: each region file, each player's connection and each plugin's jar is one. The JVM takes all that it may have.
+const OPEN_FILES: libc::rlim_t = 65_536;
+
+/// Lets what this process starts from now on have [`OPEN_FILES`], if it may have fewer.
+fn allow_open_files() -> io::Result<()> {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid out-buffer.
+    crate::cvt(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) })?;
+    if l.rlim_max < OPEN_FILES {
+        l.rlim_max = OPEN_FILES;
+        // SAFETY: a valid limit.
+        crate::cvt(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) })?;
+    }
+    Ok(())
+}
+
 impl Java {
     pub fn new(reaper: &'static Reaper) -> Java {
         Java {
@@ -102,6 +122,12 @@ impl Java {
             .stdin(Stdio::piped())
             .stdout(writer.try_clone()?)
             .stderr(writer);
+        if let Err(e) = allow_open_files() {
+            let _ = writeln!(
+                io::stderr(),
+                "propel-guest-init: more open files for the server: {e}"
+            );
+        }
         let mut child = self.reaper.spawn(&mut cmd)?;
         // `cmd` holds the pipe's write ends: drop it so EOF arrives when the JVM exits.
         drop(cmd);

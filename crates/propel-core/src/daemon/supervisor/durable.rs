@@ -40,7 +40,7 @@ use crate::instance::{self, Record, Recorder, SpawnSpec};
 use crate::manifest::{HotKind, Manifest};
 use crate::net::forward::{Sleep, WakeDecision, WakeHook};
 use crate::snapshots::HibernateReport;
-use crate::snapshots::hot::{DiskDump, Hold, HotEnv};
+use crate::snapshots::hot::{DiskDump, FsSpace, Hold, HotEnv, fs_space};
 use crate::staging::{Admitted, DumpHost, DumpOf, Staged};
 use crate::store::StoreLock;
 use crate::volume::{self, Lease, VolumeRecord};
@@ -53,7 +53,7 @@ use propel_proto::api::{
     Volume, WaitMode, WakePolicy, WakeRequest, features,
 };
 
-use propel_proto::control::{ConsoleResult, FLUSH_TIMEOUT, FlushResult, Op, PREP_TIMEOUT};
+use propel_proto::control::{ConsoleResult, FLUSH_TIMEOUT, FlushResult, HealthResult, Op, PREP_TIMEOUT};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -366,13 +366,46 @@ fn cold_boot_reason(path: &WakePath, generation: u64) -> Option<String> {
     }
 }
 
-/// A kill refused because instance `id`'s world could not be saved first (`e`): it still runs.
-fn unsaved(id: &str, e: &PropelError) -> PropelError {
+/// With less than this the machine's disk is full: what a server just wrote may have needed more.
+const HOST_ROOM: u64 = 16 << 20;
+
+/// `e`, for whoever wanted `i` asleep or stopped: whose world could not be saved. The machine's disk (`host`), which
+/// the volumes are on, may be full: a guest only sees a write that failed.
+fn unsaved(i: &Instance, e: PropelError, host: Option<FsSpace>) -> PropelError {
+    let why = match e {
+        PropelError::FlushFailed { message } => message,
+        e => e.to_string(),
+    };
+    let host = host.filter(|h| h.free < HOST_ROOM).map_or_else(String::new, |h| {
+        format!(" (the machine's disk is full: {} MiB are free)", h.free >> 20)
+    });
     PropelError::FlushFailed {
         message: format!(
-            "{id}'s world could not be saved, so it is still running \
-             (`kill --force` stops it with what its volume holds): {e}"
+            "{}'s world could not be saved: {why}{host}",
+            i.name.as_ref().unwrap_or(&i.id)
         ),
+    }
+}
+
+/// [`unsaved`], where the server runs on: what else they can do.
+fn runs_on(e: PropelError) -> PropelError {
+    match e {
+        PropelError::FlushFailed { message } => PropelError::FlushFailed {
+            message: format!(
+                "{message}. So it is still running. `kill --force` saves what it can and stops it all the same; the \
+                 next start goes on from there"
+            ),
+        },
+        e => e,
+    }
+}
+
+/// `flush_failed` if the guest at `c` knows already that it can't save its world.
+fn can_save(c: &mut Control, stop: &dyn Fn() -> bool) -> Result<()> {
+    let health = c.call_unless::<HealthResult>(Op::Health, CONTROL_TIMEOUT, Some(stop))?;
+    match health.unsaveable {
+        Some(message) => Err(PropelError::FlushFailed { message }),
+        None => Ok(()),
     }
 }
 
@@ -1112,6 +1145,10 @@ impl Inner {
         };
         let players = || durable::players_settled(count, Instant::now() + LEAVE_GRACE, KICK_POLL);
 
+        // Before anybody is kicked, and before the server writes more to a volume that is full.
+        Control::connect_unless(&live.vsock(), CONTROL_TIMEOUT, &stop_requested)
+            .and_then(|(mut c, _)| can_save(&mut c, &stop_requested))
+            .map_err(|e| self.unsaved(&live.record().instance, e))?;
         // Asked now too: a refusal shouldn't cost the players a garbage collection.
         if kick {
             live.answer(ANSWER)?;
@@ -1231,7 +1268,9 @@ impl Inner {
             timeout_ms: u64::try_from(FLUSH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
         };
         let within = FLUSH_TIMEOUT + CONTROL_TIMEOUT;
-        let f: FlushResult = c.call_unless(flush, within, Some(&stop_requested))?;
+        let f: FlushResult = c
+            .call_unless(flush, within, Some(&stop_requested))
+            .map_err(|e| self.unsaved(&live.record().instance, e))?;
         timings.flush = Some(ms(t.elapsed()));
         crate::logln!(
             "propel-engine serve: hibernate {id}: flushed ({} ms save, {} ms sync, {})",
@@ -1259,6 +1298,16 @@ impl Inner {
             log_offset: log_offset.or(live.record().instance.log_offset),
             mds_version: live.record().metadata_version,
         })
+    }
+
+    /// Of a hibernate: [`runs_on`], if `e` says that the world of `i` is unsaved.
+    fn unsaved(&self, i: &Instance, e: PropelError) -> PropelError {
+        match e {
+            PropelError::FlushFailed { .. } => {
+                runs_on(unsaved(i, e, fs_space(&self.cfg.store.home.join("volumes"))))
+            }
+            e => e,
+        }
     }
 
     /// A hibernate refused on its way to the pause: the VM `ready` again, its clients let in.
@@ -1302,19 +1351,23 @@ impl Inner {
     /// volume, not up yet, a hibernate past its pause, its JVM already gone, or its VM ended
     /// meanwhile); `flush_failed` when the world could not be saved and its VM hasn't ended. A save
     /// covers the world up to its end: what players do between it and the VM stopping
-    /// is not kept.
-    pub(super) fn flush_before_kill(&self, id: &str) -> Result<()> {
+    /// is not kept. One that is stopped `anyway` saves what it can, even where that can't be all.
+    pub(super) fn flush_before_kill(&self, id: &str, anyway: bool) -> Result<()> {
         let dir = instance::dir_of(self.run(), id);
-        let up = guard(&self.table).live.get(id).is_some_and(|l| {
-            let state = l.recorder.get().instance.state;
-            matches!(state, InstanceState::Ready | InstanceState::Hibernating)
-                && l.durable.as_ref().is_some_and(|ctl| ctl.call_off(Later::Kill))
+        let up = guard(&self.table).live.get(id).and_then(|l| {
+            let i = l.recorder.get().instance;
+            let is_up = matches!(i.state, InstanceState::Ready | InstanceState::Hibernating)
+                && l.durable.as_ref().is_some_and(|ctl| ctl.call_off(Later::Kill));
+            is_up.then_some(i)
         });
-        if !up {
+        let Some(i) = up else {
             return Ok(());
-        }
+        };
         let r = Control::connect(&dir.join(crate::fc::config::VSOCK_UDS), CONTROL_TIMEOUT).and_then(
             |(mut c, _)| {
+                if !anyway {
+                    can_save(&mut c, &|| false)?;
+                }
                 c.call::<FlushResult>(
                     Op::Flush {
                         timeout_ms: u64::try_from(KILL_FLUSH.as_millis()).unwrap_or(u64::MAX),
@@ -1352,7 +1405,12 @@ impl Inner {
                 while !ended() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                if ended() { Ok(()) } else { Err(unsaved(id, &e)) }
+                if ended() {
+                    return Ok(());
+                }
+                let host = fs_space(&self.cfg.store.home.join("volumes"));
+                let e = unsaved(&i, e, host);
+                Err(if anyway { e } else { runs_on(e) })
             }
         }
     }
@@ -1765,9 +1823,11 @@ impl Inner {
                 return Ok(());
             }
             drop(t);
-            match self.flush_before_kill(id) {
+            match self.flush_before_kill(id, force) {
                 Ok(()) => {}
-                Err(e) if force => crate::logln!("propel-engine serve: {id}: killed unsaved (forced): {e}"),
+                Err(e) if force => {
+                    crate::logln!("propel-engine serve: {id}: stopped all the same (--force): {e}")
+                }
                 Err(e) => return Err(e),
             }
             self.kill_id(id);
@@ -1790,7 +1850,7 @@ impl Inner {
         std::thread::scope(|s| {
             let saves: Vec<_> = ids
                 .iter()
-                .map(|id| s.spawn(move || self.flush_before_kill(id)))
+                .map(|id| s.spawn(move || self.flush_before_kill(id, false)))
                 .collect();
             saves.into_iter().try_for_each(|h| {
                 h.join()

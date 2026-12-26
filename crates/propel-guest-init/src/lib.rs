@@ -17,6 +17,7 @@
 
 pub mod attach;
 pub mod control;
+pub mod disk;
 pub mod flush;
 pub mod java;
 pub mod load;

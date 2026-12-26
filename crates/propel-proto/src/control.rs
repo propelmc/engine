@@ -581,6 +581,9 @@ pub struct HealthResult {
     pub java: JavaStatus,
     pub mem: MemInfo,
     pub ov_upper_bytes: u64,
+    /// Durable mode: why a [`Op::Flush`] can't succeed now, whatever the server does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaveable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -933,6 +936,7 @@ mod tests {
                 available: 1,
             },
             ov_upper_bytes: 4096,
+            unsaveable: Some("the volume is full".into()),
         });
         rt(ConsoleResult { log_offset: 99 });
         rt(LogsResult {

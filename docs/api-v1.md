@@ -433,7 +433,7 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `guest_crashed` | 500 `*` | 9 | no | `{log_tail}` when there is one |
 | `step_failed` | 500 `*` | 9 | no | — |
 | `durable_ineligible` | 409 | 6 | no | `{instance, reason}` (hibernating an instance without a volume, or not `ready`; `reset` of a live volume-backed instance, or plugins for one; `PUT …/wake` on an instance without a volume; a volume for a Folia or Velocity snapshot) |
-| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate, a kill or a `replace`; the instance stays `ready`) |
+| `flush_failed` | 500 | 9 | no | — (the guest couldn't save the world or `syncfs` it before a hibernate, a kill or a `replace`, or its volume is full or may lack something the server wrote; the instance stays `ready`) |
 | `plugin_load_failed` | 422 | 9 | no | `{log_tail}` when there is one ([a plugin didn't load](#post-v1instancesidplugins) into a running server, or the server crashed or hung as it did; or a checkpoint of an instance that this happened to) |
 | `infra_kvm_entry_failed` | 503 | 10 | yes | — |
 | `download_failed` | 503 `*` | 10 | yes | `{url}` |
@@ -1919,6 +1919,9 @@ hibernate snapshot on disk, then the VM exits. While asleep it holds no VM, slot
 | `players` | `"refuse"` \| `"kick"` | `"refuse"` | players are those the forwarder carries or the server's own status lists, whichever is more (a network group's proxy connects past the forwarder). `refuse`: any makes it `409 in_use` (players only the server lists get up to 3 s to leave its list first: one who just left), and so does a status that lists no count (nobody can say). They are counted first and again after `prep`, and the server's own count once new connections are held and right before `pause`, so a player who joined meanwhile refuses it too (its clients are let back in). `kick`: after `prep`, `kick @a`, then wait up to 5 s for both counts to reach 0 (the flush saves whatever is left either way) |
 | `timeout_ms` | integer | `120000` | the client's budget: what `prep` gets of it (at least 30 s, at most 158 s) and, after that, how long new connections wait (at least 30 s); the daemon finishes a started hibernate even when the client leaves |
 | `push` | bool | `false` | once committed, push the snapshot to the [object store](#object-store) in the background (`400` without one). A failed upload is retried, never undoing the hibernate |
+
+A volume that is full, or that [lacks something its server wrote](recipe.md#a-world-that-is-saved-in-another-way), is
+`flush_failed` before any phase.
 
 **Phases**, in order: `prep` (GC and dropped caches, left out where the machine has no room for all of the server's memory; a server too busy to finish it in time stays up,
 `503 server_busy`), `drain` (only with players to kick), `flush` (new connections wait from here, and

@@ -484,8 +484,32 @@ game`, at least the last 5 s and longer if its files went on changing; on anothe
 asked. One that sleeps doesn't, as its memory has it, unless it can't be woken from that. What is said about the
 save says how long ago the world was as it is on the volume.
 
+Whatever the server or the plugin says, a world isn't saved if its volume may lack something that the server wrote. A
+server doesn't write that again (a scoreboard counts as saved before it is written), so no later save counts either, not
+even with room again, until the server is started anew. That is so
+
+- if the server logged, at any time, that a write failed. Minecraft's own words for its world count whatever the reason
+  is (`Failed to write chunk data`, `Failed to store chunk`, `Could not save data`), and so does an exception with the
+  system's (`Input/output error`, `Too many open files` for a file). What a plugin says in a message of its own, as that
+  an upload is too large, doesn't. `No space left on device` counts if the volume had less than
+  16 MiB free just then: with more, or if the file it names isn't on the volume, it is about another place, as a full
+  `/tmp`. `Read-only file system` counts if the volume is read-only;
+- if less than 1 MiB of the volume was free at any moment of a save;
+- if the volume's disk didn't take something, as when the machine's own disk is full.
+
+What a player writes in the chat never counts. In a log whose format Propel doesn't know, only a line that begins as an
+exception does.
+
+What is known by then is asked for first, before players are kicked and the server is told to save. So is whether the
+volume is full: then make room on it and try again. Nothing is lost by that alone.
+
 If nothing shows that the world is saved, it isn't put to sleep or stopped: `flush_failed`, and the server goes on
-running. If it was saved in another way than usual, `propel-engine hibernate` and the daemon's log say why and by what.
+running. The error says which server it is, why, and since when something may be missing. Where nothing is lost, trying
+again may help. But if the server hasn't answered by the end of the time, it may still be saving: until it answers (for
+two minutes at most), another sleep or stop is refused at once, as two slow saves in a row can make Paper's watchdog end
+the server. `kill --force` has the server save what it can, stops it all the same, and a new start goes on from there.
+
+If it was saved in another way than usual, `propel-engine hibernate` and the daemon's log say why and by what.
 
 #### The warmup join
 

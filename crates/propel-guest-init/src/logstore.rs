@@ -12,6 +12,7 @@
 //! lock and read outside it: committed bytes never change, so a slow reader never stalls the
 //! JVM's output pump.
 
+use crate::disk::Disk;
 use propel_proto::control::{LOGS_MAX_BYTES, LogLine, REPLY_BUDGET, encoded_len};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -54,6 +55,7 @@ struct Inner {
     partial: Vec<u8>,
     scratch: Vec<u8>,
     closed: bool,
+    disk: Option<Arc<Disk>>,
 }
 
 #[derive(Debug)]
@@ -129,6 +131,10 @@ impl Inner {
         self.scratch.extend_from_slice(tail);
         self.scratch.push(b'\n');
         self.partial.clear();
+        // Before anybody can read it: whoever reads that a save is done knows what was lost in it.
+        if let Some(disk) = &self.disk {
+            disk.logged(&String::from_utf8_lossy(&self.scratch));
+        }
         match &mut self.cur.backing {
             Backing::File(f) => {
                 if let Err(e) = f.write_all_at(&self.scratch, self.cur.len) {
@@ -169,6 +175,7 @@ impl LogStore {
                 partial: Vec::new(),
                 scratch: Vec::new(),
                 closed: false,
+                disk: None,
             }),
             cond: Condvar::new(),
         }
@@ -189,6 +196,11 @@ impl LogStore {
     /// over the control channel.
     pub fn in_memory(rotate_at: u64) -> LogStore {
         Self::with(None, Backing::Memory(Vec::new()), rotate_at)
+    }
+
+    /// Each line is `disk`'s to look at from here on.
+    pub fn tell(&self, disk: Arc<Disk>) {
+        self.lock().disk = Some(disk);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

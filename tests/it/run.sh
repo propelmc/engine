@@ -1753,7 +1753,8 @@ cmd_it14() {
   server_data_ok "IT-14: after kill → re-attach" "$id"
   # 5. The same without the flush plugin (other.sh).
   without_flush_plugin "$f" "$id"
-  sp kill "$id" > /dev/null
+  # 6. With it again, on a full volume, which ends it.
+  full_volume "$f" "$id"
   sp volumes rm "$vol" > /dev/null
   if sp --json snapshots inspect "$prev" > /dev/null 2>&1; then die "IT-14: the volume's hibernate snapshot $prev outlived it"; fi
   trap - EXIT
@@ -1914,7 +1915,7 @@ nobody_online() {
 }
 
 cmd_it15w() {
-  local vol=it15w-world f id i v gc java host c=$IT/it15w-c fw=$IT/it15w-fw
+  local vol=it15w-world f id i v t gc java host c=$IT/it15w-c fw=$IT/it15w-fw
   local -a pids=()
   daemon_flags
   trap 'touch "$c.stop" "$fw.stop"; sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it15w-world > /dev/null 2>&1; true' EXIT
@@ -1941,12 +1942,21 @@ cmd_it15w() {
   sp exec "$id" "execute if block 0 300 0 minecraft:gold_block" --expect "Test passed" --timeout 20s > /dev/null \
     || die "IT-15w: --replace lost the unsaved block (no save before the kill)"
   log "IT-15w: (a) a disposable --replace saved the volume's world first"
-  # (b) A frozen JVM can't save: the kill is refused (exit 9, still ready), --force stops it.
+  # (b) A frozen JVM can't save: the kill is refused (exit 9, still ready), --force stops it. Until the server
+  # answers, another kill is refused at once: it isn't asked for a second save behind the first.
   marker "$id" b
   java_signal "$f" STOP
   refused_code "IT-15w (b)" 9 flush_failed "$IT/it15w-kill" sp --json kill "$id"
   inst_json "$id" | jq -e '.state == "ready"' > /dev/null || die "IT-15w: the refused kill stopped $id"
+  t=$(mono_ms)
+  refused_code "IT-15w (b) again" 9 flush_failed "$IT/it15w-again" sp --json kill "$id"
+  t=$(($(mono_ms) - t))
+  [ "$t" -lt 10000 ] || die "IT-15w: (b) the second kill waited ${t} ms for a server that hangs"
+  for i in "$IT/it15w-kill.err" "$IT/it15w-again.err"; do
+    jq -r .error.message "$i" | grep -qF 'Try again once it answers' || die "IT-15w: (b) $i doesn't say when to try again"
+  done
   java_signal "$f" CONT
+  sp exec "$id" list --expect "players online" --timeout 60s > /dev/null || die "IT-15w: no answer after the JVM resumed"
   sp kill "$id" > /dev/null || die "IT-15w: kill after the JVM resumed"
   f=$IT/it15w-2.json
   spawn_into "$f" --volume "$vol" --name it15w || die "IT-15w: re-attach after the kill"

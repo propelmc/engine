@@ -35,7 +35,8 @@ fn image_sizes_and_mke2fs_call() {
     assert_eq!(image_mib(100 << 20, GuestMode::Bake), 2148);
     assert_eq!(
         crate::tool::mke2fs_args(&mke2fs_options(), Path::new("/s"), Path::new("/i.ext4"), 66).join(" "),
-        "-q -F -t ext4 -L propel-server -m 0 -E root_owner=0:0 -d /s /i.ext4 66M"
+        "-q -F -t ext4 -L propel-server -m 0 -E root_owner=0:0,hash_seed=5e1f0c3a-7b52-4d86-9a4e-c2d1b7f3806d \
+         -d /s /i.ext4 66M"
     );
 }
 

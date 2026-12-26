@@ -3,7 +3,7 @@
 A composite GitHub Action that installs the [Propel engine](../../../README.md) (`propel-engine`)
 on a Linux runner with `/dev/kvm` (GitHub's x64 `ubuntu-latest` has it) and leaves its daemon
 ready for later steps. It is for the engine's own CI and for integrators that talk to the HTTP
-API (`/v1`); Minecraft plugin CI uses the front door's action (`uses: propelmc/propel@v1`) and
+API (`/v1`); Minecraft plugin CI uses the front door's action (`uses: propelmc/propel@v0`) and
 `propel dev run` instead. It:
 
 1. installs the host tools Propel runs (`e2fsprogs iproute2 iptables jq curl acl`, apt, 5 attempts

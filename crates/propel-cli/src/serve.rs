@@ -307,6 +307,8 @@ pub struct Plan {
     pub huge_blocks: bool,
     pub summary: HostSummary,
     pub assets: propel_core::assets::installed::InstalledAssets,
+    /// [`crate::host::outdated_note`]. On a Mac each command sees to that before it uses the daemon.
+    pub assets_note: Option<String>,
     pub listen: propel_core::daemon::listen::ListenConfig,
     pub lock: DaemonLock,
 }
@@ -346,11 +348,13 @@ pub fn plan(ctx: &Ctx, a: &ServeArgs) -> Result<Plan> {
     };
     let input = BackingInput::from_facts(&facts, &probe::classify(&facts));
     let uffd = backend == BackendId::Firecracker && input.uffd != backing::UffdUse::Unavailable;
+    let assets = crate::snapshots::installed_assets_for(ctx, backend)?;
     Ok(Plan {
         backend,
         uffd,
         huge_blocks: uffd && input.huge_blocks(),
-        assets: crate::snapshots::installed_assets_for(ctx, backend)?,
+        assets_note: crate::host::outdated_note(ctx, &assets),
+        assets,
         summary: summary(&facts),
         listen: listen_config(ctx, a, propel_core::daemon::listen::propel_gid())?,
         decision,
@@ -393,6 +397,7 @@ fn plan_mac(ctx: &Ctx, a: &ServeArgs, m: &propel_core::macos::MacFacts, remote: 
             kvm: false,
         },
         assets: crate::snapshots::installed_assets_for(ctx, backend)?,
+        assets_note: None,
         listen: listen_config(ctx, a, None)?,
         lock: claim(ctx, a, None)?,
     })
@@ -444,7 +449,7 @@ pub fn serve(ctx: &Ctx, a: &ServeArgs) -> Result<()> {
     // A stop from here on is an orderly one: `run` sees one that came before it listened.
     propel_core::boot::catch_early_stop();
     let p = plan(ctx, a)?;
-    for w in &p.decision.warnings {
+    for w in p.decision.warnings.iter().chain(&p.assets_note) {
         propel_core::logln!("propel-engine serve: warning: {w}");
     }
     if ctx.fake_probe.is_some() {
@@ -494,6 +499,7 @@ fn run(ctx: &Ctx, a: &ServeArgs, p: Plan) -> Result<()> {
             _ => p.assets.firecracker_path(),
         },
         assets: p.assets,
+        assets_note: p.assets_note,
         gvisor,
         host,
         summary: p.summary,

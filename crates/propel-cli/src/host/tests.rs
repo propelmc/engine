@@ -1256,6 +1256,31 @@ fn setup_and_doctor_pass_on_gvisor_without_kvm() {
     assert!(e.to_string().contains("remote tiers (--remote-url)"), "{e}");
 }
 
+/// Whoever updates only the program is told by the daemon, which starts all the same and changes nothing.
+#[test]
+fn serve_says_that_the_runtime_assets_are_another_builds() {
+    let mut h = Host::new(golden("aws-kvm-nested.json"));
+    let r = h.run(&["setup"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let args = serve_args(&["--memory-backing", "file-4k"]);
+    let note = |h: &Host| crate::serve::plan(&h.ctx(), &args).unwrap().assets_note;
+    assert_eq!(note(&h), None);
+    h.payload = || {
+        let mut newer = payload()?;
+        newer.guest_init.push(b'2');
+        Ok(newer)
+    };
+    let said = note(&h).unwrap();
+    assert!(
+        said.ends_with("`sudo propel-engine setup` installs the right ones"),
+        "{said}"
+    );
+    assert_eq!(h.installs(), 1, "it installs nothing by itself");
+    // A dev build has none to compare them with.
+    h.payload = stub_payload;
+    assert_eq!(note(&h), None);
+}
+
 /// Without KVM and without gVisor installed, `serve` names both and how to get gVisor.
 #[test]
 fn serve_without_kvm_or_gvisor_is_env_unsupported() {

@@ -825,13 +825,16 @@ impl Inner {
                         propel_proto::ErrorCode::InUse | propel_proto::ErrorCode::RemoteFetchFailed
                     )
             };
+            // A restored one has the files that its snapshot was made with.
+            let cold = matches!(path, WakePath::ColdBoot(_));
+            let noting = |e| super::noting_assets(self.cfg.assets_note.as_deref().filter(|_| cold), e);
             let mut live = match attempt {
                 Ok(l) => l,
                 Err(e) if fallback(&e) => {
                     path = WakePath::ColdBoot(format!("the restore failed: {e}"));
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(noting(e)),
             };
             if !spec.wait_ready {
                 ctl.report(&Ok(live.record().instance.clone()));
@@ -856,6 +859,7 @@ impl Inner {
                     path = WakePath::ColdBoot(format!("the restored server never answered: {e}"));
                 }
                 Err(e) => {
+                    let e = noting(e);
                     live.fail(&e);
                     return Err(e);
                 }

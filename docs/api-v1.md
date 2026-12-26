@@ -2279,11 +2279,12 @@ base that a late one uses and doesn't name, work that one still had running), a 
 
 `next_late` are the names of the plugins that the next builds load late: the daemon makes a base without them as
 soon as this build is over. It is there only where that is so. `no_base` can come without it (this start has shown
-that one of them can't be loaded late), other reasons and `used: true` can come with it (another base suits the
-next builds better), and `no_room` never does, as nobody knows when there will be some. Take the names from here,
-not out of `detail`. Like `reason` it tells of the build that made the snapshot, so a cached answer
-(`cached: true`) repeats it. Whether the base is there by now, `GET /v1/snapshots?bases=true` says, and if it
-couldn't be made, the next build has the reason `base_not_made`.
+that one of them can't be loaded late), and other reasons and `used: true` can come with it (another base suits the
+next builds better). It is never there if the host had no room for that base when the build ended: nobody knows when
+there will be some, and the base is made then. Take the names from here, not out of `detail`. Like `reason` it tells
+of the build that made the snapshot, so a cached answer (`cached: true`) repeats it. Whether the base is there by
+now, `GET /v1/snapshots?bases=true` says. Don't wait for it without an end: a daemon that restarts before has
+forgotten it, and the next build says `no_base` again. If the base couldn't be made, that one says `base_not_made`.
 
 **`artifacts.mem.tiers.remote`** (absent unless pushed or pulled): `{state: "pending" | "ready",
 store, key_prefix, format, page_bytes, compression, index_sha256, chunks_sha256, bytes, public?,

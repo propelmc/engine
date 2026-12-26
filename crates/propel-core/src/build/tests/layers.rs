@@ -1689,6 +1689,54 @@ fn a_build_waits_for_a_base_with_the_plugin_that_did_not_load() {
     assert_eq!(*maker.fitted.lock().unwrap(), [false, true, false]);
 }
 
+/// Whoever hears which base comes next waits for it, so none is told of on a full host, whatever else a build says.
+#[test]
+fn no_build_speaks_of_a_next_base_that_there_is_no_room_for() {
+    let (mut fx, _) = with_base(CloneFrom::Chunks);
+    let maker = Arc::new(Maker::default());
+    fx.bases = Some(Box::new(maker.clone()));
+    // Why a build with version `v` of these is whole, if it is, and which base it wants.
+    let next = |full: Option<&'static str>, plugins: &[&str], v, says| {
+        *maker.full.lock().unwrap() = full;
+        plugins.iter().for_each(|p| put(&fx, p, v));
+        fx.hv.load_says.set(says);
+        let (b, _) = build_again(&fx, &BuildOptions::default());
+        let l = layering(&b.manifest).unwrap();
+        let want = wanted(&b).expect("room may come");
+        let told = if full.is_some() {
+            vec![]
+        } else {
+            want.without.clone()
+        };
+        assert_eq!(l.next_late, told, "{l:?}");
+        (l.reason.unwrap_or_default(), want)
+    };
+    let full = Some("the disk is nearly full");
+    let all = ["a", "b", "c", "d"];
+    assert_eq!(next(full, &all, 4, None).0, "no_room");
+    let (reason, want) = next(None, &all, 4, None);
+    assert_eq!(reason, "no_base");
+    try_base(&fx, &want).unwrap().unwrap();
+    // The base that is there does, but three that haven't changed for long are loaded into it.
+    for v in 5..9 {
+        put(&fx, "a", v);
+        assert!(how(&build(&fx).0).used);
+    }
+    for room in [full, None] {
+        let (reason, want) = next(room, &["a"], 9, None);
+        assert_eq!((reason.as_str(), &want.without[..]), ("", &["A".to_owned()][..]));
+    }
+    // It doesn't for a plugin that fails.
+    let fails = Some("failed\tB did not enable: no\tB\n");
+    for (room, v) in [(full, 10), (None, 11)] {
+        let (reason, want) = next(room, &["a", "b"], v, fails);
+        assert_eq!(
+            (reason.as_str(), &want.without[..]),
+            ("load_failed", &["A".to_owned()][..])
+        );
+    }
+}
+
 #[test]
 fn a_build_says_when_there_is_no_room_for_the_base_that_it_lacks() {
     let mut fx = three(CloneFrom::Chunks);

@@ -644,7 +644,7 @@ impl Builder<'_> {
                 let without = plugins.names(late).join(", ");
                 let detail = format!("there is no base without {without}: {why}");
                 *w = Whole::new(Reason::BaseNotMade, detail);
-            } else if let Some(full) = self.bases.and_then(|b| b.no_room(mem)) {
+            } else if let Some(full) = self.no_room_for_a_base(r) {
                 *w = Whole::new(
                     Reason::NoRoom,
                     format!("{}, and no room for one: {full}", w.detail),
@@ -660,6 +660,11 @@ impl Builder<'_> {
             ran: None,
             unable: None,
         })
+    }
+
+    /// [`Bases::no_room`] for one of `r`.
+    fn no_room_for_a_base(&self, r: &ResolvedRecipe) -> Option<&'static str> {
+        self.bases?.no_room(u64::from(r.vm.memory_mib) << 20)
     }
 
     /// [`Bases::make_way`].
@@ -839,8 +844,11 @@ impl Builder<'_> {
         };
         let base = base.filter(is_sound);
         // Without room it is made when there is some, whenever that is.
-        let has_room = !matches!(&layers.how, Err(w) if w.reason == Reason::NoRoom);
-        if let Some(base) = base.as_ref().filter(|_| has_room) {
+        let has_room = || {
+            !matches!(&layers.how, Err(w) if w.reason == Reason::NoRoom)
+                && self.no_room_for_a_base(r).is_none()
+        };
+        if let Some(base) = base.as_ref().filter(|_| has_room()) {
             match snapshots::amend(self.store, &m.id, |m| says_next(m, &base.without)) {
                 Ok(amended) => *m = amended,
                 Err(e) => crate::logln!("layers: {} doesn't say which base comes next: {e}", m.id),

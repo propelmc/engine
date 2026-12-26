@@ -116,6 +116,7 @@ class Project:
         self.version = None  # of Mine
         self.config(None)
         self.built, self.awaited, self.others = [], set(), set()
+        self.told = 0  # so many builds said which base comes next
         self.others = {b["id"] for b in self.bases()}
 
     def put(self, name, version="1", was="", now=""):
@@ -190,9 +191,12 @@ class Project:
         return [b for b in self.e.json("snapshots", "ls", "--bases") if "base" in b and b["id"] not in self.others]
 
     def await_base(self, *without):
-        """Until there is a new base without these, as the last build says."""
-        began, want = time.monotonic(), sorted(without)
-        ok(sorted(self.how.get("next_late", [])) == want, f"it doesn't say that a base without {want} comes", self.how)
+        """Until there is a new base without these, as the last build says, unless there was no room just then."""
+        began, want, said = time.monotonic(), sorted(without), sorted(self.how.get("next_late", []))
+        ok(said in (want, []), f"it says that another base comes than one without {want}", self.how)
+        self.told += bool(said)
+        if not said:
+            print(f"{self.name}: it doesn't say which base comes: there was no room for it", flush=True)
         is_it = lambda b: b["id"] not in self.awaited and sorted(b["base"]["without"]) == want
         # As any build, but behind everything else that the host does.
         until(lambda: any(map(is_it, self.bases())), f"a base without {want}", 600, every=1)
@@ -616,6 +620,7 @@ def odd(e, scratch, jars):
     p.put("Both")
     p.whole("needs_start")
     p.runs()
+    ok(p.told, "no build said which base comes next")
     p.clear()
 
 

@@ -459,6 +459,10 @@ The line alone isn't enough, as a plugin may say that it is ready long before it
 went by: ``this server logs no `Done (` line, and counts as up because it answered status pings for 5 s``. The first
 start of a [bake](#bake-cache-the-server-image) waits for the same, but not for the line of `ready` if the server is up without it.
 
+Where the build got no answer to a ping, a start from the snapshot doesn't wait for one: the server counts as ready
+once its port takes a connection. A volume's world that is booted waits for the line of `ready`, as the build did.
+Nobody can count such a server's players, so it can't be put to sleep and no checkpoint is taken of it (`in_use`).
+
 #### A world that is saved in another way
 
 Before a server with a volume sleeps or stops, Propel has it save its world and waits until that is done. Paper and

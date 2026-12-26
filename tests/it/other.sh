@@ -3,7 +3,8 @@
 #
 # (a) It never logs `Done (`. The build goes by its answers to status pings, and says so once; a server of it
 #     starts.
-# (b) It answers no pings either: the build goes by the line that the recipe names.
+# (b) It answers no pings either: the build goes by the line that the recipe names, and so does a world's start;
+#     a restore, by its open port. It isn't put to sleep, as nobody can count its players.
 # (c) A world of it: it never says `Saved the game`. It sleeps, and what it was given is on the volume.
 # (d) It can't save any more: neither a sleep nor a stop calls the world saved, and it goes on running.
 #
@@ -195,7 +196,7 @@ full_volume() {
 cmd_it29() {
   local REALM=${1:?usage: run.sh it29 REALM_JAR} f=$IT/it29-server.json s
   daemon_flags
-  trap 'sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it29-world > /dev/null 2>&1; true' EXIT
+  trap 'sp kill --all --force > /dev/null 2>&1; sp volumes rm --force it29-world > /dev/null 2>&1; sp volumes rm --force it29-mute > /dev/null 2>&1; true' EXIT
   realm it29-words slp
   realm_build it29-words 'it answered status pings for'
   spawn_into "$f" it29-words --name it29 || die "IT-29: spawn"
@@ -207,6 +208,19 @@ cmd_it29() {
   realm it29-mute 'log:The realm is open' status=off
   # shellcheck disable=SC2016 # the log's own backticks
   realm_build it29-mute 'it logged the line of `ready`'
+  spawn_into "$f" it29-mute --name it29-mute || die "IT-29 (b): spawn"
+  told "$(id_of "$f")" who "This is nameless"
+  log "IT-29 (b): ready in $(jq .timings_ms.api_to_ready "$f") ms without an answer to a ping"
+  kill_checked "$f"
+  spawn_into "$f" it29-mute --name it29-mute --volume it29-mute || die "IT-29 (b): spawn --volume"
+  s=$(id_of "$f")
+  told "$s" "name Quay" "So be it"
+  refused_code "IT-29 (b) hibernate" 2 in_use "$IT/it29-hibernate" sudo "$P" --json hibernate "$s"
+  kill_checked "$f"
+  spawn_into "$f" --volume it29-mute || die "IT-29 (b): the world again"
+  told "$(id_of "$f")" who "This is Quay"
+  kill_checked "$f"
+  sp volumes rm it29-mute > /dev/null || die "IT-29 (b): volumes rm"
   for s in it29-words it29-mute; do sp snapshots rm "$s" > /dev/null || die "IT-29: snapshots rm $s"; done
   trap - EXIT
 }

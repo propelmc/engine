@@ -163,6 +163,9 @@ pub struct SpawnSpec {
     /// Report once ready (`true`) or right after the clock step.
     pub wait_ready: bool,
     pub timeout_ms: u64,
+    /// Its server answers no status pings ([`crate::manifest::GuestInfo::up_by_line`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_by_line: Option<String>,
     /// When the daemon received the request ([`mono_ns`]): `api_to_ready` counts from here.
     pub started_mono_ns: i64,
     /// The spawn rehydrated the hot tier first (ms).

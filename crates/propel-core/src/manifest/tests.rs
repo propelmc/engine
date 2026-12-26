@@ -104,6 +104,7 @@ pub(crate) fn sample() -> Manifest {
             extra: Map::new(),
         },
         guest: GuestInfo {
+            up_by_line: None,
             ports: vec![
                 GuestPort {
                     guest: 25565,

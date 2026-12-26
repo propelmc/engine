@@ -1438,7 +1438,7 @@ Restores `count` instances of a snapshot. The response comes once all of them ar
 | `clock_offset_ms` | integer | `0` | the guest's wall clock is stepped to the host's plus this offset (may be negative) |
 | `clock_from` | `"host"` \| `"snapshot"` | `"host"` | `snapshot`: the guest's wall clock isn't stepped, but [goes on from the snapshot's time](#the-guests-clock). Not with a `clock_offset_ms` or a `volume` (`400`); Firecracker only (`env_unsupported`). Only a daemon with the [`instances.clock_from`](#capabilities-features) feature knows the field |
 | `wait` | `"ready"` \| `"none"` | `"ready"` | `ready`: answer once the server answers a Server List Ping (SLP). `none`: answer right after the restore and clock step, with `state: "starting"` |
-| `timeout_ms` | integer | `30000` | how long after the clock step to wait for the first SLP answer. Missing it is `500 restore_failed` (`no SLP answer on … within N ms of the clock step`), not `408` |
+| `timeout_ms` | integer | `30000` | how long after the clock step to wait for the first SLP answer (of a server [that gives none](recipe.md#a-server-without-a-done-line): for its port to take a connection). Missing it is `500 restore_failed` (`no SLP answer on … within N ms of the clock step`), not `408` |
 | `wait_capacity_ms` | integer | `0` | `0`: when capacity is short, fail at once with `503 capacity_exhausted`. `> 0`: queue in FIFO order (counted in Health's `capacity_waiters`) for up to this long, then fail the same way |
 | `rebuild_stale` | bool | `false` | if the snapshot is ineligible here, rebuild it from its recorded recipe and spawn from the result (the request blocks for the build). The rebuild [waits for room](#waiting-for-room) within the same `wait_capacity_ms`; with `0` it fails fast as a build would |
 | `replace` | bool | `false` | kill the instances that already hold the requested names (live ones, and volume-backed ones asleep or stopped), once the snapshot is ready to restore; a volume-backed one's world is saved first, as `DELETE` does (a failed save is `500 flush_failed`), and its volume stays. Without it, a taken name is `409 name_conflict` |
@@ -1943,7 +1943,7 @@ removed once this one is committed.
 A server that doesn't answer a status ping for 10 s, at any point before `pause`, is
 `server_busy` too: what is saved while a server is in the middle of something wakes up just as busy and
 can't answer in time, and the wake would have to boot the world instead. Try again later, or `kill` it:
-that saves its world alone. The collection it was asked for goes on meanwhile; one of more than a minute
+that saves its world alone. One that never answers any (`enable-status = false`: its build had no answer, and it gives none now) is `in_use` at once. The collection it was asked for goes on meanwhile; one of more than a minute
 is more than Paper's own watchdog allows, which saves the world and stops the server.
 
 `prep` takes most of the time, and almost all refusals come by its end (a busy server, a

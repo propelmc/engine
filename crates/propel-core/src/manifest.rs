@@ -345,6 +345,10 @@ pub struct GuestInfo {
     pub java_args: Vec<String>,
     pub egress: Egress,
     pub debug_exec: bool,
+    /// The server answers no status pings (`enable-status = false`): the build had none, and went by this line
+    /// of its log, a regex (the recipe's `ready`). Nothing waits for an answer of one then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_by_line: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }

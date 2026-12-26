@@ -1176,6 +1176,7 @@ fn a_cold_build_bakes_snapshots_and_commits_both_tiers() {
         SignedDuration::from_secs(7 * 86_400)
     );
     assert_eq!(m.guest.server.protocol, 777);
+    assert_eq!(m.guest.up_by_line, None, "it answered a ping");
     assert_eq!(
         (m.guest.server.version.as_str(), m.guest.server.build),
         ("26.3", 273)
@@ -1905,6 +1906,17 @@ fn a_snapshot_without_the_warmup_join_is_none_for_a_recipe_that_asks_for_it() {
     assert!(e.to_string().contains("warmup_join = false"), "{e}");
     let b = fx.rebuild(&first.manifest).0.unwrap();
     assert!(warmup_join::said(&b.manifest).problem.is_some());
+}
+
+/// The fake answers a ping only where the recipe waits for one.
+#[test]
+fn a_snapshot_whose_build_got_no_answer_to_a_ping_says_by_which_line_it_went() {
+    let fx = Fx::new();
+    let mute = RECIPE.replace("settle = \"10ms\"", "settle = \"10ms\"\nready = \"log:Done\"");
+    let mute = mute.replace("prep = false", "prep = false\nwarmup_join = false");
+    let (r, _) = fx.build_with(online(), &fx.recipe(&mute), None, &BuildOptions::default());
+    let m = r.unwrap().manifest;
+    assert_eq!(m.guest.up_by_line.as_deref(), Some("Done"));
 }
 
 #[test]

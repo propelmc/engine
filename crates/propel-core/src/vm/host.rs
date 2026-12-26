@@ -142,7 +142,7 @@ impl HostVms {
         };
         let (vm, _) = Vm::restore(&place, &spec, &mut |pid| s.started.tell(pid))?;
         let vm = held.vm.insert(vm);
-        let slp = crate::instance::host::settle_in(vm, &s.id, s.ready_timeout)?;
+        let slp = crate::instance::host::settle_in(vm, &s.id, s.ready_timeout, s.is_silent)?;
         let handle = VmHandle {
             id: s.id.clone(),
             dir,
@@ -152,7 +152,7 @@ impl HostVms {
             log_offset: 0,
             boot_ms: ms(t.elapsed()),
             paper_done_secs: None,
-            slp: Some(slp),
+            slp,
         };
         Ok(HeldVm {
             handle,
@@ -197,6 +197,7 @@ impl HostVms {
             inject_entropy: true,
             wait_ready: true,
             timeout_ms: crate::error::duration_ms(s.ready_timeout),
+            up_by_line: None, // of a server, too
             started_mono_ns: 0,
             warm_ms: None,
             queued_ms: None,

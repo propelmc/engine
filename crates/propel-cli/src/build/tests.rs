@@ -185,6 +185,10 @@ fn the_summary_reads_well() {
     late["problems"] = serde_json::json!(["[A] no", "x", "y"]);
     let more = "  late plugins: [A] no (and 2 more: propel-engine snapshots inspect lp-demo)";
     assert_eq!(second(late.clone(), false), more);
+    late["unwaited"] = serde_json::json!(["A"]);
+    late["problems"] = serde_json::json!(["Nobody waited for A"]);
+    let forced = "  late plugins: Nobody waited for A: `build --force` does";
+    assert_eq!(second(late.clone(), false), forced);
     late["problems"] = serde_json::json!([]);
     assert_eq!(second(late, false), "");
     let whole =

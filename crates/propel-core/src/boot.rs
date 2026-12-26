@@ -285,7 +285,22 @@ fn lacked_before(serial: &[String]) -> Option<String> {
 /// before it.
 pub fn lacked_memory(e: &PropelError) -> bool {
     // Whichever it was, it comes with what to do about it.
-    e.to_string().contains(MORE_MEMORY)
+    says_more_memory(&e.to_string())
+}
+
+/// Whether `e` tells its reader to give the server more memory. Not all that does counts as a lack of it in a
+/// build ([`lacked_memory`]): what a warmup command didn't get may be missing for another reason.
+pub fn asks_for_memory(e: &PropelError) -> bool {
+    let last = match e {
+        PropelError::ExpectNotMatched { lines, .. } => lines.last(),
+        _ => None,
+    };
+    lacked_memory(e) || last.is_some_and(|l| says_more_memory(l))
+}
+
+/// The same of a sentence that has such an error in it.
+pub fn says_more_memory(sentence: &str) -> bool {
+    sentence.contains(MORE_MEMORY)
 }
 
 /// Whether `e` says that the server ended for lack of memory, and not only that it had lacked some.
@@ -347,7 +362,7 @@ fn explain(e: PropelError, dir: &Path, what: Option<&str>) -> PropelError {
             // One from `failure` has them all, of which the VM's may have grown since.
             paper.retain(|l| !l.starts_with("fc: ") && !l.starts_with("serial: "));
             for l in &mut paper {
-                *l = l.strip_prefix("paper: ").unwrap_or(l).to_owned();
+                *l = l.strip_prefix(OF_SERVER).unwrap_or(l).to_owned();
             }
             return boot_failure(message, dir, &paper);
         }
@@ -419,9 +434,12 @@ fn failure(
     let message = explain(message, &serial);
     let mut log_tail: Vec<String> = fc.into_iter().map(|l| format!("fc: {l}")).collect();
     log_tail.extend(serial.into_iter().map(|l| format!("serial: {l}")));
-    log_tail.extend(paper_tail.iter().map(|l| format!("paper: {}", strip_ansi(l))));
+    log_tail.extend(paper_tail.iter().map(|l| format!("{OF_SERVER}{}", strip_ansi(l))));
     PropelError::BootFailed { message, log_tail }
 }
+
+/// What a line of the server's own log begins with in a [`failure`]'s, beside those of its VM.
+pub const OF_SERVER: &str = "paper: ";
 
 const DEBUG_VM: &str = "dbg-";
 

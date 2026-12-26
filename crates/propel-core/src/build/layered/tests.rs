@@ -107,8 +107,39 @@ fn what_has_no_room_is_held_against_that_version() {
     let no_room = Failure::not_loaded(unsupported(true));
     assert!(matches!(no_room.of, Of::Late(Fault::Failed, None)));
     assert_eq!(
-        no_room.detail("snp_1", &["A".into()]),
+        no_room.detail(&["A".into()]),
         "A didn't load into a running server: 3 MiB are free"
     );
     assert!(matches!(Failure::not_loaded(unsupported(false)).of, Of::Server));
+}
+
+/// Whoever uses Propel through another tool has never heard of a base.
+#[test]
+fn what_failed_is_told_without_a_base() {
+    let boom = || PropelError::Internal("boom".into());
+    let (none, late) = (vec![], vec!["A".to_owned(), "B".to_owned()]);
+    for (failure, late, says) in [
+        (
+            Failure::base(boom()),
+            &late,
+            "the snapshot without A, B can't be used",
+        ),
+        (
+            Failure::base(boom()),
+            &none,
+            "the snapshot with all plugins can't be used",
+        ),
+        (
+            Failure::snapshot(boom()),
+            &late,
+            "no snapshot could be made of a server that got A, B while it ran",
+        ),
+        (
+            Failure::snapshot(boom()),
+            &none,
+            "no snapshot could be made of a server that was restored from one",
+        ),
+    ] {
+        assert_eq!(failure.detail(late), format!("{says}: boom"));
+    }
 }

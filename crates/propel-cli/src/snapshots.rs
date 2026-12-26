@@ -211,7 +211,16 @@ pub fn layers_lines(m: &Manifest) -> Vec<String> {
         (_, Some(why)) => format!("all started with the server: {why}"),
         _ => return Vec::new(),
     };
-    std::iter::once(how).chain(l.problems).collect()
+    std::iter::once(how).chain(late_problems(&l)).collect()
+}
+
+/// `l`'s problems, with what to do about the first one, where a build of this command's can do something.
+pub fn late_problems(l: &propel_proto::api::Layering) -> Vec<String> {
+    let mut all = l.problems.clone();
+    if let Some(first) = all.first_mut().filter(|_| !l.unwaited.is_empty()) {
+        first.push_str(": `build --force` does");
+    }
+    all
 }
 
 /// What `lost` means, for a person.

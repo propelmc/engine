@@ -107,7 +107,8 @@ fn layers_note(m: &Manifest) -> Option<String> {
     if let Some(why) = propel_core::layers::worth_saying(&l) {
         return Some(format!("whole build: {why}"));
     }
-    let (first, rest) = l.problems.split_first()?;
+    let problems = crate::snapshots::late_problems(&l);
+    let (first, rest) = problems.split_first()?;
     let more = match rest.len() {
         0 => String::new(),
         n => format!(

@@ -1309,7 +1309,9 @@ cmd_it6() {
   fi
   tail -n 1 "$IT/it6a-stopped.err" | jq -e '.error.code == "boot_failed"
     and (.error.message | test("the server logged: .*Starting minecraft server version"))
-    and any(.error.details.log_tail[]; startswith("paper: ") and test("Starting minecraft server version"))' > /dev/null \
+    and any(.error.details.log_tail[]; startswith("paper: ") and test("Starting minecraft server version"))
+    and any(.error.details.server_log[]; test("Starting minecraft server version"))
+    and all(.error.details.server_log[]; test("^(fc|serial|paper): ") | not)' > /dev/null \
     || { cat "$IT/it6a-stopped.err" >&2; die "IT-6a: the stopped build's error"; }
   sp --json snapshots ls | jq -e 'all(.[]; .name != "it6-stopped")' > /dev/null || die "IT-6a: the stopped build left a snapshot"
   sp snapshots rm "$s6" > /dev/null

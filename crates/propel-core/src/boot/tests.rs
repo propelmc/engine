@@ -210,6 +210,11 @@ fn tails_and_failure_classification() {
                     "paper: crash"
                 ]
             );
+            // Whose each line is needn't be told by what it begins with.
+            let details = PropelError::BootFailed { message, log_tail }.details().unwrap();
+            assert_eq!(details["server_log"], serde_json::json!(["crash"]));
+            assert_eq!(details["log_tail"].as_array().unwrap().len(), 5);
+            assert!(details.get("lacked_memory").is_none());
         }
         other => panic!("{other:?}"),
     }
@@ -242,6 +247,9 @@ fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
     let or_heap = "(or `heap` under [java], if you set it)";
     let late = PropelError::Internal("no answer".into());
 
+    // What a program goes by.
+    let lacked = |e: &PropelError| e.details().is_some_and(|d| d["lacked_memory"] == true);
+
     // It was ended for it, or ended with its heap full before it was up: that is the reason.
     let killed = "the server ran out of memory: it has 1024 MiB";
     for (console, why) in [
@@ -257,6 +265,7 @@ fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
     ] {
         says(&console);
         assert_eq!(boom(), why);
+        assert!(lacked(&boot_failure("boom".into(), d.path(), &[])));
         for (e, logged) in [
             (late.clone(), 0),
             (boot_failure_of("x"), 1),
@@ -296,6 +305,17 @@ fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
         explained(not_matched(&["Unknown command"]), d.path()),
         not_matched(&["Unknown command", note.trim_start()])
     );
+    for e in [
+        late.clone(),
+        PropelError::timeout("the join", Duration::ZERO),
+        not_matched(&["Unknown command"]),
+        boot_failure_of("x"),
+    ] {
+        assert!(!lacked(&e) && lacked(&explained(e, d.path())));
+    }
+    // Relabelled for an instance, it stays.
+    #[cfg(unix)]
+    assert!(lacked(&crate::vmm::restore_failure("boom".into(), d.path())));
     let other = PropelError::InvalidArgument("x".into());
     assert_eq!(explained(other.clone(), d.path()), other);
 
@@ -333,6 +353,7 @@ fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
     let machine = format!("{} during boot", crate::oom::ENDED);
     let e = boot_failure(machine.clone(), d.path(), &[]);
     assert_eq!(explained(e.clone(), d.path()), e);
+    assert!(!lacked(&e), "more memory for the server would make it worse");
     assert_eq!(failed(e).0, machine);
 
     // It came up all the same: nothing from before counts.

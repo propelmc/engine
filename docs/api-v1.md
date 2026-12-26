@@ -438,6 +438,15 @@ Rows marked `*` are values that spec §5.1/§5.2 left open and the code complete
 | `remote_store_failed` | 503 | 10 | yes | — (the object store refused or failed a push, a pull's listing, a lease or a remote prune) |
 | `server_busy` | 503 `*` | 4 `*` | yes | `{instance, what, after_ms, retry_after_s}`: before its memory was to be saved (a hibernate or a checkpoint), the instance's server didn't do `what` within `after_ms`: `finish its garbage collection` (a checkpoint asks for one only with `prep`) or `answer a status ping`. It is in the middle of something and would come back too busy to answer, so nothing was saved: it runs on as it was |
 
+Two more fields can be in the `details` of an error that a server is behind, whatever its code:
+
+- `lacked_memory: true`: the server had too little memory, or a full Java heap, and that is why it failed or came
+  before that. The message says which, and to set a larger `memory_mib`. A program with a setting of its own for the
+  memory can name that one instead. It isn't there if the machine ran out of memory, not the server.
+- `server_log: [string]`: of `log_tail`, the lines that the server itself logged, without the `paper: ` before them.
+  In `log_tail` those of its VM (`fc: `, `serial: `) come first. It is absent if the server logged nothing, or if
+  `log_tail` doesn't say whose its lines are: then there is only `log_tail`.
+
 Every 503 (`daemon_unreachable`, `capacity_exhausted`, `infra_kvm_entry_failed`,
 `download_failed`, `remote_fetch_failed`, `remote_store_failed`, `server_busy`) carries `Retry-After`. Exit code 0 means success. The exit codes 1–10 are all
 used.
@@ -2296,7 +2305,7 @@ instance whose hibernate snapshot is ineligible for that reason alone (a daemon 
 `--remote-url`) is refused its wake (`invalid_argument`, naming the flag) and stays asleep, rather
 than cold-booting without the RAM it slept with.
 
-**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, reason?, detail?, next_late?}`. With
+**`layering`** (feature `snapshots.layers`): `{used, base?, late?, problems?, unwaited?, reason?, detail?, lacked_memory?, next_late?}`. With
 `used: true` this is a [layered build](recipe.md#layered-builds): the plugins `late` (their names, in the
 order they were enabled in) were loaded into the running server of the snapshot `base`, which may be gone
 since. `problems` are the errors that were logged meanwhile, and what else may be otherwise than after a
@@ -2307,8 +2316,13 @@ expect ones that aren't in it) that `detail` puts in a sentence:
 
 ```json
 "layering": {"used": true, "base": "snp_01MAKAGPJMXAMDFY902NNYZPTH", "late": ["MyPlugin"]}
-"layering": {"used": false, "reason": "no_base", "detail": "there is no base without MyPlugin yet", "next_late": ["MyPlugin"]}
+"layering": {"used": false, "reason": "no_base", "detail": "there is no snapshot without MyPlugin yet", "next_late": ["MyPlugin"]}
 ```
+
+`unwaited` are the names of the late plugins that had work running when the snapshot was made, and that nobody waited
+for, as their work had no end the last time: the first of `problems` says so too. A build with `force` waits for them.
+`lacked_memory: true` means the same as in an [error's `details`](#error-codes): `detail` says to give the server more
+memory.
 
 `next_late` are the names of the plugins that the next builds load late: the daemon makes a base without them as
 soon as this build is over. It is there only where that is so. `no_base` can come without it (this start has shown

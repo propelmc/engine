@@ -134,7 +134,9 @@ cmd_it28() {
   done
 
   # (c)
-  left 3400
+  # The checkpoint takes 3100 MiB beside the servers there. What is left is up to 500 off: it is measured while memory
+  # of what just ended still comes back.
+  left 4000
   sp --json snap "$(id_of "$r")" > "$s" 2> "$s.err" || { cat "$s.err" >&2; die "IT-28 (c): the checkpoint was refused"; }
   backed "IT-28 (c)" "$s" .instance uffd-4k "$why"
   b=$(jq -r .snapshot.id "$s")
@@ -145,7 +147,7 @@ cmd_it28() {
   # Idle, its hot tier would go for the pages that (d) lacks.
   sp kill "$(id_of "$f")" > /dev/null
   sp snapshots rm "$b" > /dev/null || die "IT-28 (c): snapshots rm"
-  log "IT-28 (c): snap with 3400 MiB left: $(jq -c '{memory, timings_ms}' "$s")"
+  log "IT-28 (c): snap with 4000 MiB left: $(jq -c '{memory, timings_ms}' "$s")"
 
   # (d) A second one of the first snapshot: its hot tier can't be handed over.
   spawn_into "$f" "$a" || die "IT-28 (d): a second server"

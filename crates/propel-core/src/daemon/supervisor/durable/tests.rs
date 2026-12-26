@@ -244,11 +244,50 @@ fn a_cold_boot_says_why_unless_nothing_ran_on_the_volume_yet() {
 
 #[test]
 fn a_kill_that_cannot_save_says_so_and_how_to_force_it() {
-    let e = unsaved("ins_a", &PropelError::Internal("no answer".into()));
+    let mut i = record(1, InstanceState::Ready, Some("vol_x")).instance;
+    let no_answer = || PropelError::Internal("no answer".into());
+    let e = unsaved(&i, no_answer(), None);
     assert_eq!(e.code(), propel_proto::ErrorCode::FlushFailed);
-    let m = e.to_string();
-    assert!(m.contains("ins_a") && m.contains("still running"), "{m}");
-    assert!(m.contains("kill --force") && m.contains("no answer"), "{m}");
+    assert!(
+        e.to_string()
+            .ends_with("i1's world could not be saved: internal error: no answer"),
+        "{e}"
+    );
+    let m = runs_on(e).to_string();
+    let hint = "no answer. So it is still running. `kill --force` saves what it can and stops it all the same; the \
+                next start goes on from there";
+    assert!(m.ends_with(hint), "{m}");
+    // One without a name goes by its id; and of the machine's disk only that it is full.
+    i.name = None;
+    let on = |free| {
+        let host = FsSpace { free, total: 1 << 40 };
+        unsaved(&i, no_answer(), Some(host)).to_string()
+    };
+    assert!(on(0).contains(&format!("{}'s world", i.id)), "{}", on(0));
+    let full = "no answer (the machine's disk is full: 3 MiB are free)";
+    assert!(on(3 << 20).ends_with(full), "{}", on(3 << 20));
+    assert!(on(HOST_ROOM).ends_with("no answer"), "{}", on(HOST_ROOM));
+}
+
+#[test]
+fn what_a_guest_cannot_save_is_known_before_it_is_asked_to() {
+    let asked = |unsaveable: Option<&str>| {
+        use std::io::{BufRead, Write};
+        let (host, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let health = serde_json::json!({"uptime_ms": 1, "java": {"pid": 1, "state": "running", "exit_code": null},
+            "mem": {"total": 1, "free": 1, "available": 1}, "ov_upper_bytes": 0, "unsaveable": unsaveable});
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            std::io::BufReader::new(&guest).read_line(&mut line).unwrap();
+            assert!(line.contains(r#""op":"health""#), "{line}");
+            writeln!(&guest, r#"{{"id":1,"ok":true,"result":{health}}}"#).unwrap();
+        });
+        can_save(&mut Control::on(host).unwrap(), &|| false)
+    };
+    asked(None).unwrap();
+    let e = asked(Some("the volume is full")).unwrap_err();
+    assert_eq!(e.code(), propel_proto::ErrorCode::FlushFailed);
+    assert!(e.to_string().contains("the volume is full"), "{e}");
 }
 
 #[test]
@@ -371,4 +410,60 @@ fn reconcile_keeps_what_a_gateway_needs_across_a_restart() {
     // Persisted as such: the next daemon reads the same.
     let again = instance::persisted(&store);
     assert_eq!(again[0].gateway_status, kept[0].gateway_status);
+}
+
+/// Who asks whether a world can be saved, and what comes of it: a stop does; with `--force`, and as the daemon
+/// stops, the server is told to save whatever the answer is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_world_that_cannot_be_saved_ends_a_stop_but_not_a_forced_one_nor_the_daemons() {
+    use super::super::tests::{idle_daemon, live};
+    use crate::net::slots::SlotNet;
+    use propel_guest_init::testkit::fake_vm_with_a_volume;
+    const ID: &str = "ins_a";
+    let d = tempfile::tempdir().unwrap();
+    let fx = crate::daemon::disk::tests::Fx::new();
+    let sv = idle_daemon(d.path(), &fx.store, SlotNet::default(), Arc::default());
+    let run = |is_lost: bool| {
+        let vm = fake_vm_with_a_volume();
+        if is_lost {
+            vm.guest.disk.lose("it broke".into());
+        }
+        let dir = instance::dir_of(sv.inner.run(), ID);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&vm.uds, dir.join(crate::fc::config::VSOCK_UDS)).unwrap();
+        let mut live = live(&dir, ID);
+        live.durable = Some(Arc::new(Ctl::new("vol_x".into(), mpsc::channel().0)));
+        guard(&sv.inner.table).live.insert(ID.into(), live);
+        vm
+    };
+    let saves = |vm: &propel_guest_init::testkit::FakeVm| {
+        let (lines, _) = vm
+            .guest
+            .logs
+            .read(0, propel_guest_init::logstore::MAX_READ)
+            .unwrap();
+        lines.iter().filter(|l| l.text.contains("Saved the game")).count()
+    };
+
+    let vm = run(false);
+    sv.inner.flush_before_kill(ID, false).unwrap();
+    assert_eq!(saves(&vm), 1);
+
+    let vm = run(true);
+    let e = sv.inner.end_instance(ID, false).unwrap_err().to_string();
+    assert!(e.contains("it broke") && e.contains("still running"), "{e}");
+    assert_eq!(saves(&vm), 0, "nobody asked the server");
+    assert!(guard(&sv.inner.table).live.contains_key(ID));
+    let e = sv.inner.flush_before_kill(ID, true).unwrap_err().to_string();
+    assert!(e.contains("it broke") && !e.contains("still running"), "{e}");
+    assert_eq!(saves(&vm), 1);
+    sv.inner.end_instance(ID, true).unwrap();
+    assert_eq!(saves(&vm), 2);
+    assert!(!guard(&sv.inner.table).live.contains_key(ID));
+
+    let vm = run(true);
+    sv.shut_down(&|| (), &|| crate::daemon::ending::Why::Stop);
+    assert_eq!(saves(&vm), 1);
 }

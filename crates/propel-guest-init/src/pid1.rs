@@ -385,6 +385,10 @@ pub fn run() -> ! {
     let shutdown = Arc::new(Shutdown::default());
     let mds = Arc::new(Mds::new(Some(propel_proto::mds::STATE_FILE.into())));
     let watch = Arc::new(memory::Watch::default());
+    let disk = Arc::new(crate::disk::Disk::of(guest::SERVER_DIR.into()));
+    if mode == GuestMode::Durable {
+        logs.tell(disk.clone());
+    }
     let g = Arc::new(Guest {
         mode,
         launch: launch.clone(),
@@ -397,6 +401,8 @@ pub fn run() -> ! {
         mds: mds.clone(),
         watch: watch.clone(),
         loading: std::sync::Mutex::new(()),
+        disk,
+        given_up: Default::default(),
     });
     start_control_thread(g.clone(), gvisor);
     // Before the JVM, so a plugin finds it at once (it answers 503 / version 0 until the host's

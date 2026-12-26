@@ -7,7 +7,7 @@
 //! what else shows that a world is saved, is [`crate::save`]'s.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The plugin's log prefix (its `plugin.yml` `prefix`).
@@ -89,29 +89,201 @@ pub fn is_not_saved(line: &str) -> bool {
     message(line).is_some_and(|m| m.starts_with("Unable to save"))
 }
 
+/// The levels of a server's log, and whether one tells of trouble.
+const LEVELS: [(&str, bool); 8] = [
+    ("INFO", false),
+    ("DEBUG", false),
+    ("TRACE", false),
+    ("WARN", true),
+    ("WARNING", true),
+    ("ERROR", true),
+    ("FATAL", true),
+    ("SEVERE", true),
+];
+
+/// The level of `line`, if it is known, and what it says: `[08:11:03 ERROR]: …`, `[12:00:00] [Server thread/WARN]
+/// [minecraft/ChunkMap]: …`, `12:00:00.123 [Server thread] ERROR net.x -- …`. Only what is before anything a player
+/// could have written counts.
+fn header(line: &str) -> (Option<&'static str>, &str) {
+    let level_of = |s: &str| LEVELS.map(|l| l.0).into_iter().find(|l| *l == s);
+    let (mut level, mut rest) = (None, line);
+    loop {
+        if let Some((group, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            level = level.or_else(|| group.split(|c: char| !c.is_alphabetic()).find_map(level_of));
+            if let Some(said) = after.strip_prefix(": ") {
+                return (level, said);
+            }
+            rest = after.trim_start();
+            continue;
+        }
+        let (word, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        let is_time = word.starts_with(|c: char| c.is_ascii_digit())
+            && word.chars().all(|c| c.is_ascii_digit() || "-:.,/TZ+".contains(c));
+        if level.is_none() && is_time {
+            rest = after.trim_start();
+            continue;
+        }
+        return match level_of(word.trim_end_matches(':')) {
+            Some(l) if level.is_none() => (Some(l), after),
+            _ => (level, rest),
+        };
+    }
+}
+
+/// Whether a line of `level` that says `said` has the level of trouble, or none that is known. Vanilla passes on
+/// with `INFO` what is printed to the standard error, as an exception's trace.
+fn troubled<'a>(level: Option<&'static str>, said: &'a str) -> Option<(Option<&'static str>, &'a str)> {
+    match level {
+        Some(l) if LEVELS.contains(&(l, false)) => said.strip_prefix("[STDERR]: ").map(|said| (None, said)),
+        level => Some((level, said)),
+    }
+}
+
+/// Whether `said` begins as the JVM writes an exception: `java.io.IOException: …`, `Caused by: …`, `Exception in
+/// thread "main" …`.
+fn is_exception(said: &str) -> bool {
+    let said = said.trim_start();
+    let of_a_thread = said
+        .strip_prefix("Exception in thread \"")
+        .and_then(|s| s.split_once("\" "));
+    let said = of_a_thread.map_or(said, |(_, said)| said);
+    let said = said.strip_prefix("Suppressed: ").unwrap_or(said);
+    let said = said.strip_prefix("Caused by: ").unwrap_or(said);
+    let name = said.split(':').next().unwrap_or(said).trim_end();
+    (name.ends_with("Exception") || name.ends_with("Error"))
+        && name.contains('.')
+        && name.chars().all(|c| c.is_alphanumeric() || "._$/@-".contains(c))
+}
+
 /// Whether `line` tells of an error: by its level, or as part of a stack trace, whatever level that has. A player's
-/// line has the level `INFO`.
+/// line has the level `INFO`, or begins with who it is.
 pub fn is_error(line: &str) -> bool {
     let line = strip_csi(line);
-    // `[08:11:03 ERROR]: `, `[12:00:00] [Server thread/ERROR] [minecraft/ChunkMap]: `.
-    let (header, said) = line.split_once("]: ").unwrap_or(("", &line));
-    let has = |level| header.split(|c: char| !c.is_alphabetic()).any(|w| w == level);
-    if has("INFO") {
+    let (level, said) = header(&line);
+    let Some((level, said)) = troubled(level, said) else {
         return false;
-    }
-    // `java.io.IOException: No space left on device`, `Caused by: …`, and the frames below them.
-    let is_thrown = said.split([' ', ':']).any(|w| {
-        let w = w.trim_end();
-        (w.ends_with("Exception") || w.ends_with("Error")) && (w.contains('.') || said.starts_with(w))
-    });
+    };
+    let is_warning = level.is_some_and(|l| l.starts_with("WARN"));
+    // `Could not save: java.io.IOException: No space left on device`.
+    let is_thrown = said.split(' ').any(|w| w.ends_with(':') && is_exception(w));
     let is_frame = said.starts_with(['\t', ' ']) && said.trim_start().starts_with("at ");
-    ["ERROR", "FATAL", "SEVERE"].into_iter().any(has) || is_thrown || is_frame
+    (level.is_some() && (!is_warning || is_thrown)) || is_exception(said) || is_frame
 }
 
 /// Whether `line` only draws a frame around others that say something: Paper's watchdog begins with `--- DO NOT
 /// REPORT THIS TO PAPER - THIS IS NOT A BUG OR A CRASH`.
 pub fn is_banner(line: &str) -> bool {
     message(line).is_some_and(|m| m.starts_with("---"))
+}
+
+/// Why a write failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    NoRoom,
+    ReadOnly,
+    /// Whatever it was, it is no matter of room.
+    Other,
+}
+
+/// A write that a server says failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedWrite {
+    pub why: Why,
+    /// The file, where the line names it.
+    pub file: Option<PathBuf>,
+}
+
+/// How a server's own code says that it couldn't write its world, whatever the reason: Minecraft's classes, as they
+/// are in vanilla and in Paper.
+const WORLD_NOT_WRITTEN: [&str; 7] = [
+    "Failed to write new header to disk",
+    "Failed to store chunk",
+    "Failed to store entity chunk",
+    "Failed to synchronize chunks",
+    "Failed to flush chunk storage",
+    "Failed to save level",
+    "Could not save data",
+];
+
+/// The same of Paper's own classes, from 1.19.4 to 26.4. Paper puts the logger's name before what they say, with its
+/// package or without: `[ChunkHolderManager] Exception when …`.
+const PAPERS_NOT_WRITTEN: [&str; 2] = [
+    "Failed to write chunk data for task: ",
+    "Exception when flushing regions in world ",
+];
+
+/// Reasons in the system's own words, which any server software passes on: `java.io.IOException: No space left on
+/// device`; or in SQLite's. Not `File too large`: a plugin says so of an upload, and no file of a world is ever too
+/// large for the volume.
+const REASONS: [(&str, Why); 9] = [
+    ("No space left on device", Why::NoRoom),
+    ("Disk quota exceeded", Why::NoRoom),
+    ("database or disk is full", Why::NoRoom),
+    ("Read-only file system", Why::ReadOnly),
+    ("Input/output error", Why::Other),
+    ("disk I/O error", Why::Other),
+    ("Structure needs cleaning", Why::Other),
+    (NO_MORE_FILES, Why::Other),
+    ("Cannot allocate memory", Why::Other),
+];
+const NO_MORE_FILES: &str = "Too many open files";
+/// How the JDK says that about a file. It says it of a connection too, and then names nothing.
+const OPENS_A_FILE: &[&str] = &["java.nio.file.", "java.io.FileNotFoundException: "];
+/// These aren't about a file: a connection, and a program that was to be started (`Cannot run program "git":
+/// error=12, …`, since JDK 25 `…, error: 12 (…)`; the exception's cause says it again without the program).
+const NOT_OF_A_FILE: &[&str] = &["java.net.", "io.netty.", ": error=", ", error: "];
+
+/// Whether `said` is the server's own word that it couldn't write its world.
+fn is_world_not_written(said: &str) -> bool {
+    let after_logger = said.strip_prefix('[').and_then(|s| s.split_once("] "));
+    let papers = after_logger.map_or(said, |(_, said)| said);
+    WORLD_NOT_WRITTEN.iter().any(|w| said.starts_with(w))
+        || PAPERS_NOT_WRITTEN.iter().any(|w| papers.starts_with(w))
+}
+
+/// The write that failed, if `line` tells of one: by [`is_world_not_written`] or [`REASONS`]. Where nobody knows the
+/// line's level, only an exception counts: a player may write anything. And what a plugin says in a message of its own
+/// is no reason of the system's, which has the last word: `java.io.IOException: Input/output error`.
+pub fn failed_write(line: &str) -> Option<FailedWrite> {
+    // Of every line that a server logs: nearly none has them.
+    let reason = REASONS.iter().find(|(w, _)| line.contains(w));
+    let mut worlds = WORLD_NOT_WRITTEN.iter().chain(&PAPERS_NOT_WRITTEN);
+    if reason.is_none() && !worlds.any(|w| line.contains(w)) {
+        return None;
+    }
+    let line = strip_csi(line);
+    let (level, said) = header(&line);
+    let (level, said) = troubled(level, said)?;
+    if level.is_some() && is_world_not_written(said) {
+        return Some(FailedWrite {
+            why: Why::Other,
+            file: None,
+        });
+    }
+    let (words, why) = reason?;
+    let is_thrown = said.split(' ').any(|w| w.ends_with(':') && is_exception(w));
+    let is_last = said.trim_end().trim_end_matches(')').ends_with(words);
+    // What isn't always about a disk must be an exception.
+    let counts = match why {
+        Why::Other => is_last && (is_exception(said) || (level.is_some() && is_thrown)),
+        _ => is_exception(said) || level.is_some(),
+    };
+    let is_of_a_file = !NOT_OF_A_FILE.iter().any(|w| said.contains(w))
+        && (*words != NO_MORE_FILES || OPENS_A_FILE.iter().any(|w| said.contains(w)));
+    (counts && is_of_a_file).then(|| FailedWrite {
+        why: *why,
+        file: file_of(said, words),
+    })
+}
+
+/// The file that an exception names before its reason `words`: `java.nio.file.FileSystemException: /tmp/a -> /tmp/b:
+/// No space left on device` (the last one), `java.io.FileNotFoundException: /tmp/a (Too many open files)`.
+fn file_of(said: &str, words: &str) -> Option<PathBuf> {
+    let before = said.split(words).next()?;
+    let before = before.strip_suffix(": ").or_else(|| before.strip_suffix(" ("))?;
+    let file = before.rsplit(": ").next()?;
+    let file = file.rsplit(" -> ").next()?;
+    file.starts_with('/').then(|| file.into())
 }
 
 /// `line` without its colours.
@@ -165,24 +337,6 @@ pub fn nonce() -> String {
     }
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{hex}{:x}", SEQ.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Writes the filesystem holding `dir` back to its disk: `syncfs(2)`, which (unlike `sync(2)`)
-/// reports a writeback error — the volume's disk failing, its host out of space — so a flush
-/// never claims a save the disk did not take.
-pub fn sync_fs(dir: &Path) -> io::Result<()> {
-    let f = std::fs::File::open(dir)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `f` is an open descriptor for the call's duration.
-        if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    crate::fsync(&f)?;
-    Ok(())
 }
 
 /// Links `jar` as `<server>/<link>` (creating `plugins/`), replacing whatever link or file a
@@ -308,13 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_fs_syncs_a_dir_and_reports_a_missing_one() {
-        let d = tempfile::tempdir().unwrap();
-        sync_fs(d.path()).unwrap();
-        assert!(sync_fs(&d.path().join("missing")).is_err());
-    }
-
-    #[test]
     fn the_plugin_link_replaces_an_old_one() {
         let d = tempfile::tempdir().unwrap();
         let jar = d.path().join("flush.jar");
@@ -385,5 +532,126 @@ mod tests {
         assert!(!is_banner(
             "[08:11:03 ERROR]: The server has not responded for 10 seconds! --- x"
         ));
+        // In formats that nobody knows, only what begins like one.
+        for yes in [
+            "[12:00:00 ERROR] It broke",
+            "12:00:00 ERROR: It broke",
+            "2026-12-26 12:00:00.123 [Server thread] ERROR net.x.Y -- It broke",
+            "[12:00:00] [Server thread/INFO]: [STDERR]: java.lang.Exception: x",
+            "Exception in thread \"main\" java.lang.Error: x",
+        ] {
+            assert!(is_error(yes), "{yes}");
+        }
+        for no in [
+            "[12:00:00] <Bob> ERROR java.io.IOException: x",
+            "<Bob> java.io.IOException: x",
+            "Bob: ERROR",
+            "[12:00:00] [Server thread/INFO]: [STDERR]: all is well",
+            "2026-12-26 12:00:00.123 [Server thread] INFO net.x.Y -- <Bob> ERROR",
+        ] {
+            assert!(!is_error(no), "{no}");
+        }
+    }
+
+    /// Copied from the consoles of servers that couldn't write: in directories that nothing could be made in, and with
+    /// region files that were closed under them.
+    #[test]
+    fn a_world_that_was_not_written_is_told_by_the_lines_that_servers_log() {
+        for real in [
+            // Paper 26.3.
+            "[19:22:54 ERROR]: [ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO] Failed to write chunk data for task: Task for world: 'minecraft:overworld' at (38,37) type: CHUNK_DATA, hash: 15775508",
+            "[19:22:54 ERROR]: Failed to save level ./world",
+            "[19:39:33 ERROR]: Could not save data to scoreboard.dat",
+            // Paper 1.21.11.
+            "[19:27:33 ERROR]: [ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO] Failed to write chunk data for task: Task for world: 'world' at (36,43) type: CHUNK_DATA, hash: 1514223839",
+            "[19:27:38 ERROR]: [ChunkHolderManager] Exception when flushing regions in world 'world'",
+            "[19:27:33 ERROR]: Failed to save level ./world",
+            // Vanilla 26.3.
+            "[19:32:06] [IO-Worker-5/ERROR]: Failed to store chunk [37, 40]",
+            "[19:32:06] [IO-Worker-5/ERROR]: Failed to store entity chunk [37, 40]",
+            "[19:32:59] [Server thread/ERROR]: Failed to save level ./world",
+        ] {
+            let it = failed_write(real).unwrap_or_else(|| panic!("{real}"));
+            assert_eq!((it.why, it.file), (Why::Other, None), "{real}");
+        }
+    }
+
+    #[test]
+    fn a_write_that_failed_is_told_by_the_servers_words_or_the_systems() {
+        let of = |line| failed_write(line).map(|f| (f.why, f.file.map(|p| p.display().to_string())));
+        for (yes, why) in [
+            ("java.io.IOException: No space left on device", Why::NoRoom),
+            (
+                "[08:11:03 ERROR]: Failed to save: java.nio.file.FileSystemException: ./world/level.dat: Read-only file system",
+                Why::ReadOnly,
+            ),
+            ("[08:11:03 WARN]: [Shop] No space left on device", Why::NoRoom),
+            ("Caused by: java.io.IOException: Input/output error", Why::Other),
+            (
+                "\tSuppressed: java.io.IOException: Structure needs cleaning",
+                Why::Other,
+            ),
+            ("java.io.IOException: Cannot allocate memory", Why::Other),
+            (
+                "[12:00:00] [Server thread/INFO]: [STDERR]: java.io.IOException: No space left on device",
+                Why::NoRoom,
+            ),
+            (
+                "org.sqlite.SQLiteException: [SQLITE_FULL] Insertion failed because database is full (database or disk is full)",
+                Why::NoRoom,
+            ),
+            (
+                "org.sqlite.SQLiteException: [SQLITE_IOERR] Some kind of disk I/O error occurred (disk I/O error)",
+                Why::Other,
+            ),
+            // In a mod loader's format.
+            (
+                "[12:00:00] [IO-Worker-3/ERROR] [minecraft/IOWorker]: Failed to store chunk [3, 4]",
+                Why::Other,
+            ),
+            (
+                "[12:00:00 ERROR] Could not save data to ./world/data/x.dat",
+                Why::Other,
+            ),
+        ] {
+            assert_eq!(of(yes), Some((why, None)), "{yes}");
+        }
+        let files = "java.nio.file.FileSystemException: /srv/server/a: b -> /tmp/c: Too many open files";
+        assert_eq!(of(files), Some((Why::Other, Some("/tmp/c".into()))));
+        let file = "java.io.FileNotFoundException: /srv/server/x (Too many open files)";
+        assert_eq!(of(file), Some((Why::Other, Some("/srv/server/x".into()))));
+        for no in [
+            "[08:11:03 INFO]: <Bob> No space left on device",
+            "[12:00:00] [Server thread/INFO] [minecraft/MinecraftServer]: <Bob> No space left on device",
+            "\u{1b}[33m[12:00:00] [Async Chat Thread - #0/INFO]: <Bob> x ERROR]: No space left on device",
+            "[08:11:03 INFO]: Failed to store chunk",
+            "[08:11:03 ERROR]: [Shop] Failed to save chunk",
+            "[08:11:03 ERROR]: [Shop] Failed to store chunk",
+            "[08:11:03 ERROR]: [Shop] Failed to write chunk data",
+            "[08:11:03 INFO]: [x] Failed to write chunk data for task: said Bob",
+            // A plugin's own words, or about what is no file.
+            "java.io.IOException: File too large: 12 MB, at most 8",
+            "java.io.IOException: File too large",
+            "java.io.IOException: Input/output error: the shop's server is away",
+            "Caused by: java.io.IOException: error=12, Cannot allocate memory",
+            "java.io.IOException: Cannot run program \"git\": Exec failed, error: 12 (Cannot allocate memory)",
+            "Caused by: java.io.IOException: Exec failed, error: 24 (Too many open files)",
+            "io.netty.channel.unix.Errors$NativeIoException: accept(..) failed: Too many open files",
+            "io.netty.channel.unix.Errors$NativeIoException: recvAddress(..) failed: Cannot allocate memory",
+            "java.io.IOException: Too many open files",
+            // Nobody knows the format: whatever a player says.
+            "[12:00:00] <Bob> java.io.IOException: Input/output error",
+            "<Bob> No space left on device",
+            "Bob: java.io.IOException: No space left on device",
+            "Failed to write chunk data for task: x",
+            "Failed to store chunk [3, 4]",
+            // Not about a file.
+            "java.net.SocketException: Too many open files",
+            "java.net.SocketException: Cannot allocate memory",
+            "java.io.IOException: Cannot run program \"git\": error=12, Cannot allocate memory",
+            "java.nio.channels.ClosedChannelException",
+        ] {
+            assert_eq!(of(no), None, "{no}");
+        }
     }
 }

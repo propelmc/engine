@@ -70,13 +70,7 @@ fn room(files: &[PluginFile]) -> u64 {
 
 /// What root may still write to the filesystem of `dir`.
 fn free_bytes(dir: &Path) -> io::Result<u64> {
-    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
-    // SAFETY: a zeroed statvfs is a valid out-buffer, and `path` a C string.
-    let s = unsafe {
-        let mut s: libc::statvfs = std::mem::zeroed();
-        crate::cvt(libc::statvfs(path.as_ptr(), &mut s))?;
-        s
-    };
+    let s = crate::disk::statvfs(dir)?;
     #[allow(clippy::unnecessary_cast, reason = "u32 or u64, by the platform")]
     Ok(s.f_bfree as u64 * s.f_frsize as u64)
 }
@@ -365,7 +359,6 @@ mod tests {
         let (code, why) = check(&d.path().join("gone"), &[jar]).unwrap_err();
         assert_eq!(code, Code::Internal);
         assert!(why.starts_with("statvfs "), "{why}");
-        assert!(free_bytes(Path::new("a\0b")).is_err());
     }
 
     #[test]

@@ -32,8 +32,8 @@ use std::time::Duration;
 
 /// How long no file of a world may change, for its save to be over.
 pub const QUIET: Duration = Duration::from_secs(5);
-/// How often the files of the worlds are looked at, while they count.
-const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How often the files of the worlds are looked at, while they count, and the room left on their volume.
+pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// How many levels below the server's directory a world may be (`worlds/survival/nether`).
 const DEPTH: usize = 3;
 const LEVEL: &str = "level.dat";
@@ -259,6 +259,11 @@ impl Save {
             }
             _ => None,
         }
+    }
+
+    /// Whether the server still has to answer `list`: it hangs, or is at the save.
+    pub fn is_unanswered(&self) -> bool {
+        self.knows_list && self.list == Some(false)
     }
 
     /// Whether [`Save::look`] needs the worlds as they are at `now`.

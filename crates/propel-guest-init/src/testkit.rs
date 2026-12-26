@@ -11,7 +11,7 @@ use crate::mds::Mds;
 use crate::reaper::{Mode, Reaper};
 use crate::step::{Clock, StepSys};
 use propel_proto::control::GuestMode;
-use propel_proto::guest::{LaunchConfig, VSOCK_UDS};
+use propel_proto::guest::{GuestServer, LaunchConfig, VSOCK_UDS};
 use propel_proto::vsock::{
     CONTROL_PORT, STEP_PORT, decode_connect, encode_connect_reply, read_handshake_line,
 };
@@ -167,6 +167,8 @@ pub fn guest(dir: &Path, logs: Arc<LogStore>, java: Arc<Java>, debug_exec: bool)
         mds: Arc::new(Mds::new(Some(dir.join(MDS_STATE_FILE)))),
         watch: Arc::default(),
         loading: std::sync::Mutex::new(()),
+        disk: Arc::new(crate::disk::Disk::of(dir.join("server"))),
+        given_up: Mutex::default(),
     }
 }
 
@@ -282,6 +284,26 @@ impl std::fmt::Debug for FakeVm {
 /// Spawns the fake VM. `refuse_first` connections are closed before `OK`, as Firecracker does
 /// while no guest listener exists. Its JVM takes no commands until [`jvm`] answers for it.
 pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) -> FakeVm {
+    fake_vm_that(lag_ns, refuse_first, debug_exec, lp_line, |_| ())
+}
+
+/// One whose server, vanilla's, has its world on a volume.
+pub fn fake_vm_with_a_volume() -> FakeVm {
+    fake_vm_that(0, 0, false, "", |g| {
+        std::fs::create_dir(&g.paths.server_dir).unwrap();
+        g.mode = GuestMode::Durable;
+        g.launch.as_mut().unwrap().server = GuestServer::Vanilla;
+    })
+}
+
+/// [`fake_vm`], whose guest `is` something else.
+fn fake_vm_that(
+    lag_ns: i64,
+    refuse_first: u32,
+    debug_exec: bool,
+    lp_line: &str,
+    is: impl FnOnce(&mut Guest),
+) -> FakeVm {
     let (d, logs, java) = fake_java();
     let uds = d.path().join(VSOCK_UDS);
     let lp = d.path().join("lp.log");
@@ -293,7 +315,9 @@ pub fn fake_vm(lag_ns: i64, refuse_first: u32, debug_exec: bool, lp_line: &str) 
         .unwrap();
     // Like the real boot: console lines are sent once the server is up.
     wait_for_line(&logs, "Done (");
-    let guest = Arc::new(guest(d.path(), logs, java, debug_exec));
+    let mut guest = guest(d.path(), logs, java, debug_exec);
+    is(&mut guest);
+    let guest = Arc::new(guest);
     let clock = Arc::new(FakeClock {
         rt: AtomicI64::new(realtime_ns() - 3_600_000_000_000),
         lag_ns,

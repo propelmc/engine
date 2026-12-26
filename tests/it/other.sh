@@ -9,7 +9,7 @@
 #
 # And a player on it when it is reset: it knows no `transfer`, so they are cut off, and the answer says so.
 #
-# And for IT-14, `without_flush_plugin`: Paper without Propel's flush plugin.
+# And for IT-14, `without_flush_plugin`: Paper without Propel's flush plugin; `full_volume`: with no room left on its volume.
 #
 # REALM is its jar. The recipes land under $IT/it29.
 
@@ -134,6 +134,62 @@ without_flush_plugin() {
   cold_from_disk "$f" "$id" "$(jq -r .snapshot "$h")"
   sp exec "$id" "execute if block $at minecraft:diamond_block run list" --expect "players online" --timeout 20s > /dev/null \
     || die "IT-14: the block isn't on the volume"
+}
+
+# `fill_volume ID FILE`: leaves no room on the volume of ID. All but the last few MiB takes none on the runner. No more
+# than fits is taken at once: the file needs blocks of its own.
+fill_volume() {
+  # shellcheck disable=SC2016 # the guest's shell expands it
+  sp exec "$1" --shell -- sh -c 'cd /srv/server || exit 1
+    free() { df -k --output=avail . | tail -n 1; }
+    n=$(free)
+    until fallocate -l "${n}K" filler; do n=$((n - 2048)); [ "$n" -gt 0 ] || break; done
+    dd if=/dev/zero of=filler2 bs=64k; dd if=/dev/zero of=filler3 bs=4k
+    [ "$(free)" -lt 1024 ]' > "$2.fill" 2>&1 || { cat "$2.fill" >&2; die "IT-14: the volume can't be filled"; }
+}
+
+# `full_volume FILE ID`: IT-14's live server ID (in FILE), its volume full. Neither a sleep nor a stop calls its
+# world saved, though the flush plugin does. Nor does one with room again: Paper doesn't write a scoreboard or a command
+# storage again that it failed to write.
+#
+# Full for a moment before that, with nothing to write, costs nothing: refused, and with room again it sleeps.
+full_volume() {
+  local id=$2 vol e=$IT/it14-full name what n
+  name=$(jq -r '.name // .id' "$1")
+  vol=$(jq -r .volume_name "$1")
+  # shellcheck disable=SC2016 # the guest's shell expands it
+  sp exec "$id" --shell -- sh -c 'grep "Max open files" "/proc/$(pidof java)/limits"' | grep -qE ' 65536 +65536 ' || die "IT-14: the server's open files"
+  fill_volume "$id" "$e"
+  refused_code "IT-14 full before a save" 9 flush_failed "$e" sudo "$P" --json hibernate "$id"
+  jq -r .error.message "$e.err" | grep -qF 'Make room on it and try again' || die "IT-14: it doesn't say what to do"
+  sp exec "$id" --shell -- sh -c 'rm /srv/server/filler*' > /dev/null || die "IT-14: no room again"
+  hibernate_into "$e.asleep" "$id"
+  wake_into "$e.awake" "$id"
+  fill_volume "$id" "$e"
+  # As an autosave does it: that it lost something is only in the log.
+  sp exec "$id" "scoreboard objectives add it14full dummy" --expect "Created new objective" --timeout 20s > /dev/null || die "IT-14: scoreboard"
+  sp exec "$id" "data modify storage it14:full kept set value 1b" --expect "Modified storage" --timeout 20s > /dev/null || die "IT-14: storage"
+  sp exec "$id" "save-all flush" --expect "No space left on device" --timeout 30s > /dev/null || die "IT-14: it saved on a full volume"
+  refused_code "IT-14 full, hibernate" 9 flush_failed "$e" sudo "$P" --json hibernate "$id"
+  jq -r .error.message "$e.err" | grep -F "$name's world could not be saved: " | grep -F 'still running' | grep -qF 'Make room on it' \
+    || die "IT-14: it doesn't say whose world, or that there is no room"
+  sp exec "$id" --shell -- sh -c 'rm /srv/server/filler*' > /dev/null || die "IT-14: no room again"
+  # Refused before the server is told to save anything.
+  saves() { sp logs --raw "$id" | grep -cF "[PropelFlush] " || true; }
+  n=$(saves)
+  for what in hibernate kill; do
+    refused_code "IT-14 room again, $what" 9 flush_failed "$e" sudo "$P" --json "$what" "$id"
+    jq -r .error.message "$e.err" | grep -F 'No space left on device' | grep -F "trying again doesn't help. " | grep -qF 'kill --force' \
+      || die "IT-14: the $what doesn't say what is lost, or what to do"
+  done
+  [ "$(saves)" = "$n" ] || die "IT-14: it was told to save, though that can't be all"
+  sp exec "$id" "setblock 5 201 5 minecraft:gold_block" --expect "Changed the block" --timeout 20s > /dev/null || die "IT-14: it doesn't run on"
+  # It saves what it can: only what was lost before is missing.
+  sp kill --force "$id" > /dev/null || die "IT-14: kill --force"
+  spawn_into "$e.new" --volume "$vol" || die "IT-14: the start after kill --force"
+  id=$(id_of "$e.new")
+  sp exec "$id" "execute if block 5 201 5 minecraft:gold_block" --expect "Test passed" --timeout 20s > /dev/null || die "IT-14: kill --force lost the block set just before"
+  sp kill "$id" > /dev/null || die "IT-14: a new start on the volume can't be stopped"
 }
 
 cmd_it29() {

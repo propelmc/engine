@@ -3438,7 +3438,7 @@ impl Supervisor {
         std::thread::scope(|s| {
             for id in &durable {
                 s.spawn(move || {
-                    if let Err(e) = inner.flush_before_kill(id) {
+                    if let Err(e) = inner.flush_before_kill(id, true) {
                         crate::logln!("propel-engine serve: stopping unsaved: {e}");
                     }
                     if let Some(l) = guard(&inner.table).live.get(id) {
@@ -3559,7 +3559,7 @@ mod tests {
     /// Runs no command. With a flag, each one passes for run, and sets it.
     #[cfg(target_os = "linux")]
     #[derive(Default)]
-    struct Nothing(Mutex<Option<Arc<AtomicBool>>>);
+    pub(super) struct Nothing(Mutex<Option<Arc<AtomicBool>>>);
 
     #[cfg(target_os = "linux")]
     impl crate::setup::Runner for Nothing {
@@ -3575,7 +3575,7 @@ mod tests {
 
     /// A daemon over `store` with no room for a server, which touches nothing outside `dir`.
     #[cfg(target_os = "linux")]
-    fn idle_daemon(dir: &Path, store: &Store, net: SlotNet, runner: Arc<Nothing>) -> Supervisor {
+    pub(super) fn idle_daemon(dir: &Path, store: &Store, net: SlotNet, runner: Arc<Nothing>) -> Supervisor {
         let f = crate::manifest::tests::sample().fingerprint;
         let cfg = DaemonConfig {
             store: store.clone(),
@@ -4055,7 +4055,7 @@ mod tests {
         );
     }
 
-    fn live(dir: &Path, id: &str) -> Live {
+    pub(super) fn live(dir: &Path, id: &str) -> Live {
         Live {
             recorder: Recorder::new(dir, instance::testing::record(id, None, InstanceState::Ready)),
             stop: Arc::new(AtomicBool::new(false)),

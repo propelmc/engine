@@ -193,6 +193,10 @@ pub struct HostFacts {
     /// `None` when the parameter is unreadable: the kvm module isn't loaded, or KVM isn't x86.
     #[serde(default)]
     pub kvm_report_ignored_msrs: Option<bool>,
+    /// What `vm.compaction_proactiveness` was before the daemon set it to 0 for a guest that booted on small pages
+    /// (`thp::tidying`); `None`: it hasn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_paused_from: Option<String>,
 }
 
 /// The classification and the evidence for it.

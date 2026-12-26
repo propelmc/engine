@@ -14,6 +14,8 @@
 #     its predecessor had of the pool goes back.
 # (e) That snapshot starts where there is room for a server, but not to copy its hot tier too: beside it, as it is.
 # (f) With memory again, the next one is in 2 MiB pages, and Health has nothing more to say.
+# (g) The host's setting for proactive compaction is what it was. A daemon that ends, and one that starts after another
+#     was killed, sets it back to what the record of a pause says.
 #
 # Only for a machine that nobody else uses, as CI's are: set IT_ALONE=1 elsewhere.
 
@@ -55,6 +57,25 @@ tidy() {
 # How many pieces of 2 MiB are free (the last two columns are those of 2 and of 4 MiB).
 pieces() { awk '{ n += $(NF - 1) + 2 * $NF } END { print n + 0 }' /proc/buddyinfo; }
 
+# `set_back TAG`: a daemon's end and its start set proactive compaction back from 0 to what the record says it was. The
+# record is written here: only a guest that boots on small pages under nested KVM has a daemon write one.
+set_back() {
+  local now=/proc/sys/vm/compaction_proactiveness rec=/run/propel/compaction_proactiveness.was was what
+  was=$(cat "$now")
+  for what in stop start; do
+    echo "$(cat /proc/sys/kernel/random/boot_id) 35" | sudo tee "$rec" > /dev/null
+    echo 0 | sudo tee "$now" > /dev/null
+    [ "$what" = start ] || sp doctor --json | jq -e '.checks[] | select(.id == "compaction") | .summary | contains("it was 35")' > /dev/null \
+      || die "$1: doctor doesn't say what it was"
+    sudo systemctl "$what" propel.service
+    [ "$what" = stop ] || daemon_wait
+    [ "$(cat "$now")" = 35 ] || die "$1: after the daemon's $what it is $(cat "$now"), not 35"
+    ! sudo test -e "$rec" || die "$1: after the daemon's $what its record is still there"
+  done
+  echo "$was" | sudo tee "$now" > /dev/null
+  log "$1: proactive compaction is set back by a daemon that ends, and by the next one"
+}
+
 # `left MIB`: the host has MIB left, whatever it was held to before (`all`: all it has), in large pieces. What a balloon
 # had may come back seconds after its process is gone, and the next one is sized by what is there, as `pin_up` is.
 left() {
@@ -86,7 +107,7 @@ hot_kind() { sp --json snapshots inspect "$1" | jq -r '.artifacts.mem.tiers.hot.
 # `it28 DIR`: DIR has the plugins that tests/fixtures/late/build.sh made.
 cmd_it28() {
   local why='the host could make only ' its='the host could make too few 2 MiB pages for its snapshot'
-  local a b c first=$IT/it28-first.json f=$IT/it28-small.json r=$IT/it28-reset.json s=$IT/it28-snap.json oom0 pool
+  local a b c first=$IT/it28-first.json f=$IT/it28-small.json r=$IT/it28-reset.json s=$IT/it28-snap.json oom0 pool compaction
   local l=$IT/it28-layered.json
   if [ "${GITHUB_ACTIONS:-}" != true ] && [ "${IT_ALONE:-}" != 1 ]; then
     die "IT-28 takes all of the machine's memory for a moment: only on one that nobody else uses (IT_ALONE=1)"
@@ -96,6 +117,7 @@ cmd_it28() {
   gcc -O2 -Wall -o "$PIN" tests/it/pin.c
   swaps_off
   oom0=$(oom_count)
+  compaction=$(cat /proc/sys/vm/compaction_proactiveness)
   a=$(jq -r .id "$IT/build.json")
   disk_ready "$a"
   health | jq -e '.memory_backing | .mode == "hugetlb-2m" and (has("instead") | not)' > /dev/null \
@@ -183,6 +205,10 @@ cmd_it28() {
   kill_checked "$first"
   sp snapshots rm "$c" > /dev/null || die "IT-28: snapshots rm"
   [ "$(oom_count)" -eq "$oom0" ] || { sudo dmesg | grep -iE 'out of memory|oom-kill' | tail -5 >&2; die "IT-28: the kernel OOM-killed"; }
+
+  # (g)
+  [ "$(cat /proc/sys/vm/compaction_proactiveness)" = "$compaction" ] || die "IT-28 (g): proactive compaction was $compaction before the servers, and is $(cat /proc/sys/vm/compaction_proactiveness)"
+  set_back "IT-28 (g)"
   swaps_on
   trap - EXIT
   jq -nc --arg runner "${RUNNER_LABEL:-local}" --slurpfile r "$r" --slurpfile s "$s" \

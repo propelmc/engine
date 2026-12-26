@@ -615,6 +615,8 @@ impl Supervisor {
             crate::gvisor::host::guard_control(&cfg.net.cidr(), true)?;
         }
         let mut report = reconcile::run(&cfg.store, cfg.net);
+        #[cfg(target_os = "linux")]
+        crate::thp::tidying::may_be_stopped(&cfg.store.run);
         let hot_env = SystemHot {
             evict: false,
             ..SystemHot::of_daemon(&cfg.store, &cfg.backing)
@@ -3511,6 +3513,8 @@ impl Supervisor {
         inner.finish_checkpoints(for_copies);
         inner.drop_hot_tiers();
         release_pool(inner.run(), 0);
+        #[cfg(target_os = "linux")]
+        crate::thp::tidying::goes_on();
         crate::logln!("propel-engine serve: stopped");
     }
 }

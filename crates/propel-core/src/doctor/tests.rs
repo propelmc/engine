@@ -730,6 +730,22 @@ fn hyperv_rows_and_uffd_rows() {
 /// Warned on every nested class (the restore slowdown), noted on bare metal, skipped when the
 /// parameter is unreadable, and absent on arm64 (an x86 KVM parameter).
 #[test]
+fn a_setting_that_the_daemon_changed_is_told_with_what_it_was() {
+    let mut f = aws_intel();
+    let r = linux_report(&f, installed());
+    assert!(r.checks.iter().all(|c| c.id != "compaction"));
+    f.compaction_paused_from = Some("20".into());
+    let r = linux_report(&f, installed());
+    let c = get(&r, "compaction");
+    assert_eq!(c.status, Status::Pass);
+    assert_eq!(
+        c.summary,
+        "vm.compaction_proactiveness is 0 while a server that booted on small pages runs, it was 20: set back once \
+         the last such server is gone"
+    );
+}
+
+#[test]
 fn kvm_msr_report_rows() {
     let r = linux_report(&azure_amd(), installed());
     let c = get(&r, "kvm_msr_reports");

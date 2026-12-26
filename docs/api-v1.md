@@ -1745,7 +1745,8 @@ guest's memory.
   only has a `paper-plugin.yml`, or a `bootstrapper` or `loader` in it (only a starting server takes
   these), or one whose `plugin.yml` beside it says something else; one whose dependency isn't there; one
   that is loaded already, in any version (nothing is unloaded or replaced); one that defines a permission
-  the server has, or that `bukkit.yml` takes a world's generator from; a jar without a `plugin.yml`; a
+  the server has, or that `bukkit.yml` (since Paper 26.4 `config/paper-global.yml`) takes a
+  world's generator from; a jar without a `plugin.yml`; a
   file whose `dest` is a directory there. A plugin that says `load: STARTUP` loads, and gets the
   worlds' events after them.
 - `501 env_unsupported`: this server can't load any: it isn't Paper or Purpur, is still starting, or has

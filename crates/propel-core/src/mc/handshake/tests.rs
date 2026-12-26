@@ -176,6 +176,21 @@ fn forge_and_proxy_suffixes_reach_the_guest_and_drop_from_the_transfer_host() {
         transfer_host("mc.example.com.\0FML2\0").as_deref(),
         Some("mc.example.com")
     );
+    // Since 26.4: where a DNS record led elsewhere, and with a server's connection id.
+    for raw in [
+        "mc.example.com?_o=example.com:25565",
+        "mc.example.com.?_id=a%20b&_o=x:1",
+    ] {
+        assert_eq!(transfer_host(raw).as_deref(), Some("mc.example.com"), "{raw}");
+        let bytes = login(779, raw, 25565, 2, "Steve");
+        assert_eq!(
+            sniff_all(&bytes).unwrap().login_intent(),
+            bytes,
+            "the server gets it whole"
+        );
+    }
+    assert_eq!(transfer_host("[::1]?_o=x:1").as_deref(), Some("\"::1\""));
+    assert_eq!(transfer_host("?_o=x:1"), None);
 }
 
 #[test]

@@ -147,7 +147,8 @@ class Test:
         """What a server wrote is gone, and its player comes along, where the client can join."""
         i, bea = self.e.spawn(NAME, "one"), None
         if self.packets:
-            bea = self.player(game(i), "Bea")
+            # As a client that came by a DNS record: it is to come back to the address without that.
+            bea = self.player(game(i), "Bea", "--properties", "_o=play.example.com:25565")
             bea.event("play", 1)
         self.e.shell("one", "touch /srv/server/of-before")
         now = self.e.one("reset", "one")
@@ -159,7 +160,7 @@ class Test:
             bea.leave()
 
     def sleep(self):
-        """A world sleeps, and wakes from its memory."""
+        """A world sleeps, and wakes from its memory, also for a player."""
         self.e.spawn(NAME, "one", "--volume", NAME, "--timeout", "120s")
         mark(self.e, "one")
         self.e.run("hibernate", "one")
@@ -167,6 +168,16 @@ class Test:
         i = self.e.one("wake", "one")
         ok(i["timings_ms"].get("step") is not None, "booted, not woken", i["timings_ms"])
         kept(self.e, "one")
+        if self.packets:
+            # Asleep it still answers pings, and a player who joins wakes it.
+            self.e.run("hibernate", "one")
+            pong = self.player(game(i), "Ping", "--ping", "1").event("pings")
+            ok(pong["status"]["players"]["online"] == 0, "not the status of one that sleeps", pong)
+            ok(self.e.get("one")["state"] == "asleep", "a ping woke it")
+            cleo = self.player(game(i), "Cleo", "--no-transfer")
+            cleo.event("play", 1)
+            kept(self.e, "one")
+            cleo.leave()
 
     def proxy(self):
         """A player goes through it to a Paper server, which is pinned. The rest of IT-22d too."""

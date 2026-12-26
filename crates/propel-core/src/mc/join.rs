@@ -11,7 +11,10 @@
 //!
 //! - Handshake (`next_state` 2) → Login Start (name and offline UUID);
 //! - Login: `SetCompression` (0x03) switches framing, `LoginFinished` (0x02) is answered by
-//!   `LoginAcknowledged` (0x03); custom queries and cookie requests are declined;
+//!   `LoginAcknowledged` (0x03); custom queries and cookie requests are declined. Since Minecraft 26.4
+//!   `SetCompression` only announces the threshold: `LoginFinished` ends with a byte of flags, and with
+//!   [`WITH_COMPRESSION`] in it the framing switches after `LoginAcknowledged`. Which of the two it is shows in
+//!   the frame after `SetCompression` ([`Conn::is_plain_login`]);
 //! - Configuration: `SelectKnownPacks` is echoed (the client "has" the server's packs), a
 //!   server resource pack (`resource-pack`) reported loaded, keep-alives and pings answered,
 //!   cookie requests declined, `FinishConfiguration` (0x03) acknowledged;
@@ -19,9 +22,9 @@
 //!   chunks around the spawn) for a [`Dwell`], gives its caller time to do something while the player is
 //!   there, and closes.
 //!
-//! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.3 shares; the
-//! clientbound packets that moved between versions (`SelectKnownPacks`, Add Resource Pack, the
-//! chunks) are recognised by their shape, not their id, so a newer server's protocol
+//! The packet ids it relies on are the ones every protocol from 1.20.5 to 26.4 shares; the
+//! clientbound packets that moved between versions (`SelectKnownPacks`, Add Resource Pack, the code of
+//! conduct, the chunks) are recognised by their shape, not their id, so a newer server's protocol
 //! number comes from its own Server List Ping. Everything is bounded: one deadline for the whole
 //! join (every read and write gets what is left of it), [`MAX_FRAME`] per packet and
 //! [`MAX_INFLATED`] per decompressed packet.
@@ -86,10 +89,14 @@ const L_FINISHED: i32 = 0x02;
 const L_COMPRESSION: i32 = 0x03;
 const L_CUSTOM_QUERY: i32 = 0x04;
 const L_COOKIE_REQUEST: i32 = 0x05;
+/// Minecraft 26.4's last clientbound login packet, `ApplyOptions` (only in online mode).
+const L_LAST: i32 = 0x06;
 const LS_HELLO: i32 = 0x00;
 const LS_CUSTOM_QUERY_ANSWER: i32 = 0x02;
 const LS_ACKNOWLEDGED: i32 = 0x03;
 const LS_COOKIE_RESPONSE: i32 = 0x04;
+/// The flag in the last byte of 26.4's `LoginFinished`: what comes after `LoginAcknowledged` is compressed.
+const WITH_COMPRESSION: u8 = 2;
 // Configuration.
 const C_COOKIE_REQUEST: i32 = 0x00;
 const C_DISCONNECT: i32 = 0x02;
@@ -102,11 +109,17 @@ const CS_KEEP_ALIVE: i32 = 0x04;
 const CS_PONG: i32 = 0x05;
 const CS_RESOURCE_PACK: i32 = 0x06;
 const CS_KNOWN_PACKS: i32 = 0x07;
+const CS_ACCEPT_CODE_OF_CONDUCT: i32 = 0x09;
 
-/// `(clientbound, serverbound)` ids of the code-of-conduct exchange, for the protocols known to
-/// have one (a server sends it only when it has a code of conduct configured).
-fn code_of_conduct(protocol: i32) -> Option<(i32, i32)> {
-    (protocol == 777).then_some((0x14, 0x09))
+/// The first id that the code of conduct had (Minecraft 1.21.9). It has only moved up since, and so have the packets
+/// after the dialogs, which came with it or later.
+const C_CODE_OF_CONDUCT_FROM: i32 = 0x13;
+
+/// Whether a configuration packet is the code of conduct: one text and nothing else. A server that has one waits
+/// until it is accepted.
+fn is_code_of_conduct(id: i32, payload: &[u8]) -> bool {
+    let mut cur = payload;
+    id >= C_CODE_OF_CONDUCT_FROM && take_string(&mut cur).is_some_and(|s| !s.is_empty()) && cur.is_empty()
 }
 
 /// Where the join was when it failed.
@@ -380,12 +393,22 @@ fn translation(v: &serde_json::Value) -> Option<&str> {
     }
 }
 
+/// Whether packets are compressed, with the size from which on they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    Off,
+    /// `SetCompression` came. The next frame shows whether it is on.
+    Announced(usize),
+    /// It starts after `LoginAcknowledged`, if `LoginFinished` says so.
+    AfterLogin(usize),
+    On(usize),
+}
+
 /// A connection: framing (with compression once the server enables it) under one deadline.
 struct Conn {
     s: TcpStream,
     until: Instant,
-    /// The compression threshold; `None` until `SetCompression`.
-    threshold: Option<usize>,
+    compression: Compression,
     stage: Stage,
     read_bytes: u64,
 }
@@ -456,56 +479,79 @@ impl Conn {
             .ok_or_else(|| self.protocol(format!("frame length {len}")))?;
         let mut frame = vec![0u8; len];
         self.read_exact(&mut frame)?;
-        let body = match self.threshold {
-            None => frame,
-            Some(_) => {
-                let mut cur = &frame[..];
-                let size = read_varint(&mut cur).map_err(|e| self.protocol(e.to_string()))?;
-                let size = usize::try_from(size)
-                    .ok()
-                    .filter(|s| *s <= MAX_INFLATED)
-                    .ok_or_else(|| self.protocol(format!("inflated size {size}")))?;
-                if size == 0 {
-                    cur.to_vec()
-                } else {
-                    let mut out = Vec::with_capacity(size);
-                    flate2::read::ZlibDecoder::new(cur)
-                        .take(size as u64 + 1)
-                        .read_to_end(&mut out)
-                        .map_err(|e| self.protocol(format!("bad compressed packet: {e}")))?;
-                    if out.len() != size {
-                        return Err(self.protocol(format!(
-                            "compressed packet inflates to {} bytes, not {size}",
-                            out.len()
-                        )));
-                    }
-                    out
-                }
-            }
+        if let Compression::Announced(t) = self.compression {
+            self.compression = if self.is_plain_login(&frame) {
+                Compression::AfterLogin(t)
+            } else {
+                Compression::On(t)
+            };
+        }
+        let body = match self.compression {
+            Compression::On(_) => self.unpacked(&frame)?,
+            _ => frame,
         };
         let mut cur = &body[..];
         let id = read_varint(&mut cur).map_err(|e| self.protocol(e.to_string()))?;
         Ok((id, cur.to_vec()))
     }
 
+    /// The packet in a compressed connection's frame: its size and the packet deflated, or 0 and the packet as it is.
+    fn unpacked(&self, frame: &[u8]) -> Result<Vec<u8>, JoinError> {
+        let mut cur = frame;
+        let size = read_varint(&mut cur).map_err(|e| self.protocol(e.to_string()))?;
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|s| *s <= MAX_INFLATED)
+            .ok_or_else(|| self.protocol(format!("inflated size {size}")))?;
+        if size == 0 {
+            return Ok(cur.to_vec());
+        }
+        let mut out = Vec::with_capacity(size);
+        flate2::read::ZlibDecoder::new(cur)
+            .take(size as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| self.protocol(format!("bad compressed packet: {e}")))?;
+        if out.len() != size {
+            return Err(self.protocol(format!(
+                "compressed packet inflates to {} bytes, not {size}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Whether the frame after `SetCompression` is a login packet as it is. A compressed connection's begins with a
+    /// size: as small as a login packet's id is none that inflates to it, and after a 0 comes another id, not the
+    /// text that `Disconnect` has.
+    fn is_plain_login(&self, frame: &[u8]) -> bool {
+        let mut cur = frame;
+        match read_varint(&mut cur) {
+            Ok(L_DISCONNECT) => {
+                take_string(&mut cur).is_some_and(|s| s.starts_with(['{', '"', '['])) && cur.is_empty()
+            }
+            Ok(1..=L_LAST) => self.unpacked(frame).is_err(),
+            _ => false,
+        }
+    }
+
     fn send(&mut self, id: i32, payload: &[u8]) -> Result<(), JoinError> {
         let mut body = Vec::with_capacity(payload.len() + 5);
         write_varint(&mut body, id);
         body.extend_from_slice(payload);
-        let body = match self.threshold {
-            None => body,
-            Some(t) if body.len() < t => {
+        let body = match self.compression {
+            Compression::On(t) if body.len() < t => {
                 let mut b = vec![0];
                 b.extend(body);
                 b
             }
-            Some(_) => {
+            Compression::On(_) => {
                 let mut b = Vec::new();
                 write_varint(&mut b, body.len() as i32);
                 let mut z = flate2::write::ZlibEncoder::new(b, flate2::Compression::fast());
                 z.write_all(&body).expect("writing to a Vec never fails");
                 z.finish().expect("writing to a Vec never fails")
             }
+            _ => body,
         };
         let mut out = Vec::with_capacity(body.len() + 5);
         write_varint(&mut out, body.len() as i32);
@@ -549,7 +595,7 @@ pub fn join(
     let mut c = Conn {
         s,
         until,
-        threshold: None,
+        compression: Compression::Off,
         stage: Stage::Login,
         read_bytes: 0,
     };
@@ -569,7 +615,7 @@ pub fn join(
             L_COMPRESSION => {
                 let t = read_varint(&mut &p[..]).map_err(|e| c.protocol(e.to_string()))?;
                 // A negative threshold turns compression off again.
-                c.threshold = usize::try_from(t).ok();
+                c.compression = usize::try_from(t).map_or(Compression::Off, Compression::Announced);
             }
             L_FINISHED => {
                 let u: [u8; 16] = p
@@ -577,6 +623,11 @@ pub fn join(
                     .and_then(|u| u.try_into().ok())
                     .ok_or_else(|| c.protocol("LoginFinished without a UUID"))?;
                 c.send(LS_ACKNOWLEDGED, &[])?;
+                if let Compression::AfterLogin(t) = c.compression
+                    && p.last().is_some_and(|flags| flags & WITH_COMPRESSION != 0)
+                {
+                    c.compression = Compression::On(t);
+                }
                 break uuid_string(&u);
             }
             L_DISCONNECT => {
@@ -602,7 +653,6 @@ pub fn join(
 
     // Configuration.
     c.stage = Stage::Configuration;
-    let coc = code_of_conduct(protocol);
     loop {
         let (id, p) = c.recv()?;
         match id {
@@ -619,7 +669,7 @@ pub fn join(
                     reason: reason_text(&p),
                 });
             }
-            _ if coc.is_some_and(|(cb, _)| cb == id) => c.send(coc.expect("checked").1, &[])?,
+            _ if is_code_of_conduct(id, &p) => c.send(CS_ACCEPT_CODE_OF_CONDUCT, &[])?,
             _ if is_known_packs(&p) => c.send(CS_KNOWN_PACKS, &p)?,
             _ => {
                 // The server waits for a final answer to its resource pack before it finishes

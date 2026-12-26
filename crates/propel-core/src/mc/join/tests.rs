@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct Script {
     /// `SetCompression` with this threshold first.
     pub threshold: Option<i32>,
+    /// `SetCompression` only announces, and `LoginFinished` turns it on, as since 26.4.
+    pub announces: bool,
     /// A custom query and a cookie request before `LoginFinished` (their answers are checked).
     pub login_queries: bool,
     /// Ask for encryption instead (an online-mode server).
@@ -16,7 +18,7 @@ pub(crate) struct Script {
     pub kick_login: Option<String>,
     /// The `SelectKnownPacks` id (0x0E up to 1.21.x, 0x0F in 26.3), or none at all.
     pub known_packs_id: Option<i32>,
-    /// Keep-alive, ping, cookie request, an unknown packet and (for 777) the code of conduct.
+    /// Keep-alive, ping, cookie request, an unknown packet and the code of conduct.
     pub config_chatter: bool,
     /// Offer a resource pack (as `resource-pack` in server.properties does) and wait for the
     /// client's final answer before finishing configuration.
@@ -44,6 +46,7 @@ impl Default for Script {
     fn default() -> Self {
         Script {
             threshold: Some(256),
+            announces: false,
             login_queries: false,
             online: false,
             kick_login: None,
@@ -235,15 +238,15 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
         srv.send(L_HELLO, &[0; 4]);
         return;
     }
-    if let Some(r) = &sc.kick_login {
-        srv.send(L_DISCONNECT, &string(r));
-        return;
-    }
     if let Some(t) = sc.threshold {
         let mut p = Vec::new();
         write_varint(&mut p, t);
         srv.send(L_COMPRESSION, &p);
-        srv.threshold = usize::try_from(t).ok();
+        srv.threshold = usize::try_from(t).ok().filter(|_| !sc.announces);
+    }
+    if let Some(r) = &sc.kick_login {
+        srv.send(L_DISCONNECT, &string(r));
+        return;
     }
     if sc.login_queries {
         let mut q = Vec::new();
@@ -257,9 +260,21 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
         assert_eq!(a, (LS_COOKIE_RESPONSE, [string("propel:c"), vec![0]].concat()));
     }
     let uuid = sc.uuid.unwrap_or_else(|| offline_uuid(WARMUP_PLAYER));
-    srv.send(L_FINISHED, &[&uuid[..], &string(WARMUP_PLAYER), &[0]].concat());
+    let mut finished = [&uuid[..], &string(WARMUP_PLAYER), &[0]].concat();
+    if sc.announces {
+        finished.extend([0x11; 16]); // the server's session
+        finished.push(if sc.threshold.is_some() {
+            WITH_COMPRESSION
+        } else {
+            0
+        });
+    }
+    srv.send(L_FINISHED, &finished);
     let Some(ack) = srv.recv() else { return };
     record(Stage::Login, ack);
+    if sc.announces {
+        srv.threshold = sc.threshold.and_then(|t| usize::try_from(t).ok());
+    }
 
     // Configuration.
     if stall(Stage::Configuration) {
@@ -299,7 +314,6 @@ fn run(srv: &mut Srv, sc: &Script, seen: &Seen) {
         );
         srv.send(0x0d, &[1, 2, 3]); // update tags-ish: ignored
         srv.send(0x14, &string("Be nice."));
-        // A 777 client accepts the code of conduct; any other answers nothing.
         let a = record(Stage::Configuration, srv.recv().unwrap());
         assert_eq!(a.0, 0x09, "the code of conduct is accepted");
         // A big packet the client must inflate.
@@ -446,6 +460,112 @@ fn joins_without_compression_and_with_every_packet_compressed() {
                 .any(|(_, id, _)| *id == CS_KNOWN_PACKS)
         );
     }
+}
+
+#[test]
+fn a_join_starts_compression_after_the_login_where_the_server_only_announces_it() {
+    for threshold in [None, Some(0), Some(1), Some(256)] {
+        // What comes after `SetCompression`: a query, or `LoginFinished` at once.
+        for login_queries in [true, false] {
+            let sc = Script {
+                threshold,
+                announces: true,
+                login_queries,
+                config_chatter: true,
+                hold: true,
+                ..Script::default()
+            };
+            let (r, _) = go_for(sc, 779, Duration::from_secs(5), exactly(300));
+            let r = r.unwrap_or_else(|e| panic!("{threshold:?}, {login_queries}: {e}"));
+            assert_eq!((r.protocol, r.play_packets), (779, 3), "{threshold:?}");
+            assert_eq!(r.uuid, "eb5abcb6-ece6-3229-9839-f210e856f29f");
+        }
+    }
+}
+
+/// What Minecraft's own server sent to this player from Login Start to the first packet of Play, but for the
+/// registries after the first and the tags.
+const RECORDED: [(i32, &str); 2] = [
+    (777, include_str!("login-26.3.hex")),
+    (779, include_str!("login-26.4.1.hex")),
+];
+
+#[test]
+fn recorded_logins_of_both_kinds_are_understood() {
+    for (protocol, recorded) in RECORDED {
+        let recorded = hex::decode(recorded.split_whitespace().collect::<String>()).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.write_all(&recorded).unwrap();
+            let mut sent = Vec::new();
+            s.read_to_end(&mut sent).unwrap();
+            sent
+        });
+        let r = join(
+            addr,
+            protocol,
+            WARMUP_PLAYER,
+            Duration::from_secs(5),
+            exactly(50),
+            || {},
+        );
+        let r = r.unwrap_or_else(|e| panic!("{protocol}: {e}"));
+        assert_eq!(
+            (r.uuid.as_str(), r.play_packets),
+            ("eb5abcb6-ece6-3229-9839-f210e856f29f", 1)
+        );
+        let sent = server.join().unwrap();
+        // Login Start, then Login Acknowledged: 26.4 has no compression before that has come, 26.3 has.
+        let at = sent
+            .windows(16)
+            .position(|w| w == offline_uuid(WARMUP_PLAYER))
+            .unwrap()
+            + 16;
+        let ack: &[u8] = if protocol == 777 { &[2, 0, 3] } else { &[1, 3] };
+        assert!(sent[at..].starts_with(ack), "{protocol}: {:x?}", &sent[at..]);
+        // After that both have it: the known packs go back, and the end of the configuration is acknowledged.
+        let after = &sent[at + ack.len()..];
+        assert_eq!(after[1..3], [0, CS_KNOWN_PACKS as u8], "{protocol}: {after:x?}");
+        assert!(
+            after.ends_with(&[2, 0, CS_FINISH as u8]),
+            "{protocol}: {after:x?}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_after_compression_is_read_in_both_ways() {
+    for announces in [false, true] {
+        for reason in [r#"{"text":"full"}"#, r#""full""#, r#"["full"]"#] {
+            let (r, _) = go(Script {
+                announces,
+                kick_login: Some(reason.into()),
+                ..Script::default()
+            });
+            assert_eq!(
+                r.unwrap_err().to_string(),
+                "disconnected during login: full",
+                "{announces} {reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_code_of_conduct_is_recognised_by_its_shape() {
+    for id in [0x13, 0x14, 0x20] {
+        assert!(is_code_of_conduct(id, &string("Be nice.")), "{id}");
+    }
+    // A plugin's channel without data, a text with more after it, an empty one, and none.
+    assert!(!is_code_of_conduct(0x01, &string("some:channel")));
+    assert!(!is_code_of_conduct(
+        0x14,
+        &[&string("Be nice.")[..], &[0]].concat()
+    ));
+    assert!(!is_code_of_conduct(0x14, &[0]));
+    assert!(!is_code_of_conduct(0x14, &[]));
 }
 
 #[test]
@@ -844,8 +964,6 @@ fn stages_and_errors_display() {
     };
     assert_eq!(io.to_string(), "boom (during play)");
     assert_eq!(Stage::Connect.to_string(), "connect");
-    assert_eq!(code_of_conduct(777), Some((0x14, 0x09)));
-    assert_eq!(code_of_conduct(774), None);
 }
 
 #[test]

@@ -284,12 +284,13 @@ def frame(pid, payload=b""):
     return varint(len(body)) + body
 
 
-def join(host, port, name, intent, timeout, n, online=None, ca=None):
+def join(host, port, name, intent, timeout, n, online=None, ca=None, address=None):
     """Logs in and configures; returns the connection once in Play (after the Login packet).
-    Each stage is a `stage` event (n, name), to see where a slow join spends its time."""
+    Each stage is a `stage` event (n, name), to see where a slow join spends its time. `address` is what it says that
+    it connects to, if not `host`."""
     c = Conn(host, port, timeout)
     emit(event="stage", n=n, stage="connected")
-    c.send(0x00, varint(PROTOCOL) + string(host) + struct.pack(">H", port) + varint(intent))
+    c.send(0x00, varint(PROTOCOL) + string(address or host) + struct.pack(">H", port) + varint(intent))
     c.send(LS_HELLO, string(name) + offline_uuid(name))
     # Login.
     announced = -1
@@ -398,6 +399,7 @@ def main():
     ap.add_argument("--ca", help="the CA the session server's certificate chains to")
     ap.add_argument("--no-slp", action="store_true", help="log in without a status ping first")
     ap.add_argument("--packets", help="the server's packets.json, for another protocol than %d" % PROTOCOL)
+    ap.add_argument("--properties", help="what the first login adds to the address, as clients do since 26.4 (`_o=example.com:25565`)")
     a = ap.parse_args()
     host, port = a.addr.rsplit(":", 1)
     port = int(port)
@@ -420,7 +422,7 @@ def main():
                 raise RuntimeError("the server speaks protocol %d; this client's packet ids are for %d" % (proto, PROTOCOL))
         # A login woken on join waits for the server: give it the gateway's longest hold and then
         # some.
-        c = join(host, port, a.name, 2, 90, 1, a.online, a.ca)
+        c = join(host, port, a.name, 2, 90, 1, a.online, a.ca, f"{host}?{a.properties}" if a.properties else None)
         emit(event="play", n=1, protocol=proto)
         if a.no_transfer:
             serve_play(c, stopped)

@@ -206,7 +206,7 @@ def late(e, server, scratch, plugins=None):
     refused(load(e, "late", [chunky, made("Needs", "depend: [Nobody]\n")]), 400, "invalid_argument", "Nobody")
     refused(load(e, "late", [{**chunky, "sha256": "0" * 64}]), 404, "not_found", "blob")
     for name, why, *ymls in (
-        ("Makes", "bukkit.yml"),
+        ("Makes", "make a world"),
         ("Hides", "bukkit.command.plugins", "permissions: {bukkit.command.plugins: {default: false}}\n"),
         ("Other", "commands", "commands: {other: {}}\n", ""),
         ("Needy", "dependencies", "softdepend: [Chunky]\n", "dependencies: {server: {Chunky: {required: true}}}\n"),

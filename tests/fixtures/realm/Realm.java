@@ -62,15 +62,24 @@ public final class Realm {
     System.out.println("[" + LocalTime.now().toString().substring(0, 8) + " INFO]: " + line);
   }
 
-  /** Answers a status ping: handshake, request, ping. */
+  /**
+   * Answers a status ping: handshake, request, ping. Whoever logs in gets as much as a player does who comes in,
+   * and stays until one of the two closes.
+   */
   private static void welcome(Socket guest) {
     try (guest) {
       if (is("status", "off")) return;
       guest.setSoTimeout(10_000);
       var in = new DataInputStream(new BufferedInputStream(guest.getInputStream()));
       var out = guest.getOutputStream();
+      byte[] handshake = packet(in);
       packet(in);
-      packet(in);
+      if (handshake[handshake.length - 1] != 1) {
+        out.write(new byte[32 << 10]);
+        guest.setSoTimeout(0);
+        in.readAllBytes();
+        return;
+      }
       byte[] status = "{\"version\":{\"name\":\"Realm 1\",\"protocol\":776},\"players\":{\"max\":20,\"online\":0}}"
           .getBytes(StandardCharsets.UTF_8);
       var body = new ByteArrayOutputStream();

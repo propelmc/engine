@@ -5,6 +5,8 @@
 #     starts.
 # (b) It answers no pings either: the build goes by the line that the recipe names.
 #
+# And a player on it when it is reset: it knows no `transfer`, so they are cut off, and the answer says so.
+#
 # REALM is its jar. The recipes land under $IT/it29.
 
 # `realm NAME READY OPTION…`: writes the recipe of snapshot NAME, ready by READY, with OPTIONs in realm.properties.
@@ -46,6 +48,37 @@ realm_build() {
   log "IT-29 $1: built in $(($(mono_ms) - t0)) ms by \"$2\""
 }
 
+# `visitor ADDR`: a player's connection: a login (Minecraft 26.3, by the name of Visitor), held until it is closed.
+visitor() {
+  python3 - "$1" << 'EOF'
+import socket, sys
+host, port = sys.argv[1].rsplit(":", 1)
+text = lambda s: bytes([len(s)]) + s.encode()
+frame = lambda b: bytes([len(b)]) + b
+s = socket.create_connection((host, int(port)), 10)
+s.sendall(frame(b"\0\x89\x06" + text(host) + int(port).to_bytes(2, "big") + b"\2") + frame(b"\0" + text("Visitor") + bytes(16)))
+n = 0
+while b := s.recv(65536):
+    n += len(b)
+    if n >= 32 << 10:
+        print("in", flush=True)
+EOF
+}
+
+realm_visitor() {
+  local f=$IT/it29-visited.json r=$IT/it29-reset.json out=$IT/it29-visitor.client
+  spawn_into "$f" it29-words --name it29-visited || die "IT-29 reset: spawn"
+  visitor "$(game_host "$f")" > "$out" &
+  # shellcheck disable=SC2016 # the inner shell's own $1
+  timeout 10 sh -c 'until grep -q in "$1"; do sleep 0.1; done' _ "$out" || die "IT-29 reset: the player didn't get in"
+  sp --json reset "$(id_of "$f")" > "$r" || die "IT-29 reset: reset"
+  jq -e '.state == "ready" and (.transferred // 0) == 0 and .cut_off.players == 1 and (.cut_off.why | contains("which this server may not know"))' "$r" > /dev/null \
+    || { jq . "$r" >&2; die "IT-29 reset: not told that a player was cut off"; }
+  log "IT-29 reset: reset in $(jq .timings_ms.api_to_ready "$r") ms, 1 player cut off: $(jq -r .cut_off.why "$r")"
+  wait
+  kill_checked "$r"
+}
+
 cmd_it29() {
   local REALM=${1:?usage: run.sh it29 REALM_JAR} f=$IT/it29-server.json s
   daemon_flags
@@ -55,6 +88,7 @@ cmd_it29() {
   spawn_into "$f" it29-words --name it29 || die "IT-29: spawn"
   sp exec "$(id_of "$f")" hello --expect 'Nobody here knows hello' --timeout 10s > /dev/null || die "IT-29: its console"
   kill_checked "$f"
+  realm_visitor
 
   realm it29-mute 'log:The realm is open' status=off
   # shellcheck disable=SC2016 # the log's own backticks

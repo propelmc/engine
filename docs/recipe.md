@@ -223,7 +223,7 @@ are refused with the replacement spelled out:
 | ready | SLP and `Done (` | SLP and `Done (` | SLP and `Done (` (no Paper timing) | SLP and `Done (` |
 | `warmup_join` | as configured | as configured | as configured | always off (a proxy has no world) |
 | volumes (`spawn --volume`) | yes (the flush plugin) | refused, `durable_ineligible` (Folia has no save to trust) | yes (`save-all flush`, then `Saved the game` and one more tick) | refused, `durable_ineligible` (stateless) |
-| zero-kick `reset` / `snap` | transfers the players (`minecraft:transfer`) | transfers the players | transfers the players (plain `transfer`: vanilla has no namespaced commands) | no transfer: its players are kicked |
+| zero-kick `reset` / `snap` | transfers the players (`minecraft:transfer`) | transfers the players | transfers the players (plain `transfer`: vanilla has no namespaced commands) | no transfer: its players are cut off, and the answer says so |
 
 #### `[server.velocity]`
 

@@ -2969,15 +2969,21 @@ impl Backend for Supervisor {
         // the reset's deadline. No lock is held meanwhile (vsock round trips, then the drain).
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
         // A proxy has no `transfer` to send: a plain reset, its players kicked with the old VM.
-        let handoff = handoff::transfer_verb(&plan.m.guest.server.kind).and_then(|verb| {
-            handoff::drain(
-                &reserved.gate,
-                verb,
-                |lines| send_transfers(&l.id, &uds, lines),
-                handoff::DRAIN_TIMEOUT,
-                k.deadline.unwrap_or_else(Instant::now),
-            )
-        });
+        let handoff::Drain { handoff, cut_off } = handoff::drain(
+            &reserved.gate,
+            handoff::transfer_verb(&plan.m.guest.server.kind),
+            |lines| send_transfers(&l.id, &uds, lines),
+            handoff::DRAIN_TIMEOUT,
+            k.deadline.unwrap_or_else(Instant::now),
+        );
+        if let Some(c) = &cut_off {
+            crate::logln!(
+                "propel-engine serve: reset {}: {} player(s) cut off: {}",
+                l.id,
+                c.players,
+                c.why
+            );
+        }
         spec.metadata = metadata;
         spec.metadata_version = spec.metadata_version.max(version + 1);
         // Its network group's member is the successor from now on, whose links go up once it is ready.
@@ -3007,16 +3013,18 @@ impl Backend for Supervisor {
         if let (Ok(inst), Some(h)) = (&mut i, handoff) {
             let d = h.done();
             crate::logln!(
-                "propel-engine serve: reset {} → {}: {} player(s) transferred, drained in {:.1} ms ({} cut), ready {:.1} ms after the request",
+                "propel-engine serve: reset {} → {}: {} player(s) transferred, drained in {:.1} ms, ready {:.1} ms after the request",
                 l.id,
                 inst.id,
                 d.transferred,
                 d.drain_ms,
-                d.cut,
                 inst.timings_ms.api_to_ready.unwrap_or_default()
             );
             inst.transferred = Some(d.transferred);
             inst.timings_ms.drain = Some(d.drain_ms);
+        }
+        if let Ok(inst) = &mut i {
+            inst.cut_off = cut_off;
         }
         i
     }

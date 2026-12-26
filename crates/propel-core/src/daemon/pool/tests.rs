@@ -657,7 +657,7 @@ fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles
     let mut back = None;
     let h = handoff::drain(
         &reserved.gate,
-        crate::mc::handshake::TRANSFER_NAMESPACED,
+        Some(crate::mc::handshake::TRANSFER_NAMESPACED),
         |lines| {
             assert_eq!(lines, [format!("minecraft:transfer localhost {port} Steve")]);
             back = Some(connect_with(addr, &login(777, "localhost", port, 3, "Steve")));
@@ -667,6 +667,7 @@ fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles
         Duration::from_secs(5),
         hold(),
     )
+    .handoff
     .unwrap();
     // Kill A: its teardown keeps the reconnect held, and the slot goes to B alone.
     f.release();
@@ -702,7 +703,7 @@ fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles
     let mut held = None;
     let h = handoff::drain(
         &reserved.gate,
-        crate::mc::handshake::TRANSFER_NAMESPACED,
+        Some(crate::mc::handshake::TRANSFER_NAMESPACED),
         |lines| {
             held = Some(connect_with(addr, &login(777, "localhost", port, 3, "Steve")));
             lines.len()
@@ -710,6 +711,7 @@ fn a_zero_kick_reset_keeps_the_slots_gate_for_the_next_instance_and_a_kill_idles
         Duration::from_millis(100),
         hold(),
     )
+    .handoff
     .unwrap();
     fb.release();
     release_b(Some(fb));

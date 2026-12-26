@@ -1225,7 +1225,7 @@ pub struct CheckpointResponse<S = Snapshot> {
     /// Why the forks failed (none were kept); the snapshot and the successor stand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_error: Option<ErrorObject>,
-    /// Players sent `minecraft:transfer` and held for the successor.
+    /// Players sent `minecraft:transfer`, who left for it, and held for the successor.
     pub transferred: u32,
     #[serde(default)]
     pub timings_ms: CheckpointTimings,
@@ -1544,6 +1544,15 @@ pub struct PrefetchStats {
     pub wasted: u64,
 }
 
+/// Players who were on a server when it was reset (or checkpointed), and weren't transferred to the one after it:
+/// their connections were closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOff {
+    pub players: u32,
+    /// For whoever reset it.
+    pub why: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1586,10 +1595,13 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uffd: Option<UffdStats>,
     /// A zero-kick `reset`'s response: the players the old instance's console sent
-    /// `minecraft:transfer` back to this address; their reconnects were held while it was
-    /// killed and spliced into this one (one that didn't follow was cut at the drain timeout).
+    /// `minecraft:transfer` back to this address, and who left for it; their reconnects were held while it
+    /// was killed and spliced into this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transferred: Option<u32>,
+    /// A `reset`'s response, and the successor in a checkpoint's: the players it cut off instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_off: Option<CutOff>,
     /// The persistent volume (`vol_…`) mounted as the server dir; absent for a sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,

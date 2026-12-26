@@ -611,18 +611,17 @@ impl Inner {
         let uds = l.dir.join(crate::fc::config::VSOCK_UDS);
         // A proxy has no `transfer` to send: its players are cut (by the hold below), and so are
         // those with no successor to reconnect to.
-        let verb = carry_on
-            .then(|| super::handoff::transfer_verb(&parent.guest.server.kind))
-            .flatten();
-        let handoff = verb.and_then(|verb| {
+        let super::handoff::Drain { handoff, cut_off } = if carry_on {
             super::handoff::drain(
                 &reserved.gate,
-                verb,
+                super::handoff::transfer_verb(&parent.guest.server.kind),
                 |lines| send_transfers(&l.id, &uds, lines),
                 super::handoff::DRAIN_TIMEOUT,
                 deadline,
             )
-        });
+        } else {
+            super::handoff::Drain::default()
+        };
         let transferred = handoff.as_ref().map_or(0, |h| h.drained.transferred);
         timings.drain = handoff.as_ref().map(|h| h.drained.drain_ms);
         let held = handoff
@@ -829,6 +828,7 @@ impl Inner {
                 successor.transferred = Some(d.transferred);
                 successor.timings_ms.drain = Some(d.drain_ms);
             }
+            successor.cut_off = cut_off;
             if let Some(h) = held {
                 h.done();
             }

@@ -365,6 +365,8 @@ pub struct BakeReport {
     pub paper_exit_code: i32,
     /// The serial console's tail, for a failure report.
     pub log_tail: Vec<String>,
+    /// The tail of the server's own log, for the same; empty where Propel ended it.
+    pub server_log: Vec<String>,
 }
 
 /// Boots VMs: Firecracker microVMs, or gVisor sandboxes.

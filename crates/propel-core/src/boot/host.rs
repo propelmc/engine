@@ -1,5 +1,6 @@
 //! A real cold boot, on a machine that runs VMs. See the parent module for the sequence.
 
+use super::server_log::ServerLog;
 use super::signs::{Asker, Sign, Signs};
 use super::{
     NOT_IN_TIME, STATE_FILE, SlotRelease, TAIL_LINES, Timings, boot_failure, check_extra_ports,
@@ -211,6 +212,8 @@ pub struct Instance {
     pub booted: Booted,
     control: Control,
     held: Held,
+    /// Of a bake, which ends the server.
+    log: Option<ServerLog>,
 }
 
 impl Instance {
@@ -344,10 +347,13 @@ impl Instance {
             log_offset: wait.offset,
         };
         crate::fsx::write_json_volatile(&dir.join(STATE_FILE), &booted, 0o644)?;
+        let log = (spec.mode == GuestMode::Bake)
+            .then(|| ServerLog::follow(dir.join(config::VSOCK_UDS), wait.offset, wait.tail));
         Ok(Instance {
             booted,
             control,
             held,
+            log,
         })
     }
 
@@ -377,14 +383,24 @@ impl Instance {
     }
 
     /// Bake mode: `shutdown` (init stops Paper, syncs, unmounts and reboots), then wait for
-    /// Firecracker to exit cleanly. Returns Paper's exit code.
-    pub fn finish_bake(mut self, timeout: Duration) -> crate::Result<i32> {
-        let r: ShutdownResult = self.control.call(
+    /// Firecracker to exit cleanly. Returns Paper's exit code, and the end of its log if
+    /// that isn't 0.
+    pub fn finish_bake(mut self, timeout: Duration) -> crate::Result<(i32, Vec<String>)> {
+        let r: crate::Result<ShutdownResult> = self.control.call(
             Op::Shutdown {
                 timeout_ms: crate::error::duration_ms(timeout),
             },
             timeout + Duration::from_secs(10),
-        )?;
+        );
+        let r = r.map_err(|e| {
+            let e = match e {
+                PropelError::Timeout { .. } => {
+                    PropelError::Internal(format!("it still ran after {} s", timeout.as_secs()))
+                }
+                e => e,
+            };
+            self.bake_failure("stopping the server failed", e)
+        })?;
         let dir = self.booted.dir.clone();
         let t = Instant::now();
         let status = loop {
@@ -395,7 +411,7 @@ impl Instance {
                 return Err(known_failure(
                     super::stop_message("while the guest powered off"),
                     &dir,
-                    &[],
+                    &self.logged(),
                 ));
             }
             if t.elapsed() > POWER_OFF_TIMEOUT {
@@ -405,7 +421,7 @@ impl Instance {
                         POWER_OFF_TIMEOUT.as_secs()
                     ),
                     &dir,
-                    &[],
+                    &self.logged(),
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -416,10 +432,37 @@ impl Instance {
             return Err(boot_failure(
                 format!("{} exited ({status}) after shutdown", self.held.vm().name()),
                 &dir,
-                &[],
+                &self.logged(),
             ));
         }
-        Ok(r.exit_code)
+        let failed = r.exit_code != 0;
+        Ok((r.exit_code, if failed { self.logged() } else { Vec::new() }))
+    }
+
+    /// The end of a bake's server log.
+    fn logged(&self) -> Vec<String> {
+        self.log.as_ref().map(ServerLog::tail).unwrap_or_default()
+    }
+
+    /// What is reported when `what`, done to a bake's server that was up, failed with `e`: with the logs, and that
+    /// the server or its VM ended, if that is behind it.
+    pub(crate) fn bake_failure(&self, what: &str, e: PropelError) -> PropelError {
+        if super::stop_requested() {
+            return e;
+        }
+        let (dir, log) = (&self.booted.dir, self.logged());
+        let e = match e {
+            PropelError::Internal(_) | PropelError::Timeout { .. } => {
+                boot_failure(format!("{what}: {}", e.bare_message()), dir, &log)
+            }
+            e => e,
+        };
+        let e = super::explained_first_start(e, dir);
+        let gone = self.held.vm().check("during the server's first start", &log);
+        match gone {
+            Err(gone) if super::is_of_the_machine(&gone) => gone,
+            _ => e,
+        }
     }
 
     /// A failure report for an instance that died after it was ready.

@@ -282,6 +282,15 @@ fn a_server_that_ended_for_lack_of_memory_says_so_and_nothing_else_does() {
         assert_eq!(failed(known).0, "stopped (cancelled) during boot");
     }
 
+    // One that just exited, as its first start was about to end.
+    says(&["propel-guest-init: the JVM exited with 1"]);
+    let (message, tail) = failed(explained_first_start(boot_failure_of("no answer"), d.path()));
+    assert_eq!(
+        message,
+        "the server exited with 1 before the end of its first start: snapshot.warmup_join: no answer"
+    );
+    assert!(tail.contains(&"paper: no answer".to_owned()), "{tail:?}");
+
     // Its heap was full, but it ran on: what failed stays the reason.
     says(&[&noted]);
     let note = format!(" (its Java heap (-Xmx512M) was full before that; {more} {or_heap})");

@@ -3011,13 +3011,15 @@ impl Backend for Supervisor {
             started_mono_ns: started,
             deadline: within(),
         };
+        // Until when room is waited for.
+        let room_by = req.wait_capacity_ms.map_or(k.deadline, deadline);
         // No pre-check: the old instance's reservation goes to its successor, which is on what that one is.
         let was = On::of(&r.instance);
         let own = &r.instance.snapshot;
         let mut plan = inner.plan(
             req.snapshot.as_deref().unwrap_or(own),
             false,
-            k.deadline,
+            room_by,
             Whose::Held(&was),
         )?;
         let other = plan.m.id != *own;
@@ -3031,8 +3033,10 @@ impl Backend for Supervisor {
         spec.pages = inner.pages(&plan)?;
         let mut held = None;
         if other {
-            held = Some(inner.hold_for_other(&mut spec, &l.id, was.backing, k.deadline)?);
-            // That may have waited for memory. The players' handoff and the start get their time all the same.
+            held = Some(inner.hold_for_other(&mut spec, &l.id, was.backing, room_by)?);
+        }
+        if other || req.wait_capacity_ms.is_some() {
+            // Room may have been waited for. The players' handoff and the start get their time all the same.
             k.deadline = within();
         }
         // Its metadata frozen for the successor before the gate is taken: a push in flight to
@@ -3693,10 +3697,11 @@ mod tests {
             }
         };
         guard(&sv.inner.table).live.insert(id.clone(), entry(None));
-        let refused = |snapshot: &str| {
+        let refused_in = |snapshot: &str, timeout: u64, wait: Option<u64>| {
             let req = ResetRequest {
                 snapshot: Some(snapshot.into()),
-                timeout_ms: 1,
+                timeout_ms: timeout,
+                wait_capacity_ms: wait,
             };
             let e = sv.reset("dev", req).unwrap_err();
             // Still there, thawed, with nobody's room held beside it.
@@ -3707,6 +3712,7 @@ mod tests {
             assert_eq!(dirs.count(), 1, "{e}");
             e
         };
+        let refused = |snapshot: &str| refused_in(snapshot, 1, None);
         use propel_proto::ErrorCode as Code;
         assert_eq!(refused("nope").code(), Code::NotFound);
 
@@ -3743,6 +3749,17 @@ mod tests {
             e.to_string().contains("the server leaves that it replaces"),
             "{e}"
         );
+        // Room is waited for as long as the start may take, or as long as asked.
+        let took = |timeout, wait| {
+            let asked = Instant::now();
+            assert_eq!(refused_in(B, timeout, wait).code(), Code::CapacityExhausted);
+            asked.elapsed()
+        };
+        let ms = Duration::from_millis;
+        assert!(took(300, None) >= ms(300));
+        assert!(took(1, Some(300)) >= ms(300));
+        let at_once = took(60_000, Some(0));
+        assert!(at_once < ms(30_000), "{at_once:?}");
 
         // A server with a volume, whose world the other snapshot doesn't have.
         other(&|_| ());

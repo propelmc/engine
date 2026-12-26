@@ -684,11 +684,12 @@ cmd_it13() {
     || die "IT-13: the warmed first joins ($jp; limits p95 1000, median 250 ms) or reconnects (median $wmed, limit 420 ms) are slow"
 }
 
-# `into_refused TAG CODE SNAPSHOT`: a reset of the instance in $f into SNAPSHOT is refused as CODE, and
+# `into_refused TAG CODE SNAPSHOT [ARGS…]`: a reset of the instance in $f into SNAPSHOT is refused as CODE, and
 # Alice (whose client writes $a) goes on where she is.
 into_refused() {
   local tag=$1 code=$2 snapshot=$3 err=$IT/it13i-refused.err
-  if sp --json reset "$(id_of "$f")" --snapshot "$snapshot" --timeout 3s > /dev/null 2> "$err"; then
+  shift 3
+  if sp --json reset "$(id_of "$f")" --snapshot "$snapshot" --timeout 3s "$@" > /dev/null 2> "$err"; then
     die "IT-13 into: $tag: the reset went through"
   fi
   tail -n 1 "$err" | jq -e --arg code "$code" '.error.code == $code' > /dev/null \
@@ -715,9 +716,9 @@ into() {
 # `reset --snapshot`: a server and its player from `it` into `it-next` (without LuckPerms, with 512 MiB more
 # and a port more) and back. Before that, each refusal, with Alice online.
 cmd_it13into() {
-  local f=$IT/it13i-0.json a=$IT/it13i-1.client dir=$IT/it13-next r host port taken='' next
+  local f=$IT/it13i-0.json a=$IT/it13i-1.client dir=$IT/it13-next r host port taken='' next idle
   local -a pids=()
-  trap 'balloon_down; for p in "${pids[@]}" $taken; do kill "$p" 2> /dev/null; done
+  trap 'hog_down; for p in "${pids[@]}" $taken; do kill "$p" 2> /dev/null; done
     sp kill --all > /dev/null 2>&1; sp volumes rm --force it13i-world > /dev/null 2>&1
     sp snapshots rm --force it-next > /dev/null 2>&1; true' EXIT
   daemon_flags
@@ -747,10 +748,14 @@ time.sleep(600)' "$port" > "$IT/it13i-port.out" &
   kill "$taken"
   wait "$taken" 2> /dev/null || true
   taken=
-  # It fits into what `it` leaves, but for the 512 MiB more.
-  balloon_up 700
-  into_refused "no memory for it" capacity_exhausted it-next
-  balloon_down
+  # It fits into what `it` leaves, but for the 512 MiB more. Those aren't there: not in RAM, nor among the pages
+  # that a build left idle in the pool.
+  hog_up 600
+  idle=$(($(hp Free) - $(hp Rsvd)))
+  [ "$idle" -le 0 ] || sudo fallocate -l $((idle * 2097152)) "$HOG/idle" || die "IT-13 into: $idle idle pages"
+  log "IT-13 into: $(mem_line)"
+  into_refused "no memory for it" capacity_exhausted it-next --wait-capacity 0s
+  hog_down
 
   into it-next "$IT/it13i-1.json" ".snapshot == \"$next\" and .snapshot_name == \"it-next\"
     and [.ports[] | .guest] == [25565, 8123, 8124] and .ports[2].host == \"127.0.0.1:$port\""
@@ -2757,7 +2762,7 @@ hog_down() {
   local got
   [ -s "$IT/hog.pages" ] || return 0
   got=$(cat "$IT/hog.pages")
-  sudo rm -f "$HOG/hog"
+  sudo rm -f "$HOG/hog" "$HOG/idle"
   if mountpoint -q "$HOG"; then sudo umount "$HOG" || true; fi
   echo $(($(hp Total) - got)) | sudo tee "$NR_HUGEPAGES" > /dev/null || true
   rm -f "$IT/hog.pages"

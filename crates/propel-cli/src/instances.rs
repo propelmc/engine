@@ -752,10 +752,14 @@ pub fn reset(c: &Client, a: &ResetArgs, o: Out, out: &mut dyn Write) -> Result<(
     let req = ResetRequest {
         snapshot: a.snapshot.clone(),
         timeout_ms: a.timeout.as_millis().max(1),
+        wait_capacity_ms: a.wait_capacity.map(|d| d.as_millis()),
     };
+    // The wait for room, then the start.
+    let wait = req.wait_capacity_ms.unwrap_or(req.timeout_ms);
+    let budget = std::time::Duration::from_millis(req.timeout_ms.saturating_add(wait));
     let mut sp = Spinner::transient(o.ui, o.quiet || o.json, SLOW);
     sp.set_phase(&format!("Resetting {target}"), "");
-    let i: Instance = c.patient(std::time::Duration::from_millis(req.timeout_ms)).call(
+    let i: Instance = c.patient(budget).call(
         "POST",
         &format!("/v1/instances/{}/reset", seg(&target)),
         Some(&req),

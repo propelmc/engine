@@ -563,6 +563,10 @@ pub struct ResetArgs {
     pub snapshot: Option<String>,
     #[arg(long, value_name = "DUR", default_value_t = READY_TIMEOUT)]
     pub timeout: HumanDuration,
+    /// How long to wait for room, while the old server runs on (default: as long as --timeout; 0s: not at
+    /// all, exit 7).
+    #[arg(long, value_name = "DUR")]
+    pub wait_capacity: Option<HumanDuration>,
 }
 
 #[derive(Debug, Args)]

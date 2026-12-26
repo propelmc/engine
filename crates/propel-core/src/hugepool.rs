@@ -771,6 +771,34 @@ mod tests {
         assert!(p.total().unwrap_err().to_string().contains("nr_hugepages"));
     }
 
+    /// A reset into a snapshot with 512 MiB more, on a machine short of RAM whose pool a build left pages in
+    /// (the numbers of a run on GitHub): it may have those, and what the pool can still grow by. All that the old
+    /// server was promised and hasn't touched stays there for it, beside what the kernel has reserved already.
+    #[test]
+    fn a_bigger_successor_takes_idle_pages_and_none_that_the_old_server_counts_on() {
+        use crate::instance::{RamUse, Reservation, room_on};
+        let of = |pages| Reservation::Hugepages { pages, fc_pid: None };
+        let (old, new) = (of(1024), of(1280));
+        // How much of the old one's memory is touched; what is available; the pool then, `None`: refused.
+        for (touched, avail, pool) in [
+            (1024, 1073, Some(3328)),
+            (592, 1073, Some(3328 + 256)),
+            // Without the slack.
+            (592, 900, Some(3328 + 192)),
+            (592, 890, None),
+            (0, 1073, None),
+        ] {
+            let s = Sim::new(3328, 3328 - 496, Some(avail));
+            let left = old.left(touched).0;
+            let (more, ram) = old.lacks_for(touched, &new, false);
+            assert_eq!((more, ram), (256, 0));
+            let r = room_on(&s, &|| (left, 0), more, ram, RamUse::Guest4k);
+            assert_eq!(r.is_ok(), pool.is_some(), "{touched} {avail}: {r:?}");
+            assert_eq!(s.total.get(), pool.unwrap_or(3328), "{touched} {avail}");
+            assert!(r.is_err() || s.usable().unwrap() >= more + left);
+        }
+    }
+
     #[test]
     fn a_static_pool_is_never_written_and_admits_what_is_free() {
         let (_d, mut p) = fake(100, 40, 10);

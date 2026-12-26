@@ -1141,6 +1141,10 @@ pub struct ResetRequest {
     pub snapshot: Option<String>,
     #[serde(default = "thirty_s")]
     pub timeout_ms: u64,
+    /// How long to wait for room, while the old instance runs on: `0` not at all, `None` for `timeout_ms`. Came
+    /// with `snapshot`, under the same feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_capacity_ms: Option<u64>,
 }
 
 impl Default for ResetRequest {
@@ -1148,6 +1152,7 @@ impl Default for ResetRequest {
         ResetRequest {
             snapshot: None,
             timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            wait_capacity_ms: None,
         }
     }
 }
@@ -2452,10 +2457,13 @@ mod tests {
         assert_eq!(keep.clock_from, ClockFrom::Snapshot);
         let reset: ResetRequest = serde_json::from_value(json!({})).unwrap();
         assert_eq!(reset, ResetRequest::default());
-        // An older daemon, which doesn't know `snapshot`, takes a plain reset.
+        // An older daemon, which doesn't know the other fields, takes a plain reset.
         assert_eq!(serde_json::to_value(&reset).unwrap(), json!({"timeout_ms":30000}));
-        let into: ResetRequest = rt(json!({"snapshot":"s","timeout_ms":1}));
-        assert_eq!(into.snapshot.as_deref(), Some("s"));
+        let into: ResetRequest = rt(json!({"snapshot":"s","timeout_ms":1,"wait_capacity_ms":0}));
+        assert_eq!(
+            (into.snapshot.as_deref(), into.wait_capacity_ms),
+            (Some("s"), Some(0))
+        );
         assert!(serde_json::from_value::<ResetRequest>(json!({"timeout":1})).is_err());
         let _: LogEvent = rt(json!({"offset":0,"next":5,"text":"Done"}));
         let full = json!({"snapshot":"s","name":"n","count":4,"clock_offset_ms":-86400000,"wait":"none",

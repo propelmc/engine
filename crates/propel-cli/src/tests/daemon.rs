@@ -580,6 +580,13 @@ fn reset_restores_in_the_same_slot() {
     assert_eq!(r.json()["snapshot_name"], "other", "its own from now on");
     let last = d.calls().into_iter().rfind(|c| c.contains("snapshot="));
     assert_eq!(last.unwrap(), "reset a timeout_ms=30000 snapshot=other");
+    let args = ["reset", "a", "--snapshot", "other", "--wait-capacity", "0s"];
+    assert_eq!(d.run(&args).code, 0);
+    let last = d.calls().into_iter().rfind(|c| c.starts_with("reset "));
+    assert_eq!(
+        last.unwrap(),
+        "reset a timeout_ms=30000 snapshot=other wait_capacity_ms=0"
+    );
 
     d.run(&["spawn", "lp-demo"]);
     let r = d.run(&["--json", "reset"]);

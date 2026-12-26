@@ -571,7 +571,7 @@ as an empty list).
 | `instances.metadata` | `PUT /v1/instances/{id}/metadata` and the guest [metadata service](#metadata-service) | yes | yes | yes |
 | `instances.owner` | `owner` on `POST /v1/instances` and on an [instance](#instance): whose it is | yes | yes | yes |
 | `instances.plugins` | [`POST /v1/instances/{id}/plugins`](#post-v1instancesidplugins): plugins for a server that runs already | yes | no | yes |
-| `instances.reset_snapshot` | `snapshot` on [`POST /v1/instances/{id}/reset`](#post-v1instancesidreset): another snapshot at the same address | yes | yes | yes |
+| `instances.reset_snapshot` | `snapshot` on [`POST /v1/instances/{id}/reset`](#post-v1instancesidreset): another snapshot at the same address; `wait_capacity_ms` there too | yes | yes | yes |
 | `networks` | `/v1/networks`: one-way [network groups](#network-groups) | yes | yes | yes |
 | `plugins.resolve` | `POST /v1/plugins/resolve` | yes | yes | yes |
 | `snapshots.cool` | [`POST /v1/snapshots/{id}/cool`](#post-v1snapshotsidcool): a client says it no longer needs a snapshot in RAM | yes | yes | yes |
@@ -784,7 +784,7 @@ world and snapshot in it**: show it with those words, and never run it unasked.
 | `POST /v1/instances` | [CreateInstanceRequest](#post-v1instances) | `201` Instance (`count: 1`) or `[Instance]` (`count > 1`) | `400`, `404`, `409 snapshot_stale` / `unsupported_snapshot` / `name_conflict` / `in_use`, `503 capacity_exhausted` / `infra_kvm_entry_failed`, `500 restore_failed` / `step_failed` / `flush_failed` (a `replace` whose holder's world couldn't be saved) / `internal` (a `volume` looked up while a volume record is unreadable) |
 | `GET /v1/instances` | `?all=true` | `200` `[Instance]` | |
 | `GET /v1/instances/{id}` | — | `200` Instance | `404` |
-| `POST /v1/instances/{id}/reset` | `{"snapshot"?, "timeout_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock), or an extra port [another snapshot](#a-reset-into-another-snapshot) needs), `409 snapshot_stale` / `unsupported_snapshot`, `503 capacity_exhausted`, `500 restore_failed` |
+| `POST /v1/instances/{id}/reset` | `{"snapshot"?, "timeout_ms"?, "wait_capacity_ms"?}` | `200` Instance (the new one) | `404` (also an `asleep` or `stopped` one: not running), `409 durable_ineligible` (a live volume-backed one) / `in_use` ([store](#the-store-lock), or an extra port [another snapshot](#a-reset-into-another-snapshot) needs), `409 snapshot_stale` / `unsupported_snapshot`, `503 capacity_exhausted`, `500 restore_failed` |
 | `POST /v1/instances/{id}/checkpoint` | [CheckpointRequest](#post-v1instancesidcheckpoint) | `201` [CheckpointResponse](#post-v1instancesidcheckpoint) | `400`, `404` (not running), `409 durable_ineligible` (a volume-backed one) / `in_use` (players still listed; it is loading plugins, or in another checkpoint; the [store](#the-store-lock)), `422 plugin_load_failed` (plugins failed in it before), `503 capacity_exhausted` / `server_busy` / `remote_fetch_failed`, `500 restore_failed` / `guest_crashed` |
 | `PUT /v1/instances/{id}/metadata` | any JSON (≤ 64 KiB; empty body: `{}`) | `200` `{"version": n}` | `400` (too big, not JSON), `404`, `409 in_use` (not `ready`: asleep, stopped, starting) |
 | `POST /v1/instances/{id}/plugins` | [LoadPluginsRequest](#post-v1instancesidplugins) | `200` [LoadPluginsResponse](#post-v1instancesidplugins) | `400` (these can't be loaded late), `404` (not running, or a blob that wasn't uploaded), `408 timeout` (the guest didn't take the files), `409 durable_ineligible` (a volume-backed one) / `in_use`, `422 plugin_load_failed`, `500 internal`, `501 env_unsupported` (not Paper or Purpur, still starting, or too little room) |
@@ -1545,7 +1545,8 @@ kill frees.
 | field | type | default | |
 |---|---|---|---|
 | `snapshot` | string | the instance's own | start [another one](#a-reset-into-another-snapshot) in its place: an id, a unique prefix of one, or a name, found as `POST /v1/instances` does |
-| `timeout_ms` | integer | `30000` | bounds both the wait for capacity and the wait for the first SLP answer |
+| `timeout_ms` | integer | `30000` | bounds the handover and the wait for the first SLP answer, and the wait for room without `wait_capacity_ms` |
+| `wait_capacity_ms` | integer | as `timeout_ms` | how long to wait for room, from the request's arrival, while the old instance runs on: `0` not at all, then it is `503 capacity_exhausted` at once |
 
 A volume-backed instance can't be reset (`409 durable_ineligible`): its world is the volume, not
 the snapshot. Hibernate and wake it, or kill it and spawn `--volume` again.
@@ -1587,8 +1588,8 @@ instance's `snapshot` is the one that a later plain reset rolls back to.
 or is a hibernate snapshot, there is too little room, or a port is taken. The old server then runs on with its players on it.
 
 - **Room.** What the old server leaves is the new one's. What it needs beyond that has to be free while the old one still
-  runs: snapshots that nothing uses leave RAM for it, then it is waited for, `timeout_ms` at most, then it is
-  `503 capacity_exhausted`. The start gets a `timeout_ms` of its own after that.
+  runs: snapshots that nothing uses leave RAM for it, then it is waited for, `wait_capacity_ms` at most, then it is
+  `503 capacity_exhausted`. The start gets all of `timeout_ms` after that.
 - **Ports.** Host ports go by their place in the snapshot's list, so the game port is the same, and the second extra
   port of the new snapshot has the host port that the second one of the old had. Ports that the old one didn't have are
   opened first; one that another program has is `409 in_use`. If the new one has fewer, the rest refuse connections.

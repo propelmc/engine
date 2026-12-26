@@ -969,8 +969,12 @@ impl Backend for FakeBackend {
     fn reset(&self, arg: &str, req: ResetRequest) -> Result<Instance> {
         let mut s = self.enter("reset", {
             let into = req.snapshot.iter().map(|s| format!(" snapshot={s}"));
-            let into: String = into.collect();
-            format!("reset {arg} timeout_ms={}{into}", req.timeout_ms)
+            let wait = req
+                .wait_capacity_ms
+                .iter()
+                .map(|w| format!(" wait_capacity_ms={w}"));
+            let more: String = into.chain(wait).collect();
+            format!("reset {arg} timeout_ms={}{more}", req.timeout_ms)
         })?;
         let old = find_instance(&s.instances, arg)
             .cloned()

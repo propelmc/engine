@@ -157,14 +157,14 @@ fn console_exec_without_expect_returns_on_idle() {
     let t = Instant::now();
     let r = console_exec(
         &vm.uds,
-        "list",
+        "hello",
         None,
         Duration::from_millis(200),
         Duration::from_secs(10),
     )
     .unwrap();
     assert!(!r.matched);
-    assert_eq!(r.lines, ["[12:00:01 INFO]: > list", "[12:00:01 INFO]: second"]);
+    assert_eq!(r.lines, ["[12:00:01 INFO]: > hello", "[12:00:01 INFO]: second"]);
     assert!(t.elapsed() < Duration::from_secs(5));
     // The first line gets longer than the idle period: a server just restored may need it.
     let r = console_exec(
@@ -197,7 +197,7 @@ fn console_exec_reports_an_unmatched_expect_with_the_lines() {
     let re = regex::Regex::new("never").unwrap();
     let e = console_exec(
         &vm.uds,
-        "list",
+        "hello",
         Some(&re),
         Duration::from_millis(50),
         Duration::from_millis(300),
@@ -227,7 +227,7 @@ fn console_exec_after_the_jvm_exits_is_guest_crashed() {
     }
     let e = console_exec(
         &vm.uds,
-        "list",
+        "hello",
         None,
         Duration::from_millis(50),
         Duration::from_secs(5),
@@ -255,7 +255,7 @@ fn console_exec_after_the_jvm_exits_is_guest_crashed() {
 fn console_lines_sends_every_line_on_one_connection_and_reports_each() {
     let vm = fake_vm(0, 0, true);
     let lines = [
-        "list".to_owned(),
+        "hello".to_owned(),
         "minecraft:transfer localhost 25600 Steve".to_owned(),
     ];
     let r = console_lines(&vm.uds, &lines, Instant::now() + Duration::from_secs(5)).unwrap();
@@ -269,7 +269,7 @@ fn console_lines_sends_every_line_on_one_connection_and_reports_each() {
             .iter()
             .any(|l| l.ends_with("> minecraft:transfer localhost 25600 Steve"))
         {
-            assert!(text.iter().any(|l| l.ends_with("> list")), "{text:?}");
+            assert!(text.iter().any(|l| l.ends_with("> hello")), "{text:?}");
             break;
         }
         assert!(Instant::now() < deadline, "{text:?}");

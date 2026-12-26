@@ -1384,8 +1384,7 @@ impl Model {
             let new_hot = self.store.hot_path(&kind, &new_id);
             let fork = self.claim(self.on(on), Some(&new_hot));
             let its = follows(&kind).backing;
-            let beside =
-                crate::checkpoint::needs_room_beside(was.backing, its, self.mem, self.host.grown.get());
+            let beside = crate::checkpoint::needs_room_beside(was.backing, its, &self.host);
             let ctx = PlanCtx {
                 parent: &parent,
                 source: &source,

@@ -522,6 +522,25 @@ fn a_disk_tier_is_not_finished_for_2_mib_pages_where_there_are_small_ones() {
 #[test]
 fn a_successor_off_2_mib_pages_counts_on_those_that_go_back() {
     use MemoryBacking::{File4k, Hugetlb2m, Uffd4k};
+    let d = tempfile::tempdir().unwrap();
+    let pool = |others: u64, grown: u64| {
+        let files = [
+            ("nr_hugepages", others + grown),
+            ("surplus_hugepages", 0),
+            ("grown", grown),
+        ];
+        for (name, pages) in files {
+            std::fs::write(d.path().join(name), pages.to_string()).unwrap();
+        }
+        crate::hugepool::Pool {
+            sysfs: d.path().to_owned(),
+            grown_file: d.path().join("grown"),
+            fixed: false,
+            meminfo: None,
+            vm: None,
+            defragment_every: crate::hugepool::DEFRAGMENT_EVERY,
+        }
+    };
     assert!(leaves_the_pool(Hugetlb2m, Uffd4k));
     for (was, on) in [
         (Hugetlb2m, Hugetlb2m),
@@ -530,11 +549,18 @@ fn a_successor_off_2_mib_pages_counts_on_those_that_go_back() {
         (File4k, File4k),
     ] {
         assert!(!leaves_the_pool(was, on), "{was:?} {on:?}");
-        assert!(!needs_room_beside(was, on, 2 * GIB, 0));
+        assert!(!needs_room_beside(was, on, &pool(512, 0)));
     }
-    // An administrator's pool of 1 GiB, and 1 GiB that Propel made it larger by.
-    assert!(needs_room_beside(Hugetlb2m, Uffd4k, 2 * GIB, 512));
-    assert!(!needs_room_beside(Hugetlb2m, Uffd4k, 2 * GIB, 1024));
+    // Of an administrator's pool nothing goes back, however much larger Propel made it.
+    assert!(needs_room_beside(Hugetlb2m, Uffd4k, &pool(512, 0)));
+    assert!(needs_room_beside(Hugetlb2m, Uffd4k, &pool(512, 4096)));
+    let own = pool(0, 1024);
+    assert!(!needs_room_beside(Hugetlb2m, Uffd4k, &own));
+    std::fs::remove_file(own.sysfs.join("nr_hugepages")).unwrap();
+    assert!(
+        needs_room_beside(Hugetlb2m, Uffd4k, &own),
+        "nobody knows whose they are"
+    );
 }
 
 #[test]

@@ -514,9 +514,8 @@ impl Inner {
             let fork = rules::claim(self.cfg.room, backing, mem_mib, &hot_path);
             // The successor has its predecessor's room, but for one that needs some of its own: as much as a
             // fork does, being on small pages with them.
-            let grew = crate::hugepool::Pool::host(self.run()).grown();
-            let beside =
-                carry_on && rules::needs_room_beside(was.backing, follows(&kind).backing, mem_bytes, grew);
+            let pool = crate::hugepool::Pool::host(self.run());
+            let beside = carry_on && rules::needs_room_beside(was.backing, follows(&kind).backing, &pool);
             let ctx = PlanCtx {
                 parent: &parent.id,
                 source: &l.id,

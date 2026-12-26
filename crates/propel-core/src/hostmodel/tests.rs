@@ -926,6 +926,40 @@ fn a_successor_on_small_pages_has_nothing_of_an_administrators_pool() {
     assert_eq!((m.host.pool(), m.host.free_pages()), (2048, 1024));
 }
 
+/// Nor does it count on pages of Propel's own that are free in such a pool: the admission hands them back for what it
+/// needs itself, and those that the old server leaves are the administrator's then.
+#[test]
+fn a_successor_doesnt_count_on_free_pages_beside_an_administrators() {
+    for room in [RoomPolicy::Full, RoomPolicy::Expected] {
+        let mut m = a_server_where_the_pool_cant_grow(20 * GIB, 2048, false).counting(room);
+        let was = m.holders[0].on.clone();
+        let snapshot = m.snapshots()[0].id.clone();
+        m.host.frag.set(u64::MAX);
+        m.spawn(&snapshot).unwrap();
+        m.kill(1);
+        m.host.frag.set(PIECES);
+        let free = (m.host.grown.get(), m.host.free_pages());
+        assert!(free.0 >= 1024 && free.1 >= 1024, "{free:?}");
+        // Room for the hot tier, its copy and a fork once those are the kernel's again, but not for the successor.
+        let other = m.host.available() - 2750 * MIB;
+        beside(&mut m, other);
+        let (ids, before) = (m.ids(), m.state());
+        let e = m.checkpoint(0, 1).unwrap_err();
+        m.check_refusal("a checkpoint", &e, &before);
+        m.check("a refused checkpoint");
+        assert_eq!((m.ids(), &m.holders[0].on), (ids, &was));
+
+        // With that it is there, and so are both.
+        let hold = m.holders.iter().position(|h| h.hold.is_some()).unwrap();
+        m.end(hold);
+        m.host.anon.set(m.host.anon.get() - other);
+        m.checkpoint(0, 1).unwrap();
+        m.check("a checkpoint");
+        assert_eq!(m.instances(), 2);
+        assert!(m.holders.iter().all(|h| h.on.backing == MemoryBacking::Uffd4k));
+    }
+}
+
 /// Two servers in turn, each with its snapshot in small pages: whoever starts asks for 2 MiB pages first, and the
 /// other one's hot tier, which makes none, stays for its next start.
 #[test]

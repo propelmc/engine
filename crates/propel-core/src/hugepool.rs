@@ -416,6 +416,12 @@ fn recorded(sys: &dyn PoolSys, base: u64) -> u64 {
     sys.grown().min(base)
 }
 
+/// Whether `sys` has pages that Propel didn't grow, an administrator's: they stay in it, whoever had them last. Yes
+/// too where that can't be read.
+pub fn has_others(sys: &dyn PoolSys) -> bool {
+    !sys.persistent().is_ok_and(|pages| pages <= sys.grown())
+}
+
 /// The pages Propel grew that nothing uses now, beyond `keep` usable ones: what [`release`] hands
 /// back. None under the static policy.
 pub fn spare(sys: &dyn PoolSys, keep: u64) -> u64 {

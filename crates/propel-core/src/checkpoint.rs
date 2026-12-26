@@ -253,10 +253,11 @@ pub fn leaves_the_pool(was: MemoryBacking, on: MemoryBacking) -> bool {
     was == MemoryBacking::Hugetlb2m && on != MemoryBacking::Hugetlb2m
 }
 
-/// Whether such a successor needs room of its own all the same, beside a server of `mem` bytes that still has its
-/// pages: Propel hands back what it `grew` the pool by, never an administrator's pages.
-pub fn needs_room_beside(was: MemoryBacking, on: MemoryBacking, mem: u64, grew: u64) -> bool {
-    leaves_the_pool(was, on) && grew < crate::hugepool::pages_for_bytes(mem)
+/// Whether such a successor needs room of its own all the same, beside the old server that still has its pages: where
+/// `pool` has others than Propel's, which stay in it. However many are Propel's: those that are free go back for
+/// whatever is admitted first, this checkpoint too, and then the old server leaves none.
+pub fn needs_room_beside(was: MemoryBacking, on: MemoryBacking, pool: &dyn crate::hugepool::PoolSys) -> bool {
+    leaves_the_pool(was, on) && crate::hugepool::has_others(pool)
 }
 
 /// The host [`admit`] runs on: the daemon's, or the host model's.
